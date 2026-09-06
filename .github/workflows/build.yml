@@ -1,0 +1,113 @@
+name: Build & Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+    branches:
+      - '**'
+
+# Cancel in-progress runs for the same ref
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # Run on tag push, workflow_dispatch, OR commit message contains [ci build]
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.ref, 'refs/tags/v') ||
+      contains(github.event.head_commit.message, '[ci build]')
+
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          allow-prereleases: true
+
+      - name: Install system Tesseract (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-all
+
+      - name: Install system Tesseract (macOS)
+        if: runner.os == 'macOS'
+        run: brew install tesseract tesseract-lang
+
+      - name: Install system Tesseract (Windows)
+        if: runner.os == 'Windows'
+        run: choco install tesseract --yes
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . --group dev
+
+      - name: Run linter (ruff)
+        run: ruff check screen_translate/
+
+      - name: Run type checker (mypy)
+        run: mypy --strict screen_translate/ --ignore-missing-imports
+
+      - name: Run tests
+        run: pytest tests/ -v
+
+      - name: Build single-file executable (PyInstaller)
+        shell: bash
+        run: |
+          pyinstaller \
+            --onefile \
+            --windowed \
+            --name screen-translate \
+            --add-data "screen_translate/assets:screen_translate/assets" \
+            --add-data "screen_translate/ui/qss:screen_translate/ui/qss" \
+            screen_translate/__main__.py
+
+      - name: Upload build artifact (Linux/macOS)
+        if: runner.os != 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: screen-translate-${{ matrix.os }}
+          path: dist/screen-translate
+
+      - name: Upload build artifact (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: screen-translate-${{ matrix.os }}
+          path: dist/screen-translate.exe
+
+  release:
+    name: Create GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/screen-translate-ubuntu-latest/screen-translate
+            dist/screen-translate-macos-latest/screen-translate
+            dist/screen-translate-windows-latest/screen-translate.exe
+          generate_release_notes: true

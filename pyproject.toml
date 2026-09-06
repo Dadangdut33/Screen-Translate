@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=70", "wheel"]
+requires = ["setuptools>=84.0.0", "wheel>=0.48.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,23 +7,24 @@ name = "screen-translate"
 version = "3.0.0"
 description = "A screen OCR and translation desktop application"
 readme = "readme.md"
-license = { text = "MIT" }
+license = "MIT"
 requires-python = ">=3.12"
 dependencies = [
-    "pyqt6>=6.6",
-    "pytesseract>=0.3.10",
-    "Pillow>=12.2.0",
-    "translators>=5.8",
-    "argostranslate>=1.9",
-    "deepl>=1.30.0",
-    "arabic-reshaper>=3.0",
-    "pyperclip>=1.8",
-    "keyboard>=0.13",
-    "platformdirs>=4.9.6",
-    "requests>=2.32.0",
+    "pyqt6>=6.11.0",
+    "pytesseract>=0.3.13",
+    "Pillow>=12.3.0",
+    "translators>=6.0.4",
+    "argostranslate>=1.11.0",
+    "deepl>=1.32.0",
+    "arabic-reshaper>=3.0.1",
+    "pyperclip>=1.11.0",
+    "keyboard>=0.13.5",
+    "platformdirs>=4.11.7",
+    "requests>=2.34.2",
     "pycountry>=26.2.16",
-    "pyqt6-fluent-widgets>=1.11.1",
-    "opencv-python>=4.10",
+    "pyqt6-fluent-widgets>=1.11.3",
+    "opencv-python>=5.0.0.93",
+    "numpy>=2.5.2",
     "loguru>=0.7.3",
     "qtawesome>=1.4.2",
     "semver>=3.0.4",
@@ -53,6 +54,7 @@ ignore = ["E501"]
 
 [tool.mypy]
 python_version = "3.12"
+explicit_package_bases = true
 strict = true
 ignore_missing_imports = true
 
@@ -61,6 +63,8 @@ testpaths = ["tests"]
 
 [dependency-groups]
 dev = [
-    "pytest>=9.0.2",
-    "pyinstaller",
+    "pytest>=9.1.1",
+    "pyinstaller>=6.22.2",
+    "ruff>=0.16.6",
+    "mypy>=2.3.1",
 ]

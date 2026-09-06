@@ -31,6 +31,7 @@ Screen Translate is an OCR translator tool utilizing Tesseract and a variety of 
 # Features
 
 - **Multi-Engine Translation**: 39 available translation engines with the help of [Translators](https://github.com/UlionTse/translators) library, Support for Argos Translate (Offline Neural), DeepL (Official API).
+- **OpenAI-compatible translation**: Connect local LLM servers and hosted provider connectors using your own base URL, model ID, and optional API key.
 - **OCR Detection**: Tesseract OCR with built-in Pillow image preprocessing (Grayscale + Autocontrast).
 - **Multi-Monitor**: Multi monitor should now be supported.
 - **Continuous Capture**: Frameless overlay window designed to read continuously updating text zones.
@@ -55,9 +56,7 @@ If you install only a subset of language packs, OCR will only work for the langu
 
 # Installation
 
-TBA...
-
-via `pipx`.
+From a cloned checkout, install with `pipx`:
 
 ```bash
 pipx install .
@@ -69,6 +68,30 @@ For silent startup (system tray only), run with `-s`:
 ```bash
 screen-translate -s
 ```
+
+## OpenAI-compatible translation
+
+1. Open **Settings → Translation → OpenAI-compatible**.
+2. Enter your server's **Base URL**, including its API prefix (for example,
+   `http://127.0.0.1:1234/v1` or `https://your-connector.example/api/v1`).
+   A complete URL ending in `/chat/completions` is also accepted.
+3. Enter the exact **Model ID** exposed by your server or connector. Set an **API key**
+   if it requires bearer authentication; leave this blank for servers without authentication.
+4. Select **OpenAI-compatible** in the main window's translation engine selector,
+   choose the target language, and translate or capture text as usual.
+
+The provider sends non-streaming [Chat Completions requests](https://developers.openai.com/api/reference/resources/chat).
+The server must expose that API; endpoints that only implement Responses or a
+provider-specific protocol require a compatible connector. A URL with no path uses
+`/v1/chat/completions`; custom API prefixes are preserved.
+
+Settings save automatically. You can adjust the request timeout and system/user
+prompt templates using `{{source_language}}`, `{{target_language}}`, and `{{text}}`.
+Clear the system template to omit the system message if your server requires that.
+Language choices are available without network access; translation quality and
+language support depend on your model. These settings are independent of OpenRouter.
+Translation proxy settings also apply; add your local server host to **Proxy → NO_PROXY**
+when it should bypass a configured proxy.
 
 ## Capture Backends
 
@@ -213,9 +236,7 @@ Adjust the following values for your own system:
 2. Initialize the virtual environment and install in editable mode with development dependencies:
 
    ```bash
-   python3 -m venv venv
-   source venv/bin/activate
-   uv sync
+   uv sync --locked
    ```
 
 3. Run the application:
@@ -224,8 +245,11 @@ Adjust the following values for your own system:
    uv run python -m screen_translate
    ```
 
+See [INSTALL.md](INSTALL.md) for installation details and development commands.
+Project guidance for coding agents lives in [AGENTS.md](AGENTS.md), with imports
+for Claude Code and Gemini CLI.
+
 # Attribution
 
 - **Translate Icon** used in the logo is from [Icons8](https://icons8.com/).
-- Formerly utilized Sunvalley TTK Theme (in the legacy `tkinter` architecture).
 - Checkout [Speech Translate](https://github.com/Dadangdut33/Speech-Translate/) for real-time speech transcription and translation.
