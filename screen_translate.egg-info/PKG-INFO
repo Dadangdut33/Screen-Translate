@@ -2,25 +2,27 @@ Metadata-Version: 2.4
 Name: screen-translate
 Version: 3.0.0
 Summary: A screen OCR and translation desktop application
-License: MIT
+License-Expression: MIT
 Project-URL: Homepage, https://github.com/Dadangdut33/Screen-Translate
 Project-URL: Repository, https://github.com/Dadangdut33/Screen-Translate
 Requires-Python: >=3.12
 Description-Content-Type: text/markdown
 License-File: LICENSE
-Requires-Dist: pyqt6>=6.6
-Requires-Dist: pytesseract>=0.3.10
-Requires-Dist: Pillow>=12.2.0
-Requires-Dist: translators>=5.8
-Requires-Dist: argostranslate>=1.9
-Requires-Dist: deepl>=1.30.0
-Requires-Dist: arabic-reshaper>=3.0
-Requires-Dist: pyperclip>=1.8
-Requires-Dist: keyboard>=0.13
-Requires-Dist: platformdirs>=4.9.6
+Requires-Dist: pyqt6>=6.11.0
+Requires-Dist: pytesseract>=0.3.13
+Requires-Dist: Pillow>=12.3.0
+Requires-Dist: translators>=6.0.4
+Requires-Dist: argostranslate>=1.11.0
+Requires-Dist: deepl>=1.32.0
+Requires-Dist: arabic-reshaper>=3.0.1
+Requires-Dist: pyperclip>=1.11.0
+Requires-Dist: keyboard>=0.13.5
+Requires-Dist: platformdirs>=4.11.7
+Requires-Dist: requests>=2.34.2
 Requires-Dist: pycountry>=26.2.16
-Requires-Dist: pyqt6-fluent-widgets>=1.11.1
-Requires-Dist: opencv-python>=4.10
+Requires-Dist: pyqt6-fluent-widgets>=1.11.3
+Requires-Dist: opencv-python>=5.0.0.93
+Requires-Dist: numpy>=2.5.2
 Requires-Dist: loguru>=0.7.3
 Requires-Dist: qtawesome>=1.4.2
 Requires-Dist: semver>=3.0.4
@@ -59,6 +61,7 @@ Screen Translate is an OCR translator tool utilizing Tesseract and a variety of 
 # Features
 
 - **Multi-Engine Translation**: 39 available translation engines with the help of [Translators](https://github.com/UlionTse/translators) library, Support for Argos Translate (Offline Neural), DeepL (Official API).
+- **OpenAI-compatible translation**: Connect local LLM servers and hosted provider connectors using your own base URL, model ID, and optional API key.
 - **OCR Detection**: Tesseract OCR with built-in Pillow image preprocessing (Grayscale + Autocontrast).
 - **Multi-Monitor**: Multi monitor should now be supported.
 - **Continuous Capture**: Frameless overlay window designed to read continuously updating text zones.
@@ -83,9 +86,7 @@ If you install only a subset of language packs, OCR will only work for the langu
 
 # Installation
 
-TBA...
-
-via `pipx`.
+From a cloned checkout, install with `pipx`:
 
 ```bash
 pipx install .
@@ -97,6 +98,30 @@ For silent startup (system tray only), run with `-s`:
 ```bash
 screen-translate -s
 ```
+
+## OpenAI-compatible translation
+
+1. Open **Settings → Translation → OpenAI-compatible**.
+2. Enter your server's **Base URL**, including its API prefix (for example,
+   `http://127.0.0.1:1234/v1` or `https://your-connector.example/api/v1`).
+   A complete URL ending in `/chat/completions` is also accepted.
+3. Enter the exact **Model ID** exposed by your server or connector. Set an **API key**
+   if it requires bearer authentication; leave this blank for servers without authentication.
+4. Select **OpenAI-compatible** in the main window's translation engine selector,
+   choose the target language, and translate or capture text as usual.
+
+The provider sends non-streaming [Chat Completions requests](https://developers.openai.com/api/reference/resources/chat).
+The server must expose that API; endpoints that only implement Responses or a
+provider-specific protocol require a compatible connector. A URL with no path uses
+`/v1/chat/completions`; custom API prefixes are preserved.
+
+Settings save automatically. You can adjust the request timeout and system/user
+prompt templates using `{{source_language}}`, `{{target_language}}`, and `{{text}}`.
+Clear the system template to omit the system message if your server requires that.
+Language choices are available without network access; translation quality and
+language support depend on your model. These settings are independent of OpenRouter.
+Translation proxy settings also apply; add your local server host to **Proxy → NO_PROXY**
+when it should bypass a configured proxy.
 
 ## Capture Backends
 
@@ -241,9 +266,7 @@ Adjust the following values for your own system:
 2. Initialize the virtual environment and install in editable mode with development dependencies:
 
    ```bash
-   python3 -m venv venv
-   source venv/bin/activate
-   uv sync
+   uv sync --locked
    ```
 
 3. Run the application:
@@ -252,8 +275,11 @@ Adjust the following values for your own system:
    uv run python -m screen_translate
    ```
 
+See [INSTALL.md](INSTALL.md) for installation details and development commands.
+Project guidance for coding agents lives in [AGENTS.md](AGENTS.md), with imports
+for Claude Code and Gemini CLI.
+
 # Attribution
 
 - **Translate Icon** used in the logo is from [Icons8](https://icons8.com/).
-- Formerly utilized Sunvalley TTK Theme (in the legacy `tkinter` architecture).
 - Checkout [Speech Translate](https://github.com/Dadangdut33/Speech-Translate/) for real-time speech transcription and translation.

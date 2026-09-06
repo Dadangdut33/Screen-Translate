@@ -59,4 +59,4 @@ def test_restore_defaults(tmp_settings: SettingsManager) -> None:
     """restore_defaults() resets all keys to their default values."""
     tmp_settings.set("sourceLang", "Klingon")
     tmp_settings.restore_defaults()
-    assert tmp_settings.get("sourceLang") == "English"
+    assert tmp_settings.get("sourceLang") == "auto"

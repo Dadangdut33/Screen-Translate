@@ -24,6 +24,7 @@ from .translation_sections.libre import (
     collect_libre_local_info,
     refresh_libre_local_info,
 )
+from .translation_sections.openai_compatible import build_openai_compatible_section
 from .translation_sections.openrouter import build_openrouter_section
 from .translation_sections.proxy import build_proxy_section
 from .translation_sections.shared import update_libre_mode_visibility
@@ -142,6 +143,7 @@ def build_translation_page(dialog: "SettingsPage") -> QWidget:
         ("argos", "Argos", build_argos_section(dialog)),
         ("libre", "LibreTranslate", build_libre_section(dialog)),
         ("openrouter", "OpenRouter", build_openrouter_section(dialog)),
+        ("openai_compatible", "OpenAI-compatible", build_openai_compatible_section(dialog)),
         ("deepl", "DeepL", build_deepl_section(dialog)),
         ("proxy", "Proxy", build_proxy_section(dialog)),
     ]

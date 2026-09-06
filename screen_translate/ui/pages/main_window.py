@@ -143,6 +143,9 @@ class MainWindow(FluentWindow):
         Args:
             controller: Application controller that owns this window.
         """
+        # FluentWindow can deliver resize events during its constructor on Windows.
+        # Suppress persistence until our controller and saved geometry are ready.
+        self._applying_saved_size = True
         super().__init__()
         self.controller = controller
         self._notified_hidden = False
@@ -154,7 +157,6 @@ class MainWindow(FluentWindow):
         self._settings_page: QWidget | None = None
         self._lang_request_id = 0
         self._lang_loading = False
-        self._applying_saved_size = False
 
         self.setWindowTitle(f"{_APP_NAME} v{__version__}")
         self.setMinimumSize(QSize(700, 300))
@@ -169,6 +171,7 @@ class MainWindow(FluentWindow):
         self._build_tray()
         self._connect_signals()
         self._restore_state()
+        self._applying_saved_size = False
 
     def _apply_initial_size(self) -> None:
         """Apply either the saved size or the configured initial size."""
@@ -183,9 +186,12 @@ class MainWindow(FluentWindow):
                 height = max(300, int(height_text))
             except ValueError:
                 logger.warning("Invalid main_window_size setting: %r", saved)
+        was_applying_saved_size = self._applying_saved_size
         self._applying_saved_size = True
-        self.resize(width, height)
-        self._applying_saved_size = False
+        try:
+            self.resize(width, height)
+        finally:
+            self._applying_saved_size = was_applying_saved_size
 
     def _persist_window_size(self) -> None:
         """Persist the current main window size when enabled."""

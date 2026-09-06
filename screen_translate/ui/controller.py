@@ -49,6 +49,12 @@ from screen_translate.core.translation.libretranslate_local import (
     local_libretranslate_dir_from_setting,
     local_libretranslate_server_command,
 )
+from screen_translate.core.translation.openai_compatible_backend import (
+    DEFAULT_BASE_URL,
+    DEFAULT_SYSTEM_PROMPT,
+    OpenAICompatibleBackend,
+    OpenAICompatibleConfig,
+)
 from screen_translate.core.translation.openrouter_backend import (
     load_openrouter_backend,
 )
@@ -363,6 +369,18 @@ class AppController(QObject):
         )
         backends.append(openrouter_backend)
 
+        openai_compatible_backend = OpenAICompatibleBackend(OpenAICompatibleConfig(
+            base_url=str(settings.get("openai_compatible_base_url", DEFAULT_BASE_URL)),
+            api_key=str(settings.get("openai_compatible_api_key", "")),
+            model=str(settings.get("openai_compatible_model", "")),
+            timeout=str(settings.get("openai_compatible_timeout", 60)),
+            system_prompt_template=str(settings.get("openai_compatible_system_prompt_template", DEFAULT_SYSTEM_PROMPT)),
+            user_prompt_template=str(settings.get("openai_compatible_user_prompt_template", "{{text}}")),
+            proxies=proxies,
+            no_proxy=no_proxy,
+        ))
+        backends.append(openai_compatible_backend)
+
         deepl_key = str(settings.get("deepl_api_key", ""))
         deepl_official = load_deepl_official_backend(
             api_key=deepl_key,
@@ -397,6 +415,12 @@ class AppController(QObject):
             "openrouter_system_prompt_template",
             "openrouter_user_prompt_template",
             "openrouter_custom_languages",
+            "openai_compatible_base_url",
+            "openai_compatible_api_key",
+            "openai_compatible_model",
+            "openai_compatible_timeout",
+            "openai_compatible_system_prompt_template",
+            "openai_compatible_user_prompt_template",
             "translators_region",
         ]
         return {key: self.settings.get(key, "") for key in keys}

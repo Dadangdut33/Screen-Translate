@@ -98,6 +98,18 @@ DEFAULTS: dict[str, Any] = {
     ),
     "openrouter_user_prompt_template": "{{text}}",
     "openrouter_custom_languages": [],
+    # Generic OpenAI-compatible servers and provider connectors
+    "openai_compatible_base_url": "http://127.0.0.1:1234/v1",
+    "openai_compatible_api_key": "",
+    "openai_compatible_model": "",
+    "openai_compatible_timeout": 60,
+    "openai_compatible_system_prompt_template": (
+        "You are a precise translation engine.\n"
+        "Translate from {{source_language}} to {{target_language}}.\n"
+        "If the source language is Auto Detect, detect it from the input.\n"
+        "Return only the translated text."
+    ),
+    "openai_compatible_user_prompt_template": "{{text}}",
     "show_source_language_codes": False,
     # Translation proxy
     "translation_proxy_enabled": False,
