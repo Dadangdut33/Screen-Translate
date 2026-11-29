@@ -17,8 +17,10 @@ from screen_translate.ui.windows.ocr_onboarding import OCROnboardingWindow
 @pytest.fixture
 def controller(app, monkeypatch, tmp_path):
     monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr("screen_translate.core.ocr.catalog.version_cache_path", lambda: tmp_path / "ocr_versions_cache.json")
     monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
     monkeypatch.setattr(OCRController, "refresh", lambda self, engine: None)
+    monkeypatch.setattr(OCRController, "ensure_versions_loaded", lambda self, engine, force=False: None)
     controller = AppController(SettingsManager())
     yield controller
     controller.ocr._closed = True
@@ -390,6 +392,114 @@ def test_ocr_override_defers_refresh_when_tab_hidden(controller, app):
     finally:
         page.close()
         page.deleteLater()
+        app.processEvents()
+
+
+def test_version_selector_defaults_to_latest_and_checks_updates(controller, app):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from screen_translate.ui.pages.settings import neural_ocr
+    from screen_translate.ui.pages.settings import ocr as ocr_settings
+
+    controller.ocr.check_updates = Mock()
+
+    tess_page = ocr_settings.TesseractSettings(SimpleNamespace(controller=controller, s=controller.settings))
+    try:
+        assert tess_page.version.currentData() == "latest"
+        tess_page.check_updates.click()
+        controller.ocr.check_updates.assert_called_with("Tesseract")
+        tess_page.on_update_checked(
+            "Tesseract",
+            {
+                "installed_version": "5.3.4",
+                "latest_version": "v5.4.0.20240606",
+                "target_version": "v5.4.0.20240606",
+                "available_versions": ["v5.4.0.20240606", "v5.3.4.20240503"],
+                "update_available": True,
+            },
+        )
+        assert "Update available" in tess_page.message.text()
+        assert tess_page.version.currentData() == "latest"
+    finally:
+        tess_page.deleteLater()
+
+    easy_page = neural_ocr.NeuralOCRSettings(SimpleNamespace(controller=controller, s=controller.settings), "EasyOCR")
+    try:
+        assert easy_page.version.currentData() == "latest"
+        easy_page.check_updates.click()
+        controller.ocr.check_updates.assert_called_with("EasyOCR")
+        easy_page.on_update_checked(
+            "EasyOCR",
+            {
+                "installed_version": "1.7.2",
+                "latest_version": "1.7.3",
+                "target_version": "1.7.3",
+                "available_versions": ["1.7.3", "1.7.2"],
+                "update_available": True,
+            },
+        )
+        assert easy_page.version.findData("1.7.3") >= 0
+        easy_page.version.setCurrentIndex(easy_page.version.findData("1.7.3"))
+        assert controller.settings.get("easyocr_runtime_version") == "1.7.3"
+    finally:
+        easy_page.deleteLater()
+        app.processEvents()
+
+
+def test_version_cache_auto_fetches_when_stale_and_populates_ui(app, monkeypatch, tmp_path):
+    import time
+    from types import SimpleNamespace
+
+    from screen_translate.config import settings as settings_module
+    from screen_translate.core.ocr import catalog
+    from screen_translate.ui import ocr_controller as ocr_ctrl_mod
+    from screen_translate.ui.pages.settings import neural_ocr
+
+    cache_file = tmp_path / "ocr_versions_cache.json"
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(catalog, "version_cache_path", lambda: cache_file)
+    monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
+    monkeypatch.setattr(OCRController, "refresh", lambda self, engine: None)
+
+    fetch_calls: list[str] = []
+
+    def fake_fetch(engine, _cancel=None):
+        fetch_calls.append(engine)
+        catalog.write_cached_versions(engine, ["1.9.0", "1.8.0", "1.7.2"], "1.9.0")
+        return ["1.9.0", "1.8.0", "1.7.2"]
+
+    monkeypatch.setattr(ocr_ctrl_mod, "fetch_available_neural_versions", fake_fetch)
+
+    from screen_translate.ui.controller import AppController
+
+    ctrl = AppController(SettingsManager())
+    page = neural_ocr.NeuralOCRSettings(SimpleNamespace(controller=ctrl, s=ctrl.settings), "EasyOCR")
+    try:
+        # Initially empty cache -> showing the widget fetches in the background and populates the dropdown.
+        page.show()
+        deadline = time.monotonic() + 3
+        while page.version.findData("1.9.0") < 0 and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.005)
+        assert page.version.findData("1.9.0") >= 0
+        assert fetch_calls == ["EasyOCR"]
+        assert cache_file.is_file()
+
+        # Re-opening with a fresh file cache populates immediately without another network call.
+        page2 = neural_ocr.NeuralOCRSettings(SimpleNamespace(controller=ctrl, s=ctrl.settings), "EasyOCR")
+        try:
+            assert page2.version.findData("1.9.0") >= 0
+            page2.show()
+            app.processEvents()
+            assert fetch_calls == ["EasyOCR"]
+        finally:
+            page2.deleteLater()
+    finally:
+        page.close()
+        page.deleteLater()
+        ctrl.ocr._closed = True
+        ctrl.deleteLater()
         app.processEvents()
 
 

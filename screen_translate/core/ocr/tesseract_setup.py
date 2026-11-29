@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -17,14 +19,18 @@ import pycountry
 import requests
 
 from .base import OCRError
-from .catalog import default_ocr_directory
+from .catalog import default_ocr_directory, write_cached_versions
 from .process import run_command
 
 Progress = Callable[[str], None]
 
 _TESSDATA_FAST_RAW_URL = "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main"
 _UB_MANNHEIM_RELEASES_API = "https://api.github.com/repos/UB-Mannheim/tesseract/releases/latest"
+_UB_MANNHEIM_RELEASES_LIST_API = "https://api.github.com/repos/UB-Mannheim/tesseract/releases?per_page=20"
+_UB_MANNHEIM_RELEASE_TAG_API = "https://api.github.com/repos/UB-Mannheim/tesseract/releases/tags"
+_HOMEBREW_TESSERACT_API = "https://formulae.brew.sh/api/formula/tesseract.json"
 _VALID_LANG_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_TESSERACT_VERSION_NUM_RE = re.compile(r"\d+(?:\.\d+)+")
 
 TESSDATA_LANGUAGE_CODES: tuple[str, ...] = (
     "afr",
@@ -371,15 +377,349 @@ def _select_windows_installer_asset(assets: list[dict[str, object]]) -> tuple[st
     return name, url
 
 
+def _find_windows_uninstaller(directory: Path) -> Path | None:
+    for name in ("tesseract-uninstall.exe", "uninstall.exe"):
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _windows_start_menu_tesseract_dir() -> Path | None:
+    app_data = os.environ.get("APPDATA", "")
+    if not app_data:
+        return None
+    return Path(app_data) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Tesseract-OCR"
+
+
+def _relocate_windows_start_menu_shortcuts(
+    shell: str, staging_dir: Path, target_dir: Path, cancel: threading.Event, progress: Progress
+) -> None:
+    sm_dir = _windows_start_menu_tesseract_dir()
+    if sm_dir is None or not sm_dir.is_dir():
+        return
+    sm_escaped = str(sm_dir).replace("'", "''")
+    src_escaped = str(staging_dir).rstrip("\\/").replace("'", "''")
+    dst_escaped = str(target_dir).rstrip("\\/").replace("'", "''")
+    ps_cmd = (
+        "$ws = New-Object -ComObject WScript.Shell; "
+        f"$sm = '{sm_escaped}'; $src = '{src_escaped}'; $dst = '{dst_escaped}'; "
+        "Get-ChildItem -LiteralPath $sm -Filter '*.lnk' -ErrorAction SilentlyContinue | ForEach-Object { "
+        "$s = $ws.CreateShortcut($_.FullName); "
+        "$tp = [string]$s.TargetPath; $wd = [string]$s.WorkingDirectory; $ic = [string]$s.IconLocation; "
+        "$matchesSrc = ($tp.StartsWith($src, [System.StringComparison]::OrdinalIgnoreCase) -or "
+        "$wd.StartsWith($src, [System.StringComparison]::OrdinalIgnoreCase)); "
+        "if ($matchesSrc) { "
+        "if ($_.Name -ieq 'Uninstall.lnk' -or $tp -match 'uninstall\\.exe$') { "
+        "Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue "
+        "} else { "
+        "if ($tp.StartsWith($src, [System.StringComparison]::OrdinalIgnoreCase)) { $s.TargetPath = $dst + $tp.Substring($src.Length) }; "
+        "if ($wd.StartsWith($src, [System.StringComparison]::OrdinalIgnoreCase)) { $s.WorkingDirectory = $dst + $wd.Substring($src.Length) }; "
+        "if ($ic.StartsWith($src, [System.StringComparison]::OrdinalIgnoreCase)) { $s.IconLocation = $dst + $ic.Substring($src.Length) }; "
+        "$s.Save() } } }"
+    )
+    try:
+        run_command([shell, "-NoProfile", "-NonInteractive", "-Command", ps_cmd], cancel, progress)
+    except OCRError:
+        pass
+
+
+def _cleanup_windows_start_menu_shortcuts(
+    shell: str, install_parent: Path, cancel: threading.Event, progress: Progress
+) -> None:
+    sm_dir = _windows_start_menu_tesseract_dir()
+    if sm_dir is None or not sm_dir.is_dir():
+        return
+    sm_escaped = str(sm_dir).replace("'", "''")
+    parent_escaped = str(install_parent).rstrip("\\/").replace("'", "''")
+    ps_cmd = (
+        "$ws = New-Object -ComObject WScript.Shell; "
+        f"$sm = '{sm_escaped}'; $dir = '{parent_escaped}'; "
+        "$links = @(Get-ChildItem -LiteralPath $sm -Filter '*.lnk' -ErrorAction SilentlyContinue); "
+        "$belongs = $false; "
+        "foreach ($l in $links) { "
+        "$s = $ws.CreateShortcut($l.FullName); "
+        "$tp = [string]$s.TargetPath; $wd = [string]$s.WorkingDirectory; "
+        "if ($tp.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) -or "
+        "$wd.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase)) { $belongs = $true; break } "
+        "}; "
+        "if ($belongs) { Remove-Item -LiteralPath $sm -Recurse -Force -ErrorAction SilentlyContinue }"
+    )
+    try:
+        run_command([shell, "-NoProfile", "-NonInteractive", "-Command", ps_cmd], cancel, progress)
+    except OCRError:
+        pass
+
+
+def _run_windows_uninstaller(
+    shell: str, uninstaller: Path, cancel: threading.Event, progress: Progress
+) -> None:
+    install_parent = uninstaller.parent
+    escaped = str(uninstaller).replace("'", "''")
+    parent_escaped = str(install_parent).replace("'", "''")
+    ps_cmd = (
+        f"$p = Start-Process -FilePath '{escaped}' -ArgumentList '/S _?={parent_escaped}' -Wait -PassThru; "
+        "if ($null -eq $p) { exit 1 }; exit $p.ExitCode"
+    )
+    progress("Running Tesseract uninstaller…")
+    run_command([shell, "-NoProfile", "-NonInteractive", "-Command", ps_cmd], cancel, progress)
+    if uninstaller.exists():
+        try:
+            uninstaller.unlink()
+        except OSError:
+            pass
+    try:
+        install_parent.rmdir()
+    except OSError:
+        pass
+    _cleanup_windows_start_menu_shortcuts(shell, install_parent, cancel, progress)
+
+
+def _windows_staging_candidates() -> list[Path]:
+    candidates: list[Path] = []
+    local_app_data = os.environ.get("LOCALAPPDATA", "")
+    if local_app_data:
+        candidates.append(Path(local_app_data) / "Programs" / "Tesseract-OCR")
+    candidates.extend(
+        [
+            Path(r"C:\Program Files\Tesseract-OCR"),
+            Path(r"C:\Program Files (x86)\Tesseract-OCR"),
+            Path.home() / "AppData" / "Local" / "Programs" / "Tesseract-OCR",
+        ]
+    )
+    return candidates
+
+
+def _copy_portable_tesseract(source_dir: Path, target_dir: Path) -> None:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    copied: list[str] = []
+    for child in source_dir.iterdir():
+        if child.name.lower() in {"tesseract-uninstall.exe", "uninstall.exe"}:
+            continue
+        dest = target_dir / child.name
+        if child.is_dir():
+            shutil.copytree(child, dest, dirs_exist_ok=True)
+            copied.append(child.name)
+        elif child.is_file():
+            shutil.copy2(child, dest)
+            copied.append(child.name)
+    (target_dir / ".screen-translate-tesseract").write_text(json.dumps(copied), encoding="utf-8")
+
+
+def _remove_portable_tesseract(install_parent: Path) -> None:
+    marker = install_parent / ".screen-translate-tesseract"
+    try:
+        entries = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        entries = []
+    if isinstance(entries, list) and entries:
+        for name in entries:
+            if not isinstance(name, str) or not name or Path(name).name != name:
+                continue
+            target = install_parent / name
+            if target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+            elif target.is_file():
+                target.unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
+        try:
+            install_parent.rmdir()
+        except OSError:
+            pass
+    elif install_parent != Path(install_parent.anchor):
+        shutil.rmtree(install_parent)
+
+
+def _normalize_version_tuple(version: str) -> tuple[int, ...]:
+    cleaned = version.strip().lstrip("vV")
+    match = _TESSERACT_VERSION_NUM_RE.search(cleaned)
+    if not match:
+        return ()
+    return tuple(int(part) for part in match.group(0).split("."))
+
+
+def _compare_tesseract_versions(left: str, right: str) -> int:
+    lt = _normalize_version_tuple(left)
+    rt = _normalize_version_tuple(right)
+    if not lt or not rt:
+        return 0 if left.strip().lstrip("vV") == right.strip().lstrip("vV") else -1
+    max_len = max(len(lt), len(rt))
+    lt_pad = lt + (0,) * (max_len - len(lt))
+    rt_pad = rt + (0,) * (max_len - len(rt))
+    return -1 if lt_pad < rt_pad else (1 if lt_pad > rt_pad else 0)
+
+
+def installed_tesseract_version(custom_path: str = "", install_dir: str = "") -> str:
+    """Return the installed Tesseract version string, or empty if unavailable."""
+    from .tesseract import find_tesseract_executable
+
+    exe = find_tesseract_executable(custom_path, install_dir)
+    if exe is None:
+        return ""
+    try:
+        result = subprocess.run(
+            [exe, "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    output = (result.stdout or result.stderr or "").strip()
+    if not output:
+        return ""
+    first_line = output.splitlines()[0].strip()
+    parts = first_line.split()
+    return parts[1] if len(parts) >= 2 and parts[0].lower() == "tesseract" else first_line
+
+
+def _linux_candidate_version() -> str:
+    queries: tuple[tuple[str, list[str], str], ...] = (
+        ("apt-cache", ["apt-cache", "policy", "tesseract-ocr"], r"Candidate:\s*(\S+)"),
+        ("dnf", ["dnf", "info", "tesseract"], r"Version\s*:\s*(\S+)"),
+        ("pacman", ["pacman", "-Si", "tesseract"], r"Version\s*:\s*(\S+)"),
+        ("zypper", ["zypper", "info", "tesseract-ocr"], r"Version\s*:\s*(\S+)"),
+        ("apk", ["apk", "policy", "tesseract-ocr"], r"(\d+(?:\.\d+)+[^\s]*)"),
+    )
+    for binary, command, pattern in queries:
+        resolved = shutil.which(binary)
+        if not resolved:
+            continue
+        try:
+            res = subprocess.run(
+                [resolved, *command[1:]],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            match = re.search(pattern, res.stdout or "")
+            if match and match.group(1) != "(none)":
+                return match.group(1)
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return ""
+
+
+def fetch_available_tesseract_versions(cancel: threading.Event | None = None) -> list[str]:
+    """Fetch available Tesseract versions for the active OS."""
+    if cancel is not None and cancel.is_set():
+        raise OCRError("OCR operation cancelled.")
+
+    if sys.platform == "win32":
+        try:
+            response = requests.get(
+                _UB_MANNHEIM_RELEASES_LIST_API,
+                headers={"Accept": "application/vnd.github+json"},
+                timeout=15,
+            )
+            response.raise_for_status()
+            releases = response.json()
+        except (requests.RequestException, ValueError) as exc:
+            raise OCRError(f"Could not check Tesseract releases on GitHub: {exc}") from None
+        if cancel is not None and cancel.is_set():
+            raise OCRError("OCR operation cancelled.")
+        tags: list[str] = []
+        if isinstance(releases, list):
+            for release in releases:
+                if not isinstance(release, dict) or release.get("draft") or release.get("prerelease"):
+                    continue
+                tag = str(release.get("tag_name", "")).strip()
+                assets = release.get("assets", [])
+                if not tag or not isinstance(assets, list):
+                    continue
+                if any(
+                    isinstance(a, dict)
+                    and str(a.get("name", "")).lower().endswith(".exe")
+                    and "setup" in str(a.get("name", "")).lower()
+                    for a in assets
+                ):
+                    tags.append(tag)
+        if tags:
+            write_cached_versions("Tesseract", tags, tags[0])
+        return tags
+
+    if sys.platform == "darwin":
+        try:
+            response = requests.get(_HOMEBREW_TESSERACT_API, timeout=10)
+            response.raise_for_status()
+            payload = response.json()
+        except (requests.RequestException, ValueError) as exc:
+            raise OCRError(f"Could not check Homebrew Tesseract formula: {exc}") from None
+        stable = str(payload.get("versions", {}).get("stable", "")).strip() if isinstance(payload, dict) else ""
+        if stable:
+            write_cached_versions("Tesseract", [stable], stable)
+            return [stable]
+        return []
+
+    if sys.platform.startswith("linux"):
+        candidate = _linux_candidate_version()
+        if candidate:
+            write_cached_versions("Tesseract", [candidate], candidate)
+            return [candidate]
+        return []
+
+    return []
+
+
+def check_tesseract_update(
+    cancel: threading.Event,
+    progress: Progress,
+    *,
+    custom_path: str = "",
+    install_dir: str = "",
+    target_version: str = "latest",
+) -> dict[str, object]:
+    """Check available Tesseract versions and compare against the installed executable."""
+    progress("Checking available Tesseract versions…")
+    installed = installed_tesseract_version(custom_path, install_dir)
+    versions = fetch_available_tesseract_versions(cancel)
+    latest = versions[0] if versions else ""
+    requested = target_version.strip() or "latest"
+    target = latest if requested == "latest" else requested
+    if not installed or not target:
+        update_available = False
+    elif requested == "latest":
+        update_available = _compare_tesseract_versions(installed, latest) < 0
+    else:
+        update_available = _compare_tesseract_versions(installed, target) != 0
+    progress(f"Tesseract: installed {installed or 'none'}, latest {latest or 'unknown'}.")
+    return {
+        "installed_version": installed,
+        "latest_version": latest,
+        "target_version": target,
+        "available_versions": versions,
+        "update_available": update_available,
+    }
+
+
 def _install_tesseract_windows_direct(
-    cancel: threading.Event, progress: Progress, install_dir: str = ""
+    cancel: threading.Event,
+    progress: Progress,
+    install_dir: str = "",
+    *,
+    version: str = "latest",
 ) -> str:
     from .tesseract import find_tesseract_executable
 
-    progress("Checking latest Windows Tesseract installer…")
+    requested = version.strip() or "latest"
+    api_url = (
+        _UB_MANNHEIM_RELEASES_API
+        if requested == "latest"
+        else f"{_UB_MANNHEIM_RELEASE_TAG_API}/{requested}"
+    )
+    progress(
+        "Checking latest Windows Tesseract installer…"
+        if requested == "latest"
+        else f"Checking Windows Tesseract installer for {requested}…"
+    )
     try:
         release = requests.get(
-            _UB_MANNHEIM_RELEASES_API,
+            api_url,
             headers={"Accept": "application/vnd.github+json"},
             timeout=15,
         )
@@ -398,6 +738,10 @@ def _install_tesseract_windows_direct(
     shell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
     if not shell:
         raise OCRError("PowerShell is required to run the Windows Tesseract installer. Use Alternative manual setup.")
+
+    cleaned_dir = install_dir.strip()
+    resolved_target = Path(cleaned_dir).expanduser().resolve() if cleaned_dir else None
+    preexisting_staging = {p.resolve() for p in _windows_staging_candidates() if (p / "tesseract.exe").is_file()}
 
     with tempfile.TemporaryDirectory(prefix="tesseract-setup-") as temporary:
         installer_path = Path(temporary) / asset_name
@@ -439,12 +783,9 @@ def _install_tesseract_windows_direct(
             raise OCRError("Tesseract installation cancelled.")
 
         escaped = str(installer_path).replace("'", "''")
-        cleaned_dir = install_dir.strip()
-        if cleaned_dir:
-            target_dir = str(Path(cleaned_dir).expanduser()).replace("'", "''")
-            arg_expr = f"'/S /D={target_dir}'"
-        else:
-            arg_expr = "'/S'"
+        # UB-Mannheim's NSIS MultiUser macro ignores /D= in silent mode; for custom folders we
+        # stage via /CurrentUser /S, copy the portable runtime, then clean up the staged install.
+        arg_expr = "'/CurrentUser /S'" if resolved_target is not None else "'/S'"
         ps_cmd = (
             f"$p = Start-Process -FilePath '{escaped}' -ArgumentList {arg_expr} -Wait -PassThru; "
             "if ($null -eq $p) { exit 1 }; exit $p.ExitCode"
@@ -452,7 +793,34 @@ def _install_tesseract_windows_direct(
         progress("Running Tesseract installer (accept the Windows prompt if shown)…")
         run_command([shell, "-NoProfile", "-NonInteractive", "-Command", ps_cmd], cancel, progress)
 
-    resolved = find_tesseract_executable(install_dir=install_dir)
+    if resolved_target is not None:
+        expected_exe = resolved_target / "tesseract.exe"
+        if not expected_exe.is_file():
+            staging_dir = next(
+                (p for p in _windows_staging_candidates() if p.resolve() not in preexisting_staging and (p / "tesseract.exe").is_file()),
+                None,
+            ) or next((p for p in _windows_staging_candidates() if (p / "tesseract.exe").is_file()), None)
+            if staging_dir is None:
+                raise OCRError(
+                    f"Tesseract installer finished, but tesseract.exe was not found to copy into '{resolved_target}'."
+                )
+            progress(f"Installing portable Tesseract runtime to {resolved_target}…")
+            _copy_portable_tesseract(staging_dir, resolved_target)
+            if staging_dir.resolve() not in preexisting_staging:
+                _relocate_windows_start_menu_shortcuts(shell, staging_dir, resolved_target, cancel, progress)
+                if uninstaller := _find_windows_uninstaller(staging_dir):
+                    try:
+                        _run_windows_uninstaller(shell, uninstaller, cancel, progress)
+                    except OCRError:
+                        pass
+        if not expected_exe.is_file():
+            raise OCRError(
+                f"Tesseract installer finished, but tesseract.exe was not found in '{resolved_target}'. "
+                "Use Browse… in manual setup if you installed it to another folder."
+            )
+        return str(expected_exe)
+
+    resolved = find_tesseract_executable()
     if resolved is None:
         raise OCRError(
             "Tesseract installer finished, but tesseract.exe was not found. "
@@ -462,42 +830,56 @@ def _install_tesseract_windows_direct(
 
 
 def _install_tesseract_windows(
-    cancel: threading.Event, progress: Progress, install_dir: str = ""
+    cancel: threading.Event,
+    progress: Progress,
+    install_dir: str = "",
+    *,
+    version: str = "latest",
 ) -> str:
     from .tesseract import find_tesseract_executable
 
     cleaned_dir = install_dir.strip()
+    requested = version.strip() or "latest"
+    if cleaned_dir or requested != "latest":
+        # winget ignores --location and specific release tags for UB-Mannheim.TesseractOCR;
+        # use the official UB-Mannheim installer directly.
+        return _install_tesseract_windows_direct(cancel, progress, install_dir=cleaned_dir, version=requested)
+
     winget = shutil.which("winget")
     if winget:
-        progress("Installing Tesseract via winget…")
+        already_installed = find_tesseract_executable() is not None
+        progress("Updating Tesseract via winget…" if already_installed else "Installing Tesseract via winget…")
+        verb = "upgrade" if already_installed else "install"
         cmd = [
             winget,
-            "install",
+            verb,
             "--id",
             "UB-Mannheim.TesseractOCR",
             "-e",
             "--accept-package-agreements",
             "--accept-source-agreements",
         ]
-        if cleaned_dir:
-            cmd.extend(["--location", str(Path(cleaned_dir).expanduser())])
         try:
             run_command(cmd, cancel, progress)
-            if resolved := find_tesseract_executable(install_dir=cleaned_dir):
+            if resolved := find_tesseract_executable():
                 return resolved
         except OCRError:
             if cancel.is_set():
                 raise
-            if not cleaned_dir:
+            if not already_installed:
                 if resolved := find_tesseract_executable():
                     return resolved
             progress("winget setup did not complete; falling back to the official Windows installer…")
 
-    return _install_tesseract_windows_direct(cancel, progress, install_dir=cleaned_dir)
+    return _install_tesseract_windows_direct(cancel, progress, install_dir="", version="latest")
 
 
-def _install_tesseract_macos(cancel: threading.Event, progress: Progress) -> str:
+def _install_tesseract_macos(cancel: threading.Event, progress: Progress, *, version: str = "latest") -> str:
     from .tesseract import find_tesseract_executable
+
+    requested = version.strip() or "latest"
+    if requested != "latest":
+        raise OCRError("Homebrew only supports installing the latest Tesseract formula. Select 'Latest'.")
 
     brew = shutil.which("brew") or next(
         (candidate for candidate in ("/opt/homebrew/bin/brew", "/usr/local/bin/brew") if Path(candidate).is_file()),
@@ -507,8 +889,19 @@ def _install_tesseract_macos(cancel: threading.Event, progress: Progress) -> str
         raise OCRError(
             "Homebrew (brew) was not found. Install Homebrew or use Alternative manual setup to install Tesseract."
         )
-    progress("Installing Tesseract and language packs via Homebrew…")
-    run_command([brew, "install", "tesseract", "tesseract-lang"], cancel, progress)
+    already_installed = find_tesseract_executable() is not None
+    if already_installed:
+        progress("Updating Tesseract via Homebrew…")
+        try:
+            run_command([brew, "upgrade", "tesseract", "tesseract-lang"], cancel, progress)
+        except OCRError:
+            if cancel.is_set():
+                raise
+            # `brew upgrade` exits cleanly or warns if already latest; ensure install if partial.
+            run_command([brew, "install", "tesseract", "tesseract-lang"], cancel, progress)
+    else:
+        progress("Installing Tesseract and language packs via Homebrew…")
+        run_command([brew, "install", "tesseract", "tesseract-lang"], cancel, progress)
     resolved = find_tesseract_executable()
     if resolved is None:
         raise OCRError("Homebrew finished, but the tesseract executable was not found.")
@@ -521,7 +914,7 @@ def _linux_install_command() -> list[str]:
         ("dnf", ["dnf", "install", "-y", "tesseract", "tesseract-langpack-eng"]),
         ("pacman", ["pacman", "-S", "--noconfirm", "--needed", "tesseract", "tesseract-data-eng"]),
         ("zypper", ["zypper", "--non-interactive", "install", "tesseract-ocr", "tesseract-ocr-traineddata-english"]),
-        ("apk", ["apk", "add", "tesseract-ocr", "tesseract-ocr-data-eng"]),
+        ("apk", ["apk", "add", "--upgrade", "tesseract-ocr", "tesseract-ocr-data-eng"]),
     )
     for binary, command in candidates:
         resolved = shutil.which(binary)
@@ -537,8 +930,12 @@ def _linux_install_command() -> list[str]:
     )
 
 
-def _install_tesseract_linux(cancel: threading.Event, progress: Progress) -> str:
+def _install_tesseract_linux(cancel: threading.Event, progress: Progress, *, version: str = "latest") -> str:
     from .tesseract import find_tesseract_executable
+
+    requested = version.strip() or "latest"
+    if requested != "latest":
+        raise OCRError("Linux package managers install the repository's latest Tesseract package. Select 'Latest'.")
 
     command = _linux_install_command()
     if getattr(os, "geteuid", lambda: 1)() != 0:
@@ -594,30 +991,34 @@ def uninstall_tesseract(
         raise OCRError("Tesseract is not installed.")
 
     if sys.platform == "win32":
-        winget = shutil.which("winget")
-        if winget:
-            progress("Uninstalling Tesseract via winget…")
-            try:
-                run_command(
-                    [winget, "uninstall", "--id", "UB-Mannheim.TesseractOCR", "-e", "--accept-source-agreements"],
-                    cancel,
-                    progress,
-                )
-            except OCRError:
-                if cancel.is_set():
-                    raise
-        uninstaller = Path(exe).parent / "uninstall.exe"
-        if Path(exe).exists() and uninstaller.is_file():
-            shell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
-            if not shell:
-                raise OCRError("PowerShell is required to run the Tesseract uninstaller.")
-            escaped = str(uninstaller).replace("'", "''")
-            ps_cmd = (
-                f"$p = Start-Process -FilePath '{escaped}' -ArgumentList '/S' -Wait -PassThru; "
-                "if ($null -eq $p) { exit 1 }; exit $p.ExitCode"
-            )
-            progress("Running Tesseract uninstaller…")
-            run_command([shell, "-NoProfile", "-NonInteractive", "-Command", ps_cmd], cancel, progress)
+        exe_path = Path(exe)
+        install_parent = exe_path.parent
+        marker = install_parent / ".screen-translate-tesseract"
+        if marker.is_file() and install_parent != Path(install_parent.anchor):
+            progress("Removing portable Tesseract runtime…")
+            _remove_portable_tesseract(install_parent)
+            if shell := (shutil.which("powershell.exe") or shutil.which("pwsh.exe")):
+                _cleanup_windows_start_menu_shortcuts(shell, install_parent, cancel, progress)
+        else:
+            uninstaller = _find_windows_uninstaller(install_parent)
+            use_direct_uninstaller = bool((custom_path.strip() or install_dir.strip()) and uninstaller is not None)
+            winget = None if use_direct_uninstaller else shutil.which("winget")
+            if winget:
+                progress("Uninstalling Tesseract via winget…")
+                try:
+                    run_command(
+                        [winget, "uninstall", "--id", "UB-Mannheim.TesseractOCR", "-e", "--accept-source-agreements"],
+                        cancel,
+                        progress,
+                    )
+                except OCRError:
+                    if cancel.is_set():
+                        raise
+            if exe_path.exists() and uninstaller is not None:
+                shell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+                if not shell:
+                    raise OCRError("PowerShell is required to run the Tesseract uninstaller.")
+                _run_windows_uninstaller(shell, uninstaller, cancel, progress)
     elif sys.platform == "darwin":
         brew = shutil.which("brew") or next(
             (candidate for candidate in ("/opt/homebrew/bin/brew", "/usr/local/bin/brew") if Path(candidate).is_file()),
@@ -652,16 +1053,17 @@ def install_tesseract(
     *,
     install_dir: str = "",
     tessdata_dir: str = "",
+    version: str = "latest",
 ) -> str:
     """Install Tesseract for the active desktop OS and ensure at least one language pack exists."""
     from .tesseract import TesseractOCRBackend
 
     if sys.platform == "win32":
-        resolved = _install_tesseract_windows(cancel, progress, install_dir=install_dir)
+        resolved = _install_tesseract_windows(cancel, progress, install_dir=install_dir, version=version)
     elif sys.platform == "darwin":
-        resolved = _install_tesseract_macos(cancel, progress)
+        resolved = _install_tesseract_macos(cancel, progress, version=version)
     elif sys.platform.startswith("linux"):
-        resolved = _install_tesseract_linux(cancel, progress)
+        resolved = _install_tesseract_linux(cancel, progress, version=version)
     else:
         raise OCRError(
             "Automatic Tesseract installation is supported on Windows, macOS, and Linux. "

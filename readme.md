@@ -122,7 +122,7 @@ hosted providers receive those images and may charge per request. Local vision s
 **Tesseract:**
 
 1. In the separate setup window, choose **Tesseract** and click **Open setup**, or open **Settings → OCR → Tesseract**.
-2. Click **Install Tesseract** to install Tesseract directly from the app (`winget` / UB-Mannheim installer fallback on Windows, Homebrew on macOS, or `pkexec` with your package manager on Linux). You can open or change the **Runtime / install folder** (Windows), or remove it with **Uninstall Tesseract**.
+2. Choose **Version** (`Latest` by default) and click **Install Tesseract** to install or update directly from the app (`winget` / UB-Mannheim installer on Windows, Homebrew on macOS, or `pkexec` with your package manager on Linux). Use **Check for updates** to check newer releases, open or change **Runtime / install folder** (Windows), or remove it with **Uninstall Tesseract**.
 3. Select a language (or check **Download all languages**) and click **Download language pack** to download `.traineddata` packs into your configured **Language packs folder** (`ocr/tessdata` by default). You can open or move this folder at any time.
 4. Or click **Show alternative manual setup** to copy manual commands, browse to an existing `tesseract` executable, and click **Refresh OCR status**:
 
@@ -145,7 +145,7 @@ On other distributions, use the corresponding Tesseract and language-data packag
 
 1. In the separate setup window, choose an engine and click **Open setup**, or use its tab in **Settings → OCR**.
    You can configure an engine before it is selectable.
-2. Click **Install / repair runtime**. The app creates an isolated environment; these frameworks are not installed into the app's Python environment.
+2. Choose **Version** (`Latest` by default, or pick a specific version after **Check for updates**) and click **Install / repair runtime**. The app creates an isolated environment; these frameworks are not installed into the app's Python environment.
    If uv is missing, accept **Install and continue** to download a private copy into the app's data directory.
    This works with packaged executables too; no administrator access, PATH changes, or restart is needed.
 3. Choose **Language for Auto / download** (or check **Download all languages**), optionally change or open the **Runtime directory** or **Model directory**, and leave **Device** on **cpu** initially.

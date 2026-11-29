@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +31,7 @@ from qfluentwidgets import (
 )
 
 from screen_translate.config.settings import DEFAULTS
-from screen_translate.core.ocr.catalog import OCR_ENGINES
+from screen_translate.core.ocr.catalog import OCR_ENGINES, read_cached_versions
 from screen_translate.core.ocr.tesseract_setup import (
     TESSDATA_LANGUAGE_CODES,
     default_tessdata_directory,
@@ -122,7 +123,11 @@ class TesseractSettings(QWidget):
         self.install_dir = LineEdit(runtime_group)
         self.install_dir.setObjectName("tesseract_install_dir")
         self.install_dir.setText(str(dialog.s.get("tesseract_install_dir", "")))
-        self.install_dir.setPlaceholderText("System default install folder")
+        self.install_dir.setPlaceholderText(
+            "System default install folder"
+            if sys.platform == "win32"
+            else "Managed by system package manager"
+        )
         self.install_dir.editingFinished.connect(
             lambda: self.apply_install_directory_change(self.install_dir.text())
         )
@@ -137,28 +142,60 @@ class TesseractSettings(QWidget):
         install_dir_layout.addWidget(self.browse_install_dir)
         install_dir_layout.addWidget(self.open_runtime)
         runtime_form.addRow("Runtime / install folder:", install_dir_row)
-        self.controls.extend([self.install_dir, self.browse_install_dir, self.open_runtime])
+        if sys.platform == "win32":
+            self.controls.extend([self.install_dir, self.browse_install_dir])
+        else:
+            self.install_dir.setEnabled(False)
+            self.browse_install_dir.setEnabled(False)
+            note = "Custom install folder relocation applies on Windows; use Alternative manual setup to browse an existing binary."
+            self.install_dir.setToolTip(note)
+            self.browse_install_dir.setToolTip(note)
+        self.controls.append(self.open_runtime)
         self.runtime_path_label = QLabel(runtime_group)
         self.runtime_path_label.setWordWrap(True)
         runtime_form.addRow("Location:", self.runtime_path_label)
+
+        self.version = ComboBox(runtime_group)
+        self.version.setObjectName("tesseract_version")
+        cached_versions, cached_latest, _ = read_cached_versions("Tesseract")
+        self._populate_versions(cached_versions, latest_version=cached_latest)
+        saved_version = str(dialog.s.get("tesseract_version", "latest") or "latest")
+        if sys.platform != "win32":
+            saved_version = "latest"
+            if str(dialog.s.get("tesseract_version", "latest")) != "latest":
+                dialog.s.set("tesseract_version", "latest")
+        elif self.version.findData(saved_version) < 0:
+            self.version.addItem(saved_version, userData=saved_version)
+        self.version.setCurrentIndex(max(0, self.version.findData(saved_version)))
+        self.version.currentIndexChanged.connect(self._on_version_changed)
+        if sys.platform != "win32":
+            self.version.setEnabled(False)
+            self.version.setToolTip("System package managers install the latest repository version.")
+        else:
+            self.controls.append(self.version)
+        runtime_form.addRow("Version:", self.version)
 
         runtime_buttons = QWidget(runtime_group)
         runtime_btn_layout = QHBoxLayout(runtime_buttons)
         runtime_btn_layout.setContentsMargins(0, 0, 0, 0)
         self.install = PrimaryPushButton("Install Tesseract", runtime_buttons)
+        self.check_updates = PushButton("Check for updates", runtime_buttons)
         self.uninstall = PushButton("Uninstall Tesseract", runtime_buttons)
         self.manual_toggle = PushButton("Show alternative manual setup", runtime_buttons)
         self.manual_toggle.setCheckable(True)
         self.manual_toggle.setChecked(False)
         self.manual_toggle.setObjectName("tesseract_manual_setup_toggle")
         self.install.clicked.connect(self.install_tesseract)
+        self.check_updates.clicked.connect(lambda: self.service.check_updates("Tesseract"))
         self.uninstall.clicked.connect(self.uninstall_tesseract)
         self.manual_toggle.toggled.connect(self.toggle_manual_setup)
         runtime_btn_layout.addWidget(self.install)
+        runtime_btn_layout.addWidget(self.check_updates)
         runtime_btn_layout.addWidget(self.uninstall)
         runtime_btn_layout.addWidget(self.manual_toggle)
         runtime_btn_layout.addStretch(1)
         runtime_form.addRow(runtime_buttons)
+        self.controls.append(self.check_updates)
 
         self.manual_panel = QWidget(runtime_group)
         self.manual_panel.setObjectName("tesseract_manual_setup_panel")
@@ -391,6 +428,48 @@ class TesseractSettings(QWidget):
         self.service.busy_changed.connect(self.refresh)
         self.service.progress.connect(self.on_progress)
         self.service.operation_finished.connect(self.on_finished)
+        self.service.update_checked.connect(self.on_update_checked)
+        self.service.versions_loaded.connect(self.on_versions_loaded)
+        self.refresh()
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self.service.ensure_versions_loaded("Tesseract")
+
+    def on_versions_loaded(self, engine: str, payload: object) -> None:
+        if engine != "Tesseract" or not isinstance(payload, dict):
+            return
+        versions = [str(v) for v in payload.get("versions", []) if isinstance(v, str)]
+        latest = str(payload.get("latest", "")).strip()
+        if versions:
+            self._populate_versions(versions, latest_version=latest)
+
+    def _populate_versions(self, versions: list[str], latest_version: str = "") -> None:
+        current = str(self.version.currentData() or self.dialog.s.get("tesseract_version", "latest") or "latest")
+        if sys.platform != "win32":
+            current = "latest"
+        self.version.blockSignals(True)
+        try:
+            self.version.clear()
+            self.version.addItem("Latest", userData="latest")
+            if sys.platform == "win32":
+                seen: set[str] = {"latest"}
+                for ver in versions:
+                    cleaned = ver.strip()
+                    if not cleaned or cleaned in seen:
+                        continue
+                    seen.add(cleaned)
+                    label = f"{cleaned} (latest)" if latest_version and cleaned == latest_version else cleaned
+                    self.version.addItem(label, userData=cleaned)
+                if current not in seen:
+                    self.version.addItem(current, userData=current)
+            self.version.setCurrentIndex(max(0, self.version.findData(current)))
+        finally:
+            self.version.blockSignals(False)
+
+    def _on_version_changed(self, _index: int) -> None:
+        selected = str(self.version.currentData() or "latest")
+        self.dialog.s.set("tesseract_version", selected)
         self.refresh()
 
     def reset_recognition_defaults(self) -> None:
@@ -454,6 +533,8 @@ class TesseractSettings(QWidget):
         )
 
     def install_tesseract(self) -> None:
+        if self.install_dir.text().strip() != str(self.dialog.s.get("tesseract_install_dir", "")).strip():
+            self.apply_install_directory_change(self.install_dir.text())
         state = self.service.status.get("Tesseract", {})
         if state.get("runtime_ready"):
             exe = str(state.get("executable_path") or "PATH")
@@ -586,6 +667,10 @@ class TesseractSettings(QWidget):
         languages = list(state.get("languages", [])) if state else []
         app_languages = list(state.get("app_languages", [])) if state else []
         exe_path = str(state.get("executable_path", "")) if state else ""
+        installed_ver = str(state.get("installed_version", "")).strip() if state else ""
+        update_info = self.service.update_info.get("Tesseract", {})
+        latest_ver = str(update_info.get("latest_version", "")).strip()
+        selected_ver = str(self.version.currentData() or "latest")
 
         if state is None:
             self.runtime_status.setText("Checking…")
@@ -593,13 +678,21 @@ class TesseractSettings(QWidget):
             self.status.setText("Checking Tesseract executable and language packs…")
         elif not ready:
             error = str(state.get("error") or "Tesseract is not installed.")
-            self.runtime_status.setText("Not installed")
+            self.runtime_status.setText(
+                f"Not installed (latest: {latest_ver})" if latest_ver else "Not installed"
+            )
             self.packs_status.setText(", ".join(app_languages) or "None")
             self.status.setText(
                 f"Runtime: not installed. {error} Downloaded app packs: {', '.join(app_languages) or 'none'}."
             )
         else:
-            self.runtime_status.setText(f"Installed ({exe_path or 'PATH'})")
+            ver_part = f"{installed_ver} · " if installed_ver else ""
+            if update_info.get("update_available") and latest_ver:
+                self.runtime_status.setText(
+                    f"Installed ({ver_part}{exe_path or 'PATH'}) — update available ({latest_ver})"
+                )
+            else:
+                self.runtime_status.setText(f"Installed ({ver_part}{exe_path or 'PATH'})")
             self.packs_status.setText(", ".join(languages) or "None")
             self.status.setText(
                 f"Runtime: installed ({exe_path or 'PATH'}). "
@@ -616,7 +709,14 @@ class TesseractSettings(QWidget):
             self.runtime_path_label.setText("System default (not installed)")
         self.tessdata_path_label.setText(str(default_tessdata_directory(tessdata_dir_val)))
 
-        self.install.setText("Reinstall Tesseract" if ready else "Install Tesseract")
+        if not ready:
+            self.install.setText("Install Tesseract")
+        elif selected_ver != "latest" and installed_ver and selected_ver.lstrip("vV") != installed_ver.lstrip("vV"):
+            self.install.setText(f"Install {selected_ver}")
+        elif update_info.get("update_available"):
+            self.install.setText("Update Tesseract")
+        else:
+            self.install.setText("Reinstall Tesseract")
         self.install.setEnabled(not busy)
         self.uninstall.setEnabled(not busy and ready)
         self.download.setEnabled(not busy)
@@ -637,8 +737,30 @@ class TesseractSettings(QWidget):
         if engine == "Tesseract":
             self.message.setText(message)
 
+    def on_update_checked(self, engine: str, payload: object) -> None:
+        if engine != "Tesseract" or not isinstance(payload, dict):
+            return
+        versions = [str(v) for v in payload.get("available_versions", []) if isinstance(v, str)]
+        latest = str(payload.get("latest_version", "")).strip()
+        if versions:
+            self._populate_versions(versions, latest_version=latest)
+        installed = str(payload.get("installed_version", "")).strip()
+        if not installed:
+            self.message.setText(f"Latest available Tesseract version: {latest or 'unknown'}.")
+        elif payload.get("update_available"):
+            self.message.setText(
+                f"Update available: installed {installed} → target {payload.get('target_version', latest)}."
+            )
+        else:
+            self.message.setText(f"Tesseract is up to date ({installed}).")
+        self.refresh()
+
     def on_finished(self, engine: str, action: str, error: str) -> None:
         if engine == "Tesseract":
+            if action == "check_update":
+                if error:
+                    self.message.setText(error)
+                return
             self.message.setText(error or f"{action.capitalize()} completed.")
 
 

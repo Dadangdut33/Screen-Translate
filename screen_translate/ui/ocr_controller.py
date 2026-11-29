@@ -7,6 +7,7 @@ independent background jobs. A warm neural worker is reused between captures.
 
 from __future__ import annotations
 
+import sys
 import threading
 from collections.abc import Callable
 from dataclasses import asdict
@@ -24,12 +25,16 @@ from screen_translate.core.ocr.catalog import (
     NeuralOCRConfig,
     engine_key,
     language_codes,
+    read_cached_versions,
     resolve_neural_language,
 )
 from screen_translate.core.ocr.language_compat import resolve_tesseract_language_code
 from screen_translate.core.ocr.neural import (
     NeuralOCRBackend,
+    check_neural_runtime_update,
+    fetch_available_neural_versions,
     install_runtime,
+    installed_neural_runtime_version,
     model_ready,
     runtime_directory,
     runtime_ready,
@@ -41,12 +46,15 @@ from screen_translate.core.ocr.tesseract import (
     find_tesseract_executable,
 )
 from screen_translate.core.ocr.tesseract_setup import (
+    check_tesseract_update,
     delete_app_tessdata,
     download_all_tessdata_languages,
     download_tessdata_language,
+    fetch_available_tesseract_versions,
     has_app_tessdata_cache,
     install_tesseract,
     installed_app_tessdata_languages,
+    installed_tesseract_version,
     uninstall_tesseract,
 )
 from screen_translate.core.ocr.uv_runtime import install_uv
@@ -85,6 +93,8 @@ class OCRController(QObject):
     busy_changed = pyqtSignal(bool)
     progress = pyqtSignal(str, str)
     operation_finished = pyqtSignal(str, str, str)
+    update_checked = pyqtSignal(str, object)
+    versions_loaded = pyqtSignal(str, object)
     recognized = pyqtSignal(str)
     image_translated = pyqtSignal(object)
     image_translation_failed = pyqtSignal(str)
@@ -100,6 +110,7 @@ class OCRController(QObject):
         self._backend: NeuralOCRBackend | None = None
         self._jobs: dict[tuple[str, str], _Job] = {}
         self.status: dict[str, dict[str, Any]] = {}
+        self.update_info: dict[str, dict[str, Any]] = {}
         self._probe_again: set[str] = set()
         self._closed = False
 
@@ -122,7 +133,7 @@ class OCRController(QObject):
     def _tesseract_options(self) -> dict[str, Any]:
         return {
             "tesseract_path": str(self.settings.get("tesseract_loc", "")),
-            "install_dir": str(self.settings.get("tesseract_install_dir", "")),
+            "install_dir": str(self.settings.get("tesseract_install_dir", "")) if sys.platform == "win32" else "",
             "tessdata_dir": str(self.settings.get("tesseract_tessdata_dir", "")),
             "extra_config": str(self.settings.get("tesseract_config", "")),
             "grayscale": bool(self.settings.get("enhance_with_grayscale", True)),
@@ -222,6 +233,10 @@ class OCRController(QObject):
         self._jobs.pop((engine, action), None)
         if self._closed:
             return
+        if action == "versions":
+            if not error and isinstance(result, dict):
+                self.versions_loaded.emit(engine, result)
+            return
         if action == "status":
             if engine in self._probe_again:
                 self._probe_again.discard(engine)
@@ -235,6 +250,9 @@ class OCRController(QObject):
             return
         if self.cancel_event.is_set() and not error:
             error = "OCR operation cancelled."
+        if action == "check_update" and not error and isinstance(result, dict):
+            self.update_info[engine] = result
+            self.update_checked.emit(engine, result)
         if action == "test" and not error:
             if result == self.vision_config().fingerprint():
                 self.settings.set("vision_verified_config", result)
@@ -311,6 +329,7 @@ class OCRController(QObject):
                     "downloaded": app_languages,
                     "tessdata_exists": tessdata_exists,
                     "executable_path": backend.executable_path,
+                    "installed_version": installed_tesseract_version(custom_path, install_dir),
                     "config": options,
                 }
         else:
@@ -327,6 +346,7 @@ class OCRController(QObject):
                         else runtime_ready(engine)
                     ),
                     "runtime_exists": rt_exists,
+                    "installed_version": installed_neural_runtime_version(engine, config.runtime_directory),
                     "downloaded": [language for language in language_codes(engine) if model_ready(config, language)],
                     "model_cache_exists": (config.model_root / ".screen-translate-models").is_file(),
                     "config": asdict(config),
@@ -343,33 +363,105 @@ class OCRController(QObject):
         for engine in OCR_ENGINES:
             self.refresh(engine)
 
+    def ensure_versions_loaded(self, engine: str, *, force: bool = False) -> None:
+        """Load cached OCR versions immediately and refresh stale/missing entries in the background."""
+        if self._closed or engine not in {"Tesseract", *NEURAL_ENGINES}:
+            return
+        versions, latest, is_fresh = read_cached_versions(engine)
+        if versions:
+            self.versions_loaded.emit(engine, {"versions": versions, "latest": latest})
+        if (is_fresh and not force) or (engine, "versions") in self._jobs:
+            return
+
+        def fetch(cancel: threading.Event, _progress: Progress) -> dict[str, object]:
+            fetched = (
+                fetch_available_tesseract_versions(cancel)
+                if engine == "Tesseract"
+                else fetch_available_neural_versions(engine, cancel)
+            )
+            return {"versions": fetched, "latest": fetched[0] if fetched else ""}
+
+        job = _Job(engine, "versions", fetch, threading.Event())
+        job.signals.finished.connect(self._finished)
+        self._jobs[(engine, "versions")] = job
+        pool = QThreadPool.globalInstance()
+        assert pool is not None
+        pool.start(job)
+
     def close_worker(self) -> None:
         """Stop any warm neural OCR worker before moving or removing files."""
         if self._backend is not None:
             self._backend.close()
             self._backend = None
 
-    def install(self, engine: str, *, allow_uv_install: bool = False) -> bool:
+    def check_updates(self, engine: str) -> bool:
         if engine == "Tesseract":
-            install_dir = str(self.settings.get("tesseract_install_dir", ""))
+            custom_path = str(self.settings.get("tesseract_loc", ""))
+            install_dir = str(self.settings.get("tesseract_install_dir", "")) if sys.platform == "win32" else ""
+            target_version = str(self.settings.get("tesseract_version", "latest"))
+            return self._start(
+                engine,
+                "check_update",
+                lambda cancel, progress: check_tesseract_update(
+                    cancel,
+                    progress,
+                    custom_path=custom_path,
+                    install_dir=install_dir,
+                    target_version=target_version,
+                ),
+            )
+        if engine in NEURAL_ENGINES:
+            key = engine_key(engine)
+            runtime_dir = self.config(engine).runtime_directory
+            target_version = str(self.settings.get(f"{key}_runtime_version", "latest"))
+            return self._start(
+                engine,
+                "check_update",
+                lambda cancel, progress: check_neural_runtime_update(
+                    engine,
+                    cancel,
+                    progress,
+                    custom_directory=runtime_dir,
+                    target_version=target_version,
+                ),
+            )
+        return False
+
+    def install(self, engine: str, *, allow_uv_install: bool = False, version: str | None = None) -> bool:
+        if engine == "Tesseract":
+            install_dir = str(self.settings.get("tesseract_install_dir", "")) if sys.platform == "win32" else ""
             tessdata_dir = str(self.settings.get("tesseract_tessdata_dir", ""))
+            selected_version = (version if version is not None else str(self.settings.get("tesseract_version", "latest"))) or "latest"
 
             def install_tess(cancel: threading.Event, progress: Progress) -> None:
                 _get_installed_languages.cache_clear()
-                install_tesseract(cancel, progress, install_dir=install_dir, tessdata_dir=tessdata_dir)
+                install_tesseract(
+                    cancel,
+                    progress,
+                    install_dir=install_dir,
+                    tessdata_dir=tessdata_dir,
+                    version=selected_version,
+                )
 
             return self._start(engine, "install", install_tess)
 
         runtime_dir = self.config(engine).runtime_directory
+        selected_version = (
+            version
+            if version is not None
+            else str(self.settings.get(f"{engine_key(engine)}_runtime_version", "latest"))
+        ) or "latest"
 
         def install(cancel: threading.Event, progress: Progress) -> None:
             self.close_worker()
             if allow_uv_install:
                 install_uv(cancel, progress)
+            kwargs: dict[str, Any] = {}
             if runtime_dir:
-                install_runtime(engine, cancel, progress, custom_directory=runtime_dir)
-            else:
-                install_runtime(engine, cancel, progress)
+                kwargs["custom_directory"] = runtime_dir
+            if selected_version != "latest":
+                kwargs["version"] = selected_version
+            install_runtime(engine, cancel, progress, **kwargs)
 
         return self._start(engine, "install", install)
 

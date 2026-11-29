@@ -149,7 +149,7 @@ def test_install_tesseract_windows_falls_back_to_direct_installer(monkeypatch, t
     monkeypatch.setattr(
         tesseract_setup,
         "_install_tesseract_windows_direct",
-        lambda _c, _p, install_dir="": r"C:\Tesseract\tesseract.exe",
+        lambda _c, _p, install_dir="", **_kw: r"C:\Tesseract\tesseract.exe",
     )
 
     fake_backend = Mock()
@@ -273,7 +273,7 @@ def test_uninstall_tesseract_windows_runs_uninstaller(monkeypatch, tmp_path):
     install_dir.mkdir()
     exe = install_dir / "tesseract.exe"
     exe.write_text("stub", encoding="utf-8")
-    (install_dir / "uninstall.exe").write_text("stub", encoding="utf-8")
+    (install_dir / "tesseract-uninstall.exe").write_text("stub", encoding="utf-8")
 
     monkeypatch.setattr(tesseract_setup.sys, "platform", "win32")
     monkeypatch.setattr(
@@ -288,6 +288,263 @@ def test_uninstall_tesseract_windows_runs_uninstaller(monkeypatch, tmp_path):
         exe.unlink(missing_ok=True)
 
     monkeypatch.setattr(tesseract_setup, "run_command", fake_run_command)
+    monkeypatch.setattr(tesseract_setup, "_windows_start_menu_tesseract_dir", lambda: None)
     removed = tesseract_setup.uninstall_tesseract(threading.Event(), lambda _m: None, install_dir=str(install_dir))
     assert removed == str(exe)
-    assert calls and "uninstall.exe" in " ".join(calls[0])
+    assert calls and "tesseract-uninstall.exe" in " ".join(calls[0])
+    assert f"_?={install_dir}" in " ".join(calls[0])
+
+
+def test_install_tesseract_windows_custom_dir_relocates_portable_runtime(monkeypatch, tmp_path):
+    custom_dir = tmp_path / "Custom Tess"
+    staging_dir = tmp_path / "LocalAppData" / "Programs" / "Tesseract-OCR"
+    monkeypatch.setattr(tesseract_setup.sys, "platform", "win32")
+    monkeypatch.setattr(
+        tesseract_setup.shutil,
+        "which",
+        lambda name: "winget.exe" if name == "winget" else ("powershell.exe" if name == "powershell.exe" else None),
+    )
+    monkeypatch.setattr(tesseract_setup, "_windows_staging_candidates", lambda: [staging_dir])
+    monkeypatch.setattr(tesseract_setup, "_windows_start_menu_tesseract_dir", lambda: None)
+
+    class _JsonResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "assets": [
+                    {
+                        "name": "tesseract-ocr-w64-setup-5.4.0.exe",
+                        "browser_download_url": "https://example.invalid/setup.exe",
+                    }
+                ]
+            }
+
+    class _StreamResp:
+        def __init__(self) -> None:
+            self.headers = {"content-length": "4"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size=65536):
+            yield b"exe!"
+
+    monkeypatch.setattr(
+        tesseract_setup.requests,
+        "get",
+        lambda url, **kw: _StreamResp() if kw.get("stream") else _JsonResp(),
+    )
+
+    commands: list[list[str]] = []
+
+    def fake_run_command(cmd, _c, _p):
+        commands.append(cmd)
+        joined = " ".join(cmd)
+        if "tesseract-uninstall.exe" in joined:
+            for item in list(staging_dir.iterdir()):
+                if item.is_file():
+                    item.unlink()
+            return
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        (staging_dir / "tesseract.exe").write_text("exe", encoding="utf-8")
+        (staging_dir / "libtesseract-5.dll").write_text("dll", encoding="utf-8")
+        (staging_dir / "tesseract-uninstall.exe").write_text("uninst", encoding="utf-8")
+
+    monkeypatch.setattr(tesseract_setup, "run_command", fake_run_command)
+    fake_backend = Mock()
+    fake_backend.detect_languages.return_value = ["eng"]
+    monkeypatch.setattr(tess_mod, "TesseractOCRBackend", lambda **_kw: fake_backend)
+
+    resolved = tesseract_setup.install_tesseract(
+        threading.Event(),
+        lambda _m: None,
+        install_dir=str(custom_dir).replace("\\", "/"),
+    )
+    assert resolved == str((custom_dir / "tesseract.exe").resolve())
+    assert len(commands) == 2  # stage install + staging cleanup uninstaller
+    assert "/CurrentUser /S" in commands[0][-1]
+    assert (custom_dir / "libtesseract-5.dll").is_file()
+    assert not (custom_dir / "tesseract-uninstall.exe").exists()
+    assert not (staging_dir / "tesseract.exe").exists()
+
+    # Uninstalling the portable copy removes only copied files and preserves unrelated files.
+    keep_file = custom_dir / "keep.txt"
+    keep_file.write_text("keep", encoding="utf-8")
+    tesseract_setup.uninstall_tesseract(threading.Event(), lambda _m: None, install_dir=str(custom_dir))
+    assert not (custom_dir / "tesseract.exe").exists()
+    assert keep_file.exists()
+
+
+@pytest.mark.parametrize("platform_name", ["win32", "darwin", "linux"])
+def test_check_tesseract_update_cross_platform(monkeypatch, tmp_path, platform_name):
+    cache_file = tmp_path / "ocr_versions_cache.json"
+    monkeypatch.setattr("screen_translate.core.ocr.catalog.version_cache_path", lambda: cache_file)
+    monkeypatch.setattr("screen_translate.core.ocr.catalog.sys.platform", platform_name)
+    monkeypatch.setattr(tesseract_setup.sys, "platform", platform_name)
+    monkeypatch.setattr(tesseract_setup, "installed_tesseract_version", lambda _c="", _d="": "5.3.4")
+
+    if platform_name == "win32":
+        class _WinResp:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return [
+                    {
+                        "tag_name": "v5.4.0.20240606",
+                        "draft": False,
+                        "prerelease": False,
+                        "assets": [{"name": "tesseract-ocr-w64-setup-5.4.0.20240606.exe"}],
+                    },
+                    {
+                        "tag_name": "v5.3.4.20240503",
+                        "draft": False,
+                        "prerelease": False,
+                        "assets": [{"name": "tesseract-ocr-w64-setup-5.3.4.20240503.exe"}],
+                    },
+                ]
+
+        monkeypatch.setattr(tesseract_setup.requests, "get", lambda *_a, **_kw: _WinResp())
+    elif platform_name == "darwin":
+        class _MacResp:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"versions": {"stable": "5.5.0"}}
+
+        monkeypatch.setattr(tesseract_setup.requests, "get", lambda *_a, **_kw: _MacResp())
+    else:
+        monkeypatch.setattr(tesseract_setup, "_linux_candidate_version", lambda: "5.4.0-1")
+
+    info = tesseract_setup.check_tesseract_update(threading.Event(), lambda _m: None)
+    assert info["installed_version"] == "5.3.4"
+    assert info["update_available"] is True
+    assert info["available_versions"]
+    assert cache_file.is_file()
+
+
+def test_install_tesseract_windows_specific_version_queries_tag(monkeypatch, tmp_path):
+    custom_dir = tmp_path / "PinnedTess"
+    staging_dir = tmp_path / "LocalAppData" / "Programs" / "Tesseract-OCR"
+    monkeypatch.setattr(tesseract_setup.sys, "platform", "win32")
+    monkeypatch.setattr(
+        tesseract_setup.shutil,
+        "which",
+        lambda name: "powershell.exe" if name == "powershell.exe" else None,
+    )
+    monkeypatch.setattr(tesseract_setup, "_windows_staging_candidates", lambda: [staging_dir])
+    monkeypatch.setattr(tesseract_setup, "_windows_start_menu_tesseract_dir", lambda: None)
+
+    seen_urls: list[str] = []
+
+    class _JsonResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "assets": [
+                    {
+                        "name": "tesseract-ocr-w64-setup-5.3.4.exe",
+                        "browser_download_url": "https://example.invalid/setup-5.3.4.exe",
+                    }
+                ]
+            }
+
+    class _StreamResp:
+        def __init__(self) -> None:
+            self.headers = {"content-length": "4"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size=65536):
+            yield b"exe!"
+
+    def fake_get(url, **kw):
+        seen_urls.append(url)
+        return _StreamResp() if kw.get("stream") else _JsonResp()
+
+    monkeypatch.setattr(tesseract_setup.requests, "get", fake_get)
+
+    def fake_run_command(cmd, _c, _p):
+        if "tesseract-uninstall.exe" in " ".join(cmd):
+            return
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        (staging_dir / "tesseract.exe").write_text("exe", encoding="utf-8")
+
+    monkeypatch.setattr(tesseract_setup, "run_command", fake_run_command)
+    fake_backend = Mock()
+    fake_backend.detect_languages.return_value = ["eng"]
+    monkeypatch.setattr(tess_mod, "TesseractOCRBackend", lambda **_kw: fake_backend)
+
+    resolved = tesseract_setup.install_tesseract(
+        threading.Event(),
+        lambda _m: None,
+        install_dir=str(custom_dir),
+        version="v5.3.4.20240503",
+    )
+    assert resolved == str((custom_dir / "tesseract.exe").resolve())
+    assert any("releases/tags/v5.3.4.20240503" in u for u in seen_urls)
+
+
+@pytest.mark.skipif(tesseract_setup.sys.platform != "win32", reason="Windows Start Menu shortcuts are Windows-only")
+def test_relocate_and_cleanup_windows_start_menu_shortcuts(monkeypatch, tmp_path):
+    import shutil
+    import subprocess
+
+    shell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+    if not shell:
+        pytest.skip("PowerShell not available")
+
+    sm_dir = tmp_path / "StartMenu" / "Programs" / "Tesseract-OCR"
+    sm_dir.mkdir(parents=True)
+    staging_dir = tmp_path / "LocalAppData" / "Programs" / "Tesseract-OCR"
+    target_dir = tmp_path / "CustomTess"
+    staging_dir.mkdir(parents=True)
+    target_dir.mkdir(parents=True)
+
+    # Create real .lnk shortcuts pointing to staging_dir.
+    create_ps = (
+        "$ws = New-Object -ComObject WScript.Shell; "
+        f"$s1 = $ws.CreateShortcut('{sm_dir / 'Console.lnk'}'); "
+        f"$s1.TargetPath = '{staging_dir / 'winpath.exe'}'; "
+        f"$s1.WorkingDirectory = '{staging_dir}'; $s1.Save(); "
+        f"$s2 = $ws.CreateShortcut('{sm_dir / 'Uninstall.lnk'}'); "
+        f"$s2.TargetPath = '{staging_dir / 'tesseract-uninstall.exe'}'; "
+        f"$s2.WorkingDirectory = '{staging_dir}'; $s2.Save()"
+    )
+    subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", create_ps], check=True)
+    monkeypatch.setattr(tesseract_setup, "_windows_start_menu_tesseract_dir", lambda: sm_dir)
+
+    tesseract_setup._relocate_windows_start_menu_shortcuts(
+        shell, staging_dir, target_dir, threading.Event(), lambda _m: None
+    )
+    assert not (sm_dir / "Uninstall.lnk").exists()
+    assert (sm_dir / "Console.lnk").is_file()
+
+    inspect_ps = (
+        "$ws = New-Object -ComObject WScript.Shell; "
+        f"$s = $ws.CreateShortcut('{sm_dir / 'Console.lnk'}'); "
+        "Write-Output \"$($s.TargetPath)|$($s.WorkingDirectory)\""
+    )
+    out = subprocess.check_output([shell, "-NoProfile", "-NonInteractive", "-Command", inspect_ps], text=True).strip()
+    assert out == f"{target_dir / 'winpath.exe'}|{target_dir}"
+
+    tesseract_setup._cleanup_windows_start_menu_shortcuts(shell, target_dir, threading.Event(), lambda _m: None)
+    assert not sm_dir.exists()

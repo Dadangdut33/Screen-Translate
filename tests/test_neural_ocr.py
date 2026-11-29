@@ -122,3 +122,63 @@ def test_prepare_all_skips_ready_and_respects_cancel(config, monkeypatch):
     with pytest.raises(OCRError, match="cancelled"):
         backend.prepare_all(cancel, lambda _m: None)
     assert prepared == ["ja"]
+
+
+def test_neural_version_check_and_installed_version_marker(tmp_path, monkeypatch):
+    rt_parent = tmp_path / "runtimes"
+    rt_dir = neural.runtime_directory("EasyOCR", str(rt_parent))
+    scripts_dir = rt_dir / ("Scripts" if neural.os.name == "nt" else "bin")
+    scripts_dir.mkdir(parents=True)
+    py_exe = scripts_dir / ("python.exe" if neural.os.name == "nt" else "python")
+    py_exe.write_text("stub", encoding="utf-8")
+
+    # Legacy list marker reports baseline version cleanly.
+    (rt_dir / "screen-translate-runtime.json").write_text(json.dumps(["easyocr==1.7.2"]), encoding="utf-8")
+    assert neural.runtime_ready("EasyOCR", str(rt_parent))
+    assert neural.installed_neural_runtime_version("EasyOCR", str(rt_parent)) == "1.7.2"
+
+    # Dict marker reports explicit installed version cleanly.
+    (rt_dir / "screen-translate-runtime.json").write_text(
+        json.dumps({"engine": "EasyOCR", "version": "1.7.3", "packages": ["easyocr==1.7.3"]}),
+        encoding="utf-8",
+    )
+    assert neural.runtime_ready("EasyOCR", str(rt_parent))
+    assert neural.installed_neural_runtime_version("EasyOCR", str(rt_parent)) == "1.7.3"
+
+    class _PyPIResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "info": {"version": "1.8.0"},
+                "releases": {
+                    "1.7.2": [{"yanked": False}],
+                    "1.7.3": [{"yanked": False}],
+                    "1.8.0": [{"yanked": False}],
+                    "1.9.0rc1": [{"yanked": False}],
+                    "1.8.1": [{"yanked": True}],
+                },
+            }
+
+    cache_file = tmp_path / "ocr_versions_cache.json"
+    monkeypatch.setattr("screen_translate.core.ocr.catalog.version_cache_path", lambda: cache_file)
+    monkeypatch.setattr(neural.requests, "get", lambda *_a, **_kw: _PyPIResp())
+    info = neural.check_neural_runtime_update(
+        "EasyOCR",
+        threading.Event(),
+        lambda _m: None,
+        custom_directory=str(rt_parent),
+        target_version="latest",
+    )
+    assert info["installed_version"] == "1.7.3"
+    assert info["latest_version"] == "1.8.0"
+    assert info["update_available"] is True
+    assert info["available_versions"] == ["1.8.0", "1.7.3", "1.7.2"]
+    assert cache_file.is_file()
+    from screen_translate.core.ocr.catalog import read_cached_versions
+
+    cached, latest, fresh = read_cached_versions("EasyOCR")
+    assert fresh is True
+    assert latest == "1.8.0"
+    assert cached == ["1.8.0", "1.7.3", "1.7.2"]

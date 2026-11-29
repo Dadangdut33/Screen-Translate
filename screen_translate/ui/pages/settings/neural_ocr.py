@@ -23,7 +23,7 @@ from qfluentwidgets import (
 )
 
 from screen_translate.config.settings import DEFAULTS
-from screen_translate.core.ocr.catalog import engine_key, language_codes
+from screen_translate.core.ocr.catalog import RUNTIME_PACKAGES, engine_key, language_codes, read_cached_versions
 from screen_translate.core.ocr.neural import runtime_directory
 from screen_translate.core.ocr.uv_runtime import find_uv, uv_directory
 from screen_translate.ui.pages.settings.translation_sections.shared import (
@@ -95,17 +95,34 @@ class NeuralOCRSettings(QWidget):
         self.runtime_path_label.setWordWrap(True)
         runtime_form.addRow("Location:", self.runtime_path_label)
 
+        self.version = ComboBox(runtime_group)
+        self.version.setObjectName(f"{self.key}_runtime_version")
+        baseline = RUNTIME_PACKAGES[engine][0].split("==")[1]
+        cached_versions, cached_latest, _ = read_cached_versions(engine)
+        self._populate_versions(cached_versions or [baseline], latest_version=cached_latest)
+        saved_version = str(dialog.s.get(f"{self.key}_runtime_version", "latest") or "latest")
+        if self.version.findData(saved_version) < 0:
+            self.version.addItem(saved_version, userData=saved_version)
+        self.version.setCurrentIndex(max(0, self.version.findData(saved_version)))
+        self.version.currentIndexChanged.connect(self._on_version_changed)
+        runtime_form.addRow("Version:", self.version)
+        self.controls.append(self.version)
+
         runtime_buttons = QWidget(runtime_group)
         runtime_btn_layout = QHBoxLayout(runtime_buttons)
         runtime_btn_layout.setContentsMargins(0, 0, 0, 0)
         self.install = PushButton("Install / repair runtime", runtime_buttons)
+        self.check_updates = PushButton("Check for updates", runtime_buttons)
         self.uninstall = PushButton("Uninstall runtime", runtime_buttons)
         self.install.clicked.connect(self.install_runtime)
+        self.check_updates.clicked.connect(lambda: self.service.check_updates(self.engine))
         self.uninstall.clicked.connect(self.uninstall_runtime)
         runtime_btn_layout.addWidget(self.install)
+        runtime_btn_layout.addWidget(self.check_updates)
         runtime_btn_layout.addWidget(self.uninstall)
         runtime_btn_layout.addStretch(1)
         runtime_form.addRow(runtime_buttons)
+        self.controls.append(self.check_updates)
 
         uv_help = HyperlinkLabel("uv installation guide", runtime_group)
         uv_help.setUrl("https://docs.astral.sh/uv/getting-started/installation/")
@@ -253,8 +270,47 @@ class NeuralOCRSettings(QWidget):
         self.service.busy_changed.connect(self.refresh)
         self.service.progress.connect(self.on_progress)
         self.service.operation_finished.connect(self.on_finished)
+        self.service.update_checked.connect(self.on_update_checked)
+        self.service.versions_loaded.connect(self.on_versions_loaded)
         self.refresh()
         self.service.refresh(engine)
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self.service.ensure_versions_loaded(self.engine)
+
+    def on_versions_loaded(self, engine: str, payload: object) -> None:
+        if engine != self.engine or not isinstance(payload, dict):
+            return
+        versions = [str(v) for v in payload.get("versions", []) if isinstance(v, str)]
+        latest = str(payload.get("latest", "")).strip()
+        if versions:
+            self._populate_versions(versions, latest_version=latest)
+
+    def _populate_versions(self, versions: list[str], latest_version: str = "") -> None:
+        current = str(self.version.currentData() or self.dialog.s.get(f"{self.key}_runtime_version", "latest") or "latest")
+        self.version.blockSignals(True)
+        try:
+            self.version.clear()
+            self.version.addItem("Latest", userData="latest")
+            seen: set[str] = {"latest"}
+            for ver in versions:
+                cleaned = ver.strip()
+                if not cleaned or cleaned in seen:
+                    continue
+                seen.add(cleaned)
+                label = f"{cleaned} (latest)" if latest_version and cleaned == latest_version else cleaned
+                self.version.addItem(label, userData=cleaned)
+            if current not in seen:
+                self.version.addItem(current, userData=current)
+            self.version.setCurrentIndex(max(0, self.version.findData(current)))
+        finally:
+            self.version.blockSignals(False)
+
+    def _on_version_changed(self, _index: int) -> None:
+        selected = str(self.version.currentData() or "latest")
+        self.dialog.s.set(f"{self.key}_runtime_version", selected)
+        self.refresh()
 
     def save(self, key: str, value: object) -> None:
         self.dialog.s.set(f"{self.key}_{key}", value)
@@ -474,7 +530,22 @@ class NeuralOCRSettings(QWidget):
         ready = bool(state.get("runtime_ready", False))
         runtime_exists = bool(state.get("runtime_exists", False))
         downloaded = state.get("downloaded", [])
-        self.runtime_status.setText("Installed" if ready else "Not installed")
+        installed_ver = str(state.get("installed_version", "")).strip()
+        update_info = self.service.update_info.get(self.engine, {})
+        latest_ver = str(update_info.get("latest_version", "")).strip()
+        selected_ver = str(self.version.currentData() or "latest")
+
+        if ready:
+            ver_part = f" ({installed_ver})" if installed_ver else ""
+            if update_info.get("update_available") and latest_ver:
+                self.runtime_status.setText(f"Installed{ver_part} — update available ({latest_ver})")
+            else:
+                self.runtime_status.setText(f"Installed{ver_part}")
+        else:
+            self.runtime_status.setText(
+                f"Not installed (latest: {latest_ver})" if latest_ver else "Not installed"
+            )
+
         self.models_status.setText(", ".join(downloaded) or "None")
         self.status.setText(
             f"Runtime: {'installed' if ready else 'not installed'}. "
@@ -483,6 +554,14 @@ class NeuralOCRSettings(QWidget):
         cfg = self.service.config(self.engine)
         self.runtime_path_label.setText(str(cfg.runtime_root))
         self.path_label.setText(str(cfg.model_root))
+        if not ready:
+            self.install.setText("Install runtime")
+        elif selected_ver != "latest" and installed_ver and selected_ver != installed_ver:
+            self.install.setText(f"Install {selected_ver}")
+        elif update_info.get("update_available"):
+            self.install.setText("Update runtime")
+        else:
+            self.install.setText("Install / repair runtime")
         self.install.setEnabled(not busy)
         self.uninstall.setEnabled(not busy and (ready or runtime_exists))
         self.download.setEnabled(not busy and ready)
@@ -498,6 +577,26 @@ class NeuralOCRSettings(QWidget):
         if engine == self.engine:
             self.message.setText(message)
 
+    def on_update_checked(self, engine: str, payload: object) -> None:
+        if engine != self.engine or not isinstance(payload, dict):
+            return
+        versions = [str(v) for v in payload.get("available_versions", []) if isinstance(v, str)]
+        latest = str(payload.get("latest_version", "")).strip()
+        if versions:
+            self._populate_versions(versions, latest_version=latest)
+        installed = str(payload.get("installed_version", "")).strip()
+        if not installed:
+            self.message.setText(f"Latest available {self.engine} version: {latest or 'unknown'}.")
+        elif payload.get("update_available"):
+            self.message.setText(f"Update available: installed {installed} → target {payload.get('target_version', latest)}.")
+        else:
+            self.message.setText(f"{self.engine} is up to date ({installed}).")
+        self.refresh()
+
     def on_finished(self, engine: str, action: str, error: str) -> None:
         if engine == self.engine:
+            if action == "check_update":
+                if error:
+                    self.message.setText(error)
+                return
             self.message.setText(error or f"{action.capitalize()} completed.")

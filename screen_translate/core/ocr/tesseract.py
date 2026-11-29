@@ -63,8 +63,7 @@ def find_tesseract_executable(custom_path: str = "", install_dir: str = "") -> s
     cleaned_dir = install_dir.strip()
     if cleaned_dir:
         in_dir = Path(cleaned_dir).expanduser() / exe_name
-        if in_dir.is_file():
-            return str(in_dir)
+        return str(in_dir) if in_dir.is_file() else None
 
     if on_path := shutil.which("tesseract"):
         return on_path

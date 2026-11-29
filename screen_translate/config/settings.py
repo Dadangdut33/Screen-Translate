@@ -67,6 +67,7 @@ DEFAULTS: dict[str, Any] = {
     "vision_prompt": "",  # Empty uses the packaged default prompt.
     "vision_verified_config": "",
     "paddleocr_runtime_directory": "",
+    "paddleocr_runtime_version": "latest",
     "paddleocr_model_directory": "",
     "paddleocr_language": "en",
     "paddleocr_device": "cpu",
@@ -76,6 +77,7 @@ DEFAULTS: dict[str, Any] = {
     "paddleocr_variant": "mobile",
     "paddleocr_orientation": False,
     "easyocr_runtime_directory": "",
+    "easyocr_runtime_version": "latest",
     "easyocr_model_directory": "",
     "easyocr_language": "en",
     "easyocr_device": "cpu",
@@ -86,6 +88,7 @@ DEFAULTS: dict[str, Any] = {
     # OCR / Tesseract
     "tesseract_loc": "",
     "tesseract_install_dir": "",
+    "tesseract_version": "latest",
     "tesseract_tessdata_dir": "",
     "tesseract_config": "",
     "tesseract_language": "eng",

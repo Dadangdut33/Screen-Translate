@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -15,6 +16,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
+import requests
 from PIL.Image import Image
 
 from .base import OCRBackend, OCRError
@@ -25,16 +27,41 @@ from .catalog import (
     engine_key,
     language_codes,
     paddle_model_names,
+    write_cached_versions,
 )
 from .process import ManagedProcess, run_command
 from .uv_runtime import find_uv
 
 Progress = Callable[[str], None]
 _PREFIX = "SCREEN_TRANSLATE_OCR:"
+_STABLE_VERSION_RE = re.compile(r"^\d+(?:\.\d+)*$")
+_PYPI_PACKAGES = {"PaddleOCR": "paddleocr", "EasyOCR": "easyocr"}
+
+
+def _stable_version_tuple(version: str) -> tuple[int, ...] | None:
+    cleaned = version.strip().lstrip("vV")
+    if not _STABLE_VERSION_RE.match(cleaned):
+        return None
+    return tuple(int(part) for part in cleaned.split("."))
+
+
+def _compare_versions(left: str, right: str) -> int:
+    lt = _stable_version_tuple(left)
+    rt = _stable_version_tuple(right)
+    if lt is None or rt is None:
+        return 0 if left.strip() == right.strip() else -1
+    max_len = max(len(lt), len(rt))
+    lt_pad = lt + (0,) * (max_len - len(lt))
+    rt_pad = rt + (0,) * (max_len - len(rt))
+    return -1 if lt_pad < rt_pad else (1 if lt_pad > rt_pad else 0)
+
+
+def _baseline_version(engine: str) -> str:
+    return RUNTIME_PACKAGES[engine][0].split("==")[1]
 
 
 def runtime_directory(engine: str, custom_directory: str = "") -> Path:
-    version = RUNTIME_PACKAGES[engine][0].split("==")[1]
+    version = _baseline_version(engine)
     base = Path(custom_directory).expanduser() if custom_directory.strip() else default_ocr_directory() / "runtimes"
     return base / f"{engine_key(engine)}-{version}"
 
@@ -43,15 +70,35 @@ def runtime_python(engine: str, custom_directory: str = "") -> Path:
     return runtime_directory(engine, custom_directory) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
-def runtime_ready(engine: str, custom_directory: str = "") -> bool:
+def _read_runtime_marker(engine: str, custom_directory: str = "") -> tuple[str, list[str]] | None:
     marker = runtime_directory(engine, custom_directory) / "screen-translate-runtime.json"
     try:
-        return (
-            runtime_python(engine, custom_directory).is_file()
-            and json.loads(marker.read_text()) == list(RUNTIME_PACKAGES[engine])
-        )
+        data = json.loads(marker.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
+        return None
+    if isinstance(data, list) and data == list(RUNTIME_PACKAGES[engine]):
+        return _baseline_version(engine), list(data)
+    if (
+        isinstance(data, dict)
+        and data.get("engine") == engine
+        and isinstance(data.get("version"), str)
+        and data["version"].strip()
+        and isinstance(data.get("packages"), list)
+    ):
+        return data["version"].strip(), [str(p) for p in data["packages"]]
+    return None
+
+
+def installed_neural_runtime_version(engine: str, custom_directory: str = "") -> str:
+    """Return the installed package version recorded for an app-managed neural runtime."""
+    if not runtime_python(engine, custom_directory).is_file():
+        return ""
+    parsed = _read_runtime_marker(engine, custom_directory)
+    return parsed[0] if parsed is not None else ""
+
+
+def runtime_ready(engine: str, custom_directory: str = "") -> bool:
+    return runtime_python(engine, custom_directory).is_file() and _read_runtime_marker(engine, custom_directory) is not None
 
 
 def _worker_script(engine: str, custom_directory: str = "") -> Path:
@@ -61,8 +108,99 @@ def _worker_script(engine: str, custom_directory: str = "") -> Path:
     return target
 
 
+def fetch_available_neural_versions(engine: str, cancel: threading.Event | None = None) -> list[str]:
+    """Fetch stable release versions for *engine* from PyPI (newest first)."""
+    pkg = _PYPI_PACKAGES.get(engine)
+    if not pkg:
+        raise OCRError(f"Unsupported neural OCR engine: {engine}")
+    if cancel is not None and cancel.is_set():
+        raise OCRError("OCR operation cancelled.")
+    try:
+        response = requests.get(f"https://pypi.org/pypi/{pkg}/json", timeout=10)
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise OCRError(f"Could not check {engine} versions on PyPI: {exc}") from None
+
+    if cancel is not None and cancel.is_set():
+        raise OCRError("OCR operation cancelled.")
+
+    releases = payload.get("releases", {}) if isinstance(payload, dict) else {}
+    versions: list[str] = []
+    if isinstance(releases, dict):
+        for ver, files_list in releases.items():
+            if not isinstance(ver, str) or _stable_version_tuple(ver) is None:
+                continue
+            if isinstance(files_list, list) and files_list and all(
+                isinstance(entry, dict) and entry.get("yanked", False) for entry in files_list
+            ):
+                continue
+            if not isinstance(files_list, list) or not files_list:
+                continue
+            versions.append(ver)
+
+    info_version = str(payload.get("info", {}).get("version", "")).strip() if isinstance(payload, dict) else ""
+    if info_version and _stable_version_tuple(info_version) is not None and info_version not in versions:
+        versions.append(info_version)
+
+    baseline = _baseline_version(engine)
+    if baseline not in versions:
+        versions.append(baseline)
+
+    versions.sort(key=lambda v: _stable_version_tuple(v) or (0,), reverse=True)
+    result = versions[:25]
+    write_cached_versions(engine, result, result[0] if result else baseline)
+    return result
+
+
+def check_neural_runtime_update(
+    engine: str,
+    cancel: threading.Event,
+    progress: Progress,
+    *,
+    custom_directory: str = "",
+    target_version: str = "latest",
+) -> dict[str, object]:
+    """Check PyPI for available versions and compare with the installed runtime."""
+    progress(f"Checking PyPI for {engine} updates…")
+    versions = fetch_available_neural_versions(engine, cancel)
+    installed = installed_neural_runtime_version(engine, custom_directory)
+    latest = versions[0] if versions else _baseline_version(engine)
+    requested = target_version.strip() or "latest"
+    target = latest if requested == "latest" else requested
+    if not installed:
+        update_available = False
+    elif requested == "latest":
+        update_available = _compare_versions(installed, latest) < 0
+    else:
+        update_available = installed != target
+    progress(
+        f"{engine}: installed {installed or 'none'}, latest {latest}."
+    )
+    return {
+        "installed_version": installed,
+        "latest_version": latest,
+        "target_version": target,
+        "available_versions": versions,
+        "update_available": update_available,
+    }
+
+
+def _packages_for_version(engine: str, resolved_version: str) -> list[str]:
+    if resolved_version == _baseline_version(engine):
+        return list(RUNTIME_PACKAGES[engine])
+    if engine == "PaddleOCR":
+        return [f"paddleocr=={resolved_version}", "paddlepaddle>=3.0.0"]
+    return [f"easyocr=={resolved_version}"]
+
+
 def install_runtime(
-    engine: str, cancel: threading.Event, progress: Progress, custom_directory: str = ""
+    engine: str,
+    cancel: threading.Event,
+    progress: Progress,
+    custom_directory: str = "",
+    *,
+    version: str = "latest",
 ) -> None:
     """Install optional frameworks into an isolated Python 3.13 environment."""
     directory = runtime_directory(engine, custom_directory)
@@ -81,22 +219,54 @@ def install_runtime(
             raise OCRError(
                 "Use Install / repair runtime in OCR setup and accept the app-local uv installation."
             )
-    progress("Installing OCR dependencies. The first installation may take several minutes…")
+
+    requested = version.strip() or "latest"
+    if requested == "latest":
+        progress(f"Resolving latest {engine} version…")
+        try:
+            versions = fetch_available_neural_versions(engine, cancel)
+            resolved_version = versions[0] if versions else _baseline_version(engine)
+        except OCRError:
+            if cancel.is_set():
+                raise
+            resolved_version = _baseline_version(engine)
+    else:
+        resolved_version = requested
+
+    progress(f"Installing {engine} {resolved_version}. The first installation may take several minutes…")
     python = str(runtime_python(engine, custom_directory))
-    packages = list(RUNTIME_PACKAGES[engine])
+    packages = _packages_for_version(engine, resolved_version)
     if uv:
-        command = [uv, "pip", "install", "--python", python, *(["--reinstall"] if repair else []), *packages]
+        command = [
+            uv,
+            "pip",
+            "install",
+            "--python",
+            python,
+            "--upgrade",
+            *(["--reinstall"] if repair else []),
+            *packages,
+        ]
     else:
         command = [
-            python, "-m", "pip", "install", "--disable-pip-version-check",
-            *(["--force-reinstall"] if repair else []), *packages,
+            python,
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            "--upgrade",
+            *(["--force-reinstall"] if repair else []),
+            *packages,
         ]
     run_command(command, cancel, progress)
     progress("Checking OCR runtime imports…")
     run_command([python, str(_worker_script(engine, custom_directory)), "--check", engine], cancel, progress)
     if cancel.is_set():
         raise OCRError("OCR operation cancelled.")
-    marker.write_text(json.dumps(packages), encoding="utf-8")
+    marker.write_text(
+        json.dumps({"engine": engine, "version": resolved_version, "packages": packages}),
+        encoding="utf-8",
+    )
 
 
 def uninstall_runtime(engine: str, custom_directory: str = "") -> None:

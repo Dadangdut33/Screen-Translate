@@ -91,7 +91,7 @@ Tesseract is optional if you choose a neural engine or LLM vision.
 
 In the **OCR setup** window or **Settings → OCR → Tesseract**, you can set it up directly from the app:
 
-1. Click **Install Tesseract** to install it using your OS package manager (`winget` on Windows with direct UB-Mannheim installer fallback, Homebrew on macOS, or `pkexec` + `apt-get`/`dnf`/`pacman`/`zypper`/`apk` on Linux). You can set a custom **Runtime / install folder** (used by the Windows installer), open the runtime folder, or **Uninstall Tesseract**.
+1. Choose **Version** (`Latest` by default; on Windows, **Check for updates** also lists release tags from `UB-Mannheim/tesseract`) and click **Install Tesseract** to install or update using your OS package manager (`winget` on Windows for the system default or the UB-Mannheim installer staged and relocated as a portable runtime when a custom **Runtime / install folder** or pinned version is set, Homebrew on macOS, or `pkexec` + `apt-get`/`dnf`/`pacman`/`zypper`/`apk` on Linux). Use **Check for updates** to compare your installed version with the latest release, open the runtime folder, or remove it with **Uninstall Tesseract**.
 2. Choose a language (or check **Download all languages**) and click **Download language pack** to download `.traineddata` files from `tessdata_fast` into your configured **Language packs folder** (`ocr/tessdata` by default). You can open, change, or delete downloaded packs at any time.
 3. Alternatively, click **Show alternative manual setup** to view manual commands, open the installation guide, or browse to an existing `tesseract` executable, then click **Refresh OCR status**.
 
@@ -118,9 +118,9 @@ The app manages **PaddleOCR 3.7.0 / PaddlePaddle 3.3.1** and **EasyOCR 1.7.2** i
 separate environments to avoid conflicts between their native dependencies and Qt/OpenCV in the app.
 They are optional downloads, not pip extras. Use the separate **OCR setup** window or **Settings → OCR**:
 
-1. Open PaddleOCR or EasyOCR and click **Install / repair runtime**. If uv is missing, setup asks to install it
+1. Open PaddleOCR or EasyOCR, choose **Version** (`Latest` by default, or pick a specific release after clicking **Check for updates**), and click **Install / repair runtime**. If uv is missing, setup asks to install it
    in Screen Translate's writable data directory. Choose **Install and continue** to approve the download.
-   You can also change or open the **Runtime directory**, or remove the isolated environment with **Uninstall runtime**.
+   You can also change or open the **Runtime directory**, check for PyPI updates, or remove the isolated environment with **Uninstall runtime**.
 2. Choose the language for Auto and downloads (or check **Download all languages**). Keep Device on **cpu**.
 3. Download models into the configured **Model directory** (which can be opened or moved). Only a successfully loaded model is marked ready.
 4. Select the engine in the main window. The settings and override tabs remain accessible even before installation.

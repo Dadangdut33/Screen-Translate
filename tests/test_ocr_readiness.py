@@ -18,6 +18,7 @@ def controller(app, monkeypatch):
     settings.get.side_effect = lambda key, default=None: values.get(key, default)
     settings.set.side_effect = lambda key, value: values.__setitem__(key, value)
     monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
+    monkeypatch.setattr(OCRController, "ensure_versions_loaded", lambda self, engine, force=False: None)
     ctrl = AppController(settings)
     yield ctrl
     ctrl.ocr.cancel()

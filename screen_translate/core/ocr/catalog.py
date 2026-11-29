@@ -6,6 +6,10 @@ See their upstream language catalogs, linked in INSTALL.md.
 
 from __future__ import annotations
 
+import json
+import sys
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -99,6 +103,73 @@ def engine_key(engine: str) -> str:
 
 def default_ocr_directory() -> Path:
     return user_data_path("screen-translate", "Dadangdut33") / "ocr"
+
+
+DEFAULT_VERSION_CACHE_TTL_SECONDS = 24 * 60 * 60
+_VERSION_CACHE_LOCK = threading.Lock()
+
+
+def version_cache_path() -> Path:
+    """Return the JSON file path caching fetched OCR versions."""
+    return default_ocr_directory() / "ocr_versions_cache.json"
+
+
+def _version_cache_key(engine: str) -> str:
+    return f"{engine}:{sys.platform}" if engine == "Tesseract" else engine
+
+
+def read_cached_versions(
+    engine: str,
+    *,
+    max_age_seconds: float | None = DEFAULT_VERSION_CACHE_TTL_SECONDS,
+) -> tuple[list[str], str, bool]:
+    """Return ``(versions, latest_version, is_fresh)`` from the local version cache."""
+    path = version_cache_path()
+    with _VERSION_CACHE_LOCK:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return [], "", False
+    if not isinstance(payload, dict):
+        return [], "", False
+    entry = payload.get(_version_cache_key(engine))
+    if not isinstance(entry, dict):
+        return [], "", False
+    raw_versions = entry.get("versions", [])
+    versions = (
+        [str(v).strip() for v in raw_versions if isinstance(v, str) and v.strip()]
+        if isinstance(raw_versions, list)
+        else []
+    )
+    latest = str(entry.get("latest", "")).strip() or (versions[0] if versions else "")
+    fetched_at = entry.get("fetched_at")
+    if not isinstance(fetched_at, (int, float)):
+        return versions, latest, False
+    is_fresh = max_age_seconds is None or (time.time() - float(fetched_at)) < max_age_seconds
+    return versions, latest, bool(versions) and is_fresh
+
+
+def write_cached_versions(engine: str, versions: list[str], latest_version: str = "") -> None:
+    """Persist fetched OCR engine versions atomically to the local cache file."""
+    cleaned = [str(v).strip() for v in versions if isinstance(v, str) and v.strip()]
+    latest = latest_version.strip() or (cleaned[0] if cleaned else "")
+    path = version_cache_path()
+    with _VERSION_CACHE_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                payload = {}
+        except (OSError, ValueError):
+            payload = {}
+        payload[_version_cache_key(engine)] = {
+            "fetched_at": time.time(),
+            "latest": latest,
+            "versions": cleaned,
+        }
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        tmp.replace(path)
 
 
 @dataclass(frozen=True)
