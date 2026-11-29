@@ -390,6 +390,9 @@ def test_ocr_override_defers_refresh_when_tab_hidden(controller, app):
         assert page._override_loader.dirty is False
         spy.assert_called_once()
     finally:
+        from PyQt6.QtCore import QThreadPool
+
+        QThreadPool.globalInstance().waitForDone(3000)
         page.close()
         page.deleteLater()
         app.processEvents()
@@ -500,6 +503,26 @@ def test_version_cache_auto_fetches_when_stale_and_populates_ui(app, monkeypatch
         page.deleteLater()
         ctrl.ocr._closed = True
         ctrl.deleteLater()
+        app.processEvents()
+
+
+def test_onboarding_shortcuts_and_os_tutorial_step(controller, app, monkeypatch):
+    from screen_translate.ui import hotkeys
+
+    monkeypatch.setattr(hotkeys.sys, "platform", "linux")
+    monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+    onboarding = OCROnboardingWindow(controller)
+    try:
+        assert "Wayland" in onboarding.shortcut_notice.text()
+        assert "--action" in onboarding.shortcut_notice.text()
+        onboarding.shortcuts_button.click()
+        assert onboarding.pages.currentWidget() is onboarding._shortcuts_page
+        assert onboarding.back_button.isVisibleTo(onboarding)
+        onboarding.back_button.click()
+        assert onboarding.pages.currentIndex() == 0
+    finally:
+        onboarding.close()
+        onboarding.deleteLater()
         app.processEvents()
 
 

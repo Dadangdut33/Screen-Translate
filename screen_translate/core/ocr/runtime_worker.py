@@ -106,11 +106,16 @@ class EngineSession:
         from PIL import Image
 
         image = Image.open(io.BytesIO(base64.b64decode(request["image"]))).convert("RGB")
+        orig_w, orig_h = image.size
         limit = int(config["max_image_size"])
         image.thumbnail((limit, limit), Image.Resampling.LANCZOS)
+        scaled_w, scaled_h = image.size
+        scale_x = orig_w / max(1, scaled_w)
+        scale_y = orig_h / max(1, scaled_h)
         # Both libraries accept OpenCV-style BGR arrays.
         array = np.asarray(image)[:, :, ::-1].copy()
         confidence = float(config["confidence"])
+        want_blocks = request["operation"] == "ocr_blocks"
         if config["engine"] == "EasyOCR":
             results = reader.readtext(
                 array,
@@ -120,12 +125,109 @@ class EngineSession:
                 batch_size=1,
                 rotation_info=[90, 180, 270] if config["orientation"] else None,
             )
+            if want_blocks:
+                blocks = []
+                for box, text, score in results:
+                    cleaned = str(text).strip()
+                    if not cleaned or float(score) < confidence:
+                        continue
+                    xs = [float(pt[0]) * scale_x for pt in box]
+                    ys = [float(pt[1]) * scale_y for pt in box]
+                    x1 = max(0, int(round(min(xs))))
+                    y1 = max(0, int(round(min(ys))))
+                    x2 = min(orig_w, int(round(max(xs))))
+                    y2 = min(orig_h, int(round(max(ys))))
+                    blocks.append(
+                        {
+                            "x": x1,
+                            "y": y1,
+                            "width": max(1, x2 - x1),
+                            "height": max(1, y2 - y1),
+                            "text": cleaned,
+                            "confidence": float(score),
+                        }
+                    )
+                return {"blocks": _merge_adjacent_blocks(blocks)}
             lines = [str(text) for _box, text, score in results if float(score) >= confidence]
         else:
             lines = []
+            blocks = []
             for result in reader.predict(array, text_rec_score_thresh=confidence):
-                lines.extend(str(text) for text in result["rec_texts"])
+                texts = [str(t) for t in result.get("rec_texts", [])] if hasattr(result, "get") else [str(t) for t in result["rec_texts"]]
+                if not want_blocks:
+                    lines.extend(texts)
+                    continue
+                scores = list(result.get("rec_scores", [])) if hasattr(result, "get") else []
+                boxes = list(result.get("rec_boxes", [])) if hasattr(result, "get") else []
+                polys = list(result.get("rec_polys", [])) if hasattr(result, "get") else []
+                for idx, text in enumerate(texts):
+                    cleaned = text.strip()
+                    if not cleaned:
+                        continue
+                    conf_val = float(scores[idx]) if idx < len(scores) else 1.0
+                    if idx < len(boxes):
+                        bx1, by1, bx2, by2 = [float(v) for v in boxes[idx][:4]]
+                        x1 = max(0, int(round(bx1 * scale_x)))
+                        y1 = max(0, int(round(by1 * scale_y)))
+                        x2 = min(orig_w, int(round(bx2 * scale_x)))
+                        y2 = min(orig_h, int(round(by2 * scale_y)))
+                    elif idx < len(polys):
+                        xs = [float(pt[0]) * scale_x for pt in polys[idx]]
+                        ys = [float(pt[1]) * scale_y for pt in polys[idx]]
+                        x1 = max(0, int(round(min(xs))))
+                        y1 = max(0, int(round(min(ys))))
+                        x2 = min(orig_w, int(round(max(xs))))
+                        y2 = min(orig_h, int(round(max(ys))))
+                    else:
+                        continue
+                    blocks.append(
+                        {
+                            "x": x1,
+                            "y": y1,
+                            "width": max(1, x2 - x1),
+                            "height": max(1, y2 - y1),
+                            "text": cleaned,
+                            "confidence": conf_val,
+                        }
+                    )
+            if want_blocks:
+                return {"blocks": _merge_adjacent_blocks(blocks)}
         return {"text": "\n".join(lines).strip()}
+
+
+def _merge_adjacent_blocks(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge vertically stacked lines that belong to the same paragraph/column."""
+    if len(blocks) <= 1:
+        return blocks
+    sorted_blocks = sorted(blocks, key=lambda b: (int(b["y"]), int(b["x"])))
+    merged: list[dict[str, Any]] = []
+    for blk in sorted_blocks:
+        placed = False
+        for prev in reversed(merged):
+            prev_x1, prev_y1 = int(prev["x"]), int(prev["y"])
+            prev_x2, prev_y2 = prev_x1 + int(prev["width"]), prev_y1 + int(prev["height"])
+            cur_x1, cur_y1 = int(blk["x"]), int(blk["y"])
+            cur_x2, cur_y2 = cur_x1 + int(blk["width"]), cur_y1 + int(blk["height"])
+            line_h = max(12, min(int(prev["height"]), int(blk["height"])))
+            v_gap = cur_y1 - prev_y2
+            horiz_overlap = min(prev_x2, cur_x2) - max(prev_x1, cur_x1)
+            aligned_left = abs(cur_x1 - prev_x1) <= line_h * 1.5
+            if -line_h * 0.3 <= v_gap <= line_h * 0.75 and (horiz_overlap > 0 or aligned_left):
+                nx1 = min(prev_x1, cur_x1)
+                ny1 = min(prev_y1, cur_y1)
+                nx2 = max(prev_x2, cur_x2)
+                ny2 = max(prev_y2, cur_y2)
+                prev["x"] = nx1
+                prev["y"] = ny1
+                prev["width"] = max(1, nx2 - nx1)
+                prev["height"] = max(1, ny2 - ny1)
+                prev["text"] = f"{prev['text']}\n{blk['text']}"
+                prev["confidence"] = min(float(prev["confidence"]), float(blk["confidence"]))
+                placed = True
+                break
+        if not placed:
+            merged.append(dict(blk))
+    return merged
 
 
 def main() -> None:

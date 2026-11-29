@@ -9,19 +9,24 @@ from PyQt6.QtCore import QPoint, Qt
 from PyQt6.QtGui import (
     QColor,
     QContextMenuEvent,
-    QPainter,
     QFont,
     QMouseEvent,
+    QPainter,
     QPalette,
 )
 from PyQt6.QtWidgets import (
     QApplication,
+    QColorDialog,
+    QHBoxLayout,
+    QLabel,
     QMenu,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
-from qfluentwidgets import BodyLabel
+from qfluentwidgets import BodyLabel, Slider
+
 from screen_translate.ui.theme.style_sheet import StyleSheet
 
 if TYPE_CHECKING:
@@ -95,6 +100,8 @@ class DetachedWindow(QWidget):
         self._label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
+        # Let right-clicks bubble to DetachedWindow.contextMenuEvent instead of QLabel's default menu.
+        self._label.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         layout.addWidget(self._label)
 
         # Drag using the label
@@ -172,6 +179,17 @@ class DetachedWindow(QWidget):
         self.controller.settings.set(f"tb_ex_{self.role}_bg_color", color)
         self._apply_settings()
 
+    def font_color(self) -> str:
+        """Return the configured font color for this floating window."""
+        return str(
+            self.controller.settings.get(f"tb_ex_{self.role}_font_color", "#FFFFFF")
+        )
+
+    def set_font_color(self, color: str) -> None:
+        """Persist and apply a new font color."""
+        self.controller.settings.set(f"tb_ex_{self.role}_font_color", color)
+        self._apply_settings()
+
     def is_pinned(self) -> bool:
         """Return whether the window is using the Tool flag."""
         return self._pinned
@@ -220,17 +238,103 @@ class DetachedWindow(QWidget):
     # ------------------------------------------------------------------
 
     def contextMenuEvent(self, event: QContextMenuEvent) -> None:  # type: ignore[override]
-        """Show right-click menu."""
+        """Show full right-click popup menu matching Tools controls."""
+        menu = self._build_context_menu()
+        menu.exec(event.globalPos())
+
+    def _build_context_menu(self) -> QMenu:
+        """Build the right-click popup menu for this floating window."""
         menu = QMenu(self)
-        menu.addAction("Copy", lambda: QApplication.clipboard().setText(self._text))
+
+        if (act_copy := menu.addAction("Copy", self._copy_text)) is not None:
+            act_copy.setEnabled(bool(self._text))
+
+        if (
+            act_select_all := menu.addAction(
+                "Select All",
+                lambda: self._label.setSelection(0, len(self._label.text())),
+            )
+        ) is not None:
+            act_select_all.setEnabled(bool(self._label.text()))
         menu.addSeparator()
-        menu.addAction("Increase Opacity (+10%)", lambda: self._adjust_opacity(0.1))
-        menu.addAction("Decrease Opacity (-10%)", lambda: self._adjust_opacity(-0.1))
+
+        if (act_pin := menu.addAction("Pinned (Frameless)")) is not None:
+            act_pin.setCheckable(True)
+            act_pin.setChecked(self.is_pinned())
+            act_pin.triggered.connect(self.set_pinned)
+
+        if (act_top := menu.addAction("Always on Top")) is not None:
+            act_top.setCheckable(True)
+            act_top.setChecked(self.is_always_on_top())
+            act_top.triggered.connect(self.set_always_on_top)
+
+        if (opacity_menu := menu.addMenu(f"Opacity ({round(self._opacity * 100)}%)")) is not None:
+            slider_host = QWidget(opacity_menu)
+            slider_layout = QHBoxLayout(slider_host)
+            slider_layout.setContentsMargins(10, 6, 10, 6)
+            slider_layout.setSpacing(8)
+            slider = Slider(Qt.Orientation.Horizontal, slider_host)
+            slider.setRange(10, 100)
+            slider.setValue(round(self._opacity * 100))
+            slider.setMinimumWidth(140)
+            pct_lbl = QLabel(f"{slider.value()}%", slider_host)
+            pct_lbl.setMinimumWidth(36)
+
+            def _on_slider(val: int) -> None:
+                pct_lbl.setText(f"{val}%")
+                self.set_overlay_opacity(val / 100.0)
+
+            slider.valueChanged.connect(_on_slider)
+            slider_layout.addWidget(slider, 1)
+            slider_layout.addWidget(pct_lbl)
+            slider_action = QWidgetAction(opacity_menu)
+            slider_action.setDefaultWidget(slider_host)
+            opacity_menu.addAction(slider_action)
+            opacity_menu.addSeparator()
+            opacity_menu.addAction("Increase (+10%)", lambda: self._adjust_opacity(0.1))
+            opacity_menu.addAction("Decrease (-10%)", lambda: self._adjust_opacity(-0.1))
+            opacity_menu.addSeparator()
+            current_pct = round(self._opacity * 100)
+            for pct in (100, 80, 60, 40, 20):
+                preset = opacity_menu.addAction(
+                    f"{pct}%", lambda _checked=False, p=pct: self.set_overlay_opacity(p / 100.0)
+                )
+                if preset is not None:
+                    preset.setCheckable(True)
+                    preset.setChecked(abs(current_pct - pct) <= 5)
+
+        menu.addAction("Change Background Color…", self._pick_bg_color)
+        menu.addAction("Change Text Color…", self._pick_font_color)
         menu.addSeparator()
+        if self.controller.main_window is not None:
+            menu.addAction("Show Main Window", self.controller.main_window.show_and_raise)
         menu.addAction("Settings…", self._open_settings)
         menu.addSeparator()
         menu.addAction("Close", self.hide)
-        menu.exec(event.globalPos())
+        return menu
+
+    def _copy_text(self) -> None:
+        clipboard = QApplication.clipboard()
+        if clipboard is None:
+            return
+        if self._label.hasSelectedText():
+            clipboard.setText(self._label.selectedText())
+        else:
+            clipboard.setText(self._text)
+
+    def _pick_bg_color(self) -> None:
+        color = QColorDialog.getColor(
+            QColor(self.background_color()), self, "Choose Background Color"
+        )
+        if color.isValid():
+            self.set_background_color(color.name())
+
+    def _pick_font_color(self) -> None:
+        color = QColorDialog.getColor(
+            QColor(self.font_color()), self, "Choose Text Color"
+        )
+        if color.isValid():
+            self.set_font_color(color.name())
 
     def _adjust_opacity(self, delta: float) -> None:
         self.set_overlay_opacity(self._opacity + delta)

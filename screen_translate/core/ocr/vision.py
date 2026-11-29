@@ -17,7 +17,7 @@ from screen_translate.core.translation.base import TranslationError
 from screen_translate.core.translation.openai_compatible_backend import OpenAICompatibleBackend, OpenAICompatibleConfig
 from screen_translate.core.translation.openrouter_backend import render_prompt_template
 
-from .base import OCRError
+from .base import OCRError, OCRTextBlock
 
 DEFAULT_VISION_PROMPT = (
     "Translate all readable text in this screenshot from {{source_language}} to {{target_language}}. "
@@ -76,6 +76,16 @@ class ImageTranslation:
     run_id: str
 
 
+@dataclass(frozen=True)
+class VisionOverlayResult:
+    blocks: list[tuple[OCRTextBlock, str]]
+    full_text: str
+    source_language: str
+    target_language: str
+    model: str
+    run_id: str
+
+
 class VisionTranslator:
     def __init__(self, config: VisionConfig) -> None:
         self.config = config
@@ -111,6 +121,24 @@ class VisionTranslator:
         })
         return self._request(image, prompt, cancel)
 
+    def translate_blocks(
+        self, image: Image.Image, source_language: str, target_language: str, cancel: threading.Event,
+    ) -> list[tuple[OCRTextBlock, str]]:
+        """Translate image text with normalized 0-1000 bounding boxes, falling back to full-image card."""
+        if not target_language.strip() or target_language.lower() in {"auto", "auto detect"}:
+            raise OCRError("Choose a target language before translating a screenshot.")
+        src_name = self._language_name(source_language)
+        tgt_name = self._language_name(target_language)
+        prompt = (
+            f"Detect all readable text blocks in this image, translate them from {src_name} to {tgt_name}, "
+            "and respond ONLY with a JSON array of objects in this exact schema: "
+            '[{"box": [ymin, xmin, ymax, xmax], "original": "...", "translated": "..."}] '
+            "where box coordinates are integers from 0 to 1000 relative to the image. "
+            "If there is no readable text, respond with []."
+        )
+        raw = self._request(image, prompt, cancel)
+        return _parse_vision_blocks(raw, image.width, image.height)
+
     @staticmethod
     def _language_name(code: str) -> str:
         import pycountry
@@ -137,3 +165,72 @@ class VisionTranslator:
                 "support image input, then test again."
             )
         return self.config.fingerprint()
+
+
+def _parse_vision_blocks(raw: str, width: int, height: int) -> list[tuple[OCRTextBlock, str]]:
+    """Parse JSON box output from a vision model, with plain-text fallback."""
+    cleaned = raw.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if len(lines) >= 2 and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        cleaned = "\n".join(lines).strip()
+
+    try:
+        parsed = json.loads(cleaned)
+    except ValueError:
+        start = cleaned.find("[")
+        end = cleaned.rfind("]")
+        if start >= 0 and end > start:
+            try:
+                parsed = json.loads(cleaned[start : end + 1])
+            except ValueError:
+                parsed = None
+        else:
+            parsed = None
+
+    if isinstance(parsed, list):
+        results: list[tuple[OCRTextBlock, str]] = []
+        for entry in parsed:
+            if not isinstance(entry, dict):
+                continue
+            box = entry.get("box")
+            translated = str(entry.get("translated", "")).strip()
+            original = str(entry.get("original", "")).strip()
+            if not translated:
+                continue
+            if isinstance(box, list) and len(box) == 4:
+                try:
+                    ymin, xmin, ymax, xmax = [float(v) for v in box]
+                    x1 = max(0, min(width - 1, round(xmin / 1000.0 * width)))
+                    y1 = max(0, min(height - 1, round(ymin / 1000.0 * height)))
+                    x2 = max(x1 + 1, min(width, round(xmax / 1000.0 * width)))
+                    y2 = max(y1 + 1, min(height, round(ymax / 1000.0 * height)))
+                except (TypeError, ValueError):
+                    x1, y1, x2, y2 = 0, 0, max(1, width), max(1, height)
+            else:
+                x1, y1, x2, y2 = 0, 0, max(1, width), max(1, height)
+            results.append(
+                (
+                    OCRTextBlock(x=x1, y=y1, width=max(1, x2 - x1), height=max(1, y2 - y1), text=original),
+                    translated,
+                )
+            )
+        return results
+
+    if cleaned and cleaned != "[No readable text]":
+        return [
+            (
+                OCRTextBlock(
+                    x=max(8, int(width * 0.04)),
+                    y=max(8, int(height * 0.04)),
+                    width=max(1, int(width * 0.92)),
+                    height=max(1, int(height * 0.92)),
+                    text="",
+                ),
+                cleaned,
+            )
+        ]
+    return []

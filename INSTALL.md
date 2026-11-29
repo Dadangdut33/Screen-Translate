@@ -204,3 +204,25 @@ screen-translate -s
 ```
 
 Useful for adding to login/startup scripts.
+
+---
+
+### Global Shortcuts & IPC CLI (`--action`)
+
+Screen Translate uses `pynput` for cross-OS global hotkeys on **Windows**, **macOS** (requires Accessibility permission in **System Settings → Privacy & Security → Accessibility**), and **Linux X11** (without root).
+On **Linux Wayland**, compositors restrict global hotkeys; bind a custom desktop shortcut (GNOME, KDE, Hyprland, Sway) to Screen Translate's IPC CLI instead:
+
+```bash
+screen-translate --action snip             # Open area snip with ShareX-style action menu
+screen-translate --action snip-translate   # Snip and translate directly
+screen-translate --action snip-lens        # Snip and overlay translated text over the image (Lens)
+screen-translate --action snip-ocr         # Snip and copy recognized text without translating
+screen-translate --action capture          # Trigger Capture Window
+screen-translate --action capture-lens     # Trigger Capture Window with Lens overlay
+screen-translate --action translate --text "Hello" --target ja
+screen-translate --action show             # Show main window (also: hide, toggle, status, quit)
+```
+
+If Screen Translate is not already running when an action command is invoked, it automatically starts silently in the system tray and runs the requested action once ready.
+Customize shortcuts in **Settings → Hotkeys** or from **Customize shortcuts & OS guide** in onboarding.
+

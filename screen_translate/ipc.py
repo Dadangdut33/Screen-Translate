@@ -1,0 +1,261 @@
+"""Cross-OS CLI argument parsing and QLocalServer/QLocalSocket IPC."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import hashlib
+import json
+import logging
+from typing import TYPE_CHECKING, Any
+
+from PyQt6.QtCore import QObject, QTimer, pyqtSignal
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+
+from screen_translate import __version__
+from screen_translate.ui.hotkeys import dispatch_hotkey_action, platform_hotkey_status
+
+if TYPE_CHECKING:
+    from screen_translate.ui.controller import AppController
+
+logger = logging.getLogger(__name__)
+
+IPC_ACTIONS: tuple[str, ...] = (
+    "snip",
+    "snip-translate",
+    "snip-lens",
+    "snip-ocr",
+    "capture",
+    "capture-lens",
+    "translate",
+    "show",
+    "hide",
+    "toggle",
+    "status",
+    "quit",
+)
+
+_ACTION_TO_HOTKEY: dict[str, str] = {
+    "snip": "snip",
+    "snip-translate": "snip_translate",
+    "snip-lens": "snip_lens",
+    "snip-ocr": "snip_ocr",
+    "capture": "capture",
+    "capture-lens": "capture_lens",
+    "show": "show_main",
+}
+
+
+def default_ipc_server_name() -> str:
+    """Return a per-user IPC socket/pipe name."""
+    try:
+        user = getpass.getuser()
+    except Exception:
+        user = "default"
+    digest = hashlib.sha256(user.encode("utf-8")).hexdigest()[:12]
+    return f"screen-translate-ipc-{digest}"
+
+
+def build_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="screen-translate",
+        description="Screen Translate desktop OCR & translation application and IPC CLI.",
+    )
+    parser.add_argument(
+        "-s",
+        "--silent",
+        action="store_true",
+        help="Start minimized to the system tray.",
+    )
+    parser.add_argument(
+        "--action",
+        choices=IPC_ACTIONS,
+        help="Send an action to the running instance (or start silently and run it).",
+    )
+    parser.add_argument("--text", default="", help="Text to translate when --action translate is used.")
+    parser.add_argument("--source", default="", help="Optional source language code override.")
+    parser.add_argument("--target", default="", help="Optional target language code override.")
+    parser.add_argument("--engine", default="", help="Optional translation backend name override.")
+    parser.add_argument("--json", action="store_true", help="Output IPC response as JSON.")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=5.0,
+        help="IPC connection and response timeout in seconds (default: 5.0).",
+    )
+    return parser
+
+
+def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = build_cli_parser()
+    # Use parse_known_args so Qt platform args (e.g. -platform offscreen) don't fail CLI parsing.
+    args, _unknown = parser.parse_known_args(argv)
+    return args
+
+
+def send_ipc_command(
+    server_name: str,
+    payload: dict[str, Any],
+    *,
+    timeout_ms: int = 5000,
+) -> dict[str, Any] | None:
+    """Connect to an existing Screen Translate IPC server, send *payload*, and return its response."""
+    socket = QLocalSocket()
+    socket.connectToServer(server_name)
+    if not socket.waitForConnected(min(600, max(100, timeout_ms))):
+        return None
+    try:
+        data = (json.dumps(payload, ensure_ascii=True) + "\n").encode("utf-8")
+        socket.write(data)
+        socket.flush()
+        socket.waitForBytesWritten(min(1000, timeout_ms))
+        buffer = b""
+        while b"\n" not in buffer:
+            if not socket.waitForReadyRead(timeout_ms):
+                break
+            buffer += socket.readAll().data()
+        line = buffer.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        if not line:
+            return {"ok": False, "error": "Empty IPC response from running instance."}
+        parsed = json.loads(line)
+        return parsed if isinstance(parsed, dict) else {"ok": False, "error": "Invalid IPC response."}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        socket.disconnectFromServer()
+        socket.deleteLater()
+
+
+def handle_ipc_request(controller: AppController, request: dict[str, Any]) -> dict[str, Any]:
+    """Execute one IPC request on the GUI thread and return a JSON-serializable response."""
+    action = str(request.get("action", "")).strip()
+    if action not in IPC_ACTIONS:
+        return {"ok": False, "error": f"Unknown IPC action: {action}"}
+
+    source = str(request.get("source", "")).strip()
+    target = str(request.get("target", "")).strip()
+    engine = str(request.get("engine", "")).strip()
+    if source:
+        controller.settings.set("sourceLang", source)
+    if target:
+        controller.settings.set("targetLang", target)
+    if engine and (engine == "None" or engine in controller._backends):
+        controller.set_active_backend(engine)
+    if (source or target or engine) and controller.main_window is not None:
+        controller.main_window._restore_state()
+
+    if action == "status":
+        return {
+            "ok": True,
+            "running": True,
+            "version": __version__,
+            "ocr_backend": controller.active_ocr_backend_name(),
+            "ocr_ready": controller.ocr.ready_engines(),
+            "translation_backend": controller.active_backend_name(),
+            "hotkeys": platform_hotkey_status(),
+        }
+
+    if action == "show":
+        if controller.main_window is not None:
+            controller.main_window.show_and_raise()
+        return {"ok": True, "message": "Main window shown."}
+
+    if action == "hide":
+        if controller.main_window is not None:
+            controller.main_window.hide()
+        return {"ok": True, "message": "Main window hidden."}
+
+    if action == "toggle":
+        mw = controller.main_window
+        if mw is not None:
+            if mw.isVisible() and not mw.isMinimized():
+                mw.hide()
+                return {"ok": True, "message": "Main window hidden."}
+            mw.show_and_raise()
+        return {"ok": True, "message": "Main window shown."}
+
+    if action == "quit":
+        mw = controller.main_window
+        if mw is not None:
+            QTimer.singleShot(50, mw._quit_app)
+        return {"ok": True, "message": "Shutting down Screen Translate."}
+
+    if action == "translate":
+        text = str(request.get("text", ""))
+        if not text.strip():
+            return {"ok": False, "error": "--text is required for --action translate."}
+        controller.translate_text(text)
+        return {"ok": True, "message": "Translation started."}
+
+    if action in {"snip", "snip-translate", "snip-lens", "snip-ocr", "capture", "capture-lens"}:
+        if reason := controller.capture_unavailable_reason():
+            return {"ok": False, "error": reason}
+        hotkey_action = _ACTION_TO_HOTKEY[action]
+        QTimer.singleShot(0, lambda act=hotkey_action: dispatch_hotkey_action(controller, act))
+        return {"ok": True, "message": f"Triggered {action}."}
+
+    return {"ok": False, "error": f"Unhandled IPC action: {action}"}
+
+
+class IPCServer(QObject):
+    """Cross-platform local socket server listening for CLI/IPC commands."""
+
+    command_received = pyqtSignal(dict)
+
+    def __init__(
+        self,
+        controller: AppController,
+        server_name: str | None = None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.controller = controller
+        self.server_name = server_name or default_ipc_server_name()
+        self.server = QLocalServer(self)
+        self.server.newConnection.connect(self._on_new_connection)
+
+    def start(self) -> bool:
+        """Start listening, removing a stale socket only if no live server answers."""
+        if self.server.isListening():
+            return True
+        if not self.server.listen(self.server_name):
+            # Remove stale Unix domain socket left by a crash and retry once.
+            QLocalServer.removeServer(self.server_name)
+            if not self.server.listen(self.server_name):
+                logger.warning("Could not start IPC server %s: %s", self.server_name, self.server.errorString())
+                return False
+        logger.info("IPC server listening on %s", self.server_name)
+        return True
+
+    def stop(self) -> None:
+        if self.server.isListening():
+            self.server.close()
+
+    def _on_new_connection(self) -> None:
+        while self.server.hasPendingConnections():
+            socket = self.server.nextPendingConnection()
+            if socket is None:
+                continue
+            socket.readyRead.connect(lambda s=socket: self._read_socket(s))
+            socket.disconnected.connect(socket.deleteLater)
+            if socket.bytesAvailable() > 0:
+                self._read_socket(socket)
+
+    def _read_socket(self, socket: QLocalSocket) -> None:
+        raw = socket.readAll().data().decode("utf-8", errors="replace").strip()
+        if not raw:
+            return
+        try:
+            request = json.loads(raw.splitlines()[0])
+            if not isinstance(request, dict):
+                raise ValueError("IPC payload must be a JSON object.")
+            self.command_received.emit(request)
+            response = handle_ipc_request(self.controller, request)
+        except Exception as exc:
+            response = {"ok": False, "error": str(exc)}
+        try:
+            socket.write((json.dumps(response, ensure_ascii=True) + "\n").encode("utf-8"))
+            socket.flush()
+            socket.disconnectFromServer()
+        except Exception:
+            pass

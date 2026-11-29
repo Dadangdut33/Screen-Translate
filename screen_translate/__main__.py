@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import signal
 import socket
 import sys
+import time
+from typing import Any
 
 from PyQt6.QtCore import (
     QCoreApplication,
@@ -20,7 +23,7 @@ from PyQt6.QtCore import (
     QSize,
 )
 from PyQt6.QtGui import QColor, QDesktopServices, QPainter, QPixmap
-from PyQt6.QtWidgets import QApplication, QMessageBox, QSplashScreen
+from PyQt6.QtWidgets import QApplication, QSplashScreen
 from qfluentwidgets import Dialog, IndeterminateProgressBar, Theme, isDarkTheme, setTheme
 
 from screen_translate import __version__
@@ -28,7 +31,15 @@ from screen_translate.config.settings import SettingsManager
 from screen_translate.core.translation.translators_backend import (
     configure_translators_region,
 )
+from screen_translate.ipc import (
+    IPCServer,
+    default_ipc_server_name,
+    handle_ipc_request,
+    parse_cli_args,
+    send_ipc_command,
+)
 from screen_translate.logging_setup import setup_logging
+from screen_translate.ui.hotkeys import HotkeyManager
 from screen_translate.ui.overlays import CaptureRegionOverlay, SnipOverlay
 from screen_translate.ui.pages import (
     AboutPage,
@@ -60,12 +71,43 @@ def main() -> None:
 
     This is the sole entry point declared in pyproject.toml.
     """
+    args = parse_cli_args()
     # --- QApplication must be the first Qt object created ---
     app = QApplication(sys.argv)
     app.setApplicationName("screen-translate")
     app.setApplicationDisplayName("Screen Translate")
     app.setApplicationVersion(__version__)
     app.setOrganizationName("Dadangdut33")
+
+    server_name = default_ipc_server_name()
+    pending_ipc_request: dict[str, Any] | None = None
+    if args.action:
+        payload: dict[str, Any] = {
+            "action": args.action,
+            "text": args.text,
+            "source": args.source,
+            "target": args.target,
+            "engine": args.engine,
+        }
+        timeout_ms = max(500, int(float(args.timeout) * 1000))
+        response = send_ipc_command(server_name, payload, timeout_ms=timeout_ms)
+        if response is not None:
+            if args.json:
+                print(json.dumps(response))
+            else:
+                print(response.get("message") or response.get("error") or json.dumps(response))
+            sys.exit(0 if response.get("ok") else 1)
+
+        if args.action == "status":
+            out = {"ok": False, "running": False, "message": "Screen Translate is not running."}
+            print(json.dumps(out) if args.json else out["message"])
+            sys.exit(1)
+        if args.action == "quit":
+            out = {"ok": True, "running": False, "message": "Screen Translate is not running."}
+            print(json.dumps(out) if args.json else out["message"])
+            sys.exit(0)
+        pending_ipc_request = payload
+
     # Keep running when the last window is hidden (tray mode)
     app.setQuitOnLastWindowClosed(False)
     # set size for main window
@@ -90,8 +132,9 @@ def main() -> None:
 
     logger.info("Screen Translate v%s starting", __version__)
 
+    silent_start = bool(args.silent) or pending_ipc_request is not None
     splash: QSplashScreen | None = None
-    if "-s" not in sys.argv:
+    if not silent_start:
         splash = _show_startup_splash(app, settings)
 
     def _bootstrap() -> None:
@@ -166,7 +209,15 @@ def main() -> None:
             )
 
             _pump_ui("Registering hotkeys…")
-            _register_hotkeys(controller, settings)
+            hotkey_manager = HotkeyManager(controller, settings, controller)
+            controller.hotkey_manager = hotkey_manager  # type: ignore[attr-defined]
+            hotkey_manager.start()
+
+            _pump_ui("Starting IPC server…")
+            ipc_server = IPCServer(controller, server_name, controller)
+            ipc_server.start()
+            controller.ipc_server = ipc_server  # type: ignore[attr-defined]
+            app.aboutToQuit.connect(ipc_server.stop)
 
             def _load_settings_page() -> None:
                 """Build settings when requested, including after a tray-only startup."""
@@ -178,7 +229,7 @@ def main() -> None:
 
             controller.create_settings_page = _load_settings_page  # type: ignore[attr-defined]
 
-            if "-s" not in sys.argv:
+            if not silent_start:
                 _pump_ui("Opening main window…")
                 main_win.show()
                 if splash is not None:
@@ -189,10 +240,13 @@ def main() -> None:
             else:
                 if splash is not None:
                     splash.close()
-                logger.info("Silent start (-s flag): running in tray only")
+                logger.info("Silent start (-s flag or IPC cold-start): running in tray")
                 controller.start_async_translation_backends_load()
 
-            if bool(settings.get("checkUpdateOnStart", True)):
+            if pending_ipc_request is not None:
+                _schedule_cold_start_ipc(controller, pending_ipc_request, use_json=bool(args.json))
+
+            if bool(settings.get("checkUpdateOnStart", True)) and not silent_start:
                 QTimer.singleShot(
                     1200,
                     lambda: _check_for_updates_on_startup(app, main_win),
@@ -385,63 +439,39 @@ def _configure_unix_signal_handling(app: QApplication, main_win: MainWindow) -> 
     app.setProperty("_signal_write_socket_fd", write_sock.fileno())
 
 
-def _register_hotkeys(controller: AppController, settings: SettingsManager) -> None:
-    """Register global hotkeys from settings, silently skipping on failure.
+def _schedule_cold_start_ipc(
+    controller: AppController,
+    request: dict[str, Any],
+    *,
+    use_json: bool = False,
+) -> None:
+    """Wait briefly for initial OCR/backend probes, then run the cold-start IPC action."""
+    action = str(request.get("action", ""))
+    needs_ocr = action in {"snip", "snip-translate", "snip-lens", "snip-ocr", "capture", "capture-lens"}
+    needs_translation = action in {
+        "snip", "snip-translate", "snip-lens", "capture", "capture-lens", "translate",
+    }
+    deadline = time.monotonic() + 10.0
 
-    Args:
-        controller: Application controller.
-        settings: Settings store.
-    """
-    try:
-        import keyboard
-
-        snip_hk: str = str(settings.get("hk_snip_cap", "ctrl+alt+t"))
-        cap_hk: str = str(settings.get("hk_cap_window", ""))
-
-        if snip_hk:
-            keyboard.add_hotkey(snip_hk, lambda: _trigger_snip(controller))
-            logger.debug("Registered snip hotkey: %s", snip_hk)
-
-        if cap_hk:
-            keyboard.add_hotkey(cap_hk, lambda: _trigger_capture(controller))
-            logger.debug("Registered capture hotkey: %s", cap_hk)
-
-    except ImportError:
-        logger.warning("'keyboard' package not installed - global hotkeys disabled")
-    except Exception as exc:
-        logger.warning("Could not register hotkeys: %s", exc)
-
-
-def _trigger_snip(controller: AppController) -> None:
-    """Thread-safe snip trigger invoked by the keyboard library.
-
-    Args:
-        controller: Application controller.
-    """
-    from PyQt6.QtCore import QMetaObject, Qt
-
-    if controller.main_window:
-        QMetaObject.invokeMethod(
-            controller.main_window,
-            "_trigger_snip",
-            Qt.ConnectionType.QueuedConnection,
+    def _poll() -> None:
+        ocr_ready = (
+            not needs_ocr
+            or controller.active_ocr_backend_name() in controller.ocr.status
+            or controller.active_ocr_backend_name() == "LLM vision"
         )
+        trans_ready = not needs_translation or controller.translation_backends_ready()
+        if (ocr_ready and trans_ready) or time.monotonic() >= deadline:
+            response = handle_ipc_request(controller, request)
+            if use_json:
+                print(json.dumps(response), flush=True)
+            else:
+                msg = response.get("message") or response.get("error")
+                if msg:
+                    print(msg, flush=True)
+            return
+        QTimer.singleShot(50, _poll)
 
-
-def _trigger_capture(controller: AppController) -> None:
-    """Thread-safe capture trigger invoked by the keyboard library.
-
-    Args:
-        controller: Application controller.
-    """
-    from PyQt6.QtCore import QMetaObject, Qt
-
-    if controller.capture_window:
-        QMetaObject.invokeMethod(
-            controller.capture_window,
-            "trigger_capture",
-            Qt.ConnectionType.QueuedConnection,
-        )
+    QTimer.singleShot(50, _poll)
 
 
 if __name__ == "__main__":

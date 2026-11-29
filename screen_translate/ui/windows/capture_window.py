@@ -85,6 +85,8 @@ class CaptureWindow(QWidget):
         reason = self.controller.capture_unavailable_reason()
         self._btn_capture.setEnabled(not reason)
         self._btn_capture.setToolTip(reason)
+        self._btn_capture_lens.setEnabled(not reason)
+        self._btn_capture_lens.setToolTip(reason or "Translate and overlay text directly over the capture area")
         self._btn_set_region.setEnabled(not reason)
 
     # ------------------------------------------------------------------
@@ -101,8 +103,12 @@ class CaptureWindow(QWidget):
         top_row.addWidget(self._drag_label)
 
         self._btn_capture = PrimaryPushButton("Capture & Translate")
-        self._btn_capture.clicked.connect(self.trigger_capture)
+        self._btn_capture.clicked.connect(lambda: self.trigger_capture(lens=False))
         top_row.addWidget(self._btn_capture)
+
+        self._btn_capture_lens = PushButton("Overlay (Lens)")
+        self._btn_capture_lens.clicked.connect(lambda: self.trigger_capture(lens=True))
+        top_row.addWidget(self._btn_capture_lens)
 
         self._btn_set_region = PushButton("Set Region")
         self._btn_set_region.clicked.connect(self._open_virtual_region_selector)
@@ -180,7 +186,8 @@ class CaptureWindow(QWidget):
         self._drag_label.setCursor(Qt.CursorShape.OpenHandCursor)
 
     @pyqtSlot()
-    def trigger_capture(self) -> None:
+    @pyqtSlot(bool)
+    def trigger_capture(self, lens: bool = False) -> None:
         """Grab the screen region beneath this window and start OCR."""
 
         if self.controller.capture_unavailable_reason():
@@ -272,7 +279,10 @@ class CaptureWindow(QWidget):
                         tag="capture_cropped",
                         source="capture-window",
                     )
-                self.controller.run_ocr(pil_img, run_id=run_id)
+                if lens:
+                    self.controller.run_lens_ocr(pil_img, anchor_rect=capture_rect, run_id=run_id)
+                else:
+                    self.controller.run_ocr(pil_img, run_id=run_id)
             else:
                 logger.error(
                     "Screen capture failed for rect %s. This can happen on Linux/Wayland when "

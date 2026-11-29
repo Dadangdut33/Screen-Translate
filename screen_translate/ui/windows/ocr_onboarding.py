@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QDialog, QGridLayout, QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QApplication, QDialog, QGridLayout, QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
     CardWidget,
@@ -19,8 +19,10 @@ from qfluentwidgets import (
 )
 
 from screen_translate.core.ocr.catalog import OCR_ENGINES, VISION_ENGINE
+from screen_translate.ui.hotkeys import load_hotkey_bindings, platform_hotkey_status
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
+from screen_translate.ui.widgets import InfoBannerCard
 
 if TYPE_CHECKING:
     from screen_translate.ui.controller import AppController
@@ -39,6 +41,7 @@ class OCROnboardingWindow(QDialog):
         self.controller = controller
         self.s = controller.settings
         self._setup_pages: dict[str, QWidget] = {}
+        self._shortcuts_page: QWidget | None = None
         self.setObjectName("OCROnboardingWindow")
         self.setWindowTitle("Screen Translate — OCR setup")
         self.setWindowIcon(load_icon())
@@ -109,6 +112,21 @@ class OCROnboardingWindow(QDialog):
         self.help_link = HyperlinkLabel("Installation guide", next_steps)
         steps_layout.addWidget(self.help_link, 0, Qt.AlignmentFlag.AlignLeft)
         guide_layout.addWidget(next_steps)
+
+        shortcuts_card = CardWidget(guide)
+        shortcuts_layout = QVBoxLayout(shortcuts_card)
+        shortcuts_layout.setContentsMargins(16, 12, 16, 14)
+        shortcuts_layout.addWidget(StrongBodyLabel("Shortcuts & OS notice", shortcuts_card))
+        self.shortcut_notice = BodyLabel(shortcuts_card)
+        self.shortcut_notice.setWordWrap(True)
+        self.shortcut_notice.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        shortcuts_layout.addWidget(self.shortcut_notice)
+        self.shortcuts_button = PushButton("Customize shortcuts & OS guide", shortcuts_card)
+        self.shortcuts_button.setObjectName("onboarding_shortcuts_button")
+        self.shortcuts_button.clicked.connect(self._open_shortcuts_guide)
+        shortcuts_layout.addWidget(self.shortcuts_button, 0, Qt.AlignmentFlag.AlignLeft)
+        guide_layout.addWidget(shortcuts_card)
+
         guide_layout.addStretch()
         self.pages.addWidget(self._scroll_page(guide))
 
@@ -203,10 +221,76 @@ class OCROnboardingWindow(QDialog):
         self.setup_button.hide()
         self.controller.ocr.refresh(engine)
 
+    def _open_shortcuts_guide(self) -> None:
+        if self._shortcuts_page is None:
+            from screen_translate.ui.pages.settings.hotkeys import HotkeyBindingsEditor
+
+            content = QWidget(self)
+            vl = QVBoxLayout(content)
+            vl.setContentsMargins(0, 0, 12, 0)
+            vl.setSpacing(12)
+
+            tutorial_text = (
+                "• Windows: Global shortcuts work directly. Customize or add bindings below.\n"
+                "• macOS: Grant Accessibility (for global shortcuts) and Screen Recording (for capture) in "
+                "System Settings → Privacy & Security. You can also trigger actions via macOS Shortcuts.\n"
+                "• Linux (X11): Global shortcuts work without root.\n"
+                "• Linux (Wayland): Wayland blocks global hotkeys. Bind your desktop shortcut (GNOME, KDE, "
+                "Hyprland, Sway) to:\n"
+                "    screen-translate --action snip\n"
+                "    screen-translate --action snip-lens\n"
+                "    screen-translate --action capture"
+            )
+            vl.addWidget(
+                InfoBannerCard(
+                    "Shortcut availability & OS setup guide",
+                    tutorial_text,
+                    content,
+                    icon_name="mdi6.information-outline",
+                )
+            )
+
+            cli_row = QHBoxLayout()
+            cli_row.setContentsMargins(0, 0, 0, 0)
+            copy_snip = PushButton("Copy: screen-translate --action snip", content)
+            copy_lens = PushButton("Copy: screen-translate --action snip-lens", content)
+            copy_snip.clicked.connect(lambda: self._copy_cli_command("screen-translate --action snip"))
+            copy_lens.clicked.connect(lambda: self._copy_cli_command("screen-translate --action snip-lens"))
+            cli_row.addWidget(copy_snip)
+            cli_row.addWidget(copy_lens)
+            cli_row.addStretch(1)
+            vl.addLayout(cli_row)
+
+            self.shortcut_editor = HotkeyBindingsEditor(self.controller, content, compact=True)
+            vl.addWidget(self.shortcut_editor, 1)
+            self._shortcuts_page = self._scroll_page(content)
+            self.pages.addWidget(self._shortcuts_page)
+
+        self.pages.setCurrentWidget(self._shortcuts_page)
+        self.back_button.show()
+        self.setup_button.hide()
+
+    @staticmethod
+    def _copy_cli_command(command: str) -> None:
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(command)
+
     def _show_guide(self) -> None:
         self.pages.setCurrentIndex(0)
         self.back_button.hide()
         self.setup_button.show()
+        self._refresh_shortcut_notice()
+
+    def _refresh_shortcut_notice(self) -> None:
+        status = platform_hotkey_status()
+        bindings = [b for b in load_hotkey_bindings(self.s) if b.get("enabled") and b.get("shortcut")]
+        active_text = ", ".join(f"{b['action']}: {b['shortcut']}" for b in bindings[:3]) or "none"
+        self.shortcut_notice.setText(
+            f"{status['platform']}: {status['summary']}\n"
+            f"{status['guidance']}\n"
+            f"Configured shortcuts: {active_text}"
+        )
 
     def refresh_status(self, *_args: object) -> None:
         engine = self.engine.currentText()
@@ -215,6 +299,7 @@ class OCROnboardingWindow(QDialog):
         self.status.setText("OCR setup is running…" if busy else reason or f"{engine} is ready. Finish to use it.")
         self.finish_button.setEnabled(not reason and not busy)
         self.text_only_button.setEnabled(not busy)
+        self._refresh_shortcut_notice()
 
     def _finish_with_ocr(self) -> None:
         engine = self.engine.currentText()

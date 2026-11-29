@@ -3,6 +3,7 @@ pyproject.toml
 readme.md
 screen_translate/__init__.py
 screen_translate/__main__.py
+screen_translate/ipc.py
 screen_translate/logging_setup.py
 screen_translate.egg-info/PKG-INFO
 screen_translate.egg-info/SOURCES.txt
@@ -28,6 +29,7 @@ screen_translate/core/ocr/neural.py
 screen_translate/core/ocr/process.py
 screen_translate/core/ocr/runtime_worker.py
 screen_translate/core/ocr/tesseract.py
+screen_translate/core/ocr/tesseract_setup.py
 screen_translate/core/ocr/uv_runtime.py
 screen_translate/core/ocr/vision.py
 screen_translate/core/translation/__init__.py
@@ -42,6 +44,7 @@ screen_translate/core/translation/proxy.py
 screen_translate/core/translation/translators_backend.py
 screen_translate/ui/__init__.py
 screen_translate/ui/controller.py
+screen_translate/ui/hotkeys.py
 screen_translate/ui/ocr_controller.py
 screen_translate/ui/screen_capture.py
 screen_translate/ui/update_check.py
@@ -96,11 +99,15 @@ screen_translate/ui/widgets/suggestion_combo.py
 screen_translate/ui/windows/__init__.py
 screen_translate/ui/windows/capture_window.py
 screen_translate/ui/windows/floating_text_window.py
+screen_translate/ui/windows/lens_overlay.py
 screen_translate/ui/windows/mask_window.py
 screen_translate/ui/windows/ocr_onboarding.py
+tests/test_hotkeys_and_ipc.py
+tests/test_lens_overlay.py
 tests/test_main_window.py
 tests/test_neural_ocr.py
 tests/test_ocr_backend.py
+tests/test_ocr_bboxes.py
 tests/test_ocr_images.py
 tests/test_ocr_language_compat_argos.py
 tests/test_ocr_language_compat_deepl.py
@@ -110,6 +117,7 @@ tests/test_ocr_onboarding.py
 tests/test_ocr_readiness.py
 tests/test_openai_compatible.py
 tests/test_settings.py
+tests/test_tesseract_setup.py
 tests/test_translation.py
 tests/test_translation_settings.py
 tests/test_uv_runtime.py

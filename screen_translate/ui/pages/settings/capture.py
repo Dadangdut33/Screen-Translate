@@ -6,6 +6,7 @@ import sys
 from typing import Any
 
 from PyQt6.QtWidgets import QVBoxLayout, QWidget
+from qfluentwidgets import ComboBox
 
 from screen_translate.ui.widgets import (
     SettingsCardGroup,
@@ -16,11 +17,32 @@ from screen_translate.ui.widgets import (
 
 from .common import bind_combo, bind_combo_with_callback
 
+_SNIP_ACTION_ITEMS: tuple[tuple[str, str], ...] = (
+    ("OCR & Translate", "translate"),
+    ("Translate Overlay (Lens)", "lens"),
+    ("OCR Only (Copy Text)", "ocr_only"),
+    ("Copy Image", "copy_image"),
+    ("Save Image…", "save_image"),
+)
+
 
 def refresh_capture_window_ui(dialog: Any) -> None:
     """Apply capture-mode UI changes immediately to the capture window."""
     if dialog.controller.capture_window:
         dialog.controller.capture_window._sync_mode_ui()
+
+
+def _build_snip_default_action_combo(dialog: Any) -> ComboBox:
+    combo = ComboBox()
+    for label, action_id in _SNIP_ACTION_ITEMS:
+        combo.addItem(label, userData=action_id)
+    saved = str(dialog.s.get("snip_default_action", "translate"))
+    idx = combo.findData(saved)
+    combo.setCurrentIndex(max(0, idx))
+    combo.currentIndexChanged.connect(
+        lambda _i: dialog.s.set("snip_default_action", str(combo.currentData() or "translate"))
+    )
+    return combo
 
 
 def build_capture_page(dialog: Any) -> QWidget:
@@ -61,6 +83,21 @@ def build_capture_page(dialog: Any) -> QWidget:
         )
     grp_mode.addSettingCards(
         [
+            make_switch_setting_card(
+                icon=load_qta_icon("mdi6.menu"),
+                title="Show action menu after snip selection",
+                content="Display a ShareX-style toolbar to choose OCR & Translate, Lens Overlay, OCR Only, Copy, or Save.",
+                checked=bool(dialog.s.get("snip_show_action_menu", True)),
+                on_changed=lambda value: dialog.s.set("snip_show_action_menu", value),
+                parent=grp_mode,
+            ),
+            WidgetSettingCard(
+                load_qta_icon("mdi6.gesture-tap-button"),
+                "Direct snip action",
+                "Action used immediately when the snip action menu is disabled.",
+                _build_snip_default_action_combo(dialog),
+                grp_mode,
+            ),
             make_switch_setting_card(
                 icon=load_qta_icon("mdi6.content-save-outline"),
                 title="Save captured images to disk",

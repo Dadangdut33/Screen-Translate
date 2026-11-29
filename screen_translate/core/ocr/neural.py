@@ -19,7 +19,7 @@ from typing import Any
 import requests
 from PIL.Image import Image
 
-from .base import OCRBackend, OCRError
+from .base import OCRBackend, OCRError, OCRTextBlock
 from .catalog import (
     RUNTIME_PACKAGES,
     NeuralOCRConfig,
@@ -340,7 +340,7 @@ class NeuralOCRBackend(OCRBackend):
         )
         if not ready:
             raise OCRError(f"{self.name} runtime is not installed. Use Settings > OCR > {self.name} > Install runtime.")
-        if operation == "ocr" and not model_ready(self.config, language):
+        if operation in {"ocr", "ocr_blocks"} and not model_ready(self.config, language):
             raise OCRError(
                 f"{self.name} models for '{language}' are not downloaded. Download them in Settings > OCR > {self.name}."
             )
@@ -436,3 +436,25 @@ class NeuralOCRBackend(OCRBackend):
         with self._lock:
             result = self._request("ocr", language, cancel, lambda _message: None, image)
             return str(result["text"])
+
+    def recognize_blocks(self, image: Image, language: str, cancel: threading.Event) -> list[OCRTextBlock]:
+        with self._lock:
+            result = self._request("ocr_blocks", language, cancel, lambda _message: None, image)
+            blocks: list[OCRTextBlock] = []
+            for item in result.get("blocks", []):
+                if not isinstance(item, dict):
+                    continue
+                text = str(item.get("text", "")).strip()
+                if not text:
+                    continue
+                blocks.append(
+                    OCRTextBlock(
+                        x=max(0, int(item.get("x", 0))),
+                        y=max(0, int(item.get("y", 0))),
+                        width=max(1, int(item.get("width", 1))),
+                        height=max(1, int(item.get("height", 1))),
+                        text=text,
+                        confidence=float(item.get("confidence", 1.0)),
+                    )
+                )
+            return blocks

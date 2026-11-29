@@ -38,6 +38,9 @@ Screen Translate turns screen captures into translated text using **Tesseract, P
 - **OpenAI-compatible translation**: Connect local LLM servers and hosted provider connectors using your own base URL, model ID, and optional API key.
 - **Three OCR engines**: Tesseract, PaddleOCR and EasyOCR, with a workspace chooser, readiness checks, model management, and separate language overrides for each engine.
 - **Multi-Monitor**: Multi monitor should now be supported.
+- **ShareX-style Snip Action Menu**: Selecting an area shows a quick toolbar to choose **OCR & Translate**, **Overlay (Lens)**, **OCR Only**, **Copy Image**, or **Save Image…** (or can run a direct action via Capture settings).
+- **Area Translate Overlay (Google Lens mode)**: Dedicated button and shortcut (`ctrl+alt+l`) that translates detected text blocks and overlays them directly over the captured image.
+- **Customizable Cross-OS Shortcuts & IPC CLI**: Record custom shortcuts powered by `pynput` (Windows, macOS Accessibility, Linux X11), plus `screen-translate --action ...` IPC commands for Wayland compositors and scripts.
 - **Continuous Capture**: Frameless overlay window designed to read continuously updating text zones.
 - **Detached Result Windows**: Floating, frameless, opacity-adjustable query and result windows.
 - **Linux support**: Wayland support with multiple capture backends (Qt, Spectacle, GNOME Shell, grim).

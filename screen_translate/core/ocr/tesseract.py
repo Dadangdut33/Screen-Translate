@@ -19,7 +19,7 @@ from platformdirs import user_data_dir
 
 from screen_translate.core.ocr_images import append_ocr_image_record
 
-from .base import OCRBackend, OCRError
+from .base import OCRBackend, OCRError, OCRTextBlock
 from .tesseract_setup import default_tessdata_directory, installed_app_tessdata_languages
 
 logger = logging.getLogger(__name__)
@@ -421,6 +421,172 @@ class TesseractOCRBackend(OCRBackend):
             return result.strip()
         except Exception as exc:
             raise OCRError(str(exc)) from exc
+
+    def extract_blocks_with_lang(
+        self,
+        image: Image.Image,
+        lang_code: str,
+        extra_config: str = "",
+        psm5_vertical: bool = True,
+        run_id: str | None = None,
+    ) -> list[OCRTextBlock]:
+        """Run OCR with bounding boxes grouped by paragraph."""
+        config = extra_config or self._config
+        if "--psm" not in config and psm5_vertical and "_vert" in lang_code:
+            config = (config + " --psm 5").strip()
+
+        try:
+            output_dict = getattr(self._pytesseract.Output, "DICT", "dict")
+            with self._tessdata_env(lang_code, config):
+                if self._use_cv2_contour:
+                    return self._extract_cv2_blocks(image, lang_code, config, output_dict, run_id)
+                processed = _preprocess(image, grayscale=self._grayscale)
+                data = self._pytesseract.image_to_data(
+                    processed,
+                    lang=lang_code,
+                    config=config,
+                    output_type=output_dict,
+                )
+            return _group_tesseract_data_blocks(data, image.width, image.height)
+        except Exception as exc:
+            raise OCRError(str(exc)) from exc
+
+    def _extract_cv2_blocks(
+        self,
+        image: Image.Image,
+        lang_code: str,
+        config: str,
+        output_dict: object,
+        run_id: str | None = None,
+    ) -> list[OCRTextBlock]:
+        try:
+            import cv2
+        except ImportError as exc:
+            raise OCRError("opencv-python is required for contour OCR mode.") from exc
+
+        rgb = image.convert("RGB")
+        open_cv_image = np.array(rgb)[:, :, ::-1].copy()
+        gray_img = cv2.cvtColor(open_cv_image, cv2.COLOR_BGR2GRAY)
+        if self._background_mode == "Auto-Detect":
+            is_light = float(np.mean(open_cv_image)) > 127
+        else:
+            is_light = self._background_mode == "Light"
+        thresh_type = cv2.THRESH_BINARY_INV if is_light else cv2.THRESH_BINARY
+        _, thresh = cv2.threshold(gray_img, 0, 255, cv2.THRESH_OTSU | thresh_type)
+        rect_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (18, 18))
+        dilation = cv2.dilate(thresh, rect_kernel, iterations=1)
+        contours, _ = cv2.findContours(dilation, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        if not contours:
+            processed = _preprocess(image, grayscale=self._grayscale)
+            data = self._pytesseract.image_to_data(
+                processed, lang=lang_code, config=config, output_type=output_dict
+            )
+            return _group_tesseract_data_blocks(data, image.width, image.height)
+
+        base_img = gray_img if self._grayscale else open_cv_image
+        blocks: list[OCRTextBlock] = []
+        for cnt in contours[::-1]:
+            cx, cy, cw, ch = cv2.boundingRect(cnt)
+            cropped = base_img[cy : cy + ch, cx : cx + cw]
+            data = self._pytesseract.image_to_data(
+                cropped, lang=lang_code, config=config, output_type=output_dict
+            )
+            for block in _group_tesseract_data_blocks(data, cw, ch):
+                blocks.append(
+                    OCRTextBlock(
+                        x=max(0, min(image.width - 1, cx + block.x)),
+                        y=max(0, min(image.height - 1, cy + block.y)),
+                        width=max(1, min(image.width - (cx + block.x), block.width)),
+                        height=max(1, min(image.height - (cy + block.y), block.height)),
+                        text=block.text,
+                        confidence=block.confidence,
+                    )
+                )
+        return blocks
+
+
+def _group_tesseract_data_blocks(
+    data: dict[str, list[object]], max_width: int, max_height: int
+) -> list[OCRTextBlock]:
+    """Group pytesseract image_to_data word records into paragraph bounding blocks."""
+    texts = data.get("text", [])
+    lefts = data.get("left", [])
+    tops = data.get("top", [])
+    widths = data.get("width", [])
+    heights = data.get("height", [])
+    confs = data.get("conf", [])
+    block_nums = data.get("block_num", [])
+    par_nums = data.get("par_num", [])
+    line_nums = data.get("line_num", [])
+
+    grouped: dict[tuple[int, int], dict[str, object]] = {}
+    count = min(len(texts), len(lefts), len(tops), len(widths), len(heights))
+    for i in range(count):
+        word = str(texts[i]).strip()
+        if not word:
+            continue
+        try:
+            conf_val = float(confs[i]) if i < len(confs) else 100.0  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            conf_val = 100.0
+        if conf_val < 0:
+            continue
+        x = max(0, int(lefts[i]))  # type: ignore[call-overload]
+        y = max(0, int(tops[i]))  # type: ignore[call-overload]
+        w = max(1, int(widths[i]))  # type: ignore[call-overload]
+        h = max(1, int(heights[i]))  # type: ignore[call-overload]
+        bnum = int(block_nums[i]) if i < len(block_nums) else 0  # type: ignore[call-overload]
+        pnum = int(par_nums[i]) if i < len(par_nums) else 0  # type: ignore[call-overload]
+        lnum = int(line_nums[i]) if i < len(line_nums) else i  # type: ignore[call-overload]
+
+        key = (bnum, pnum)
+        entry = grouped.get(key)
+        if entry is None:
+            grouped[key] = {
+                "x1": x,
+                "y1": y,
+                "x2": x + w,
+                "y2": y + h,
+                "lines": {lnum: [word]},
+                "confs": [conf_val],
+            }
+        else:
+            entry["x1"] = min(int(entry["x1"]), x)  # type: ignore[call-overload]
+            entry["y1"] = min(int(entry["y1"]), y)  # type: ignore[call-overload]
+            entry["x2"] = max(int(entry["x2"]), x + w)  # type: ignore[call-overload]
+            entry["y2"] = max(int(entry["y2"]), y + h)  # type: ignore[call-overload]
+            lines_map = entry["lines"]
+            assert isinstance(lines_map, dict)
+            lines_map.setdefault(lnum, []).append(word)
+            confs_list = entry["confs"]
+            assert isinstance(confs_list, list)
+            confs_list.append(conf_val)
+
+    blocks: list[OCRTextBlock] = []
+    for entry in grouped.values():
+        lines_map = entry["lines"]
+        assert isinstance(lines_map, dict)
+        text = "\n".join(" ".join(lines_map[ln]) for ln in sorted(lines_map)).strip()
+        if not text:
+            continue
+        x1 = max(0, int(entry["x1"]))  # type: ignore[call-overload]
+        y1 = max(0, int(entry["y1"]))  # type: ignore[call-overload]
+        x2 = min(max_width, int(entry["x2"]))  # type: ignore[call-overload]
+        y2 = min(max_height, int(entry["y2"]))  # type: ignore[call-overload]
+        confs_list = entry["confs"]
+        assert isinstance(confs_list, list)
+        avg_conf = sum(confs_list) / max(1, len(confs_list)) / 100.0
+        blocks.append(
+            OCRTextBlock(
+                x=x1,
+                y=y1,
+                width=max(1, x2 - x1),
+                height=max(1, y2 - y1),
+                text=text,
+                confidence=max(0.0, min(1.0, avg_conf)),
+            )
+        )
+    return blocks
 
 
 @lru_cache(maxsize=4)

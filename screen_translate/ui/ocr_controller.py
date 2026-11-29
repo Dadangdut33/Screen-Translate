@@ -17,7 +17,7 @@ from PIL.Image import Image
 from PyQt6.QtCore import QObject, QRunnable, QThreadPool, pyqtSignal, pyqtSlot
 
 from screen_translate.config.settings import SettingsManager
-from screen_translate.core.ocr.base import OCRError
+from screen_translate.core.ocr.base import OCRError, OCRTextBlock
 from screen_translate.core.ocr.catalog import (
     NEURAL_ENGINES,
     OCR_ENGINES,
@@ -58,7 +58,13 @@ from screen_translate.core.ocr.tesseract_setup import (
     uninstall_tesseract,
 )
 from screen_translate.core.ocr.uv_runtime import install_uv
-from screen_translate.core.ocr.vision import DEFAULT_VISION_PROMPT, ImageTranslation, VisionConfig, VisionTranslator
+from screen_translate.core.ocr.vision import (
+    DEFAULT_VISION_PROMPT,
+    ImageTranslation,
+    VisionConfig,
+    VisionOverlayResult,
+    VisionTranslator,
+)
 from screen_translate.core.translation.proxy import parse_proxy_list, translation_no_proxy
 
 Progress = Callable[[str], None]
@@ -96,7 +102,9 @@ class OCRController(QObject):
     update_checked = pyqtSignal(str, object)
     versions_loaded = pyqtSignal(str, object)
     recognized = pyqtSignal(str)
+    blocks_recognized = pyqtSignal(object)
     image_translated = pyqtSignal(object)
+    lens_image_translated = pyqtSignal(object)
     image_translation_failed = pyqtSignal(str)
     recognition_failed = pyqtSignal(str)
 
@@ -266,15 +274,19 @@ class OCRController(QObject):
             self.settings.set("vision_verified_config", "")
         self.busy = False
         self.busy_changed.emit(False)
-        if action in {"recognize", "translate_image"}:
+        if action in {"recognize", "recognize_blocks", "translate_image", "translate_image_blocks"}:
             if error:
-                if action == "translate_image":
+                if action in {"translate_image", "translate_image_blocks"}:
                     self.image_translation_failed.emit(error)
                 else:
                     self.recognition_failed.emit(error)
                 self.refresh(engine)
             elif action == "translate_image":
                 self.image_translated.emit(result)
+            elif action == "translate_image_blocks":
+                self.lens_image_translated.emit(result)
+            elif action == "recognize_blocks":
+                self.blocks_recognized.emit(result)
             else:
                 self.recognized.emit(str(result))
         else:
@@ -512,6 +524,22 @@ class OCRController(QObject):
 
         return self._start(VISION_ENGINE, "translate_image", translate)
 
+    def translate_image_blocks(self, image: Image, source: str, target: str, run_id: str) -> bool:
+        config = self.vision_config()
+        save_image = bool(self.settings.get("save_cropped_image", False))
+
+        def translate(cancel: threading.Event, progress: Progress) -> VisionOverlayResult:
+            if save_image:
+                from screen_translate.ui.screen_capture import save_cropped_image
+
+                save_cropped_image(image, prefix="ocr_input", run_id=run_id, tag="ocr_input", source="vision-lens")
+            progress("Translating regions in the screenshot with the vision model…")
+            blocks = VisionTranslator(config).translate_blocks(image, source, target, cancel)
+            full_text = "\n".join(translated for _blk, translated in blocks).strip()
+            return VisionOverlayResult(blocks, full_text, source, target, config.model, run_id)
+
+        return self._start(VISION_ENGINE, "translate_image_blocks", translate)
+
     def download(self, engine: str, language: str) -> bool:
         if engine == "Tesseract":
             tessdata_dir = str(self.settings.get("tesseract_tessdata_dir", ""))
@@ -582,6 +610,39 @@ class OCRController(QObject):
             return backend.extract_text_with_lang(image, language, psm5_vertical=psm5, run_id=run_id)
 
         return self._start(engine, "recognize", extract)
+
+    def recognize_blocks(self, image: Image, selected: str, overrides: dict[str, str], run_id: str | None) -> bool:
+        engine = str(self.settings.get("ocr_backend", "Tesseract"))
+        psm5 = bool(self.settings.get("tesseract_psm5_vertical", True))
+        options = self._tesseract_options()
+        config = self.config(engine) if engine in NEURAL_ENGINES else None
+        save_image = bool(self.settings.get("save_cropped_image", False))
+
+        def extract(cancel: threading.Event, progress: Progress) -> list[OCRTextBlock]:
+            if save_image:
+                from screen_translate.ui.screen_capture import save_cropped_image
+
+                save_cropped_image(image, prefix="ocr_input", run_id=run_id, tag="ocr_input", source="ocr-lens")
+            if config is not None:
+                language = resolve_neural_language(engine, selected, config.language, overrides)
+                if language is None:
+                    raise OCRError(
+                        f"Source language '{selected}' is incompatible with {engine}. Set an OCR Key Override."
+                    )
+                progress(f"Detecting text blocks with {engine}…")
+                return self._neural(config).recognize_blocks(image, language, cancel)
+            if engine != "Tesseract":
+                raise OCRError(f"Unknown OCR engine: {engine}")
+            self.close_worker()
+            backend = TesseractOCRBackend(**options)
+            language = resolve_tesseract_language_code(selected, backend.detect_languages(), overrides)
+            if language is None:
+                raise OCRError(
+                    f"Source language '{selected}' has no installed Tesseract language. Set an OCR Key Override."
+                )
+            return backend.extract_blocks_with_lang(image, language, psm5_vertical=psm5, run_id=run_id)
+
+        return self._start(engine, "recognize_blocks", extract)
 
     def shutdown(self) -> None:
         self._closed = True

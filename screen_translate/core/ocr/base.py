@@ -3,10 +3,23 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from PIL.Image import Image
+
+
+@dataclass(frozen=True, slots=True)
+class OCRTextBlock:
+    """Detected OCR text block with pixel coordinates relative to the captured image."""
+
+    x: int
+    y: int
+    width: int
+    height: int
+    text: str
+    confidence: float = 1.0
 
 
 class OCRBackend(ABC):

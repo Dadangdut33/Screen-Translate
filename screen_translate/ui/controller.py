@@ -23,11 +23,12 @@ from PyQt6.QtWidgets import QApplication, QMessageBox
 
 from screen_translate.config.settings import SettingsManager
 from screen_translate.core.history import append_history
+from screen_translate.core.ocr.base import OCRTextBlock
 from screen_translate.core.ocr.catalog import NEURAL_ENGINES, OCR_ENGINES, VISION_ENGINE, resolve_neural_language
 from screen_translate.core.ocr.language_compat import (
     resolve_tesseract_language_code,
 )
-from screen_translate.core.ocr.vision import ImageTranslation
+from screen_translate.core.ocr.vision import ImageTranslation, VisionOverlayResult
 from screen_translate.core.ocr_images import (
     link_history_to_ocr_run,
     list_ocr_images_for_run,
@@ -88,6 +89,7 @@ if TYPE_CHECKING:
     from screen_translate.ui.pages.settings_page import SettingsPage
     from screen_translate.ui.windows.capture_window import CaptureWindow
     from screen_translate.ui.windows.floating_text_window import FloatingTextWindow
+    from screen_translate.ui.windows.lens_overlay import LensOverlayWindow
     from screen_translate.ui.windows.mask_window import MaskWindow
 
 logger = logging.getLogger(__name__)
@@ -128,6 +130,67 @@ class _BackendDiscoverySignals(QObject):
 
     finished: pyqtSignal = pyqtSignal(object)
     error: pyqtSignal = pyqtSignal(str)
+
+
+class _LensTranslationSignals(QObject):
+    """Signals emitted when Lens block translation finishes."""
+
+    finished: pyqtSignal = pyqtSignal(object)
+    error: pyqtSignal = pyqtSignal(str)
+
+
+class _LensBlockTranslationWorker(QRunnable):
+    """Translate detected OCR text blocks off the UI thread."""
+
+    def __init__(
+        self,
+        backend: TranslationBackend,
+        blocks: list[OCRTextBlock],
+        source_lang: str,
+        target_lang: str,
+    ) -> None:
+        super().__init__()
+        self.backend = backend
+        self.blocks = blocks
+        self.source_lang = source_lang
+        self.target_lang = target_lang
+        self.signals = _LensTranslationSignals()
+        self.setAutoDelete(True)
+
+    @pyqtSlot()
+    def run(self) -> None:
+        try:
+            translations = translate_blocks_with_backend(
+                self.backend, self.blocks, self.source_lang, self.target_lang
+            )
+            self.signals.finished.emit(translations)
+        except Exception as exc:
+            self.signals.error.emit(str(exc))
+
+
+def translate_blocks_with_backend(
+    backend: TranslationBackend,
+    blocks: list[OCRTextBlock],
+    source_lang: str,
+    target_lang: str,
+) -> list[str]:
+    """Translate *blocks* in one batched request when delimiter alignment holds, else per-block."""
+    if not blocks:
+        return []
+    if len(blocks) == 1:
+        return [str(backend.translate(blocks[0].text, source_lang, target_lang)).strip()]
+
+    marker = "[[ST_BLK]]"
+    joined = f"\n{marker}\n".join(b.text for b in blocks)
+    try:
+        batched = str(backend.translate(joined, source_lang, target_lang))
+        parts = [part.strip() for part in batched.split(marker)]
+        if len(parts) == len(blocks) and all(parts):
+            return parts
+    except Exception:
+        pass
+
+    return [str(backend.translate(b.text, source_lang, target_lang)).strip() for b in blocks]
 
 
 class _TranslationWorker(QRunnable):
@@ -219,6 +282,7 @@ class AppController(QObject):
     translation_started: pyqtSignal = pyqtSignal()
     translation_completed: pyqtSignal = pyqtSignal(str)  # translated text
     translation_failed: pyqtSignal = pyqtSignal(str)  # error message
+    lens_completed: pyqtSignal = pyqtSignal(str, str)  # (original_text, translated_text)
 
     # Generic status
     status_busy: pyqtSignal = pyqtSignal()
@@ -255,7 +319,9 @@ class AppController(QObject):
 
         self.ocr = OCRController(settings, self)
         self.ocr.recognized.connect(self._on_ocr_done)
+        self.ocr.blocks_recognized.connect(self._on_lens_blocks_recognized)
         self.ocr.image_translated.connect(self._on_image_translated)
+        self.ocr.lens_image_translated.connect(self._on_lens_vision_translated)
         self.ocr.image_translation_failed.connect(self._report_ocr_error)
         self.ocr.recognition_failed.connect(self._on_ocr_error)
         self.ocr.changed.connect(self._on_ocr_settings_changed)
@@ -264,6 +330,11 @@ class AppController(QObject):
         self._capture_region_rect: QRect | None = self._load_capture_region_rect()
         self._pending_history_query: str = ""
         self._pending_ocr_run_id: str = ""
+        self._pending_ocr_translate: bool = True
+        self._pending_lens_image: Any = None
+        self._pending_lens_rect: QRect | None = None
+        self._pending_lens_blocks: list[OCRTextBlock] = []
+        self._lens_overlays: list[LensOverlayWindow] = []
         self._libre_server_process: QProcess | None = None
         self._libre_server_port: str = ""
 
@@ -838,7 +909,7 @@ class AppController(QObject):
     # Async OCR
     # ------------------------------------------------------------------
 
-    def run_ocr(self, pil_image: Any, run_id: str | None = None) -> None:
+    def run_ocr(self, pil_image: Any, run_id: str | None = None, *, translate: bool = True) -> None:
         """Run OCR asynchronously on *pil_image*.
 
         Emits :attr:`ocr_started`, then either :attr:`ocr_completed` (text)
@@ -849,9 +920,10 @@ class AppController(QObject):
         """
         if self.capture_unavailable_reason():
             return  # Continuous capture must not queue stale images behind a slow model.
+        self._pending_ocr_translate = translate
         selected = str(self.settings.get("sourceLang", "auto"))
         backend_name = self.active_backend_name()
-        if self.active_ocr_backend_name() == VISION_ENGINE:
+        if self.active_ocr_backend_name() == VISION_ENGINE and translate:
             source = self.normalize_backend_language_code(backend_name, selected)
             target = self.normalize_backend_language_code(backend_name, str(self.settings.get("targetLang", "en")))
             if self.ocr.translate_image(pil_image, source, target, run_id or new_ocr_run_id()):
@@ -867,6 +939,193 @@ class AppController(QObject):
             self._pending_ocr_run_id = effective_run_id
             self.ocr_started.emit()
             self.status_busy.emit()
+
+    def run_lens_ocr(
+        self,
+        pil_image: Any,
+        anchor_rect: QRect | None = None,
+        run_id: str | None = None,
+    ) -> None:
+        """Run bounding-box OCR + translation and display results overlaid on the captured image."""
+        if self.capture_unavailable_reason():
+            return
+        selected = str(self.settings.get("sourceLang", "auto"))
+        backend_name = self.active_backend_name()
+        effective_run_id = run_id or new_ocr_run_id()
+        self._pending_lens_image = pil_image
+        self._pending_lens_rect = QRect(anchor_rect) if anchor_rect is not None else None
+        self._pending_lens_blocks = []
+
+        if self.active_ocr_backend_name() == VISION_ENGINE:
+            source = self.normalize_backend_language_code(backend_name, selected)
+            target = self.normalize_backend_language_code(backend_name, str(self.settings.get("targetLang", "en")))
+            if self.ocr.translate_image_blocks(pil_image, source, target, effective_run_id):
+                self._pending_ocr_run_id = effective_run_id
+                self.ocr_started.emit()
+                self.status_busy.emit()
+            return
+
+        normalized = self.normalize_backend_language_code(backend_name, selected)
+        overrides = self.backend_ocr_overrides(backend_name)
+        if selected in overrides:
+            overrides[normalized] = overrides[selected]
+        if self.ocr.recognize_blocks(pil_image, normalized, overrides, effective_run_id):
+            self._pending_ocr_run_id = effective_run_id
+            self.ocr_started.emit()
+            self.status_busy.emit()
+
+    @pyqtSlot(object)
+    def _on_lens_blocks_recognized(self, blocks_obj: object) -> None:
+        blocks = list(blocks_obj) if isinstance(blocks_obj, list) else []
+        image = self._pending_lens_image
+        if image is None:
+            self.status_idle.emit()
+            return
+        if not blocks:
+            self._pending_lens_image = None
+            self._pending_lens_rect = None
+            self._pending_ocr_run_id = ""
+            if not self.settings.get("supress_no_text_alert", True):
+                self._show_info("No Text Detected", "No text was found in the selected region.")
+            self.status_idle.emit()
+            return
+
+        original_text = "\n".join(b.text for b in blocks).strip()
+        if self.settings.get("auto_copy_captured", False) and original_text:
+            pyperclip.copy(original_text)
+
+        if self._active_backend_name == "None":
+            self._show_lens_overlay(image, [(blk, blk.text) for blk in blocks], original_text, original_text)
+            self.lens_completed.emit(original_text, original_text)
+            self.status_idle.emit()
+            return
+
+        request = self._build_translation_request(original_text)
+        if request is None:
+            self.status_idle.emit()
+            return
+
+        self._pending_lens_blocks = blocks
+        self._pending_history_query = original_text
+        worker = _LensBlockTranslationWorker(
+            request.backend,
+            blocks,
+            request.source_lang,
+            request.target_lang,
+        )
+        worker.signals.finished.connect(self._on_lens_blocks_translated)
+        worker.signals.error.connect(self._on_translation_error)
+        self.translation_started.emit()
+        self._pool.start(worker)
+
+    @pyqtSlot(object)
+    def _on_lens_blocks_translated(self, translations_obj: object) -> None:
+        translations = list(translations_obj) if isinstance(translations_obj, list) else []
+        image = self._pending_lens_image
+        blocks = self._pending_lens_blocks
+        if image is None or not blocks:
+            self.status_idle.emit()
+            return
+        pairs = list(zip(blocks, [str(t) for t in translations], strict=False))
+        full_translated = "\n".join(t for _b, t in pairs if t.strip()).strip()
+        full_original = "\n".join(b.text for b in blocks if b.text.strip()).strip()
+        self._show_lens_overlay(image, pairs, full_original, full_translated)
+
+        if self.settings.get("auto_copy_translated", False) and full_translated:
+            pyperclip.copy(full_translated)
+        if self.settings.get("save_history", True) and full_translated:
+            run_id = self._pending_ocr_run_id
+            ocr_records = list_ocr_images_for_run(run_id) if run_id else []
+            entry = append_history(
+                {
+                    "from": self.settings.get("sourceLang", ""),
+                    "to": self.settings.get("targetLang", ""),
+                    "query": full_original,
+                    "result": full_translated,
+                    "engine": self._active_backend_name,
+                    "ocr_run_id": run_id,
+                    "ocr_image_tags": [record.tag for record in ocr_records],
+                    "ocr_image_paths": [record.path for record in ocr_records],
+                }
+            )
+            if run_id:
+                link_history_to_ocr_run(run_id, entry.id)
+            if self.history_window is not None:
+                self.history_window._load()
+            if self.ocr_images_page is not None:
+                self.ocr_images_page.refresh_gallery()
+
+        self._pending_history_query = ""
+        self._pending_ocr_run_id = ""
+        self.lens_completed.emit(full_original, full_translated)
+        self.status_idle.emit()
+
+    @pyqtSlot(object)
+    def _on_lens_vision_translated(self, result: VisionOverlayResult) -> None:
+        image = self._pending_lens_image
+        if image is not None:
+            self._show_lens_overlay(image, result.blocks, "", result.full_text)
+        if self.settings.get("auto_copy_translated", False) and result.full_text:
+            pyperclip.copy(result.full_text)
+        if self.settings.get("save_history", True) and result.full_text:
+            records = list_ocr_images_for_run(result.run_id)
+            entry = append_history(
+                {
+                    "from": result.source_language,
+                    "to": result.target_language,
+                    "query": "",
+                    "result": result.full_text,
+                    "engine": f"{VISION_ENGINE}: {result.model}",
+                    "ocr_run_id": result.run_id,
+                    "ocr_image_tags": [record.tag for record in records],
+                    "ocr_image_paths": [record.path for record in records],
+                }
+            )
+            link_history_to_ocr_run(result.run_id, entry.id)
+            if self.history_window is not None:
+                self.history_window._load()
+        if self.ocr_images_page is not None:
+            self.ocr_images_page.refresh_gallery()
+        self._pending_ocr_run_id = ""
+        self.lens_completed.emit("", result.full_text)
+        self.status_idle.emit()
+
+    def _show_lens_overlay(
+        self,
+        image: Any,
+        pairs: list[tuple[OCRTextBlock, str]],
+        original_text: str,
+        translated_text: str,
+    ) -> None:
+        from screen_translate.ui.windows.lens_overlay import (
+            LensOverlayWindow,
+            TranslatedBlock,
+            sample_region_colors,
+        )
+
+        anchor_rect = self._pending_lens_rect
+        self._pending_lens_image = None
+        self._pending_lens_rect = None
+        self._pending_lens_blocks = []
+
+        blocks: list[TranslatedBlock] = []
+        for blk, translated in pairs:
+            bg_rgb, fg_rgb = sample_region_colors(image, blk)
+            blocks.append(TranslatedBlock(blk, translated, bg_rgb, fg_rgb))
+
+        for existing in list(self._lens_overlays):
+            existing.close()
+
+        overlay = LensOverlayWindow(self, image, blocks, anchor_rect=anchor_rect)
+        overlay.destroyed.connect(lambda _obj=None, w=overlay: self._remove_lens_overlay(w))
+        self._lens_overlays.append(overlay)
+        overlay.show()
+        overlay.raise_()
+        overlay.activateWindow()
+
+    def _remove_lens_overlay(self, overlay: LensOverlayWindow) -> None:
+        if overlay in self._lens_overlays:
+            self._lens_overlays.remove(overlay)
 
     @pyqtSlot(object)
     def _on_image_translated(self, result: ImageTranslation) -> None:
@@ -918,19 +1177,30 @@ class AppController(QObject):
                 "No Text Detected", "No text was found in the selected region."
             )
 
+        should_translate = self._pending_ocr_translate and self._active_backend_name != "None"
+        self._pending_ocr_translate = True
+
         self.ocr_completed.emit(text)
         self.status_idle.emit()
         if self.ocr_images_page is not None:
             self.ocr_images_page.refresh_gallery()
 
         # Auto-translate if not in OCR-only mode
-        if self._active_backend_name != "None" and text.strip():
+        if should_translate and text.strip():
             self._pending_history_query = text
             self.run_translation(text)
+        else:
+            if not should_translate and text.strip():
+                pyperclip.copy(text)
+            self._pending_ocr_run_id = ""
 
     @pyqtSlot(str)
     def _on_ocr_error(self, error: str) -> None:
         self._pending_ocr_run_id = ""
+        self._pending_ocr_translate = True
+        self._pending_lens_image = None
+        self._pending_lens_rect = None
+        self._pending_lens_blocks = []
         self._report_ocr_error(error)
 
     @pyqtSlot(str)
@@ -1104,19 +1374,85 @@ class AppController(QObject):
         self._pending_history_query = text
         self.run_translation(text)
 
-    def start_snip_capture(self) -> bool:
+    def start_snip_capture(self, *, mode: str = "menu") -> bool:
         """Start snip capture, using external region tools when needed on Wayland."""
-        if self.capture_unavailable_reason():
+        if mode != "copy_image" and self.capture_unavailable_reason():
             return False
         native_backend = preferred_interactive_snip_backend()
         if native_backend is not None:
-            return self._start_native_snip_capture(native_backend)
+            return self._start_native_snip_capture(native_backend, mode=mode)
 
         for overlay in self.snip_overlays:
-            overlay.start_snip()
+            overlay.start_snip(mode=mode)
         return True
 
-    def _start_native_snip_capture(self, backend: str) -> bool:
+    def start_capture_window_ocr(self, *, lens: bool = False) -> bool:
+        """Trigger the capture window workflow (standard or Lens overlay)."""
+        if self.capture_unavailable_reason():
+            return False
+        if self.capture_window is not None:
+            self.capture_window.trigger_capture(lens=lens)
+            return True
+        return False
+
+    def execute_snip_action(
+        self,
+        action: str,
+        pil_image: Any,
+        anchor_rect: QRect | None = None,
+        run_id: str | None = None,
+    ) -> None:
+        """Dispatch a chosen ShareX-style action for a captured snip region."""
+        if action == "lens":
+            self.run_lens_ocr(pil_image, anchor_rect=anchor_rect, run_id=run_id)
+        elif action == "ocr_only":
+            self.run_ocr(pil_image, run_id=run_id, translate=False)
+        elif action == "copy_image":
+            self.copy_image_to_clipboard(pil_image)
+        elif action == "save_image":
+            self.save_snip_image_dialog(pil_image)
+        else:
+            self.run_ocr(pil_image, run_id=run_id, translate=True)
+
+    def copy_image_to_clipboard(self, pil_image: Any) -> None:
+        """Copy a Pillow image to the system clipboard."""
+        from screen_translate.ui.windows.lens_overlay import pil_to_qpixmap
+
+        pixmap = pil_to_qpixmap(pil_image)
+        clipboard = QApplication.clipboard()
+        if clipboard is not None and not pixmap.isNull():
+            clipboard.setPixmap(pixmap)
+
+    def save_snip_image_dialog(self, pil_image: Any) -> None:
+        """Prompt the user to save a snipped Pillow image to disk."""
+        from PyQt6.QtWidgets import QFileDialog
+
+        path, _ = QFileDialog.getSaveFileName(
+            self.main_window,
+            "Save Snipped Image",
+            capture_filename("snip"),
+            "PNG Image (*.png);;JPEG Image (*.jpg *.jpeg)",
+        )
+        if path:
+            pil_image.save(path)
+
+    def _show_native_snip_action_menu(self, pil_image: Any, run_id: str) -> None:
+        """Show a ShareX-style action popup after native Wayland region selection."""
+        from PyQt6.QtGui import QCursor
+        from PyQt6.QtWidgets import QMenu
+
+        menu = QMenu(self.main_window)
+        menu.addAction("OCR && Translate", lambda: self.execute_snip_action("translate", pil_image, None, run_id))
+        menu.addAction("Translate Overlay (Lens)", lambda: self.execute_snip_action("lens", pil_image, None, run_id))
+        menu.addAction("OCR Only (Copy Text)", lambda: self.execute_snip_action("ocr_only", pil_image, None, run_id))
+        menu.addSeparator()
+        menu.addAction("Copy Image", lambda: self.execute_snip_action("copy_image", pil_image, None, run_id))
+        menu.addAction("Save Image…", lambda: self.execute_snip_action("save_image", pil_image, None, run_id))
+        menu.addSeparator()
+        menu.addAction("Cancel")
+        menu.exec(QCursor.pos())
+
+    def _start_native_snip_capture(self, backend: str, *, mode: str = "menu") -> bool:
         """Use a desktop-native interactive region picker and screenshot backend."""
         output_dir = captured_dir()
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -1149,7 +1485,15 @@ class AppController(QObject):
                 normalized_path = output_dir / capture_filename(prefix="snip_capture")
                 pil_image.save(normalized_path)
                 logger.info("Saved snip capture to %s", normalized_path)
-            self.run_ocr(pil_image, run_id=run_id)
+            if mode == "menu" and bool(self.settings.get("snip_show_action_menu", True)):
+                self._show_native_snip_action_menu(pil_image, run_id)
+            else:
+                effective = (
+                    str(self.settings.get("snip_default_action", "translate"))
+                    if mode == "menu"
+                    else mode
+                )
+                self.execute_snip_action(effective, pil_image, None, run_id)
             return True
         except CaptureCancelledError:
             logger.info("%s snip capture canceled by user", backend)
@@ -1241,5 +1585,10 @@ class AppController(QObject):
 
     def shutdown(self) -> None:
         """Release managed runtime processes owned by the controller."""
+        for overlay in list(self._lens_overlays):
+            overlay.close()
+        hotkey_mgr = getattr(self, "hotkey_manager", None)
+        if hotkey_mgr is not None and hasattr(hotkey_mgr, "stop"):
+            hotkey_mgr.stop()
         self.ocr.shutdown()
         self.stop_local_libretranslate_server()

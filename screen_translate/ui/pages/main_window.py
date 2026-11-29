@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import logging
-import platform
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
 import pycountry
-import qtawesome as qta
 from PyQt6.QtCore import QObject, QRunnable, QSize, Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QCloseEvent, QIcon, QResizeEvent, QShowEvent
 from PyQt6.QtWidgets import (
@@ -30,7 +28,6 @@ from qfluentwidgets import (
     NavigationItemPosition,
     SmoothScrollArea,
     ToolButton,
-    isDarkTheme,
 )
 from qfluentwidgets import (
     FluentIcon as FIF,
@@ -345,17 +342,27 @@ class MainWindow(FluentWindow):
         self.btn_snip = ToolButton(load_qta_icon("mdi6.crop"), controls)
         self.btn_snip.setObjectName("WorkspaceActionButton")
         self.btn_snip.setToolTip(
-            "Draw a selection on any monitor to capture and translate"
+            "Draw a selection on any monitor to capture and choose an action"
         )
-        self.btn_snip.setFixedSize(38, 38)
+        self.btn_snip.setFixedSize(36, 36)
         self.btn_snip.setIconSize(QSize(18, 18))
         controls_layout.addWidget(self.btn_snip)
+
+        self.btn_snip_lens = ToolButton(load_qta_icon("mdi6.google-lens"), controls)
+        self.btn_snip_lens.setObjectName("WorkspaceActionButton")
+        self.btn_snip_lens.setAccessibleName("Area Translate Overlay (Lens)")
+        self.btn_snip_lens.setToolTip(
+            "Select an area and show translated text overlaid directly on the image"
+        )
+        self.btn_snip_lens.setFixedSize(36, 36)
+        self.btn_snip_lens.setIconSize(QSize(18, 18))
+        controls_layout.addWidget(self.btn_snip_lens)
 
         controls_layout.addWidget(QLabel("OCR:"))
         self.cb_ocr = ComboBox(controls)
         self.cb_ocr.setObjectName("main_ocr_engine")
         self.cb_ocr.setPlaceholderText("Not ready")
-        self.cb_ocr.setFixedWidth(130)
+        self.cb_ocr.setFixedWidth(118)
         controls_layout.addWidget(self.cb_ocr)
         self.btn_ocr_setup = ToolButton(load_qta_icon("mdi6.cog-outline"), controls)
         self.btn_ocr_setup.setAccessibleName("Set up OCR")
@@ -451,6 +458,12 @@ class MainWindow(FluentWindow):
                 load_qta_icon("mdi6.crop"),
                 "Snip & Translate",
                 self._trigger_snip,
+            ),
+            (
+                "snip_lens",
+                load_qta_icon("mdi6.google-lens"),
+                "Area Translate Overlay",
+                self._trigger_snip_lens,
             ),
         ]:
             item = self.navigationInterface.addItem(
@@ -608,6 +621,7 @@ class MainWindow(FluentWindow):
         tray_menu.addAction(f"{_APP_NAME} {__version__}").setEnabled(False)
         tray_menu.addSeparator()
         self._tray_snip_action = tray_menu.addAction("Snip & Translate", self._trigger_snip)
+        self._tray_snip_lens_action = tray_menu.addAction("Area Translate Overlay (Lens)", self._trigger_snip_lens)
         self._tray_capture_action = tray_menu.addAction("Open Capture Window", self._open_capture_window)
         tray_menu.addSeparator()
         view_sub = tray_menu.addMenu("View")
@@ -627,6 +641,7 @@ class MainWindow(FluentWindow):
         self.btn_translate.clicked.connect(self._on_translate_clicked)
         self.btn_capture.clicked.connect(self._on_capture_clicked)
         self.btn_snip.clicked.connect(self._trigger_snip)
+        self.btn_snip_lens.clicked.connect(self._trigger_snip_lens)
         self.btn_swap.clicked.connect(self._swap_languages)
         self.btn_clear.clicked.connect(self._clear_text)
         self.btn_language_help.clicked.connect(self._show_language_help)
@@ -643,6 +658,7 @@ class MainWindow(FluentWindow):
         ctrl.status_idle.connect(self._on_idle)
         ctrl.ocr_completed.connect(self._on_ocr_result)
         ctrl.translation_completed.connect(self._on_translation_result)
+        ctrl.lens_completed.connect(self._on_lens_completed)
         ctrl.translation_backends_reloaded.connect(self._restore_state)
         ctrl.translation_backends_loading.connect(self._on_backends_loading_changed)
 
@@ -864,17 +880,22 @@ class MainWindow(FluentWindow):
 
         self.btn_capture.setEnabled(capture_enabled)
         self.btn_snip.setEnabled(capture_enabled)
+        self.btn_snip_lens.setEnabled(capture_enabled)
         self.btn_capture.setToolTip(
             disabled_reason
             or "Capture the region inside the Capture Window and translate"
         )
         self.btn_snip.setToolTip(
             disabled_reason
-            or "Draw a selection on any monitor to capture and translate"
+            or "Draw a selection on any monitor to capture and choose an action"
+        )
+        self.btn_snip_lens.setToolTip(
+            disabled_reason
+            or "Select an area and show translated text overlaid directly on the image"
         )
         self.cb_ocr.setToolTip(disabled_reason or "OCR engine")
         self.btn_ocr_setup.setToolTip(f"Set up OCR\n{disabled_reason}" if disabled_reason else "Set up OCR")
-        for name in ("_tray_snip_action", "_tray_capture_action"):
+        for name in ("_tray_snip_action", "_tray_snip_lens_action", "_tray_capture_action"):
             action = getattr(self, name, None)
             if action is not None:
                 action.setEnabled(capture_enabled)
@@ -990,6 +1011,21 @@ class MainWindow(FluentWindow):
             self.controller.result_window.setVisible(False)
 
         self.controller.start_snip_capture()
+
+    @pyqtSlot()
+    def _trigger_snip_lens(self) -> None:
+        """Launch direct area-translate overlay (Google Lens mode) across all monitors."""
+        if not self.btn_snip_lens.isEnabled():
+            return
+        s = self.controller.settings
+        if s.get("hide_mw_on_cap", False):
+            self.hide()
+        if self.controller.query_window:
+            self.controller.query_window.setVisible(False)
+        if self.controller.result_window:
+            self.controller.result_window.setVisible(False)
+
+        self.controller.start_snip_capture(mode="lens")
 
     @pyqtSlot(int)
     def _on_engine_changed(self, _: int) -> None:
@@ -1223,6 +1259,14 @@ class MainWindow(FluentWindow):
         self.tb_result.setPlainText(text)
         if self.controller.result_window:
             self.controller.result_window.set_text(text)
+
+    @pyqtSlot(str, str)
+    def _on_lens_completed(self, original_text: str, translated_text: str) -> None:
+        """Store Lens OCR/translation results without showing independent floating windows."""
+        if original_text:
+            self.tb_query.setPlainText(original_text)
+        if translated_text:
+            self.tb_result.setPlainText(translated_text)
 
     # ------------------------------------------------------------------
     # Navigation helpers

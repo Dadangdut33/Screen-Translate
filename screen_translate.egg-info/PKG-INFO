@@ -16,7 +16,7 @@ Requires-Dist: argostranslate>=1.11.0
 Requires-Dist: deepl>=1.32.0
 Requires-Dist: arabic-reshaper>=3.0.1
 Requires-Dist: pyperclip>=1.11.0
-Requires-Dist: keyboard>=0.13.5
+Requires-Dist: pynput>=1.8.2
 Requires-Dist: platformdirs>=4.11.7
 Requires-Dist: requests>=2.34.2
 Requires-Dist: pycountry>=26.2.16
@@ -68,6 +68,9 @@ Screen Translate turns screen captures into translated text using **Tesseract, P
 - **OpenAI-compatible translation**: Connect local LLM servers and hosted provider connectors using your own base URL, model ID, and optional API key.
 - **Three OCR engines**: Tesseract, PaddleOCR and EasyOCR, with a workspace chooser, readiness checks, model management, and separate language overrides for each engine.
 - **Multi-Monitor**: Multi monitor should now be supported.
+- **ShareX-style Snip Action Menu**: Selecting an area shows a quick toolbar to choose **OCR & Translate**, **Overlay (Lens)**, **OCR Only**, **Copy Image**, or **Save Image…** (or can run a direct action via Capture settings).
+- **Area Translate Overlay (Google Lens mode)**: Dedicated button and shortcut (`ctrl+alt+l`) that translates detected text blocks and overlays them directly over the captured image.
+- **Customizable Cross-OS Shortcuts & IPC CLI**: Record custom shortcuts powered by `pynput` (Windows, macOS Accessibility, Linux X11), plus `screen-translate --action ...` IPC commands for Wayland compositors and scripts.
 - **Continuous Capture**: Frameless overlay window designed to read continuously updating text zones.
 - **Detached Result Windows**: Floating, frameless, opacity-adjustable query and result windows.
 - **Linux support**: Wayland support with multiple capture backends (Qt, Spectacle, GNOME Shell, grim).
@@ -140,7 +143,7 @@ Capture availability details appear in tooltips, keeping the translation workspa
 
 | Engine | Start here when… | Setup |
 | --- | --- | --- |
-| Tesseract | You want a lightweight option for clear printed text | Install Tesseract and the needed language packs using your OS installer |
+| Tesseract | You want a lightweight option for clear printed text | Click **Install Tesseract** in setup and download any needed language packs, or use **Show alternative manual setup** |
 | PaddleOCR | You want to try neural OCR for scene text or varied layouts | Install its runtime in Settings, then download language models; start with CPU and mobile models |
 | EasyOCR | You want another neural option for supported scripts and scene text | Install its runtime in Settings, then download language models; start with CPU |
 | LLM vision | You want a vision model to translate a screenshot directly | Configure an image-capable OpenRouter or OpenAI-compatible model and test the image connection |
@@ -149,7 +152,12 @@ Results depend on the image and language. Neural runtimes can take several minut
 Tesseract, PaddleOCR, and EasyOCR run locally after setup. LLM vision sends screenshots to your configured endpoint;
 hosted providers receive those images and may charge per request. Local vision servers can keep processing on your computer.
 
-**Tesseract:** install it using the command for your OS, including the languages you need:
+**Tesseract:**
+
+1. In the separate setup window, choose **Tesseract** and click **Open setup**, or open **Settings → OCR → Tesseract**.
+2. Choose **Version** (`Latest` by default) and click **Install Tesseract** to install or update directly from the app (`winget` / UB-Mannheim installer on Windows, Homebrew on macOS, or `pkexec` with your package manager on Linux). Use **Check for updates** to check newer releases, open or change **Runtime / install folder** (Windows), or remove it with **Uninstall Tesseract**.
+3. Select a language (or check **Download all languages**) and click **Download language pack** to download `.traineddata` packs into your configured **Language packs folder** (`ocr/tessdata` by default). You can open or move this folder at any time.
+4. Or click **Show alternative manual setup** to copy manual commands, browse to an existing `tesseract` executable, and click **Refresh OCR status**:
 
 ```powershell
 # Windows
@@ -163,19 +171,18 @@ brew install tesseract tesseract-lang
 sudo apt install tesseract-ocr tesseract-ocr-all
 ```
 
-On other distributions, use the corresponding Tesseract and language-data packages. On Windows, include language packs
-in the [Tesseract installer](https://github.com/UB-Mannheim/tesseract/wiki). Open **Settings → OCR → Tesseract**;
-if necessary, browse to `C:\Program Files\Tesseract-OCR\tesseract.exe`. Click **Refresh OCR status**.
+On other distributions, use the corresponding Tesseract and language-data packages. On Windows, you can also run the
+[Tesseract installer](https://github.com/UB-Mannheim/tesseract/wiki) manually and browse to `C:\Program Files\Tesseract-OCR\tesseract.exe`.
 
 **PaddleOCR / EasyOCR:**
 
 1. In the separate setup window, choose an engine and click **Open setup**, or use its tab in **Settings → OCR**.
    You can configure an engine before it is selectable.
-2. Click **Install / repair runtime**. The app creates an isolated environment; these frameworks are not installed into the app's Python environment.
+2. Choose **Version** (`Latest` by default, or pick a specific version after **Check for updates**) and click **Install / repair runtime**. The app creates an isolated environment; these frameworks are not installed into the app's Python environment.
    If uv is missing, accept **Install and continue** to download a private copy into the app's data directory.
    This works with packaged executables too; no administrator access, PATH changes, or restart is needed.
-3. Choose **Language for Auto / download**, optionally change the model directory, and leave **Device** on **cpu** initially.
-4. Click **Download / validate models** and wait for completion. Progress and errors appear in the tab; **Cancel** stops the operation.
+3. Choose **Language for Auto / download** (or check **Download all languages**), optionally change or open the **Runtime directory** or **Model directory**, and leave **Device** on **cpu** initially.
+4. Click **Download / validate models** and wait for completion. Progress and errors appear in the tab; **Cancel** stops the operation, and **Uninstall runtime** / **Delete downloaded models** can remove them later.
 5. Click **Finish** in onboarding to select the ready engine, or select it from the main window's **OCR** chooser.
    Explicit source languages require their own downloaded models.
 
