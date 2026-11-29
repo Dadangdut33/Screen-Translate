@@ -1,7 +1,7 @@
 """Reusable UI widgets."""
 
-from .suggestion_combo import SuggestionComboBox
-from .icons import load_qta_icon
+from .icon_picker import IconPickerButton, IconPickerDialog, IconPickerToolButton
+from .icons import load_colored_qta_icon, load_qta_icon
 from .info_banner_card import InfoBannerCard
 from .setting_cards import (
     SettingsCardGroup,
@@ -9,13 +9,18 @@ from .setting_cards import (
     make_row_widget,
     make_switch_setting_card,
 )
+from .suggestion_combo import SuggestionComboBox
 
 __all__ = [
-    "SuggestionComboBox",
-    "load_qta_icon",
+    "IconPickerButton",
+    "IconPickerDialog",
+    "IconPickerToolButton",
     "InfoBannerCard",
     "SettingsCardGroup",
+    "SuggestionComboBox",
     "WidgetSettingCard",
+    "load_colored_qta_icon",
+    "load_qta_icon",
     "make_row_widget",
     "make_switch_setting_card",
 ]
