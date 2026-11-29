@@ -85,6 +85,7 @@ jobs:
             --onefile \
             --windowed \
             --name screen-translate \
+            --add-data "pyproject.toml:." \
             --add-data "screen_translate/assets:screen_translate/assets" \
             --add-data "screen_translate/ui/qss:screen_translate/ui/qss" \
             --add-data "screen_translate/core/ocr/runtime_worker.py:screen_translate/core/ocr" \
