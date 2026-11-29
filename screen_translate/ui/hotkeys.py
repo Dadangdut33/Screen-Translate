@@ -1,10 +1,11 @@
-"""Cross-OS global hotkey manager (pynput) and customizable ShareX-style bindings."""
+"""Cross-OS global hotkey manager (pynput) and customizable task bindings."""
 
 from __future__ import annotations
 
 import copy
 import logging
 import os
+import re
 import sys
 from typing import TYPE_CHECKING, Any
 
@@ -19,16 +20,96 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 HOTKEY_ACTIONS: tuple[tuple[str, str, str], ...] = (
-    ("snip", "Snip (Action Menu / Default)", "snip"),
-    ("snip_translate", "Snip & Translate", "snip-translate"),
+    ("snip", "Capture region (Snip)", "snip"),
+    ("capture", "Capture window", "capture"),
+    ("capture_screen", "Capture entire screen", "capture-screen"),
+    ("capture_monitor", "Capture active monitor", "capture-monitor"),
+    ("capture_region", "Capture saved region", "capture-region"),
+    ("grab_result", "Grab result (Copy latest translation)", "grab-result"),
+    ("show_main", "Show / Focus main window", "show"),
+    ("toggle_main", "Toggle main window", "toggle"),
+    ("snip_translate", "Snip & Translate (Direct)", "snip-translate"),
     ("snip_lens", "Area Translate Overlay (Lens)", "snip-lens"),
     ("snip_ocr", "Snip OCR Only (Copy Text)", "snip-ocr"),
-    ("capture", "Capture Window", "capture"),
     ("capture_lens", "Capture Window Overlay (Lens)", "capture-lens"),
-    ("show_main", "Show / Focus Main Window", "show"),
 )
 HOTKEY_ACTION_LABELS: dict[str, str] = {action_id: label for action_id, label, _cli in HOTKEY_ACTIONS}
 HOTKEY_ACTION_CLI: dict[str, str] = {action_id: cli for action_id, _label, cli in HOTKEY_ACTIONS}
+
+AFTER_CAPTURE_ACTIONS: tuple[tuple[str, str], ...] = (
+    ("translate", "OCR and Translate"),
+    ("lens", "Translate Overlay (Lens)"),
+    ("grab_result", "Grab Result (OCR → Translate → Copy)"),
+    ("ocr_only", "OCR Only (Copy Text)"),
+    ("copy_image", "Copy Image to Clipboard"),
+    ("save_image", "Save Image…"),
+)
+
+SNIP_MENU_ACTIONS: tuple[tuple[str, str], ...] = (
+    *AFTER_CAPTURE_ACTIONS,
+    ("reselect", "Reselect area"),
+    ("cancel", "Cancel"),
+)
+
+DEFAULT_ACTION_ICONS: dict[str, str] = {
+    "snip": "mdi6.crop",
+    "snip_translate": "mdi6.translate",
+    "snip_lens": "mdi6.google-lens",
+    "snip_ocr": "mdi6.text-recognition",
+    "capture": "mdi6.camera-outline",
+    "capture_lens": "mdi6.google-lens",
+    "capture_screen": "mdi6.monitor-screenshot",
+    "capture_monitor": "mdi6.monitor",
+    "capture_region": "mdi6.selection-drag",
+    "grab_result": "mdi6.clipboard-text-outline",
+    "show_main": "mdi6.window-restore",
+    "toggle_main": "mdi6.application-outline",
+    "translate": "mdi6.translate",
+    "lens": "mdi6.google-lens",
+    "ocr_only": "mdi6.text-recognition",
+    "copy_image": "mdi6.content-copy",
+    "save_image": "mdi6.content-save-outline",
+    "reselect": "mdi6.selection-drag",
+    "cancel": "mdi6.close",
+}
+
+TRI_STATE_VALUES: tuple[str, ...] = ("default", "yes", "no")
+SNIP_BUTTON_COLOR_PRESETS: tuple[tuple[str, str, str, str], ...] = (
+    # (id, label, dark_hex, light_hex)
+    ("auto", "Auto (Default)", "", ""),
+    ("primary", "Theme Accent", "", ""),
+    ("surface", "Neutral Surface", "#2f2f35", "#f3f4f6"),
+    ("blue", "Blue", "#1f5ea8", "#2563eb"),
+    ("teal", "Teal", "#147a73", "#0d9488"),
+    ("green", "Green", "#1d7a46", "#16a34a"),
+    ("amber", "Amber", "#b45309", "#d97706"),
+    ("red", "Red", "#a82835", "#dc2626"),
+    ("purple", "Purple", "#6d38a8", "#7c3aed"),
+)
+
+SNIP_FG_COLOR_PRESETS: tuple[tuple[str, str, str, str], ...] = (
+    ("auto", "Auto (Contrast)", "", ""),
+    ("accent", "Theme Accent", "", ""),
+    ("light", "Light", "#f6f6f6", "#ffffff"),
+    ("dark", "Dark", "#161616", "#1c1c1c"),
+    ("blue", "Blue", "#60a5fa", "#1d4ed8"),
+    ("teal", "Teal", "#2dd4bf", "#0f766e"),
+    ("green", "Green", "#4ade80", "#15803d"),
+    ("amber", "Amber", "#fbbf24", "#b45309"),
+    ("red", "Red", "#f87171", "#b91c1c"),
+    ("purple", "Purple", "#c084fc", "#6d28d9"),
+)
+
+_BUTTON_PRESET_MAP = {pid: (label, dark, light) for pid, label, dark, light in SNIP_BUTTON_COLOR_PRESETS}
+_FG_PRESET_MAP = {pid: (label, dark, light) for pid, label, dark, light in SNIP_FG_COLOR_PRESETS}
+_AFTER_CAPTURE_SET = {action_id for action_id, _label in AFTER_CAPTURE_ACTIONS}
+_SNIP_MENU_SET = {action_id for action_id, _label in SNIP_MENU_ACTIONS}
+_LEGACY_DIRECT_ACTIONS: dict[str, str] = {
+    "snip_translate": "translate",
+    "snip_lens": "lens",
+    "snip_ocr": "ocr_only",
+    "capture_lens": "lens",
+}
 
 _MODIFIER_MAP: dict[str, str] = {
     "ctrl": "<ctrl>",
@@ -90,6 +171,158 @@ _KEY_ALIASES: dict[str, str] = {
 }
 
 
+def _normalize_tri(value: object) -> str:
+    text = str(value or "default").strip().lower()
+    return text if text in TRI_STATE_VALUES else "default"
+
+
+def default_task_settings(action: str = "snip") -> dict[str, Any]:
+    """Return baseline task workflow settings for *action*."""
+    direct_action = _LEGACY_DIRECT_ACTIONS.get(action, "translate")
+    show_quick_menu = action == "snip"
+    return {
+        "override_after_capture": False,
+        "show_quick_menu": show_quick_menu,
+        "after_capture_action": direct_action,
+        "copy_ocr_text": "default",
+        "copy_translated_text": "default",
+        "copy_image": "default",
+        "save_image": "default",
+        "save_history": "default",
+        "override_visibility": False,
+        "hide_main_on_capture": "default",
+        "restore_main_after": "default",
+        "hide_query_on_capture": "default",
+        "hide_result_on_capture": "default",
+        "show_query_after": "default",
+        "show_result_after": "default",
+        "update_main_window": "default",
+        "override_languages": False,
+        "source_lang": "",
+        "target_lang": "",
+        "translation_engine": "",
+        "ocr_engine": "",
+    }
+
+
+def normalize_task_settings(raw: dict[str, Any] | None, action: str = "snip") -> dict[str, Any]:
+    """Validate and merge *raw* task settings onto defaults for *action*."""
+    base = default_task_settings(action)
+    if not isinstance(raw, dict):
+        return base
+    after_act = str(raw.get("after_capture_action", base["after_capture_action"])).strip()
+    if after_act not in _AFTER_CAPTURE_SET:
+        after_act = str(base["after_capture_action"])
+    return {
+        "override_after_capture": bool(raw.get("override_after_capture", base["override_after_capture"])),
+        "show_quick_menu": bool(raw.get("show_quick_menu", base["show_quick_menu"])),
+        "after_capture_action": after_act,
+        "copy_ocr_text": _normalize_tri(raw.get("copy_ocr_text", base["copy_ocr_text"])),
+        "copy_translated_text": _normalize_tri(raw.get("copy_translated_text", base["copy_translated_text"])),
+        "copy_image": _normalize_tri(raw.get("copy_image", base["copy_image"])),
+        "save_image": _normalize_tri(raw.get("save_image", base["save_image"])),
+        "save_history": _normalize_tri(raw.get("save_history", base["save_history"])),
+        "override_visibility": bool(raw.get("override_visibility", base["override_visibility"])),
+        "hide_main_on_capture": _normalize_tri(raw.get("hide_main_on_capture", base["hide_main_on_capture"])),
+        "restore_main_after": _normalize_tri(raw.get("restore_main_after", base["restore_main_after"])),
+        "hide_query_on_capture": _normalize_tri(raw.get("hide_query_on_capture", base["hide_query_on_capture"])),
+        "hide_result_on_capture": _normalize_tri(raw.get("hide_result_on_capture", base["hide_result_on_capture"])),
+        "show_query_after": _normalize_tri(raw.get("show_query_after", base["show_query_after"])),
+        "show_result_after": _normalize_tri(raw.get("show_result_after", base["show_result_after"])),
+        "update_main_window": _normalize_tri(raw.get("update_main_window", base["update_main_window"])),
+        "override_languages": bool(raw.get("override_languages", base["override_languages"])),
+        "source_lang": str(raw.get("source_lang", "") or "").strip(),
+        "target_lang": str(raw.get("target_lang", "") or "").strip(),
+        "translation_engine": str(raw.get("translation_engine", "") or "").strip(),
+        "ocr_engine": str(raw.get("ocr_engine", "") or "").strip(),
+    }
+
+
+def _compact_task_settings(raw: dict[str, Any], action: str) -> dict[str, Any]:
+    """Return only fields needed when persisting non-default workflow settings."""
+    normalized = normalize_task_settings(raw, action)
+    defaults = default_task_settings(action)
+    if normalized == defaults:
+        return {}
+    return normalized
+
+
+def default_icon_for_action(action: str) -> str:
+    """Return the default icon name for a task or snip menu action."""
+    return DEFAULT_ACTION_ICONS.get(action, "mdi6.application-outline")
+
+
+def binding_display_title(entry: dict[str, Any]) -> str:
+    """Return the custom description if set, otherwise the action's display label."""
+    desc = str(entry.get("description", "") or "").strip()
+    if desc:
+        return desc
+    action = str(entry.get("action", "snip")).strip()
+    return HOTKEY_ACTION_LABELS.get(action, action)
+
+
+def binding_icon(entry: dict[str, Any]) -> str:
+    """Return the custom icon if set, otherwise the action's default icon."""
+    custom = str(entry.get("icon", "") or "").strip()
+    if custom:
+        return custom
+    return default_icon_for_action(str(entry.get("action", "snip")).strip())
+
+
+def binding_task_settings(entry: dict[str, Any]) -> dict[str, Any]:
+    """Return the full normalized task settings for *entry*."""
+    action = str(entry.get("action", "snip")).strip()
+    raw_ts = entry.get("task_settings")
+    return normalize_task_settings(raw_ts if isinstance(raw_ts, dict) else None, action)
+
+
+def has_custom_task_settings(entry: dict[str, Any]) -> bool:
+    """Return True when *entry* defines any custom workflow, visibility, or language overrides."""
+    ts = binding_task_settings(entry)
+    return bool(
+        ts.get("override_after_capture")
+        or ts.get("override_visibility")
+        or ts.get("override_languages")
+        or str(entry.get("description", "") or "").strip()
+        or str(entry.get("icon", "") or "").strip()
+    )
+
+
+def normalize_ipc_name(raw: object) -> str:
+    """Normalize a user-provided custom IPC command identifier."""
+    text = str(raw or "").strip().lower()
+    if not text:
+        return ""
+    text = re.sub(r"[\s/]+", "-", text)
+    text = re.sub(r"[^a-z0-9_-]", "", text)
+    return text.strip("-_")
+
+
+def binding_action_summary(entry: dict[str, Any]) -> str:
+    """Return a concise human-readable action/workflow summary for the hotkeys table."""
+    action = str(entry.get("action", "snip")).strip()
+    base_label = HOTKEY_ACTION_LABELS.get(action, action)
+    ts = entry.get("task_settings")
+    if isinstance(ts, dict) and ts.get("override_after_capture"):
+        if ts.get("show_quick_menu"):
+            return f"{base_label} (Quick Menu)"
+        after = str(ts.get("after_capture_action", "translate"))
+        after_label = dict(AFTER_CAPTURE_ACTIONS).get(after, after)
+        return f"{base_label} → {after_label}"
+    return base_label
+
+
+def find_binding_by_ipc_name(settings: SettingsManager, name: str) -> dict[str, Any] | None:
+    """Find the first enabled/configured binding whose ``ipc_name`` matches *name*."""
+    target = normalize_ipc_name(name)
+    if not target:
+        return None
+    for entry in load_hotkey_bindings(settings):
+        if normalize_ipc_name(entry.get("ipc_name", "")) == target:
+            return entry
+    return None
+
+
 def default_hotkey_bindings() -> list[dict[str, Any]]:
     """Return a fresh copy of the factory default hotkey bindings."""
     return copy.deepcopy(list(DEFAULTS["hotkey_bindings"]))
@@ -106,12 +339,167 @@ def normalize_binding(entry: dict[str, Any]) -> dict[str, Any] | None:
     except (TypeError, ValueError):
         delay_ms = 0
     enabled = bool(entry.get("enabled", True))
-    return {
+    result: dict[str, Any] = {
         "action": action,
         "shortcut": shortcut,
         "delay_ms": delay_ms,
         "enabled": enabled,
     }
+    description = str(entry.get("description", "") or "").strip()
+    if description:
+        result["description"] = description
+    ipc_name = normalize_ipc_name(entry.get("ipc_name", ""))
+    if ipc_name:
+        result["ipc_name"] = ipc_name
+    icon = str(entry.get("icon", "") or "").strip()
+    if icon and icon != default_icon_for_action(action):
+        result["icon"] = icon
+    raw_ts = entry.get("task_settings")
+    if isinstance(raw_ts, dict):
+        compact_ts = _compact_task_settings(raw_ts, action)
+        if compact_ts:
+            result["task_settings"] = compact_ts
+    return result
+
+
+def default_snip_menu_items() -> list[dict[str, Any]]:
+    """Return a fresh copy of the factory default snip quick-menu items."""
+    return copy.deepcopy(list(DEFAULTS["snip_menu_items"]))
+
+
+def normalize_color_choice(raw: object, *, allowed_presets: dict[str, tuple[str, str, str]]) -> str:
+    """Normalize a preset name or #RRGGBB hex color, defaulting to ``'auto'``."""
+    text = str(raw or "").strip().lower()
+    if not text or text == "auto":
+        return "auto"
+    if text in allowed_presets:
+        return text
+    if re.fullmatch(r"#[0-9a-f]{6}", text):
+        return text
+    return "auto"
+
+
+def color_choice_label(choice: str, *, is_background: bool) -> str:
+    """Return a friendly label for a color preset or hex code."""
+    presets = _BUTTON_PRESET_MAP if is_background else _FG_PRESET_MAP
+    norm = normalize_color_choice(choice, allowed_presets=presets)
+    if norm in presets:
+        return presets[norm][0]
+    return norm.upper()
+
+
+def _hex_luminance(hex_color: str) -> float:
+    cleaned = hex_color.lstrip("#")
+    if len(cleaned) != 6:
+        return 128.0
+    r = int(cleaned[0:2], 16)
+    g = int(cleaned[2:4], 16)
+    b = int(cleaned[4:6], 16)
+    return 0.299 * r + 0.587 * g + 0.114 * b
+
+
+def resolve_snip_item_colors(
+    entry: dict[str, Any],
+    *,
+    is_dark: bool,
+    is_primary: bool,
+    accent_hex: str,
+) -> tuple[str | None, str, str | None]:
+    """Resolve adaptive ``(button_bg_hex_or_none, icon_hex, text_hex_or_none)`` for a snip button."""
+    btn_choice = normalize_color_choice(entry.get("button_color", "auto"), allowed_presets=_BUTTON_PRESET_MAP)
+    icon_choice = normalize_color_choice(entry.get("icon_color", "auto"), allowed_presets=_FG_PRESET_MAP)
+    text_choice = normalize_color_choice(entry.get("text_color", "auto"), allowed_presets=_FG_PRESET_MAP)
+
+    bg_hex: str | None
+    if btn_choice == "auto":
+        bg_hex = None
+        effective_bg = accent_hex if is_primary else ("#2a2a2e" if is_dark else "#f4f4f6")
+    elif btn_choice == "primary":
+        bg_hex = accent_hex
+        effective_bg = accent_hex
+    elif btn_choice in _BUTTON_PRESET_MAP:
+        _lbl, dark_hex, light_hex = _BUTTON_PRESET_MAP[btn_choice]
+        bg_hex = dark_hex if is_dark else light_hex
+        effective_bg = bg_hex
+    else:
+        bg_hex = btn_choice
+        effective_bg = btn_choice
+
+    auto_fg = "#111111" if _hex_luminance(effective_bg) > 140.0 else "#f6f6f6"
+
+    def _resolve_fg(choice: str) -> str:
+        if choice == "auto":
+            return auto_fg
+        if choice == "accent":
+            return accent_hex
+        if choice in _FG_PRESET_MAP:
+            _lbl, dark_hex, light_hex = _FG_PRESET_MAP[choice]
+            return dark_hex if is_dark else light_hex
+        return choice
+
+    icon_hex = _resolve_fg(icon_choice)
+    if text_choice == "auto":
+        text_hex: str | None = None if bg_hex is None else auto_fg
+    else:
+        text_hex = _resolve_fg(text_choice)
+    return bg_hex, icon_hex, text_hex
+
+
+def normalize_snip_menu_item(entry: dict[str, Any]) -> dict[str, Any] | None:
+    """Validate and normalize one snip quick-menu item."""
+    action = str(entry.get("action", "")).strip()
+    if action not in _SNIP_MENU_SET:
+        return None
+    item_id = str(entry.get("id", "") or "").strip() or action
+    label = str(entry.get("label", "") or "").strip()
+    if not label:
+        label = dict(SNIP_MENU_ACTIONS).get(action, action)
+    icon = str(entry.get("icon", "") or "").strip() or default_icon_for_action(action)
+    item: dict[str, Any] = {
+        "id": item_id,
+        "label": label,
+        "action": action,
+        "icon": icon,
+        "show_text": bool(entry.get("show_text", True)),
+        "enabled": bool(entry.get("enabled", True)),
+    }
+    btn_color = normalize_color_choice(entry.get("button_color", "auto"), allowed_presets=_BUTTON_PRESET_MAP)
+    if btn_color != "auto":
+        item["button_color"] = btn_color
+    icon_color = normalize_color_choice(entry.get("icon_color", "auto"), allowed_presets=_FG_PRESET_MAP)
+    if icon_color != "auto":
+        item["icon_color"] = icon_color
+    text_color = normalize_color_choice(entry.get("text_color", "auto"), allowed_presets=_FG_PRESET_MAP)
+    if text_color != "auto":
+        item["text_color"] = text_color
+    raw_ts = entry.get("task_settings")
+    if isinstance(raw_ts, dict) and action in _AFTER_CAPTURE_SET:
+        compact_ts = _compact_task_settings(raw_ts, "snip")
+        if compact_ts:
+            item["task_settings"] = compact_ts
+    return item
+
+
+def load_snip_menu_items(settings: SettingsManager) -> list[dict[str, Any]]:
+    """Load customized snip quick-menu items, falling back to factory defaults."""
+    raw = settings.get("snip_menu_items", default_snip_menu_items())
+    if not isinstance(raw, list):
+        return default_snip_menu_items()
+    items = [
+        item
+        for entry in raw
+        if isinstance(entry, dict) and (item := normalize_snip_menu_item(entry)) is not None
+    ]
+    return items or default_snip_menu_items()
+
+
+def save_snip_menu_items(settings: SettingsManager, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Persist normalized snip quick-menu items."""
+    cleaned = [item for entry in items if (item := normalize_snip_menu_item(entry)) is not None]
+    if not cleaned:
+        cleaned = default_snip_menu_items()
+    settings.set("snip_menu_items", cleaned)
+    return cleaned
 
 
 def load_hotkey_bindings(settings: SettingsManager) -> list[dict[str, Any]]:
@@ -275,8 +663,15 @@ def platform_hotkey_status() -> dict[str, Any]:
     }
 
 
-def dispatch_hotkey_action(controller: AppController, action: str) -> None:
-    """Execute one hotkey/IPC action safely on the Qt main thread."""
+def dispatch_hotkey_action(
+    controller: AppController,
+    action: str,
+    binding: dict[str, Any] | None = None,
+) -> None:
+    """Execute one hotkey/IPC task or action safely on the Qt main thread."""
+    if binding is not None and hasattr(controller, "execute_task_binding"):
+        controller.execute_task_binding(binding)
+        return
     if action == "snip":
         if controller.main_window is not None:
             controller.main_window._trigger_snip()
@@ -295,6 +690,9 @@ def dispatch_hotkey_action(controller: AppController, action: str) -> None:
         controller.start_capture_window_ocr(lens=False)
     elif action == "capture_lens":
         controller.start_capture_window_ocr(lens=True)
+    elif action in {"capture_screen", "capture_monitor", "capture_region", "grab_result", "toggle_main"}:
+        if hasattr(controller, "execute_task_binding"):
+            controller.execute_task_binding({"action": action, "shortcut": "", "delay_ms": 0, "enabled": True})
     elif action == "show_main":
         if controller.main_window is not None:
             controller.main_window.show_and_raise()
@@ -304,6 +702,7 @@ class HotkeyManager(QObject):
     """Thread-safe global hotkey listener backed by pynput."""
 
     triggered = pyqtSignal(str, int)
+    triggered_binding = pyqtSignal(object, int)
     status_changed = pyqtSignal()
 
     def __init__(self, controller: AppController, settings: SettingsManager, parent: QObject | None = None) -> None:
@@ -313,7 +712,7 @@ class HotkeyManager(QObject):
         self._listener: Any = None
         self.last_error = ""
         self.active_count = 0
-        self.triggered.connect(self._on_triggered)
+        self.triggered_binding.connect(self._on_triggered_binding)
 
     def start(self) -> None:
         """Start or restart global hotkey registration from current settings."""
@@ -345,7 +744,13 @@ class HotkeyManager(QObject):
                 self.last_error = str(exc)
                 continue
             if combo:
-                mapping[combo] = lambda act=action, d=delay_ms: self.triggered.emit(act, d)
+                snapshot = copy.deepcopy(entry)
+
+                def _fire(act: str = action, d: int = delay_ms, b: dict[str, Any] = snapshot) -> None:
+                    self.triggered.emit(act, d)
+                    self.triggered_binding.emit(b, d)
+
+                mapping[combo] = _fire
 
         if not mapping:
             self.status_changed.emit()
@@ -385,3 +790,16 @@ class HotkeyManager(QObject):
             QTimer.singleShot(delay_ms, lambda: dispatch_hotkey_action(self.controller, action))
         else:
             dispatch_hotkey_action(self.controller, action)
+
+    @pyqtSlot(object, int)
+    def _on_triggered_binding(self, binding: object, delay_ms: int) -> None:
+        if not isinstance(binding, dict):
+            return
+        action = str(binding.get("action", "snip"))
+        if delay_ms > 0:
+            QTimer.singleShot(
+                delay_ms,
+                lambda act=action, b=dict(binding): dispatch_hotkey_action(self.controller, act, binding=b),
+            )
+        else:
+            dispatch_hotkey_action(self.controller, action, binding=dict(binding))

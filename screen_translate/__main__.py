@@ -15,12 +15,12 @@ from PyQt6.QtCore import (
     QCoreApplication,
     QEventLoop,
     QMetaObject,
+    QSize,
+    QSocketNotifier,
+    Qt,
     QThreadPool,
     QTimer,
-    Qt,
-    QSocketNotifier,
     QUrl,
-    QSize,
 )
 from PyQt6.QtGui import QColor, QDesktopServices, QPainter, QPixmap
 from PyQt6.QtWidgets import QApplication, QSplashScreen
@@ -39,6 +39,7 @@ from screen_translate.ipc import (
     send_ipc_command,
 )
 from screen_translate.logging_setup import setup_logging
+from screen_translate.ui.controller import AppController
 from screen_translate.ui.hotkeys import HotkeyManager
 from screen_translate.ui.overlays import CaptureRegionOverlay, SnipOverlay
 from screen_translate.ui.pages import (
@@ -49,8 +50,8 @@ from screen_translate.ui.pages import (
     OCRImagesPage,
     SettingsPage,
 )
-from screen_translate.ui.controller import AppController
 from screen_translate.ui.pages.main_window import _APP_NAME
+from screen_translate.ui.theme.utils import load_icon
 from screen_translate.ui.update_check import (
     UpdateCheckWorker,
     detect_install_method,
@@ -59,7 +60,6 @@ from screen_translate.ui.update_check import (
     update_instructions,
 )
 from screen_translate.ui.windows import CaptureWindow, FloatingTextWindow, MaskWindow
-from screen_translate.ui.theme.utils import load_icon
 
 logger = logging.getLogger(__name__)
 
@@ -81,9 +81,12 @@ def main() -> None:
 
     server_name = default_ipc_server_name()
     pending_ipc_request: dict[str, Any] | None = None
-    if args.action:
+    requested_action = str(args.action or "").strip()
+    requested_task = str(getattr(args, "task", "") or "").strip()
+    if requested_action or requested_task:
         payload: dict[str, Any] = {
-            "action": args.action,
+            "action": requested_action or requested_task,
+            "task": requested_task,
             "text": args.text,
             "source": args.source,
             "target": args.target,
@@ -98,11 +101,11 @@ def main() -> None:
                 print(response.get("message") or response.get("error") or json.dumps(response))
             sys.exit(0 if response.get("ok") else 1)
 
-        if args.action == "status":
+        if requested_action == "status":
             out = {"ok": False, "running": False, "message": "Screen Translate is not running."}
             print(json.dumps(out) if args.json else out["message"])
             sys.exit(1)
-        if args.action == "quit":
+        if requested_action == "quit":
             out = {"ok": True, "running": False, "message": "Screen Translate is not running."}
             print(json.dumps(out) if args.json else out["message"])
             sys.exit(0)

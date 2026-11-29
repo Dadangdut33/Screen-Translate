@@ -48,6 +48,7 @@ _SETTINGS_NAV_ICONS: dict[str, str] = {
     "OCR Key Override": "mdi6.key-variant",
     "Translation": "mdi6.translate",
     "Hotkeys": "mdi6.keyboard-outline",
+    "Quick Menu": "mdi6.menu",
     "Appearance": "mdi6.palette-outline",
 }
 
@@ -97,12 +98,21 @@ class SettingsPage(QWidget):
 
     # ------------------------------------------------------------------
 
+    def open_page(self, label: str) -> None:
+        """Select a settings subpage by sidebar label."""
+        if self._nav_list is None:
+            return
+        for row in range(self._nav_list.count()):
+            item = self._nav_list.item(row)
+            if item is not None and item.text() == label:
+                self._nav_list.setCurrentRow(row)
+                break
+
     def open_ocr_setup(self, engine: str) -> None:
         """Open setup without activating an engine that is still being installed."""
         from screen_translate.core.ocr.catalog import OCR_ENGINES
 
-        if self._nav_list is not None:
-            self._nav_list.setCurrentRow(2)
+        self.open_page("OCR")
         if engine in OCR_ENGINES:
             self._ocr_sections.setCurrentItem(engine)
             self._ocr_stack.setCurrentIndex(OCR_ENGINES.index(engine))
@@ -139,6 +149,7 @@ class SettingsPage(QWidget):
             ("OCR Key Override", build_ocr_overrides_page(self)),
             ("Translation", lambda: build_translation_page(self)),
             ("Hotkeys", build_hotkeys_page(self)),
+            ("Quick Menu", build_snip_menu_page(self)),
             ("Appearance", build_appearance_page(self)),
         ]
 

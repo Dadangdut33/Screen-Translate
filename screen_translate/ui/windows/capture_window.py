@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from PyQt6.QtCore import QPoint, QRect, Qt, pyqtSlot
 from PyQt6.QtGui import (
@@ -187,10 +187,14 @@ class CaptureWindow(QWidget):
 
     @pyqtSlot()
     @pyqtSlot(bool)
-    def trigger_capture(self, lens: bool = False) -> None:
+    def trigger_capture(
+        self,
+        lens: bool = False,
+        task_context: dict[str, Any] | None = None,
+    ) -> None:
         """Grab the screen region beneath this window and start OCR."""
 
-        if self.controller.capture_unavailable_reason():
+        if not (task_context and task_context.get("ocr_engine")) and self.controller.capture_unavailable_reason():
             return
         self._sync_mode_ui()
         geo = self.geometry()
@@ -280,9 +284,25 @@ class CaptureWindow(QWidget):
                         source="capture-window",
                     )
                 if lens:
-                    self.controller.run_lens_ocr(pil_img, anchor_rect=capture_rect, run_id=run_id)
+                    self.controller.run_lens_ocr(
+                        pil_img,
+                        anchor_rect=capture_rect,
+                        run_id=run_id,
+                        task_context=task_context,
+                    )
                 else:
-                    self.controller.run_ocr(pil_img, run_id=run_id)
+                    action = (
+                        str(task_context.get("after_capture_action", "translate"))
+                        if task_context and task_context.get("override_after_capture")
+                        else "translate"
+                    )
+                    self.controller.execute_snip_action(
+                        action,
+                        pil_img,
+                        anchor_rect=capture_rect,
+                        run_id=run_id,
+                        task_context=task_context,
+                    )
             else:
                 logger.error(
                     "Screen capture failed for rect %s. This can happen on Linux/Wayland when "

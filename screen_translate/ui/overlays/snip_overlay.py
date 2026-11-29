@@ -1,18 +1,20 @@
-"""Per-monitor full-screen snip overlay with ShareX-style selection action bar."""
+"""Per-monitor full-screen snip overlay with customizable quick selection action bar."""
 
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from PyQt6.QtCore import QPoint, QRect, Qt
 from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import QApplication, QFrame, QHBoxLayout, QWidget
-from qfluentwidgets import PrimaryPushButton, PushButton, ToolButton
+from qfluentwidgets import PrimaryPushButton, PushButton, ToolButton, isDarkTheme, setCustomStyleSheet, themeColor
 
 from screen_translate.core.ocr_images import new_ocr_run_id
+from screen_translate.ui.hotkeys import load_snip_menu_items, resolve_snip_item_colors
 from screen_translate.ui.screen_capture import capture_rect_image, pixmap_to_pil, save_cropped_image
-from screen_translate.ui.widgets.icons import load_qta_icon
+from screen_translate.ui.widgets.icons import load_colored_qta_icon
 
 if TYPE_CHECKING:
     from screen_translate.ui.controller import AppController
@@ -21,74 +23,139 @@ logger = logging.getLogger(__name__)
 
 
 class _SnipActionBar(QFrame):
-    """Compact ShareX-style toolbar anchored near the selected snip region."""
+    """Compact quick action toolbar anchored near the selected snip region."""
 
-    def __init__(self, on_action: object, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        controller: AppController,
+        on_action: Callable[[str, dict[str, Any] | None], None],
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
+        self.controller = controller
+        self._on_action = on_action
         self.setObjectName("SnipActionBar")
-        self.setStyleSheet(
-            """
-            QFrame#SnipActionBar {
-                background-color: rgba(30, 30, 34, 240);
-                border: 1px solid rgba(255, 255, 255, 48);
-                border-radius: 8px;
-            }
-            """
-        )
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(6, 5, 6, 5)
-        layout.setSpacing(4)
+        self._layout = QHBoxLayout(self)
+        self._layout.setContentsMargins(6, 5, 6, 5)
+        self._layout.setSpacing(4)
+        self._action_buttons: dict[str, QWidget] = {}
+        self.btn_translate: QWidget | None = None
+        self.btn_lens: QWidget | None = None
+        self.btn_ocr: QWidget | None = None
+        self.btn_grab_result: QWidget | None = None
+        self.btn_copy_img: QWidget | None = None
+        self.btn_save_img: QWidget | None = None
+        self.btn_reselect: QWidget | None = None
+        self.btn_cancel: QWidget | None = None
+        self.rebuild_actions()
 
-        self.btn_translate = PrimaryPushButton("OCR & Translate", self)
-        self.btn_translate.setObjectName("snip_action_translate")
-        self.btn_translate.clicked.connect(lambda: on_action("translate"))  # type: ignore[operator]
+    def _apply_bar_theme(self) -> None:
+        if isDarkTheme():
+            self.setStyleSheet(
+                """
+                QFrame#SnipActionBar {
+                    background-color: rgba(30, 30, 34, 240);
+                    border: 1px solid rgba(255, 255, 255, 48);
+                    border-radius: 8px;
+                }
+                """
+            )
+        else:
+            self.setStyleSheet(
+                """
+                QFrame#SnipActionBar {
+                    background-color: rgba(248, 248, 250, 242);
+                    border: 1px solid rgba(0, 0, 0, 36);
+                    border-radius: 8px;
+                }
+                """
+            )
 
-        self.btn_lens = PushButton("Overlay (Lens)", self)
-        self.btn_lens.setObjectName("snip_action_lens")
-        self.btn_lens.setIcon(load_qta_icon("mdi6.google-lens"))
-        self.btn_lens.clicked.connect(lambda: on_action("lens"))  # type: ignore[operator]
+    def rebuild_actions(self) -> None:
+        """Rebuild action bar buttons from customizable snip_menu_items settings."""
+        self._apply_bar_theme()
+        while self._layout.count():
+            item = self._layout.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.deleteLater()
+        self._action_buttons.clear()
+        self.btn_translate = None
+        self.btn_lens = None
+        self.btn_ocr = None
+        self.btn_grab_result = None
+        self.btn_copy_img = None
+        self.btn_save_img = None
+        self.btn_reselect = None
+        self.btn_cancel = None
 
-        self.btn_ocr = PushButton("OCR Only", self)
-        self.btn_ocr.setObjectName("snip_action_ocr_only")
-        self.btn_ocr.clicked.connect(lambda: on_action("ocr_only"))  # type: ignore[operator]
+        dark = isDarkTheme()
+        accent_hex = themeColor().name()
+        items = [item for item in load_snip_menu_items(self.controller.settings) if item.get("enabled", True)]
+        for idx, entry in enumerate(items):
+            action = str(entry.get("action", "translate"))
+            label = str(entry.get("label", action))
+            show_text = bool(entry.get("show_text", True))
+            task_overrides = entry.get("task_settings") if isinstance(entry.get("task_settings"), dict) else None
+            is_primary = idx == 0 and str(entry.get("button_color", "auto")) in {"auto", "primary"}
+            bg_hex, icon_hex, text_hex = resolve_snip_item_colors(
+                entry,
+                is_dark=dark,
+                is_primary=is_primary,
+                accent_hex=accent_hex,
+            )
+            icon = load_colored_qta_icon(str(entry.get("icon", "")), icon_hex)
 
-        self.btn_copy_img = ToolButton(load_qta_icon("mdi6.content-copy"), self)
-        self.btn_copy_img.setObjectName("snip_action_copy_image")
-        self.btn_copy_img.setToolTip("Copy selected image to clipboard")
-        self.btn_copy_img.clicked.connect(lambda: on_action("copy_image"))  # type: ignore[operator]
+            if show_text:
+                btn: QWidget = PrimaryPushButton(label, self) if idx == 0 else PushButton(label, self)
+                btn.setIcon(icon)  # type: ignore[attr-defined]
+            else:
+                btn = ToolButton(icon, self)
+                btn.setToolTip(label)
+            if idx != 0 or not show_text:
+                btn.setToolTip(label)
+            if bg_hex is not None or text_hex is not None:
+                styles: list[str] = []
+                if bg_hex is not None:
+                    base_c = QColor(bg_hex)
+                    hover_c = base_c.lighter(115).name() if dark else base_c.darker(108).name()
+                    pressed_c = base_c.darker(115).name()
+                    border_c = "rgba(255, 255, 255, 40)" if dark else "rgba(0, 0, 0, 35)"
+                    styles.append(
+                        f"background-color: {bg_hex}; border: 1px solid {border_c}; border-radius: 6px;"
+                    )
+                    if text_hex is not None:
+                        styles.append(f"color: {text_hex};")
+                    qss = (
+                        f"PushButton, PrimaryPushButton, ToolButton {{ {' '.join(styles)} }} "
+                        f"PushButton:hover, PrimaryPushButton:hover, ToolButton:hover {{ background-color: {hover_c}; }} "
+                        f"PushButton:pressed, PrimaryPushButton:pressed, ToolButton:pressed {{ background-color: {pressed_c}; }}"
+                    )
+                else:
+                    qss = f"PushButton, PrimaryPushButton, ToolButton {{ color: {text_hex}; }}"
+                setCustomStyleSheet(btn, qss, qss)
+            btn.setObjectName(f"snip_action_{action}")
+            btn.clicked.connect(  # type: ignore[attr-defined]
+                lambda _checked=False, act=action, ov=task_overrides: self._on_action(act, ov)
+            )
+            self._layout.addWidget(btn)
+            self._action_buttons.setdefault(action, btn)
 
-        self.btn_save_img = ToolButton(load_qta_icon("mdi6.content-save-outline"), self)
-        self.btn_save_img.setObjectName("snip_action_save_image")
-        self.btn_save_img.setToolTip("Save selected image…")
-        self.btn_save_img.clicked.connect(lambda: on_action("save_image"))  # type: ignore[operator]
-
-        self.btn_reselect = ToolButton(load_qta_icon("mdi6.selection-drag"), self)
-        self.btn_reselect.setObjectName("snip_action_reselect")
-        self.btn_reselect.setToolTip("Reselect area")
-        self.btn_reselect.clicked.connect(lambda: on_action("reselect"))  # type: ignore[operator]
-
-        self.btn_cancel = ToolButton(load_qta_icon("mdi6.close"), self)
-        self.btn_cancel.setObjectName("snip_action_cancel")
-        self.btn_cancel.setToolTip("Cancel (Esc)")
-        self.btn_cancel.clicked.connect(lambda: on_action("cancel"))  # type: ignore[operator]
-
-        for widget in (
-            self.btn_translate,
-            self.btn_lens,
-            self.btn_ocr,
-            self.btn_copy_img,
-            self.btn_save_img,
-            self.btn_reselect,
-            self.btn_cancel,
-        ):
-            layout.addWidget(widget)
+        self.btn_translate = self._action_buttons.get("translate")
+        self.btn_lens = self._action_buttons.get("lens")
+        self.btn_ocr = self._action_buttons.get("ocr_only")
+        self.btn_grab_result = self._action_buttons.get("grab_result")
+        self.btn_copy_img = self._action_buttons.get("copy_image")
+        self.btn_save_img = self._action_buttons.get("save_image")
+        self.btn_reselect = self._action_buttons.get("reselect")
+        self.btn_cancel = self._action_buttons.get("cancel")
         self.adjustSize()
 
 
 class SnipOverlay(QWidget):
     """Full-screen, semi-transparent overlay on a single monitor.
 
-    The user draws a rubber-band rectangle; on mouse release either a ShareX-style
+    The user draws a rubber-band rectangle; on mouse release either a quick
     action bar is shown near the selection or the configured direct action runs.
     Multiple instances are created (one per monitor) and coordinated
     by :class:`~screen_translate.ui.controller.AppController`.
@@ -115,6 +182,7 @@ class SnipOverlay(QWidget):
         self._active = False
         self._selecting = False
         self._mode = "menu"
+        self._task_context: dict[str, Any] | None = None
 
         self.setWindowTitle(f"Snip Overlay (Screen {screen_index + 1})")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -126,7 +194,7 @@ class SnipOverlay(QWidget):
             | Qt.WindowType.Tool
         )
 
-        self.action_bar = _SnipActionBar(self._on_action_chosen, self)
+        self.action_bar = _SnipActionBar(controller, self._on_action_chosen, self)
         self.action_bar.hide()
 
         # Apply geometry of target screen
@@ -138,7 +206,12 @@ class SnipOverlay(QWidget):
     # Public API
     # ------------------------------------------------------------------
 
-    def start_snip(self, *, mode: str = "menu") -> None:
+    def start_snip(
+        self,
+        *,
+        mode: str = "menu",
+        task_context: dict[str, Any] | None = None,
+    ) -> None:
         """Capture the full screen image and display this overlay."""
         screens = QApplication.screens()
         if self.screen_index >= len(screens):
@@ -151,6 +224,8 @@ class SnipOverlay(QWidget):
         self._selecting = False
         self._active = True
         self._mode = mode
+        self._task_context = dict(task_context) if task_context is not None else None
+        self.action_bar.rebuild_actions()
         self.action_bar.hide()
 
         self.setWindowTitle(f"Snip Overlay (Screen {self.screen_index + 1})")
@@ -196,7 +271,7 @@ class SnipOverlay(QWidget):
             self.update()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
-        """Finish selection and either show the ShareX action bar or run directly."""
+        """Finish selection and either show the quick action bar or run directly."""
         if event.button() == Qt.MouseButton.LeftButton and self._selecting and self._start:
             self._selecting = False
             self._current = event.pos()
@@ -213,6 +288,8 @@ class SnipOverlay(QWidget):
             self._capture_selection(chosen)
 
     def _should_show_action_menu(self) -> bool:
+        if self._task_context and self._task_context.get("override_after_capture"):
+            return bool(self._task_context.get("show_quick_menu", False))
         return self._mode == "menu" and bool(self.controller.settings.get("snip_show_action_menu", True))
 
     def _position_action_bar(self, sel: QRect) -> None:
@@ -234,7 +311,11 @@ class SnipOverlay(QWidget):
         self.action_bar.show()
         self.action_bar.raise_()
 
-    def _on_action_chosen(self, action: str) -> None:
+    def _on_action_chosen(
+        self,
+        action: str,
+        item_task_overrides: dict[str, Any] | None = None,
+    ) -> None:
         if action == "cancel":
             self._cancel_all()
             return
@@ -245,7 +326,8 @@ class SnipOverlay(QWidget):
             self._selecting = False
             self.update()
             return
-        self._capture_selection(action)
+        merged_ctx = self.controller.merge_task_contexts(self._task_context, item_task_overrides)
+        self._capture_selection(action, task_context=merged_ctx)
 
     def paintEvent(self, event: object) -> None:
         """Draw screenshot background + semi-transparent mask + selection rect."""
@@ -284,7 +366,12 @@ class SnipOverlay(QWidget):
             return QRect()
         return QRect(self._start, self._current).normalized()
 
-    def _capture_selection(self, action: str = "translate") -> None:
+    def _capture_selection(
+        self,
+        action: str = "translate",
+        *,
+        task_context: dict[str, Any] | None = None,
+    ) -> None:
         """Crop the screen pixmap to the selection and run the chosen action."""
         sel = self._selection_rect()
         if sel.width() < 4 or sel.height() < 4:
@@ -318,6 +405,7 @@ class SnipOverlay(QWidget):
             cropped = self._screen_pixmap.copy(crop_rect)
             pil_image = pixmap_to_pil(cropped)
 
+        effective_ctx = task_context if task_context is not None else self._task_context
         self._cancel_all()
         QApplication.processEvents()
 
@@ -338,7 +426,13 @@ class SnipOverlay(QWidget):
                     tag="snip_cropped",
                     source="snip-overlay",
                 )
-            self.controller.execute_snip_action(action, pil_image, anchor_rect=capture_rect, run_id=run_id)
+            self.controller.execute_snip_action(
+                action,
+                pil_image,
+                anchor_rect=capture_rect,
+                run_id=run_id,
+                task_context=effective_ctx,
+            )
         else:
             logger.error("Snip capture failed for rect %s", capture_rect.getRect())
 

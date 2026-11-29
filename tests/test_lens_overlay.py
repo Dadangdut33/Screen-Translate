@@ -1,4 +1,4 @@
-"""Tests for Google-Lens overlay rendering, batch translation, and ShareX snip action bar."""
+"""Tests for Google-Lens overlay rendering, batch translation, and snip action bar."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from screen_translate.config import settings as settings_module
 from screen_translate.config.settings import SettingsManager
 from screen_translate.core.ocr.base import OCRTextBlock
 from screen_translate.core.ocr.vision import VisionOverlayResult
+from screen_translate.ui import hotkeys
 from screen_translate.ui.controller import AppController, translate_blocks_with_backend
 from screen_translate.ui.ocr_controller import OCRController
 from screen_translate.ui.overlays.snip_overlay import SnipOverlay
@@ -113,7 +114,7 @@ def test_snip_overlay_shows_action_bar_by_default_and_respects_direct_mode(app, 
         assert not overlay.action_bar.isHidden()
         ctrl.execute_snip_action.assert_not_called()
 
-        # Clicking Lens action button in the ShareX bar dispatches "lens".
+        # Clicking Lens action button in the quick action bar dispatches "lens".
         overlay.action_bar.btn_lens.click()
         ctrl.execute_snip_action.assert_called_once()
         assert ctrl.execute_snip_action.call_args.args[0] == "lens"
@@ -274,6 +275,83 @@ def test_detached_window_context_menu_actions(app, monkeypatch, tmp_path):
         assert QColor(win.font_color()).name().lower() == "#aabbcc"
     finally:
         win.close()
+        ctrl.ocr._closed = True
+        ctrl.deleteLater()
+        app.processEvents()
+
+
+def test_custom_snip_menu_items_and_grab_result_visibility_workflow(app, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
+    settings = SettingsManager()
+    settings.set("save_history", False)
+
+    # Customize the Snip quick menu: keep only Grab Result (renamed) and Cancel
+    hotkeys.save_snip_menu_items(
+        settings,
+        [
+            {
+                "id": "custom_grab",
+                "label": "Grab Translation",
+                "action": "grab_result",
+                "icon": "mdi6.star-outline",
+                "show_text": True,
+                "enabled": True,
+            },
+            {
+                "id": "cancel",
+                "label": "Dismiss",
+                "action": "cancel",
+                "icon": "mdi6.close",
+                "show_text": False,
+                "enabled": True,
+            },
+        ],
+    )
+
+    ctrl = AppController(settings)
+    overlay = SnipOverlay(ctrl, screen_index=0)
+    ctrl.snip_overlays = [overlay]
+    qw = DetachedWindow(ctrl, "q")
+    rw = DetachedWindow(ctrl, "res")
+    ctrl.query_window = qw
+    ctrl.result_window = rw
+    qw.hide()
+    rw.hide()
+
+    try:
+        overlay.action_bar.rebuild_actions()
+        assert overlay.action_bar.btn_grab_result is not None
+        assert overlay.action_bar.btn_grab_result.text() == "Grab Translation"  # type: ignore[attr-defined]
+        assert overlay.action_bar.btn_translate is None
+
+        # Grab Result copies translated text to clipboard without showing query/result windows by default
+        ctrl._pending_ocr_grab_result = True
+        ctrl._pending_history_query = "Bonjour"
+        ctrl._active_task_context = None
+        ctrl._on_translation_done("Hello clipped")
+        app.processEvents()
+        assert ctrl.grab_latest_result_to_clipboard() == "Hello clipped"
+        assert qw.isVisible() is False
+        assert rw.isVisible() is False
+
+        # Custom workflow overriding visibility to show ONLY Result Window and hide Query Window
+        ctrl._pending_ocr_grab_result = True
+        ctrl._pending_history_query = "Bonjour"
+        ctrl._active_task_context = {
+            "override_visibility": True,
+            "show_query_after": "no",
+            "show_result_after": "yes",
+        }
+        ctrl._on_translation_done("Visible result")
+        app.processEvents()
+        assert qw.isVisible() is False
+        assert rw.isVisible() is True
+    finally:
+        overlay.cancel()
+        overlay.deleteLater()
+        qw.close()
+        rw.close()
         ctrl.ocr._closed = True
         ctrl.deleteLater()
         app.processEvents()

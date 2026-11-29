@@ -6,7 +6,7 @@ import sys
 from typing import Any
 
 from PyQt6.QtWidgets import QVBoxLayout, QWidget
-from qfluentwidgets import ComboBox
+from qfluentwidgets import ComboBox, PushButton
 
 from screen_translate.ui.widgets import (
     SettingsCardGroup,
@@ -16,10 +16,12 @@ from screen_translate.ui.widgets import (
 )
 
 from .common import bind_combo, bind_combo_with_callback
+from .hotkey_task_dialog import SnipMenuEditorDialog
 
 _SNIP_ACTION_ITEMS: tuple[tuple[str, str], ...] = (
-    ("OCR & Translate", "translate"),
+    ("OCR and Translate", "translate"),
     ("Translate Overlay (Lens)", "lens"),
+    ("Grab Result (OCR → Translate → Copy)", "grab_result"),
     ("OCR Only (Copy Text)", "ocr_only"),
     ("Copy Image", "copy_image"),
     ("Save Image…", "save_image"),
@@ -30,6 +32,20 @@ def refresh_capture_window_ui(dialog: Any) -> None:
     """Apply capture-mode UI changes immediately to the capture window."""
     if dialog.controller.capture_window:
         dialog.controller.capture_window._sync_mode_ui()
+
+
+def _build_snip_menu_editor_button(dialog: Any) -> PushButton:
+    btn = PushButton("Open Quick Menu settings…")
+    btn.setIcon(load_qta_icon("mdi6.menu"))
+
+    def _open() -> None:
+        if hasattr(dialog, "open_page"):
+            dialog.open_page("Quick Menu")
+        else:
+            SnipMenuEditorDialog(dialog.controller, dialog).exec()
+
+    btn.clicked.connect(_open)
+    return btn
 
 
 def _build_snip_default_action_combo(dialog: Any) -> ComboBox:
@@ -86,10 +102,17 @@ def build_capture_page(dialog: Any) -> QWidget:
             make_switch_setting_card(
                 icon=load_qta_icon("mdi6.menu"),
                 title="Show action menu after snip selection",
-                content="Display a ShareX-style toolbar to choose OCR & Translate, Lens Overlay, OCR Only, Copy, or Save.",
+                content="Display a quick toolbar to choose OCR and Translate, Lens Overlay, Grab Result, OCR Only, Copy, or Save.",
                 checked=bool(dialog.s.get("snip_show_action_menu", True)),
                 on_changed=lambda value: dialog.s.set("snip_show_action_menu", value),
                 parent=grp_mode,
+            ),
+            WidgetSettingCard(
+                load_qta_icon("mdi6.palette-swatch-outline"),
+                "Customize snip quick menu",
+                "Reorder buttons, rename labels, customize icons, or add workflow overrides to the post-snip toolbar.",
+                _build_snip_menu_editor_button(dialog),
+                grp_mode,
             ),
             WidgetSettingCard(
                 load_qta_icon("mdi6.gesture-tap-button"),

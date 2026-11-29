@@ -1236,37 +1236,35 @@ class MainWindow(FluentWindow):
 
     @pyqtSlot(str)
     def _on_ocr_result(self, text: str) -> None:
-        """Populate query area with recognised text."""
-        self.tb_query.setPlainText(text)
-        if self.controller.query_window:
-            self.controller.query_window.set_text(text)
-        # Restore hidden windows
-        s = self.controller.settings
-        if s.get("hide_mw_on_cap", False):
+        """Populate query area with recognised text and apply window visibility rules."""
+        if self.controller.should_update_main_window():
+            self.tb_query.setPlainText(text)
+            if self.controller.query_window:
+                self.controller.query_window.set_text(text)
+        # Restore hidden windows according to task visibility overrides or global defaults
+        if self.controller.should_restore_main_after_capture():
             self.show_and_raise()
-        if self.controller.query_window and s.get(
-            "show_query_window_after_capture", True
-        ):
+        if self.controller.query_window and self.controller.should_show_query_after_capture():
             self.controller.query_window.setVisible(bool(text.strip()))
-        if self.controller.result_window and s.get(
-            "show_result_window_after_capture", True
-        ):
+        if self.controller.result_window and self.controller.should_show_result_after_capture():
             self.controller.result_window.setVisible(True)
 
     @pyqtSlot(str)
     def _on_translation_result(self, text: str) -> None:
         """Populate result area with translated text."""
-        self.tb_result.setPlainText(text)
-        if self.controller.result_window:
-            self.controller.result_window.set_text(text)
+        if self.controller.should_update_main_window():
+            self.tb_result.setPlainText(text)
+            if self.controller.result_window:
+                self.controller.result_window.set_text(text)
 
     @pyqtSlot(str, str)
     def _on_lens_completed(self, original_text: str, translated_text: str) -> None:
         """Store Lens OCR/translation results without showing independent floating windows."""
-        if original_text:
-            self.tb_query.setPlainText(original_text)
-        if translated_text:
-            self.tb_result.setPlainText(translated_text)
+        if self.controller.should_update_main_window():
+            if original_text:
+                self.tb_query.setPlainText(original_text)
+            if translated_text:
+                self.tb_result.setPlainText(translated_text)
 
     # ------------------------------------------------------------------
     # Navigation helpers

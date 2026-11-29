@@ -13,7 +13,14 @@ from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 
 from screen_translate import __version__
-from screen_translate.ui.hotkeys import dispatch_hotkey_action, platform_hotkey_status
+from screen_translate.ui.hotkeys import (
+    binding_display_title,
+    dispatch_hotkey_action,
+    find_binding_by_ipc_name,
+    load_hotkey_bindings,
+    normalize_ipc_name,
+    platform_hotkey_status,
+)
 
 if TYPE_CHECKING:
     from screen_translate.ui.controller import AppController
@@ -27,6 +34,10 @@ IPC_ACTIONS: tuple[str, ...] = (
     "snip-ocr",
     "capture",
     "capture-lens",
+    "capture-screen",
+    "capture-monitor",
+    "capture-region",
+    "grab-result",
     "translate",
     "show",
     "hide",
@@ -42,6 +53,10 @@ _ACTION_TO_HOTKEY: dict[str, str] = {
     "snip-ocr": "snip_ocr",
     "capture": "capture",
     "capture-lens": "capture_lens",
+    "capture-screen": "capture_screen",
+    "capture-monitor": "capture_monitor",
+    "capture-region": "capture_region",
+    "grab-result": "grab_result",
     "show": "show_main",
 }
 
@@ -69,8 +84,17 @@ def build_cli_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--action",
-        choices=IPC_ACTIONS,
-        help="Send an action to the running instance (or start silently and run it).",
+        default="",
+        help=(
+            "Built-in action ("
+            + ", ".join(IPC_ACTIONS)
+            + ") or a custom hotkey IPC name."
+        ),
+    )
+    parser.add_argument(
+        "--task",
+        default="",
+        help="Trigger a custom hotkey task workflow by its configured IPC name.",
     )
     parser.add_argument("--text", default="", help="Text to translate when --action translate is used.")
     parser.add_argument("--source", default="", help="Optional source language code override.")
@@ -129,8 +153,13 @@ def send_ipc_command(
 def handle_ipc_request(controller: AppController, request: dict[str, Any]) -> dict[str, Any]:
     """Execute one IPC request on the GUI thread and return a JSON-serializable response."""
     action = str(request.get("action", "")).strip()
+    task_name = str(request.get("task", "")).strip()
+    lookup_name = task_name or action
+    custom_binding: dict[str, Any] | None = None
     if action not in IPC_ACTIONS:
-        return {"ok": False, "error": f"Unknown IPC action: {action}"}
+        custom_binding = find_binding_by_ipc_name(controller.settings, lookup_name)
+        if custom_binding is None:
+            return {"ok": False, "error": f"Unknown IPC action or task: {lookup_name}"}
 
     source = str(request.get("source", "")).strip()
     target = str(request.get("target", "")).strip()
@@ -144,7 +173,37 @@ def handle_ipc_request(controller: AppController, request: dict[str, Any]) -> di
     if (source or target or engine) and controller.main_window is not None:
         controller.main_window._restore_state()
 
+    if custom_binding is not None:
+        task_action = str(custom_binding.get("action", "snip"))
+        ts = custom_binding.get("task_settings")
+        ocr_override = ts.get("ocr_engine") if isinstance(ts, dict) and ts.get("override_languages") else ""
+        if (
+            task_action not in {"grab_result", "show_main", "toggle_main"}
+            and not ocr_override
+            and (reason := controller.capture_unavailable_reason())
+        ):
+            return {"ok": False, "error": reason}
+        QTimer.singleShot(
+            0,
+            lambda act=task_action, b=dict(custom_binding): dispatch_hotkey_action(
+                controller, act, binding=b
+            ),
+        )
+        return {
+            "ok": True,
+            "message": f"Triggered custom task '{normalize_ipc_name(lookup_name)}' ({binding_display_title(custom_binding)}).",
+        }
+
     if action == "status":
+        custom_tasks = [
+            {
+                "ipc_name": str(b.get("ipc_name", "")),
+                "title": binding_display_title(b),
+                "action": str(b.get("action", "")),
+            }
+            for b in load_hotkey_bindings(controller.settings)
+            if b.get("ipc_name")
+        ]
         return {
             "ok": True,
             "running": True,
@@ -153,6 +212,7 @@ def handle_ipc_request(controller: AppController, request: dict[str, Any]) -> di
             "ocr_ready": controller.ocr.ready_engines(),
             "translation_backend": controller.active_backend_name(),
             "hotkeys": platform_hotkey_status(),
+            "custom_tasks": custom_tasks,
         }
 
     if action == "show":
@@ -187,7 +247,24 @@ def handle_ipc_request(controller: AppController, request: dict[str, Any]) -> di
         controller.translate_text(text)
         return {"ok": True, "message": "Translation started."}
 
-    if action in {"snip", "snip-translate", "snip-lens", "snip-ocr", "capture", "capture-lens"}:
+    if action == "grab-result":
+        if hasattr(controller, "grab_latest_result_to_clipboard"):
+            copied = controller.grab_latest_result_to_clipboard()
+            if copied:
+                return {"ok": True, "message": "Copied latest translation result.", "text": copied}
+            return {"ok": False, "error": "No translated result is available yet."}
+
+    if action in {
+        "snip",
+        "snip-translate",
+        "snip-lens",
+        "snip-ocr",
+        "capture",
+        "capture-lens",
+        "capture-screen",
+        "capture-monitor",
+        "capture-region",
+    }:
         if reason := controller.capture_unavailable_reason():
             return {"ok": False, "error": reason}
         hotkey_action = _ACTION_TO_HOTKEY[action]

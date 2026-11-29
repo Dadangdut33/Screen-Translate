@@ -1,4 +1,4 @@
-"""Tests for pynput cross-OS hotkeys, ShareX-style custom bindings, and IPC CLI."""
+"""Tests for pynput cross-OS hotkeys, custom task bindings, and IPC CLI."""
 
 from __future__ import annotations
 
@@ -7,14 +7,23 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from PyQt6.QtCore import Qt, QThread
+from PyQt6.QtCore import QSize, Qt, QThread
 from PyQt6.QtGui import QKeyEvent
 
 from screen_translate.config import settings as settings_module
 from screen_translate.config.settings import SettingsManager
 from screen_translate.ipc import IPCServer, handle_ipc_request, parse_cli_args, send_ipc_command
 from screen_translate.ui import hotkeys
-from screen_translate.ui.pages.settings.hotkeys import HotkeyBindingsEditor, key_event_to_shortcut
+from screen_translate.ui.pages.settings.hotkey_task_dialog import HotkeyTaskDialog, SnipMenuEditorDialog
+from screen_translate.ui.pages.settings.hotkeys import (
+    HotkeyBindingsEditor,
+    ShortcutRecorderButton,
+    key_event_to_shortcut,
+    pynput_key_to_name,
+)
+from screen_translate.ui.pages.settings.snip_menu import SnipMenuEditorWidget
+from screen_translate.ui.widgets import IconPickerToolButton
+from screen_translate.ui.widgets.icons import load_qta_icon
 
 
 def test_format_pynput_hotkey_and_key_event():
@@ -75,20 +84,67 @@ def test_platform_hotkey_status_across_os(monkeypatch, plat, session, display, e
 
 
 def test_hotkey_editor_add_reset_and_live_reload(app, monkeypatch, tmp_path):
+    from PyQt6.QtWidgets import QDialog
+
+    from screen_translate.ui.pages.settings import hotkeys as hotkeys_settings
+
     monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
     settings = SettingsManager()
     mgr = Mock()
     mgr.last_error = ""
     mgr.active_count = 2
-    ctrl = SimpleNamespace(settings=settings, hotkey_manager=mgr)
+    ctrl = SimpleNamespace(settings=settings, hotkey_manager=mgr, available_backend_names=lambda: ["None"])
+
+    confirm_result = [False]
+    confirm_mock = Mock(side_effect=lambda *_a, **_kw: confirm_result[0])
+    monkeypatch.setattr(hotkeys_settings, "confirm_reset_defaults", confirm_mock)
+
+    add_accept = [False]
+
+    def fake_exec(self) -> int:
+        return int(QDialog.DialogCode.Accepted if add_accept[0] else QDialog.DialogCode.Rejected)
+
+    monkeypatch.setattr(hotkeys_settings.HotkeyTaskDialog, "exec", fake_exec)
 
     editor = HotkeyBindingsEditor(ctrl)
     try:
         initial = editor.table.rowCount()
+        # Canceling Add dialog does not add a row
+        editor.btn_add.click()
+        assert editor.table.rowCount() == initial
+
+        # Accepting Add dialog appends the new binding
+        add_accept[0] = True
         editor.btn_add.click()
         assert editor.table.rowCount() == initial + 1
         assert mgr.reload.called
+
+        # Declining modal confirmation leaves added shortcut intact
         editor.btn_reset.click()
+        assert confirm_mock.call_count == 1
+        assert editor.table.rowCount() == initial + 1
+
+        # Delete confirmation: cancel keeps row, confirm removes it
+        delete_confirm = [False]
+        monkeypatch.setattr(
+            hotkeys_settings,
+            "confirm_action",
+            Mock(side_effect=lambda *_a, **_kw: delete_confirm[0]),
+        )
+        editor.table.selectRow(initial)
+        editor.btn_remove.click()
+        assert editor.table.rowCount() == initial + 1
+
+        delete_confirm[0] = True
+        editor.btn_remove.click()
+        assert editor.table.rowCount() == initial
+
+        # Accepting modal confirmation restores defaults
+        editor.btn_add.click()
+        assert editor.table.rowCount() == initial + 1
+        confirm_result[0] = True
+        editor.btn_reset.click()
+        assert confirm_mock.call_count == 2
         assert editor.table.rowCount() == len(hotkeys.default_hotkey_bindings())
     finally:
         editor.deleteLater()
@@ -156,3 +212,436 @@ def test_cli_parse_and_ipc_server_round_trip(app, monkeypatch, tmp_path):
 
 def test_ipc_missing_server_returns_none(app):
     assert send_ipc_command(f"nonexistent-{uuid.uuid4().hex}", {"action": "status"}, timeout_ms=300) is None
+
+
+def test_hotkey_duplicate_and_task_workflow_dialog(app, monkeypatch, tmp_path):
+    from PIL import Image
+
+    from screen_translate.ui.pages.settings import hotkeys as hotkeys_settings
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    settings = SettingsManager()
+    mgr = Mock()
+    mgr.last_error = ""
+    mgr.active_count = 2
+    ctrl = SimpleNamespace(settings=settings, hotkey_manager=mgr, available_backend_names=lambda: ["None"])
+
+    custom_icon = tmp_path / "custom_icon.png"
+    Image.new("RGBA", (24, 24), (255, 80, 0, 255)).save(custom_icon)
+    assert not load_qta_icon(str(custom_icon)).isNull()
+
+    editor = HotkeyBindingsEditor(ctrl)
+    try:
+        before = editor.table.rowCount()
+        # Canceling duplicate confirmation leaves count unchanged
+        monkeypatch.setattr(hotkeys_settings, "confirm_action", Mock(return_value=False))
+        editor.duplicate_binding(0)
+        assert editor.table.rowCount() == before
+
+        # Confirming duplicate clones row
+        monkeypatch.setattr(hotkeys_settings, "confirm_action", Mock(return_value=True))
+        editor.duplicate_binding(0)
+        assert editor.table.rowCount() == before + 1
+        bindings = hotkeys.load_hotkey_bindings(settings)
+        assert "(Copy)" in bindings[1]["description"]
+        assert bindings[1]["shortcut"] == ""
+
+        dlg = HotkeyTaskDialog(ctrl, bindings[1])
+        try:
+            dlg._ed_desc.setText("Silent Grab Result")
+            dlg._ed_ipc.setText("Silent Grab!")
+            dlg._btn_icon.set_icon_name(str(custom_icon))
+            dlg._chk_override_after.setChecked(True)
+            dlg._chk_quick_menu.setChecked(False)
+            dlg._cb_after_action.setCurrentIndex(dlg._cb_after_action.findData("grab_result"))
+            dlg._chk_override_vis.setChecked(True)
+            dlg._tri_hide_mw.setCurrentIndex(dlg._tri_hide_mw.findData("yes"))
+            dlg._tri_show_qw.setCurrentIndex(dlg._tri_show_qw.findData("no"))
+            dlg._tri_show_rw.setCurrentIndex(dlg._tri_show_rw.findData("yes"))
+            edited = dlg.result_binding()
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+            app.processEvents()
+
+        assert edited["description"] == "Silent Grab Result"
+        assert edited["ipc_name"] == "silent-grab"
+        assert edited["icon"] == str(custom_icon)
+        assert edited["task_settings"]["after_capture_action"] == "grab_result"
+        assert edited["task_settings"]["hide_main_on_capture"] == "yes"
+        assert edited["task_settings"]["show_query_after"] == "no"
+        assert edited["task_settings"]["show_result_after"] == "yes"
+
+        bindings[1] = edited
+        hotkeys.save_hotkey_bindings(settings, bindings)
+        reloaded = hotkeys.load_hotkey_bindings(settings)
+        assert reloaded[1]["description"] == "Silent Grab Result"
+        assert reloaded[1]["ipc_name"] == "silent-grab"
+        assert reloaded[1]["task_settings"]["show_result_after"] == "yes"
+
+        # Table shows Action column, IPC Name column, and enables horizontal scroll when narrow
+        editor.reload_from_settings()
+        editor.resize(450, 360)
+        app.processEvents()
+        assert editor.table.columnCount() == 7
+        assert editor.table.scrollDelagate.hScrollBar._isForceHidden is False
+        assert editor.table.scrollDelagate.hScrollBar.maximum() > 0
+        assert "Grab Result" in editor.table.item(1, 2).text()
+        assert hotkeys.find_binding_by_ipc_name(settings, "silent-grab") is not None
+    finally:
+        editor.deleteLater()
+        app.processEvents()
+
+
+def test_snip_menu_editor_customizes_and_persists_items(app, monkeypatch, tmp_path):
+    from PyQt6.QtWidgets import QDialog
+
+    from screen_translate.ui.pages.settings import snip_menu as snip_menu_settings
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    settings = SettingsManager()
+    ctrl = SimpleNamespace(settings=settings, available_backend_names=lambda: ["None"])
+
+    add_accept = [False]
+    monkeypatch.setattr(
+        snip_menu_settings.SnipMenuItemAddDialog,
+        "exec",
+        lambda self: int(QDialog.DialogCode.Accepted if add_accept[0] else QDialog.DialogCode.Rejected),
+    )
+
+    dlg = SnipMenuEditorDialog(ctrl)
+    try:
+        initial = dlg.table.rowCount()
+        assert dlg.table.columnWidth(1) >= 56
+        icon_wrap = dlg.table.cellWidget(0, 1)
+        icon_btn = icon_wrap.findChild(IconPickerToolButton)
+        assert icon_btn is not None
+        assert icon_btn.size() == QSize(34, 34)
+
+        # Canceling Add dialog does not add a row
+        dlg._add_item()
+        assert dlg.table.rowCount() == initial
+
+        # Accepting Add dialog adds the configured item
+        add_accept[0] = True
+        dlg._add_item()
+        assert dlg.table.rowCount() == initial + 1
+        dlg._save_and_accept()
+        saved = hotkeys.load_snip_menu_items(settings)
+        assert len(saved) == initial + 1
+        assert saved[-1]["action"] == "grab_result"
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        app.processEvents()
+
+    # Auto-saving Settings widget + for_menu_item dialog with no un-layouted overlapping widgets
+    widget = SnipMenuEditorWidget(ctrl, auto_save=True)
+    menu_item_dlg = HotkeyTaskDialog(
+        ctrl,
+        {"action": "snip", "label": "OCR and Translate", "task_settings": {}},
+        for_menu_item=True,
+    )
+    try:
+        assert menu_item_dlg._cb_action is None
+        assert menu_item_dlg._chk_quick_menu is None
+        assert menu_item_dlg._cb_after_action is None
+        menu_item_dlg._chk_override_after.setChecked(True)
+        ts = menu_item_dlg.result_task_settings()
+        assert ts["override_after_capture"] is True
+
+        before = widget.table.rowCount()
+        assert widget.table.columnCount() == 8
+        widget.resize(450, 420)
+        widget.show()
+        app.processEvents()
+        assert widget.table.scrollDelagate.hScrollBar._isForceHidden is False
+        assert widget.table.scrollDelagate.hScrollBar.maximum() > 0
+
+        widget.resize(1100, 420)
+        app.processEvents()
+        assert widget.table.scrollDelagate.hScrollBar.maximum() == 0
+
+        widget._add_item()
+        assert len(hotkeys.load_snip_menu_items(settings)) == before + 1
+
+        # Inline delete confirmation: cancel keeps item, confirm removes it
+        monkeypatch.setattr(snip_menu_settings, "confirm_action", Mock(return_value=False))
+        widget.table.cellWidget(before, 7).click()
+        assert len(hotkeys.load_snip_menu_items(settings)) == before + 1
+        monkeypatch.setattr(snip_menu_settings, "confirm_action", Mock(return_value=True))
+        widget.table.cellWidget(before, 7).click()
+        assert len(hotkeys.load_snip_menu_items(settings)) == before
+
+        # Duplicate confirmation: cancel keeps count, confirm duplicates row
+        widget.table.selectRow(0)
+        monkeypatch.setattr(snip_menu_settings, "confirm_action", Mock(return_value=False))
+        widget.btn_duplicate.click()
+        assert len(hotkeys.load_snip_menu_items(settings)) == before
+        monkeypatch.setattr(snip_menu_settings, "confirm_action", Mock(return_value=True))
+        widget.btn_duplicate.click()
+        assert len(hotkeys.load_snip_menu_items(settings)) == before + 1
+        widget.table.cellWidget(1, 7).click()
+        assert len(hotkeys.load_snip_menu_items(settings)) == before
+
+        # Button / icon / text color dialog & adaptive contrast presets
+        from screen_translate.ui.pages.settings.snip_menu import SnipItemStyleDialog
+
+        style_dlg = SnipItemStyleDialog({"action": "translate", "label": "OCR and Translate"}, is_primary=True)
+        try:
+            idx_blue = style_dlg._cb_btn.findData("blue")
+            style_dlg._cb_btn.setCurrentIndex(idx_blue)
+            idx_light = style_dlg._cb_icon.findData("light")
+            style_dlg._cb_icon.setCurrentIndex(idx_light)
+            b_col, i_col, t_col = style_dlg.result_colors()
+            assert (b_col, i_col, t_col) == ("blue", "light", "auto")
+        finally:
+            style_dlg.close()
+            style_dlg.deleteLater()
+
+        # Primary button icon auto-contrast adapts to bright dark-mode accent vs dark light-mode accent
+        _bg_d, icon_d, _txt_d = hotkeys.resolve_snip_item_colors(
+            {"action": "translate"}, is_dark=True, is_primary=True, accent_hex="#29f1ff"
+        )
+        _bg_l, icon_l, _txt_l = hotkeys.resolve_snip_item_colors(
+            {"action": "translate"}, is_dark=False, is_primary=True, accent_hex="#009faa"
+        )
+        assert icon_d == "#111111"
+        assert icon_l == "#f6f6f6"
+
+        # Adaptive preset changes shade between Dark and Light themes
+        bg_blue_d, icon_blue_d, _ = hotkeys.resolve_snip_item_colors(
+            {"button_color": "blue"}, is_dark=True, is_primary=False, accent_hex="#29f1ff"
+        )
+        bg_blue_l, icon_blue_l, _ = hotkeys.resolve_snip_item_colors(
+            {"button_color": "blue"}, is_dark=False, is_primary=False, accent_hex="#009faa"
+        )
+        assert bg_blue_d != bg_blue_l
+        assert icon_blue_d == "#f6f6f6" and icon_blue_l == "#f6f6f6"
+
+        # Canceling reset modal keeps custom item; accepting restores defaults
+        widget._add_item()
+        assert len(hotkeys.load_snip_menu_items(settings)) == before + 1
+        monkeypatch.setattr(snip_menu_settings, "confirm_reset_defaults", Mock(return_value=False))
+        widget.btn_reset.click()
+        assert len(hotkeys.load_snip_menu_items(settings)) == before + 1
+        monkeypatch.setattr(snip_menu_settings, "confirm_reset_defaults", Mock(return_value=True))
+        widget.btn_reset.click()
+        assert len(hotkeys.load_snip_menu_items(settings)) == len(hotkeys.default_snip_menu_items())
+    finally:
+        from PyQt6.QtCore import QEvent
+        from PyQt6.QtWidgets import QApplication
+
+        menu_item_dlg.close()
+        menu_item_dlg.deleteLater()
+        widget.close()
+        widget.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
+def test_settings_page_includes_quick_menu_tab(app, monkeypatch, tmp_path):
+    from PyQt6.QtCore import QThreadPool
+
+    from screen_translate.ui.controller import AppController
+    from screen_translate.ui.ocr_controller import OCRController
+    from screen_translate.ui.pages.settings_page import SettingsPage
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
+    monkeypatch.setattr(OCRController, "ensure_versions_loaded", lambda self, _eng: None)
+    ctrl = AppController(SettingsManager())
+    page = SettingsPage(ctrl)
+    page.resize(980, 680)
+    try:
+        labels = [page._nav_list.item(i).text() for i in range(page._nav_list.count())]
+        assert "Quick Menu" in labels
+        page.open_page("Quick Menu")
+        page.show()
+        app.processEvents()
+        assert page._nav_list.currentItem().text() == "Quick Menu"
+        assert isinstance(page._snip_menu_editor, SnipMenuEditorWidget)
+        # Ensure Quick Menu is anchored at the top, not pushed to the bottom
+        assert page._snip_menu_editor.pos().y() < 80
+        assert page.sizeHint().height() < 700
+
+        # Ensure Hotkeys and Translation (default translators tab) don't inherit tall hidden page heights
+        page.open_page("Hotkeys")
+        app.processEvents()
+        assert page.sizeHint().height() < 600
+
+        page.open_page("Translation")
+        app.processEvents()
+        assert page.sizeHint().height() < 400
+    finally:
+        from PyQt6.QtCore import QEvent
+        from PyQt6.QtWidgets import QApplication
+
+        QThreadPool.globalInstance().waitForDone(3000)
+        page.close()
+        page.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+        ctrl.ocr._closed = True
+        ctrl.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
+def test_ipc_grab_result_action(app, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    settings = SettingsManager()
+    ctrl = Mock()
+    ctrl.settings = settings
+    ctrl._backends = {}
+    ctrl.main_window = None
+    ctrl.capture_unavailable_reason.return_value = ""
+    ctrl.active_ocr_backend_name.return_value = "Tesseract"
+    ctrl.active_backend_name.return_value = "translators-google"
+    ctrl.ocr.ready_engines.return_value = ["Tesseract"]
+    ctrl.grab_latest_result_to_clipboard.return_value = "Translated output"
+
+    res = handle_ipc_request(ctrl, {"action": "grab-result"})
+    assert res == {"ok": True, "message": "Copied latest translation result.", "text": "Translated output"}
+    ctrl.grab_latest_result_to_clipboard.assert_called_once()
+
+    # Custom hotkey IPC name triggers execute_task_binding via --action or --task
+    hotkeys.save_hotkey_bindings(
+        settings,
+        [
+            {
+                "action": "snip",
+                "description": "Japanese Lens",
+                "ipc_name": "ja-lens",
+                "shortcut": "",
+                "delay_ms": 0,
+                "enabled": True,
+                "task_settings": {"override_after_capture": True, "after_capture_action": "lens"},
+            }
+        ],
+    )
+    custom_res = handle_ipc_request(ctrl, {"action": "ja-lens"})
+    assert custom_res["ok"] is True
+    assert "ja-lens" in custom_res["message"]
+
+    args_task = parse_cli_args(["--task", "ja-lens"])
+    assert args_task.task == "ja-lens"
+    task_res = handle_ipc_request(ctrl, {"action": "", "task": "ja-lens"})
+    assert task_res["ok"] is True
+
+    status_res = handle_ipc_request(ctrl, {"action": "status"})
+    assert status_res["custom_tasks"] == [
+        {"ipc_name": "ja-lens", "title": "Japanese Lens", "action": "snip"}
+    ]
+
+
+def test_pynput_key_to_name_and_super_shortcut_recording(app):
+    from PyQt6.QtGui import QFocusEvent
+
+    assert pynput_key_to_name(SimpleNamespace(name="cmd")) == ("super", True)
+    assert pynput_key_to_name(SimpleNamespace(name="cmd_r")) == ("super", True)
+    assert pynput_key_to_name(SimpleNamespace(name="ctrl_l")) == ("ctrl", True)
+    assert pynput_key_to_name(SimpleNamespace(vk=84, char="\x14")) == ("t", False)
+    assert pynput_key_to_name(SimpleNamespace(char="Q")) == ("q", False)
+
+    btn = ShortcutRecorderButton()
+    captured: list[str] = []
+    btn.recorded.connect(captured.append)
+    try:
+        # Simulate pynput listener active when Win key briefly moves focus
+        btn._recording = True
+        btn._listener = Mock()
+        btn.focusOutEvent(QFocusEvent(QFocusEvent.Type.FocusOut))
+        assert btn._recording is True
+        btn._pynput_captured.emit("super+alt+q")
+        assert captured == ["super+alt+q"]
+        assert btn._recording is False
+        assert hotkeys.format_pynput_hotkey("super+alt+q") == "<cmd>+<alt>+q"
+        assert hotkeys.format_pynput_hotkey("win+alt+q") == "<cmd>+<alt>+q"
+    finally:
+        btn.deleteLater()
+        app.processEvents()
+
+
+def test_about_page_shows_attributions_and_credits(app, monkeypatch, tmp_path):
+    from qfluentwidgets import BodyLabel, HyperlinkLabel
+
+    from screen_translate.ui.pages import about_page as about_module
+    from screen_translate.ui.pages.about_page import AboutPage, load_dependency_credits
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    credits_list = load_dependency_credits()
+    by_name = {c.name.lower(): c for c in credits_list}
+    assert "pyqt6" in by_name
+    assert by_name["pyqt6"].version
+    assert by_name["pyqt6"].url.startswith("http")
+    assert "pynput" in by_name
+
+    # Verify frozen/bundled pyproject.toml fallback path works too
+    fake_bundle = tmp_path / "bundle"
+    fake_bundle.mkdir()
+    (fake_bundle / "pyproject.toml").write_text(
+        '[project]\ndependencies = ["requests>=2.30.0"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(about_module, "_SOURCE_PYPROJECT_FILE", tmp_path / "missing_pyproject.toml")
+    monkeypatch.setattr(about_module.sys, "_MEIPASS", str(fake_bundle), raising=False)
+    bundled = load_dependency_credits()
+    assert len(bundled) == 1 and bundled[0].name == "requests"
+    assert bundled[0].url.startswith("http")
+
+    monkeypatch.undo()
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    page = AboutPage()
+    try:
+        texts = " ".join(lbl.text() for lbl in page.findChildren(BodyLabel))
+        links = " ".join(lbl.text() for lbl in page.findChildren(HyperlinkLabel))
+        assert "Tesseract" in texts
+        assert "Icons8" in links
+        assert "Speech Translate" in links
+        assert page._credits_table.rowCount() >= 10
+        assert page._credits_table.horizontalHeader().stretchLastSection() is True
+        assert "https://" in links
+    finally:
+        page.close()
+        page.deleteLater()
+        app.processEvents()
+
+
+def test_icon_picker_searches_full_mdi6_catalog_and_opens_web(app, monkeypatch):
+    from screen_translate.ui.widgets import icon_picker
+
+    all_names = icon_picker.available_mdi6_icon_names()
+    assert len(icon_picker.CURATED_ICONS) >= 90
+    assert len(all_names) > 5000
+
+    opened: list[str] = []
+    monkeypatch.setattr(
+        icon_picker.QDesktopServices,
+        "openUrl",
+        lambda url: opened.append(url.toString()) or True,
+    )
+
+    dlg = icon_picker.IconPickerDialog("mdi6.crop")
+    try:
+        assert dlg._grid.count() == len(icon_picker.CURATED_ICONS)
+        assert f"{len(all_names):,}" in dlg._count_label.text()
+
+        # Search an icon outside CURATED_ICONS (e.g. abacus)
+        dlg._search.setText("mdi6.abacus")
+        dlg._rebuild_grid()
+        assert dlg._grid.count() >= 1
+        assert "match" in dlg._count_label.text().lower()
+
+        dlg._btn_web.click()
+        assert opened == [icon_picker.MDI_LIBRARY_URL]
+    finally:
+        from PyQt6.QtCore import QEvent
+        from PyQt6.QtWidgets import QApplication
+
+        dlg._search_timer.stop()
+        dlg.close()
+        dlg.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+

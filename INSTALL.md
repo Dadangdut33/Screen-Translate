@@ -213,7 +213,7 @@ Screen Translate uses `pynput` for cross-OS global hotkeys on **Windows**, **mac
 On **Linux Wayland**, compositors restrict global hotkeys; bind a custom desktop shortcut (GNOME, KDE, Hyprland, Sway) to Screen Translate's IPC CLI instead:
 
 ```bash
-screen-translate --action snip             # Open area snip with ShareX-style action menu
+screen-translate --action snip             # Open area snip with quick action menu
 screen-translate --action snip-translate   # Snip and translate directly
 screen-translate --action snip-lens        # Snip and overlay translated text over the image (Lens)
 screen-translate --action snip-ocr         # Snip and copy recognized text without translating

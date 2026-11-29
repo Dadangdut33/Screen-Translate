@@ -576,8 +576,16 @@ class OCRController(QObject):
     def cancel(self) -> None:
         self.cancel_event.set()
 
-    def recognize(self, image: Image, selected: str, overrides: dict[str, str], run_id: str | None) -> bool:
-        engine = str(self.settings.get("ocr_backend", "Tesseract"))
+    def recognize(
+        self,
+        image: Image,
+        selected: str,
+        overrides: dict[str, str],
+        run_id: str | None,
+        *,
+        ocr_engine: str | None = None,
+    ) -> bool:
+        engine = ocr_engine or str(self.settings.get("ocr_backend", "Tesseract"))
         psm5 = bool(self.settings.get("tesseract_psm5_vertical", True))
         options = self._tesseract_options()
         config = self.config(engine) if engine in NEURAL_ENGINES else None
@@ -611,8 +619,16 @@ class OCRController(QObject):
 
         return self._start(engine, "recognize", extract)
 
-    def recognize_blocks(self, image: Image, selected: str, overrides: dict[str, str], run_id: str | None) -> bool:
-        engine = str(self.settings.get("ocr_backend", "Tesseract"))
+    def recognize_blocks(
+        self,
+        image: Image,
+        selected: str,
+        overrides: dict[str, str],
+        run_id: str | None,
+        *,
+        ocr_engine: str | None = None,
+    ) -> bool:
+        engine = ocr_engine or str(self.settings.get("ocr_backend", "Tesseract"))
         psm5 = bool(self.settings.get("tesseract_psm5_vertical", True))
         options = self._tesseract_options()
         config = self.config(engine) if engine in NEURAL_ENGINES else None
