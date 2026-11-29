@@ -365,6 +365,8 @@ def build_openrouter_section(dialog: SettingsPage) -> QWidget:
     fl_languages.addRow(dialog._openrouter_language_search)
 
     dialog._tbl_openrouter_languages = TableWidget()
+    dialog._tbl_openrouter_languages.setBorderVisible(True)
+    dialog._tbl_openrouter_languages.setBorderRadius(8)
     dialog._tbl_openrouter_languages.setColumnCount(4)
     dialog._tbl_openrouter_languages.setHorizontalHeaderLabels(
         ["Code", "Name", "Source", "Action"]
@@ -376,7 +378,7 @@ def build_openrouter_section(dialog: SettingsPage) -> QWidget:
     header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
     header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
     header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-    dialog._tbl_openrouter_languages.setMinimumHeight(220)
+    dialog._tbl_openrouter_languages.setMinimumHeight(300)
     dialog._tbl_openrouter_languages.setSortingEnabled(True)
     _refresh_openrouter_language_table(dialog)
     fl_languages.addRow(dialog._tbl_openrouter_languages)

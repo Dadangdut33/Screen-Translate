@@ -2,27 +2,26 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import QObject, QRunnable, pyqtSignal, pyqtSlot
-from PyQt6.QtWidgets import QStackedWidget, QVBoxLayout, QWidget
+from PyQt6.QtCore import QObject, QRunnable, Qt, pyqtSignal, pyqtSlot
+from PyQt6.QtWidgets import QVBoxLayout, QWidget
 from qfluentwidgets import SegmentedWidget
 
+from .common import CurrentPageStackedWidget
 from .translation_sections.argos import (
     apply_argos_info,
     apply_argos_package_index,
     build_argos_section,
     collect_argos_info,
     collect_argos_package_index,
-    refresh_argos_info,
-    refresh_argos_package_index,
 )
 from .translation_sections.deepl import build_deepl_section
 from .translation_sections.libre import (
     apply_libre_local_info,
     build_libre_section,
     collect_libre_local_info,
-    refresh_libre_local_info,
 )
 from .translation_sections.openai_compatible import build_openai_compatible_section
 from .translation_sections.openrouter import (
@@ -64,7 +63,7 @@ class _TranslationSectionWorker(QRunnable):
 
 
 def _start_translation_section_load(
-    dialog: "SettingsPage", key: str, fn: Callable[[], object]
+    dialog: SettingsPage, key: str, fn: Callable[[], object]
 ) -> None:
     """Start a background loader for a heavy translation settings subsection."""
     in_progress = getattr(dialog, "_translation_section_loading", set())
@@ -78,7 +77,7 @@ def _start_translation_section_load(
     dialog.controller._pool.start(worker)
 
 
-def _on_section_loaded(dialog: "SettingsPage", key: str, payload: object) -> None:
+def _on_section_loaded(dialog: SettingsPage, key: str, payload: object) -> None:
     """Apply a completed background subsection refresh."""
     getattr(dialog, "_translation_section_loading", set()).discard(key)
     loaded = getattr(dialog, "_translation_section_loaded", set())
@@ -94,7 +93,7 @@ def _on_section_loaded(dialog: "SettingsPage", key: str, payload: object) -> Non
         apply_openrouter_default_languages(dialog, payload)
 
 
-def _on_section_error(dialog: "SettingsPage", key: str, error: str) -> None:
+def _on_section_error(dialog: SettingsPage, key: str, error: str) -> None:
     """Handle a failed background subsection refresh."""
     getattr(dialog, "_translation_section_loading", set()).discard(key)
     if key == "argos_info":
@@ -114,7 +113,7 @@ def _on_section_error(dialog: "SettingsPage", key: str, error: str) -> None:
 
 
 def _ensure_translation_section_loaded(
-    dialog: "SettingsPage", route_key: str
+    dialog: SettingsPage, route_key: str
 ) -> None:
     """Kick off background loads for expensive translation subsections."""
     loaded = getattr(dialog, "_translation_section_loaded", set())
@@ -138,19 +137,22 @@ def _ensure_translation_section_loaded(
 
 
 def _on_translation_section_changed(
-    dialog: "SettingsPage", route_key: str, index: int
+    dialog: SettingsPage, route_key: str, index: int
 ) -> None:
     """Switch the stacked page and trigger any needed lazy background loads."""
     dialog._translation_stack.setCurrentIndex(index)
+    if hasattr(dialog, "_sync_scroll_geometry"):
+        dialog._sync_scroll_geometry()
     _ensure_translation_section_loaded(dialog, route_key)
 
 
-def build_translation_page(dialog: "SettingsPage") -> QWidget:
+def build_translation_page(dialog: SettingsPage) -> QWidget:
     """Build the Translation settings page."""
     w = QWidget()
     vl = QVBoxLayout(w)
+    vl.setAlignment(Qt.AlignmentFlag.AlignTop)
     dialog._translation_sections = SegmentedWidget()
-    dialog._translation_stack = QStackedWidget()
+    dialog._translation_stack = CurrentPageStackedWidget()
     dialog._translation_section_loaded = set()
     dialog._translation_section_loading = set()
 
@@ -164,7 +166,7 @@ def build_translation_page(dialog: "SettingsPage") -> QWidget:
         ("proxy", "Proxy", build_proxy_section(dialog)),
     ]
 
-    for route_key, label, page in pages:
+    for idx, (route_key, label, page) in enumerate(pages):
         page_layout = page.layout()
         if page_layout is not None:
             page_layout.setContentsMargins(0, 0, 0, 0)
@@ -173,13 +175,14 @@ def build_translation_page(dialog: "SettingsPage") -> QWidget:
         dialog._translation_sections.addItem(
             routeKey=route_key,
             text=label,
-            onClick=lambda _checked=False, rk=route_key, idx=dialog._translation_stack.count() - 1: _on_translation_section_changed(dialog, rk, idx),
+            onClick=lambda _checked=False, rk=route_key, i=idx: _on_translation_section_changed(dialog, rk, i),
         )
 
     dialog._translation_sections.setCurrentItem("translators")
     dialog._translation_stack.setCurrentIndex(0)
     vl.addWidget(dialog._translation_sections)
-    vl.addWidget(dialog._translation_stack, 1)
+    vl.addWidget(dialog._translation_stack)
+    vl.addStretch(1)
 
     update_libre_mode_visibility(dialog)
 

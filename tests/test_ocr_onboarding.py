@@ -307,14 +307,21 @@ def test_neural_setup_download_all_uninstall_and_folders(controller, app, monkey
         app.processEvents()
 
 
-def test_ocr_performance_reset_to_defaults_and_clean_titles(controller, app):
+def test_ocr_performance_reset_to_defaults_and_clean_titles(controller, app, monkeypatch):
     from types import SimpleNamespace
+    from unittest.mock import Mock
 
     from PyQt6.QtWidgets import QGroupBox
 
     from screen_translate.config.settings import DEFAULTS
     from screen_translate.ui.pages.settings import neural_ocr
     from screen_translate.ui.pages.settings import ocr as ocr_settings
+
+    box = Mock()
+    accepted = [False]
+    box.exec.side_effect = lambda: accepted[0]
+    monkeypatch.setattr(neural_ocr, "MessageBox", Mock(return_value=box))
+    monkeypatch.setattr(ocr_settings, "MessageBox", Mock(return_value=box))
 
     controller.settings.set("paddleocr_model_directory", "D:/models")
     controller.settings.set("paddleocr_device", "gpu:0")
@@ -331,6 +338,13 @@ def test_ocr_performance_reset_to_defaults_and_clean_titles(controller, app):
     try:
         titles = [g.title() for g in neural_page.findChildren(QGroupBox)]
         assert titles == ["Runtime", "Languages and models", "Setup status", "Performance and recognition"]
+
+        # Declining confirmation preserves customized values
+        neural_page.reset_performance.click()
+        assert controller.settings.get("paddleocr_device") == "gpu:0"
+
+        # Accepting confirmation resets performance settings while keeping model dir
+        accepted[0] = True
         neural_page.reset_performance.click()
         assert controller.settings.get("paddleocr_device") == DEFAULTS["paddleocr_device"]
         assert controller.settings.get("paddleocr_cpu_threads") == DEFAULTS["paddleocr_cpu_threads"]
@@ -354,6 +368,11 @@ def test_ocr_performance_reset_to_defaults_and_clean_titles(controller, app):
     try:
         titles = [g.title() for g in tess_page.findChildren(QGroupBox)]
         assert titles == ["Runtime", "Language packs", "Setup status"]
+        accepted[0] = False
+        tess_page.reset_recognition.click()
+        assert controller.settings.get("tesseract_config") == "--psm 6"
+
+        accepted[0] = True
         tess_page.reset_recognition.click()
         assert controller.settings.get("tesseract_config") == DEFAULTS["tesseract_config"]
         assert controller.settings.get("tesseract_psm5_vertical") == DEFAULTS["tesseract_psm5_vertical"]

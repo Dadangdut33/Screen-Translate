@@ -14,7 +14,6 @@ from PyQt6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
-    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -55,9 +54,11 @@ from screen_translate.ui.widgets import (
 from screen_translate.ui.widgets.ocr_setup import tesseract_setup_text
 
 from .common import (
+    CurrentPageStackedWidget,
     bind_combo_with_callback,
     bind_line_with_callback,
     bind_spin,
+    confirm_reset_defaults,
 )
 from .neural_ocr import NeuralOCRSettings
 from .ocr_overrides import refresh_ocr_override_table
@@ -473,6 +474,13 @@ class TesseractSettings(QWidget):
         self.refresh()
 
     def reset_recognition_defaults(self) -> None:
+        if not confirm_reset_defaults(
+            self,
+            "Reset Tesseract Recognition Settings?",
+            "Restore Tesseract preprocessing, layout, and background options to their default values?",
+            box_cls=MessageBox,
+        ):
+            return
         defaults = {
             "tesseract_config": DEFAULTS["tesseract_config"],
             "tesseract_psm5_vertical": DEFAULTS["tesseract_psm5_vertical"],
@@ -818,7 +826,9 @@ def build_ocr_page(dialog: Any) -> QWidget:
     )
     vl.addWidget(grp_engine)
     dialog._ocr_sections = SegmentedWidget()
-    dialog._ocr_stack = QStackedWidget()
+    dialog._ocr_stack = CurrentPageStackedWidget()
+    if hasattr(dialog, "_sync_scroll_geometry"):
+        dialog._ocr_stack.currentChanged.connect(lambda _i: dialog._sync_scroll_geometry())
     pages = [
         build_tesseract_page(dialog),
         NeuralOCRSettings(dialog, "PaddleOCR"),

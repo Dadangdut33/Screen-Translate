@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Callable, Protocol
+from collections.abc import Callable
+from typing import Protocol
 
-from PyQt6.QtWidgets import QFormLayout
-from qfluentwidgets import CheckBox, ComboBox, LineEdit, SpinBox
+from PyQt6.QtCore import QSize, pyqtSignal
+from PyQt6.QtWidgets import QFormLayout, QSizePolicy, QStackedLayout, QWidget
+from qfluentwidgets import CheckBox, ComboBox, LineEdit, MessageBox, SpinBox
 
 
 class SettingsLike(Protocol):
@@ -105,3 +107,157 @@ def configure_form_layout(form: QFormLayout) -> None:
     """Make settings forms shrink and wrap more gracefully in narrow viewports."""
     form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
     form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+
+
+def confirm_action(
+    parent: QWidget | None,
+    title: str,
+    message: str,
+    *,
+    yes_text: str = "Confirm",
+    cancel_text: str = "Cancel",
+    box_cls: type[MessageBox] = MessageBox,
+) -> bool:
+    """Prompt the user with a modal confirmation before a destructive action."""
+    box = box_cls(title, message, parent)
+    box.yesButton.setText(yes_text)
+    box.cancelButton.setText(cancel_text)
+    return bool(box.exec())
+
+
+def confirm_reset_defaults(
+    parent: QWidget | None,
+    title: str = "Reset to defaults?",
+    message: str = "Are you sure you want to restore these settings to their default values?",
+    *,
+    box_cls: type[MessageBox] = MessageBox,
+) -> bool:
+    """Prompt the user with a modal confirmation before resetting settings."""
+    return confirm_action(
+        parent,
+        title,
+        message,
+        yes_text="Reset",
+        cancel_text="Cancel",
+        box_cls=box_cls,
+    )
+
+
+class _CurrentPageStackedLayout(QStackedLayout):
+    """Stacked layout that computes size and height-for-width from the current page only."""
+
+    def sizeHint(self) -> QSize:
+        current = self.currentWidget()
+        if current is not None:
+            return current.sizeHint()
+        return super().sizeHint()
+
+    def minimumSize(self) -> QSize:
+        current = self.currentWidget()
+        if current is not None:
+            return current.minimumSizeHint()
+        return super().minimumSize()
+
+    def hasHeightForWidth(self) -> bool:
+        current = self.currentWidget()
+        if current is not None:
+            return current.hasHeightForWidth()
+        return False
+
+    def heightForWidth(self, width: int) -> int:
+        current = self.currentWidget()
+        if current is not None:
+            if current.hasHeightForWidth():
+                return current.heightForWidth(width)
+            return current.sizeHint().height()
+        return super().heightForWidth(width)
+
+
+class CurrentPageStackedWidget(QWidget):
+    """Stacked container whose size hints and height-for-width follow only the current page."""
+
+    currentChanged = pyqtSignal(int)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._stack = _CurrentPageStackedLayout(self)
+        self._stack.setContentsMargins(0, 0, 0, 0)
+        self._stack.currentChanged.connect(self._on_current_changed)
+        self._saved_policies: dict[int, QSizePolicy] = {}
+
+    def count(self) -> int:
+        return self._stack.count()
+
+    def currentIndex(self) -> int:
+        return self._stack.currentIndex()
+
+    def currentWidget(self) -> QWidget | None:
+        return self._stack.currentWidget()
+
+    def widget(self, index: int) -> QWidget | None:
+        return self._stack.widget(index)
+
+    def indexOf(self, widget: QWidget | None) -> int:
+        return self._stack.indexOf(widget)
+
+    def setCurrentIndex(self, index: int) -> None:
+        self._stack.setCurrentIndex(index)
+
+    def setCurrentWidget(self, widget: QWidget | None) -> None:
+        if widget is not None:
+            self._stack.setCurrentWidget(widget)
+
+    def addWidget(self, widget: QWidget | None) -> int:
+        if widget is None:
+            return -1
+        self._saved_policies[id(widget)] = widget.sizePolicy()
+        idx = self._stack.addWidget(widget)
+        self._sync_policies()
+        return idx
+
+    def insertWidget(self, index: int, widget: QWidget | None) -> int:
+        if widget is None:
+            return -1
+        self._saved_policies[id(widget)] = widget.sizePolicy()
+        idx = self._stack.insertWidget(index, widget)
+        self._sync_policies()
+        return idx
+
+    def removeWidget(self, widget: QWidget | None) -> None:
+        if widget is not None:
+            self._saved_policies.pop(id(widget), None)
+        self._stack.removeWidget(widget)
+        self._sync_policies()
+
+    def _on_current_changed(self, index: int) -> None:
+        self._sync_policies()
+        self._stack.invalidate()
+        self.updateGeometry()
+        self.currentChanged.emit(index)
+
+    def _sync_policies(self) -> None:
+        current = self._stack.currentWidget()
+        for i in range(self._stack.count()):
+            w = self._stack.widget(i)
+            if w is None:
+                continue
+            if w is current:
+                saved = self._saved_policies.get(id(w))
+                if saved is not None:
+                    w.setSizePolicy(saved)
+            else:
+                if id(w) not in self._saved_policies:
+                    self._saved_policies[id(w)] = w.sizePolicy()
+                w.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+
+    def sizeHint(self) -> QSize:
+        return self._stack.sizeHint()
+
+    def minimumSizeHint(self) -> QSize:
+        return self._stack.minimumSize()
+
+    def hasHeightForWidth(self) -> bool:
+        return self._stack.hasHeightForWidth()
+
+    def heightForWidth(self, width: int) -> int:
+        return self._stack.heightForWidth(width)

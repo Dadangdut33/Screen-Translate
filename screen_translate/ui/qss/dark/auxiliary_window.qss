@@ -46,3 +46,9 @@ QWidget#LogPage ComboBox QAbstractItemView {
     selection-color: rgb(255, 255, 255);
     selection-background-color: rgba(0, 120, 212, 0.88);
 }
+
+QWidget#HistoryPage TableWidget,
+TableWidget {
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 8px;
+}

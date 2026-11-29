@@ -34,6 +34,8 @@ from screen_translate.ui.pages.settings.translation_sections.shared import (
 )
 from screen_translate.ui.widgets import InfoBannerCard
 
+from .common import confirm_reset_defaults
+
 
 def ocr_language_label(code: str) -> str:
     aliases = {
@@ -319,6 +321,13 @@ class NeuralOCRSettings(QWidget):
         self.refresh()
 
     def reset_performance_defaults(self) -> None:
+        if not confirm_reset_defaults(
+            self,
+            f"Reset {self.engine} Performance Settings?",
+            f"Restore {self.engine} performance and recognition options to their default values?",
+            box_cls=MessageBox,
+        ):
+            return
         defaults: dict[str, object] = {
             "device": DEFAULTS.get(f"{self.key}_device", "cpu"),
             "cpu_threads": DEFAULTS.get(f"{self.key}_cpu_threads", 2),

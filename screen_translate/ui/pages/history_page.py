@@ -91,6 +91,8 @@ class HistoryPage(QWidget):
 
         # Table
         self._table = TableWidget()
+        self._table.setBorderVisible(True)
+        self._table.setBorderRadius(8)
         self._table.setRowCount(0)
         self._table.setColumnCount(7)
         self._table.setHorizontalHeaderLabels(

@@ -27,3 +27,10 @@ QDialog#OCROnboardingWindow QLabel,
 QDialog#OCROnboardingWindow QGroupBox {
     color: rgb(32, 32, 32);
 }
+
+QWidget#SettingsPage TableWidget,
+QDialog#OCROnboardingWindow TableWidget,
+QDialog TableWidget {
+    border: 1px solid rgba(0, 0, 0, 0.14);
+    border-radius: 8px;
+}

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any, Callable
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import qtawesome as qta
-from PyQt6.QtCore import QEvent, QSize, Qt, QTimer
+from PyQt6.QtCore import QEvent, QSize, QTimer
 from PyQt6.QtGui import QBrush, QColor, QIcon, QPalette
 from PyQt6.QtWidgets import (
     QFormLayout,
@@ -15,7 +16,6 @@ from PyQt6.QtWidgets import (
     QLabel,
     QListWidgetItem,
     QSizePolicy,
-    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -28,9 +28,10 @@ from screen_translate.ui.pages.settings import (
     build_hotkeys_page,
     build_ocr_overrides_page,
     build_ocr_page,
+    build_snip_menu_page,
     build_translation_page,
 )
-from screen_translate.ui.pages.settings.common import configure_form_layout
+from screen_translate.ui.pages.settings.common import CurrentPageStackedWidget, configure_form_layout
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.widgets.icons import load_qta_icon
 
@@ -58,7 +59,7 @@ class SettingsPage(QWidget):
 
     # Created by the OCR section builders; declared here for their shared typed interface.
     _ocr_sections: SegmentedWidget
-    _ocr_stack: QStackedWidget
+    _ocr_stack: CurrentPageStackedWidget
     _cb_ocr_backend: ComboBox
     _override_ocr_engine: str
     _override_ocr_sections: SegmentedWidget
@@ -130,10 +131,10 @@ class SettingsPage(QWidget):
         nav_layout.setContentsMargins(6, 8, 6, 8)
         nav_layout.setSpacing(4)
 
-        self._pages = _CurrentPageStackedWidget()
+        self._pages = CurrentPageStackedWidget()
         self._pages.setContentsMargins(0, 0, 0, 0)
         self._pages.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
         self._pages.setMinimumWidth(0)
         self._nav_list = ListWidget(self._nav_panel)
@@ -173,7 +174,7 @@ class SettingsPage(QWidget):
 
         content_row.addWidget(self._nav_panel)
         content_row.addWidget(self._pages, 1)
-        layout.addLayout(content_row)
+        layout.addLayout(content_row, 1)
 
     def changeEvent(self, event: QEvent) -> None:
         """Refresh palette-aware styling when the active theme changes."""
@@ -278,7 +279,6 @@ class SettingsPage(QWidget):
                 text_color = palette.color(QPalette.ColorRole.WindowText)
         if active_text is None:
             palette = self.palette()
-            active_bg = palette.color(QPalette.ColorRole.Highlight)
             window_color = palette.color(QPalette.ColorRole.Window)
             active_text = (
                 QColor("#ffffff")
@@ -341,8 +341,21 @@ class SettingsPage(QWidget):
         self._ensure_page_built(row)
         self._pages.setCurrentIndex(row)
         self._sync_nav_item_colors()
+        self._sync_scroll_geometry()
         if row == 3 and hasattr(self, "_override_loader"):
             self._override_loader.refresh_if_dirty()
+
+    def _sync_scroll_geometry(self) -> None:
+        """Ensure the outer scroll area fits only the currently selected settings page."""
+        if hasattr(self, "_pages"):
+            self._pages.updateGeometry()
+        self.updateGeometry()
+        parent = self.parentWidget()
+        while parent is not None:
+            parent.updateGeometry()
+            if parent.objectName() == "ContentScrollContainer":
+                break
+            parent = parent.parentWidget()
 
     def _ensure_page_built(self, row: int) -> None:
         """Build a lazy settings subpage if it has not been created yet."""
@@ -401,25 +414,6 @@ class SettingsPage(QWidget):
                 host.show_and_raise()
             host._open_settings()
             return
-
-
-class _CurrentPageStackedWidget(QStackedWidget):
-    """Stacked widget whose size hints follow the currently visible page."""
-
-    def sizeHint(self) -> QSize:
-        current = self.currentWidget()
-        if current is not None:
-            return current.sizeHint()
-        return super().sizeHint()
-
-    def minimumSizeHint(self) -> QSize:
-        current = self.currentWidget()
-        if current is not None:
-            return current.minimumSizeHint()
-        return super().minimumSizeHint()
-        self.show()
-        self.raise_()
-        self.activateWindow()
 
 
 SettingsDialog = SettingsPage

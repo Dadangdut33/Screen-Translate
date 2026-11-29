@@ -669,6 +669,8 @@ def build_argos_section(dialog: "SettingsPage") -> QWidget:
     fl_argos_manage.addRow("Runtime:", dialog._lbl_argos_install_runtime)
 
     dialog._tbl_argos_packs = TableWidget()
+    dialog._tbl_argos_packs.setBorderVisible(True)
+    dialog._tbl_argos_packs.setBorderRadius(8)
     dialog._tbl_argos_packs.setRowCount(0)
     dialog._tbl_argos_packs.setColumnCount(4)
     dialog._tbl_argos_packs.setHorizontalHeaderLabels(
@@ -680,8 +682,7 @@ def build_argos_section(dialog: "SettingsPage") -> QWidget:
     header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
     header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
     header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-    dialog._tbl_argos_packs.setMinimumHeight(280)
+    dialog._tbl_argos_packs.setMinimumHeight(440)
     layout.addWidget(grp_argos_manage)
     layout.addWidget(dialog._tbl_argos_packs, 1)
-    layout.addStretch()
     return page

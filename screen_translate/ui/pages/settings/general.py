@@ -15,7 +15,7 @@ from screen_translate.ui.widgets import (
     make_switch_setting_card,
 )
 
-from .common import bind_combo, bind_line, bind_spin
+from .common import bind_combo, bind_line, bind_spin, confirm_reset_defaults
 
 
 def build_general_page(dialog: Any) -> QWidget:
@@ -39,6 +39,12 @@ def build_general_page(dialog: Any) -> QWidget:
     reset_size = PushButton("Use initial size now")
 
     def apply_initial_size() -> None:
+        if not confirm_reset_defaults(
+            w,
+            "Reset Remembered Window Size?",
+            "Clear the saved window size and apply your configured initial width and height?",
+        ):
+            return
         window = dialog.controller.main_window
         if window is not None:
             window.showNormal()
