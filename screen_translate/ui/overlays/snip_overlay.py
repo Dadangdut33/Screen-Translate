@@ -177,7 +177,6 @@ class SnipOverlay(QWidget):
 
         screen = QApplication.screenAt(capture_rect.center()) or QApplication.primaryScreen()
         run_id = new_ocr_run_id()
-        self.controller._pending_ocr_run_id = run_id
         pil_image = None
         if self._screen_pixmap is not None and not self._screen_pixmap.isNull():
             cropped = self._screen_pixmap.copy(sel)

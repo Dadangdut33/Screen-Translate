@@ -503,14 +503,19 @@ def filter_argos_packages_table(dialog: "SettingsPage", text: str = "") -> None:
     if table is None:
         return
     needle = text.strip().lower()
-    for row in range(table.rowCount()):
-        values: list[str] = []
-        for column in range(3):
-            item = table.item(row, column)
-            if item is not None:
-                values.append(item.text())
-        haystack = " ".join(values).lower()
-        table.setRowHidden(row, bool(needle) and needle not in haystack)
+    was_updates_enabled = table.updatesEnabled()
+    table.setUpdatesEnabled(False)
+    try:
+        for row in range(table.rowCount()):
+            values: list[str] = []
+            for column in range(3):
+                item = table.item(row, column)
+                if item is not None:
+                    values.append(item.text())
+            haystack = " ".join(values).lower()
+            table.setRowHidden(row, bool(needle) and needle not in haystack)
+    finally:
+        table.setUpdatesEnabled(was_updates_enabled)
 
 
 def rebuild_argos_packages_table(dialog: "SettingsPage") -> None:
@@ -521,25 +526,45 @@ def rebuild_argos_packages_table(dialog: "SettingsPage") -> None:
     packages = getattr(dialog, "_argos_packages", [])
     refresh_argos_installed_set(dialog)
 
-    table.setRowCount(len(packages))
-    for row, pkg in enumerate(packages):
-        from_code = str(getattr(pkg, "from_code", "")).strip()
-        to_code = str(getattr(pkg, "to_code", "")).strip()
-        table.setItem(row, 0, QTableWidgetItem(from_code))
-        table.setItem(row, 1, QTableWidgetItem(to_code))
-        table.setItem(row, 2, QTableWidgetItem(""))
-        action_btn = PushButton("Install")
-        action_btn.clicked.connect(
-            lambda _checked=False, src=from_code, tgt=to_code: install_argos_table_pack(
-                dialog, src, tgt
+    sorting = table.isSortingEnabled()
+    table.setUpdatesEnabled(False)
+    table.setSortingEnabled(False)
+    try:
+        table.setRowCount(len(packages))
+        for row, pkg in enumerate(packages):
+            from_code = str(getattr(pkg, "from_code", "")).strip()
+            to_code = str(getattr(pkg, "to_code", "")).strip()
+            table.setItem(row, 0, QTableWidgetItem(from_code))
+            table.setItem(row, 1, QTableWidgetItem(to_code))
+            table.setItem(row, 2, QTableWidgetItem(""))
+            action_btn = PushButton("Install")
+            action_btn.clicked.connect(
+                lambda _checked=False, src=from_code, tgt=to_code: install_argos_table_pack(
+                    dialog, src, tgt
+                )
             )
-        )
-        table.setCellWidget(row, 3, action_btn)
+            table.setCellWidget(row, 3, action_btn)
 
-    refresh_argos_table_install_state(dialog)
-    search_widget = getattr(dialog, "_le_argos_search", None)
-    search_text = search_widget.text() if isinstance(search_widget, LineEdit) else ""
-    filter_argos_packages_table(dialog, search_text)
+        refresh_argos_table_install_state(dialog)
+        search_widget = getattr(dialog, "_le_argos_search", None)
+        search_text = search_widget.text() if isinstance(search_widget, LineEdit) else ""
+        filter_argos_packages_table(dialog, search_text)
+    finally:
+        table.setSortingEnabled(sorting)
+        table.setUpdatesEnabled(True)
+
+
+def _trigger_argos_info_refresh(dialog: "SettingsPage") -> None:
+    from screen_translate.ui.pages.settings.translation import _start_translation_section_load
+
+    _start_translation_section_load(dialog, "argos_info", lambda: collect_argos_info(dialog))
+
+
+def _trigger_argos_index_refresh(dialog: "SettingsPage") -> None:
+    from screen_translate.ui.pages.settings.translation import _start_translation_section_load
+
+    dialog._lbl_argos_index_status.setText("Refreshing package index…")
+    _start_translation_section_load(dialog, "argos_index", lambda: collect_argos_package_index(dialog))
 
 
 def build_argos_section(dialog: "SettingsPage") -> QWidget:
@@ -579,7 +604,7 @@ def build_argos_section(dialog: "SettingsPage") -> QWidget:
     dialog._lbl_argos_installed_codes = QLabel()
     dialog._lbl_argos_installed_codes.setWordWrap(True)
     dialog._btn_argos_refresh = PushButton("Refresh Installed Info")
-    dialog._btn_argos_refresh.clicked.connect(lambda: refresh_argos_info(dialog))
+    dialog._btn_argos_refresh.clicked.connect(lambda: _trigger_argos_info_refresh(dialog))
     fl_argos.addRow("Status:", dialog._lbl_argos_status)
     fl_argos.addRow("Active package dir:", dialog._lbl_argos_dir)
     dir_row = QHBoxLayout()
@@ -620,7 +645,7 @@ def build_argos_section(dialog: "SettingsPage") -> QWidget:
     button_row = QHBoxLayout()
     dialog._btn_argos_load_index = PushButton("Refresh Package Index")
     dialog._btn_argos_load_index.clicked.connect(
-        lambda: refresh_argos_package_index(dialog)
+        lambda: _trigger_argos_index_refresh(dialog)
     )
     dialog._btn_argos_install_all = PushButton("Install All Packs")
     dialog._btn_argos_install_all.clicked.connect(

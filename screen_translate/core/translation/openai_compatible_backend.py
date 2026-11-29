@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import pycountry
@@ -85,17 +86,6 @@ class OpenAICompatibleBackend(TranslationBackend):
         return self._languages.get(code, code)
 
     def translate(self, text: str, source_lang: str, target_lang: str) -> str:
-        endpoint = self._config.endpoint_url()
-        model = self._config.model.strip()
-        if not model:
-            raise TranslationError("OpenAI-compatible: set a model ID in Settings > Translation.")
-        try:
-            timeout = float(self._config.timeout)
-            if not math.isfinite(timeout) or timeout <= 0:
-                raise ValueError
-        except (TypeError, ValueError):
-            raise TranslationError("OpenAI-compatible: timeout must be a positive number of seconds.") from None
-
         context = {
             "text": text,
             "source_language": self.language_display_name(source_lang),
@@ -103,10 +93,24 @@ class OpenAICompatibleBackend(TranslationBackend):
         }
         system_prompt = render_prompt_template(self._config.system_prompt_template.strip(), context)
         user_prompt = render_prompt_template(self._config.user_prompt_template.strip() or "{{text}}", context)
-        messages = []
+        messages: list[dict[str, Any]] = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": user_prompt})
+        return self.complete(messages)
+
+    def complete(self, messages: list[dict[str, Any]]) -> str:
+        """Shared transport for text and image messages; never expose response bodies in errors."""
+        endpoint = self._config.endpoint_url()
+        model = self._config.model.strip()
+        if not model:
+            raise TranslationError("OpenAI-compatible: set a model ID in provider settings.")
+        try:
+            timeout = float(self._config.timeout)
+            if not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise TranslationError("OpenAI-compatible: timeout must be a positive number of seconds.") from None
         # Keep optional sampling parameters absent for models that reject them.
         headers = {"Content-Type": "application/json"}
         if api_key := self._config.api_key.strip():

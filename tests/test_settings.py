@@ -27,6 +27,14 @@ def tmp_settings(monkeypatch: pytest.MonkeyPatch) -> SettingsManager:
     os.unlink(tmp_path)
 
 
+def test_window_size_defaults_override_generic_widget_fallback(tmp_settings: SettingsManager) -> None:
+    """General settings must not present minimum/zero dimensions on a fresh install."""
+    assert tmp_settings.get("main_window_initial_width", 0) == 950
+    assert tmp_settings.get("main_window_initial_height", 0) == 600
+    tmp_settings.set("main_window_initial_width", "bad value")
+    assert tmp_settings.get("main_window_initial_width", 0) == 950
+
+
 def test_get_default(tmp_settings: SettingsManager) -> None:
     """A fresh store returns the DEFAULTS value for known keys."""
     from screen_translate.config.settings import DEFAULTS

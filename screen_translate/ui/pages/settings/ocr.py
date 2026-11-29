@@ -2,30 +2,79 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
-from PyQt6.QtWidgets import QFileDialog, QVBoxLayout, QWidget
-from qfluentwidgets import ComboBox, PushButton
+from PyQt6.QtCore import Qt, QUrl
+from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtWidgets import (
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+from qfluentwidgets import (
+    CheckBox,
+    ComboBox,
+    HyperlinkLabel,
+    IndeterminateProgressBar,
+    LineEdit,
+    MessageBox,
+    PrimaryPushButton,
+    PushButton,
+    SegmentedWidget,
+)
 
+from screen_translate.config.settings import DEFAULTS
+from screen_translate.core.ocr.catalog import OCR_ENGINES
+from screen_translate.core.ocr.tesseract_setup import (
+    TESSDATA_LANGUAGE_CODES,
+    default_tessdata_directory,
+    has_app_tessdata_cache,
+    installed_app_tessdata_languages,
+    move_tessdata_files,
+    tesseract_language_label,
+)
+from screen_translate.ui.pages.settings.translation_sections.shared import (
+    confirm_directory_move,
+    paths_equivalent,
+)
 from screen_translate.ui.widgets import (
+    InfoBannerCard,
     SettingsCardGroup,
     WidgetSettingCard,
     load_qta_icon,
     make_row_widget,
     make_switch_setting_card,
 )
+from screen_translate.ui.widgets.ocr_setup import tesseract_setup_text
 
 from .common import (
     bind_combo_with_callback,
     bind_line_with_callback,
     bind_spin,
 )
+from .neural_ocr import NeuralOCRSettings
 from .ocr_overrides import refresh_ocr_override_table
+from .vision import VisionSettings
 
 
 def on_ocr_backend_changed(dialog: Any, name: str) -> None:
     """Persist OCR backend selection and refresh OCR-dependent UI."""
+    if not name or not dialog.controller.ocr.is_ready(name):
+        return
     dialog.controller.set_active_ocr_backend(name)
+    if hasattr(dialog, "_ocr_sections"):
+        dialog._ocr_sections.setCurrentItem(name)
+        dialog._ocr_stack.setCurrentIndex(OCR_ENGINES.index(name))
+    if hasattr(dialog, "_override_ocr_sections"):
+        from .ocr_overrides import select_override_engine
+
+        select_override_engine(dialog, name)
     if dialog.controller.main_window:
         dialog.controller.main_window.refresh_ocr_compatibility_state()
     if hasattr(dialog, "_cb_override_backend"):
@@ -40,131 +89,630 @@ def browse_tesseract(dialog: Any) -> None:
         dialog.controller.reset_ocr_backend()
 
 
+class TesseractSettings(QWidget):
+    """Shared onboarding and settings page for Tesseract setup and configuration."""
+
+    def __init__(self, dialog: Any) -> None:
+        super().__init__()
+        self.dialog = dialog
+        self.service = dialog.controller.ocr
+        self.engine = "Tesseract"
+        self.controls: list[QWidget] = []
+
+        vl = QVBoxLayout(self)
+        vl.setContentsMargins(0, 0, 0, 0)
+        vl.setSpacing(12)
+
+        vl.addWidget(
+            InfoBannerCard(
+                "Tesseract",
+                "Install Tesseract directly from this app and download any language packs you need, "
+                "or expand alternative manual setup if you prefer to install or locate Tesseract yourself.",
+                self,
+                icon_name="mdi6.text-recognition",
+            )
+        )
+
+        runtime_group = QGroupBox("Runtime", self)
+        runtime_form = QFormLayout(runtime_group)
+        self.runtime_status = QLabel("Checking Tesseract…", runtime_group)
+        self.runtime_status.setWordWrap(True)
+        runtime_form.addRow("Status:", self.runtime_status)
+
+        self.install_dir = LineEdit(runtime_group)
+        self.install_dir.setObjectName("tesseract_install_dir")
+        self.install_dir.setText(str(dialog.s.get("tesseract_install_dir", "")))
+        self.install_dir.setPlaceholderText("System default install folder")
+        self.install_dir.editingFinished.connect(
+            lambda: self.apply_install_directory_change(self.install_dir.text())
+        )
+        self.browse_install_dir = PushButton("Browse…", runtime_group)
+        self.browse_install_dir.clicked.connect(self.browse_install_folder)
+        self.open_runtime = PushButton("Open folder", runtime_group)
+        self.open_runtime.clicked.connect(self.open_runtime_folder)
+        install_dir_row = QWidget(runtime_group)
+        install_dir_layout = QHBoxLayout(install_dir_row)
+        install_dir_layout.setContentsMargins(0, 0, 0, 0)
+        install_dir_layout.addWidget(self.install_dir, 1)
+        install_dir_layout.addWidget(self.browse_install_dir)
+        install_dir_layout.addWidget(self.open_runtime)
+        runtime_form.addRow("Runtime / install folder:", install_dir_row)
+        self.controls.extend([self.install_dir, self.browse_install_dir, self.open_runtime])
+        self.runtime_path_label = QLabel(runtime_group)
+        self.runtime_path_label.setWordWrap(True)
+        runtime_form.addRow("Location:", self.runtime_path_label)
+
+        runtime_buttons = QWidget(runtime_group)
+        runtime_btn_layout = QHBoxLayout(runtime_buttons)
+        runtime_btn_layout.setContentsMargins(0, 0, 0, 0)
+        self.install = PrimaryPushButton("Install Tesseract", runtime_buttons)
+        self.uninstall = PushButton("Uninstall Tesseract", runtime_buttons)
+        self.manual_toggle = PushButton("Show alternative manual setup", runtime_buttons)
+        self.manual_toggle.setCheckable(True)
+        self.manual_toggle.setChecked(False)
+        self.manual_toggle.setObjectName("tesseract_manual_setup_toggle")
+        self.install.clicked.connect(self.install_tesseract)
+        self.uninstall.clicked.connect(self.uninstall_tesseract)
+        self.manual_toggle.toggled.connect(self.toggle_manual_setup)
+        runtime_btn_layout.addWidget(self.install)
+        runtime_btn_layout.addWidget(self.uninstall)
+        runtime_btn_layout.addWidget(self.manual_toggle)
+        runtime_btn_layout.addStretch(1)
+        runtime_form.addRow(runtime_buttons)
+
+        self.manual_panel = QWidget(runtime_group)
+        self.manual_panel.setObjectName("tesseract_manual_setup_panel")
+        manual_layout = QVBoxLayout(self.manual_panel)
+        manual_layout.setContentsMargins(0, 4, 0, 4)
+        manual_layout.setSpacing(8)
+        manual_layout.addWidget(InfoBannerCard("Alternative manual setup", tesseract_setup_text(), self.manual_panel))
+        manual_actions = QHBoxLayout()
+        manual_actions.setContentsMargins(0, 0, 0, 0)
+        manual_link = HyperlinkLabel("Tesseract installation guide", self.manual_panel)
+        manual_link.setUrl("https://tesseract-ocr.github.io/tessdoc/Installation.html")
+        self.locate_button = PushButton("Browse for tesseract executable…", self.manual_panel)
+        self.locate_button.clicked.connect(lambda: browse_tesseract(self.dialog))
+        self.controls.append(self.locate_button)
+        manual_actions.addWidget(manual_link)
+        manual_actions.addStretch(1)
+        manual_actions.addWidget(self.locate_button)
+        manual_layout.addLayout(manual_actions)
+        self.manual_panel.setVisible(False)
+        runtime_form.addRow(self.manual_panel)
+        vl.addWidget(runtime_group)
+
+        packs_group = QGroupBox("Language packs", self)
+        form = QFormLayout(packs_group)
+        self.packs_status = QLabel("Checking installed languages…", packs_group)
+        self.packs_status.setWordWrap(True)
+        form.addRow("Installed:", self.packs_status)
+
+        self.language = ComboBox(packs_group)
+        self.language.setObjectName("tesseract_language")
+        for code in sorted(TESSDATA_LANGUAGE_CODES, key=tesseract_language_label):
+            self.language.addItem(f"{tesseract_language_label(code)} ({code})", userData=code)
+        selected_lang = str(dialog.s.get("tesseract_language", "eng"))
+        self.language.setCurrentIndex(max(0, self.language.findData(selected_lang)))
+        self.language.currentIndexChanged.connect(
+            lambda _index: dialog.s.set("tesseract_language", str(self.language.currentData() or "eng"))
+        )
+        form.addRow("Language pack to download:", self.language)
+        self.controls.append(self.language)
+
+        self.download_all = CheckBox("Download all languages", packs_group)
+        self.download_all.setObjectName("tesseract_download_all")
+        self.download_all.toggled.connect(self._on_download_all_toggled)
+        form.addRow("", self.download_all)
+        self.controls.append(self.download_all)
+
+        self.tessdata_dir = LineEdit(packs_group)
+        self.tessdata_dir.setObjectName("tesseract_tessdata_dir")
+        self.tessdata_dir.setText(str(dialog.s.get("tesseract_tessdata_dir", "")))
+        self.tessdata_dir.setPlaceholderText("Default application data directory")
+        self.tessdata_dir.editingFinished.connect(
+            lambda: self.apply_tessdata_directory_change(self.tessdata_dir.text())
+        )
+        self.browse_tessdata_dir = PushButton("Browse…", packs_group)
+        self.browse_tessdata_dir.clicked.connect(self.browse_tessdata_folder)
+        self.open_folder = PushButton("Open folder", packs_group)
+        self.open_folder.clicked.connect(self.open_tessdata_folder)
+        tessdata_dir_row = QWidget(packs_group)
+        tessdata_dir_layout = QHBoxLayout(tessdata_dir_row)
+        tessdata_dir_layout.setContentsMargins(0, 0, 0, 0)
+        tessdata_dir_layout.addWidget(self.tessdata_dir, 1)
+        tessdata_dir_layout.addWidget(self.browse_tessdata_dir)
+        tessdata_dir_layout.addWidget(self.open_folder)
+        form.addRow("Language packs folder:", tessdata_dir_row)
+        self.controls.extend([self.tessdata_dir, self.browse_tessdata_dir, self.open_folder])
+        self.tessdata_path_label = QLabel(packs_group)
+        self.tessdata_path_label.setWordWrap(True)
+        form.addRow("Location:", self.tessdata_path_label)
+
+        actions = QWidget(packs_group)
+        actions_layout = QHBoxLayout(actions)
+        actions_layout.setContentsMargins(0, 0, 0, 0)
+        self.download = PushButton("Download language pack", actions)
+        self.delete = PushButton("Delete downloaded packs", actions)
+        self.download.clicked.connect(self.download_language_packs)
+        self.delete.clicked.connect(self.delete_downloaded_packs)
+        actions_layout.addWidget(self.download)
+        actions_layout.addWidget(self.delete)
+        actions_layout.addStretch(1)
+        form.addRow(actions)
+        vl.addWidget(packs_group)
+
+        activity_group = QGroupBox("Setup status", self)
+        activity_layout = QVBoxLayout(activity_group)
+        self.progress_bar = IndeterminateProgressBar(activity_group)
+        activity_layout.addWidget(self.progress_bar)
+        self.status = QLabel("Checking Tesseract executable and language packs…", activity_group)
+        self.status.setWordWrap(True)
+        self.status.setObjectName("tesseract_status")
+        activity_layout.addWidget(self.status)
+        self.message = QLabel(activity_group)
+        self.message.setWordWrap(True)
+        self.message.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        activity_layout.addWidget(self.message)
+        activity_buttons = QHBoxLayout()
+        activity_buttons.setContentsMargins(0, 0, 0, 0)
+        self.refresh_button = PushButton("Refresh OCR status", activity_group)
+        self.cancel = PushButton("Cancel", activity_group)
+        self.refresh_button.clicked.connect(lambda: self.service.refresh("Tesseract"))
+        self.cancel.clicked.connect(self.service.cancel)
+        activity_buttons.addWidget(self.refresh_button)
+        activity_buttons.addWidget(self.cancel)
+        activity_buttons.addStretch(1)
+        activity_layout.addLayout(activity_buttons)
+        vl.addWidget(activity_group)
+
+        grp_engine = SettingsCardGroup("Tesseract", self)
+        dialog._tes_path = bind_line_with_callback(
+            "tesseract_loc",
+            dialog.s,
+            dialog.controller.reset_ocr_backend,
+            "Leave empty to use system PATH",
+        )
+        btn_browse = PushButton("Browse…")
+        btn_browse.clicked.connect(lambda: browse_tesseract(dialog))
+        self.controls.extend([dialog._tes_path, btn_browse])
+        grp_engine.addSettingCard(
+            WidgetSettingCard(
+                load_qta_icon("mdi6.file-find-outline"),
+                "Tesseract path",
+                "Point to a specific Tesseract executable, or leave empty to use PATH.",
+                make_row_widget(dialog._tes_path, btn_browse, stretch_first=False),
+                grp_engine,
+            )
+        )
+
+        self.extra_config = bind_line_with_callback(
+            "tesseract_config",
+            dialog.s,
+            dialog.controller.reset_ocr_backend,
+            "--psm 6",
+        )
+        self.controls.append(self.extra_config)
+        grp_engine.addSettingCard(
+            WidgetSettingCard(
+                load_qta_icon("mdi6.tune"),
+                "Extra config",
+                "Pass additional Tesseract command-line options.",
+                self.extra_config,
+                grp_engine,
+            )
+        )
+
+        self.psm5_card = make_switch_setting_card(
+            icon=load_qta_icon("mdi6.format-text-rotation-angle-up"),
+            title="Auto PSM 5 for vertical scripts",
+            content="Automatically use a layout mode better suited for vertical text.",
+            checked=bool(dialog.s.get("tesseract_psm5_vertical", False)),
+            on_changed=lambda _value: (
+                dialog.s.set("tesseract_psm5_vertical", _value),
+                dialog.controller.reset_ocr_backend(),
+            ),
+            parent=grp_engine,
+        )
+        self.grayscale_card = make_switch_setting_card(
+            icon=load_qta_icon("mdi6.image-filter-hdr"),
+            title="Grayscale + autocontrast preprocessing",
+            content="Preprocess the image before OCR to improve readability.",
+            checked=bool(dialog.s.get("enhance_with_grayscale", False)),
+            on_changed=lambda _value: (
+                dialog.s.set("enhance_with_grayscale", _value),
+                dialog.controller.reset_ocr_backend(),
+            ),
+            parent=grp_engine,
+        )
+        self.cv2_contour_card = make_switch_setting_card(
+            icon=load_qta_icon("mdi6.vector-polyline"),
+            title="Use OpenCV contour text detection",
+            content="Use OpenCV contour detection to isolate text regions before OCR.",
+            checked=bool(dialog.s.get("enhance_with_cv2_contour", False)),
+            on_changed=lambda _value: (
+                dialog.s.set("enhance_with_cv2_contour", _value),
+                dialog.controller.reset_ocr_backend(),
+            ),
+            parent=grp_engine,
+        )
+        self.save_cv2_card = make_switch_setting_card(
+            icon=load_qta_icon("mdi6.bug-outline"),
+            title="Save OpenCV contoured debug image",
+            content="Save the intermediate OpenCV contour result for debugging.",
+            checked=bool(dialog.s.get("save_cv2_contour_image", False)),
+            on_changed=lambda _value: (
+                dialog.s.set("save_cv2_contour_image", _value),
+                dialog.controller.reset_ocr_backend(),
+            ),
+            parent=grp_engine,
+        )
+        grp_engine.addSettingCards(
+            [
+                self.psm5_card,
+                self.grayscale_card,
+                self.cv2_contour_card,
+                self.save_cv2_card,
+            ]
+        )
+
+        self.background_combo = bind_combo_with_callback(
+            "enhance_background",
+            ["Auto-Detect", "Light", "Dark"],
+            dialog.s,
+            dialog.controller.reset_ocr_backend,
+        )
+        self.controls.append(self.background_combo)
+        grp_engine.addSettingCard(
+            WidgetSettingCard(
+                load_qta_icon("mdi6.invert-colors"),
+                "Background type",
+                "Tell OCR whether the image background should be treated as light, dark, or auto-detected.",
+                self.background_combo,
+                grp_engine,
+            )
+        )
+        self.reset_recognition = PushButton("Reset to defaults", grp_engine)
+        self.reset_recognition.setObjectName("tesseract_reset_recognition")
+        self.reset_recognition.clicked.connect(self.reset_recognition_defaults)
+        self.controls.append(self.reset_recognition)
+        grp_engine.addSettingCard(
+            WidgetSettingCard(
+                load_qta_icon("mdi6.restore"),
+                "Reset recognition settings",
+                "Restore Tesseract preprocessing, layout, and background options to defaults.",
+                self.reset_recognition,
+                grp_engine,
+            )
+        )
+        vl.addWidget(grp_engine)
+        vl.addStretch()
+
+        self.service.changed.connect(self.refresh)
+        self.service.busy_changed.connect(self.refresh)
+        self.service.progress.connect(self.on_progress)
+        self.service.operation_finished.connect(self.on_finished)
+        self.refresh()
+
+    def reset_recognition_defaults(self) -> None:
+        defaults = {
+            "tesseract_config": DEFAULTS["tesseract_config"],
+            "tesseract_psm5_vertical": DEFAULTS["tesseract_psm5_vertical"],
+            "enhance_with_grayscale": DEFAULTS["enhance_with_grayscale"],
+            "enhance_with_cv2_contour": DEFAULTS["enhance_with_cv2_contour"],
+            "save_cv2_contour_image": DEFAULTS["save_cv2_contour_image"],
+            "enhance_background": DEFAULTS["enhance_background"],
+        }
+        widgets: list[QWidget] = [
+            self.extra_config,
+            self.psm5_card,
+            self.grayscale_card,
+            self.cv2_contour_card,
+            self.save_cv2_card,
+            self.background_combo,
+        ]
+        for widget in widgets:
+            widget.blockSignals(True)
+        try:
+            self.extra_config.setText(str(defaults["tesseract_config"]))
+            self.psm5_card.setChecked(bool(defaults["tesseract_psm5_vertical"]))
+            self.grayscale_card.setChecked(bool(defaults["enhance_with_grayscale"]))
+            self.cv2_contour_card.setChecked(bool(defaults["enhance_with_cv2_contour"]))
+            self.save_cv2_card.setChecked(bool(defaults["save_cv2_contour_image"]))
+            self.background_combo.setCurrentText(str(defaults["enhance_background"]))
+            for key, value in defaults.items():
+                self.dialog.s.set(key, value)
+        finally:
+            for widget in widgets:
+                widget.blockSignals(False)
+        self.dialog.controller.reset_ocr_backend()
+        self.message.setText("Tesseract recognition settings reset to defaults.")
+
+    def _on_download_all_toggled(self, checked: bool) -> None:
+        self.download.setText("Download all language packs" if checked else "Download language pack")
+        self.language.setEnabled(not checked and not self.service.busy)
+
+    def download_language_packs(self) -> None:
+        if self.download_all.isChecked():
+            box = MessageBox(
+                "Download all Tesseract language packs?",
+                f"Download all {len(TESSDATA_LANGUAGE_CODES)} Tesseract language packs from tessdata_fast?\n\n"
+                "This may take several minutes and use several hundred megabytes of disk space.",
+                self.window(),
+            )
+            box.yesButton.setText("Download all")
+            box.cancelButton.setText("Cancel")
+            if not box.exec():
+                return
+            self.service.download_all("Tesseract")
+            return
+        self.service.download("Tesseract", str(self.language.currentData() or "eng"))
+
+    def toggle_manual_setup(self, checked: bool) -> None:
+        self.manual_panel.setVisible(checked)
+        self.manual_toggle.setText(
+            "Hide alternative manual setup" if checked else "Show alternative manual setup"
+        )
+
+    def install_tesseract(self) -> None:
+        state = self.service.status.get("Tesseract", {})
+        if state.get("runtime_ready"):
+            exe = str(state.get("executable_path") or "PATH")
+            box = MessageBox(
+                "Reinstall Tesseract?",
+                f"Tesseract is already available at:\n{exe}\n\nRun the installer anyway?",
+                self.window(),
+            )
+            box.yesButton.setText("Run installer")
+            box.cancelButton.setText("Cancel")
+            if not box.exec():
+                return
+        self.service.install("Tesseract")
+
+    def uninstall_tesseract(self) -> None:
+        state = self.service.status.get("Tesseract", {})
+        exe = str(state.get("executable_path") or "PATH")
+        box = MessageBox(
+            "Uninstall Tesseract?",
+            f"Uninstall Tesseract at:\n{exe}\n\n"
+            "App-downloaded language packs in the tessdata folder are kept unless you also delete them.",
+            self.window(),
+        )
+        box.yesButton.setText("Uninstall")
+        box.cancelButton.setText("Cancel")
+        if box.exec():
+            self.service.uninstall("Tesseract")
+
+    def browse_install_folder(self) -> None:
+        current = str(self.dialog.s.get("tesseract_install_dir", "")).strip()
+        if not current:
+            exe = str(self.service.status.get("Tesseract", {}).get("executable_path", "")).strip()
+            if exe:
+                current = str(Path(exe).parent)
+        directory = QFileDialog.getExistingDirectory(self, "Choose Tesseract runtime / install folder", current)
+        if directory:
+            self.apply_install_directory_change(directory)
+
+    def apply_install_directory_change(self, raw_value: str) -> None:
+        cleaned = raw_value.strip()
+        self.install_dir.blockSignals(True)
+        self.install_dir.setText(cleaned)
+        self.install_dir.blockSignals(False)
+        if str(self.dialog.s.get("tesseract_install_dir", "")) != cleaned:
+            self.dialog.s.set("tesseract_install_dir", cleaned)
+            self.dialog.controller.reset_ocr_backend()
+
+    def open_runtime_folder(self) -> None:
+        exe = str(self.service.status.get("Tesseract", {}).get("executable_path", "")).strip()
+        configured = str(self.dialog.s.get("tesseract_install_dir", "")).strip()
+        if exe and Path(exe).exists():
+            target = Path(exe).parent
+        elif configured:
+            target = Path(configured).expanduser()
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            self.message.setText("Tesseract runtime folder is not available until Tesseract is installed or located.")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+    def browse_tessdata_folder(self) -> None:
+        current = str(default_tessdata_directory(str(self.dialog.s.get("tesseract_tessdata_dir", ""))))
+        directory = QFileDialog.getExistingDirectory(self, "Choose Tesseract language packs (tessdata) folder", current)
+        if directory:
+            self.apply_tessdata_directory_change(directory)
+
+    def apply_tessdata_directory_change(self, raw_value: str) -> None:
+        cleaned = raw_value.strip()
+        old_raw = str(self.dialog.s.get("tesseract_tessdata_dir", ""))
+        old_dir = default_tessdata_directory(old_raw)
+        new_dir = default_tessdata_directory(cleaned)
+
+        if paths_equivalent(old_dir, new_dir):
+            self.tessdata_dir.blockSignals(True)
+            self.tessdata_dir.setText(cleaned)
+            self.tessdata_dir.blockSignals(False)
+            if old_raw != cleaned:
+                self.dialog.s.set("tesseract_tessdata_dir", cleaned)
+                self.dialog.controller.reset_ocr_backend()
+            return
+
+        if has_app_tessdata_cache(old_dir) or installed_app_tessdata_languages(old_dir):
+            confirmed = confirm_directory_move(
+                self,
+                title="Move Tesseract Language Packs",
+                subject="App-downloaded Tesseract language packs",
+                source=old_dir,
+                destination=new_dir,
+            )
+            if not confirmed:
+                self.tessdata_dir.blockSignals(True)
+                self.tessdata_dir.setText(old_raw)
+                self.tessdata_dir.blockSignals(False)
+                return
+            try:
+                move_tessdata_files(old_dir, new_dir)
+            except Exception as exc:
+                self.message.setText(f"Could not move Tesseract language packs: {exc}")
+                self.tessdata_dir.blockSignals(True)
+                self.tessdata_dir.setText(old_raw)
+                self.tessdata_dir.blockSignals(False)
+                return
+
+        self.tessdata_dir.blockSignals(True)
+        self.tessdata_dir.setText(cleaned)
+        self.tessdata_dir.blockSignals(False)
+        self.dialog.s.set("tesseract_tessdata_dir", cleaned)
+        self.dialog.controller.reset_ocr_backend()
+
+    def open_tessdata_folder(self) -> None:
+        path = default_tessdata_directory(str(self.dialog.s.get("tesseract_tessdata_dir", "")))
+        path.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    def delete_downloaded_packs(self) -> None:
+        path = default_tessdata_directory(str(self.dialog.s.get("tesseract_tessdata_dir", "")))
+        box = MessageBox(
+            "Delete downloaded language packs",
+            f"Delete app-downloaded Tesseract language packs in:\n{path}\n\n"
+            "System-installed Tesseract language packs will not be touched.",
+            self.window(),
+        )
+        if box.exec():
+            self.service.delete_models("Tesseract")
+
+    def refresh(self, *_args: object) -> None:
+        busy = self.service.busy
+        state = self.service.status.get("Tesseract")
+        ready = bool(state and state.get("runtime_ready", False))
+        languages = list(state.get("languages", [])) if state else []
+        app_languages = list(state.get("app_languages", [])) if state else []
+        exe_path = str(state.get("executable_path", "")) if state else ""
+
+        if state is None:
+            self.runtime_status.setText("Checking…")
+            self.packs_status.setText("Checking…")
+            self.status.setText("Checking Tesseract executable and language packs…")
+        elif not ready:
+            error = str(state.get("error") or "Tesseract is not installed.")
+            self.runtime_status.setText("Not installed")
+            self.packs_status.setText(", ".join(app_languages) or "None")
+            self.status.setText(
+                f"Runtime: not installed. {error} Downloaded app packs: {', '.join(app_languages) or 'none'}."
+            )
+        else:
+            self.runtime_status.setText(f"Installed ({exe_path or 'PATH'})")
+            self.packs_status.setText(", ".join(languages) or "None")
+            self.status.setText(
+                f"Runtime: installed ({exe_path or 'PATH'}). "
+                f"Installed languages: {', '.join(languages) or 'none'}."
+            )
+
+        install_dir_val = str(self.dialog.s.get("tesseract_install_dir", ""))
+        tessdata_dir_val = str(self.dialog.s.get("tesseract_tessdata_dir", ""))
+        if exe_path:
+            self.runtime_path_label.setText(str(Path(exe_path).parent))
+        elif install_dir_val.strip():
+            self.runtime_path_label.setText(str(Path(install_dir_val.strip()).expanduser()))
+        else:
+            self.runtime_path_label.setText("System default (not installed)")
+        self.tessdata_path_label.setText(str(default_tessdata_directory(tessdata_dir_val)))
+
+        self.install.setText("Reinstall Tesseract" if ready else "Install Tesseract")
+        self.install.setEnabled(not busy)
+        self.uninstall.setEnabled(not busy and ready)
+        self.download.setEnabled(not busy)
+        self.delete.setEnabled(not busy and bool(state and state.get("tessdata_exists", False)))
+        self.refresh_button.setEnabled(not busy)
+        self.cancel.setEnabled(busy)
+        self.progress_bar.setVisible(busy)
+        current_loc = str(self.dialog.s.get("tesseract_loc", ""))
+        if hasattr(self.dialog, "_tes_path") and self.dialog._tes_path.text() != current_loc:
+            self.dialog._tes_path.blockSignals(True)
+            self.dialog._tes_path.setText(current_loc)
+            self.dialog._tes_path.blockSignals(False)
+        for control in self.controls:
+            control.setEnabled(not busy)
+        self.language.setEnabled(not busy and not self.download_all.isChecked())
+
+    def on_progress(self, engine: str, message: str) -> None:
+        if engine == "Tesseract":
+            self.message.setText(message)
+
+    def on_finished(self, engine: str, action: str, error: str) -> None:
+        if engine == "Tesseract":
+            self.message.setText(error or f"{action.capitalize()} completed.")
+
+
+def build_tesseract_page(dialog: Any) -> QWidget:
+    """Build the Tesseract OCR setup and settings page."""
+    return TesseractSettings(dialog)
+
+
 def build_ocr_page(dialog: Any) -> QWidget:
-    """Build the OCR settings page."""
+    """Engine selection, independent engine settings, and shared capture corrections."""
     w = QWidget()
     vl = QVBoxLayout(w)
-    vl.setContentsMargins(0, 0, 0, 0)
-    vl.setSpacing(12)
-
-    grp_engine = SettingsCardGroup("Tesseract", w)
-
+    grp_engine = SettingsCardGroup("OCR", w)
     dialog._cb_ocr_backend = ComboBox()
-    dialog._cb_ocr_backend.addItems(dialog.controller.available_ocr_backend_names())
-    saved_ocr_backend = str(dialog.s.get("ocr_backend", "Tesseract"))
-    idx_ocr_backend = dialog._cb_ocr_backend.findText(saved_ocr_backend)
-    dialog._cb_ocr_backend.setCurrentIndex(max(0, idx_ocr_backend))
-    dialog._cb_ocr_backend.currentTextChanged.connect(
-        lambda name: on_ocr_backend_changed(dialog, name)
-    )
+    def update_choices(*_args: object) -> None:
+        combo = dialog._cb_ocr_backend
+        ready = dialog.controller.ocr.ready_engines()
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItems(ready)
+        combo.setCurrentIndex(combo.findText(dialog.controller.active_ocr_backend_name()))
+        combo.setPlaceholderText("Choose a ready OCR" if ready else "Set up an OCR below")
+        combo.blockSignals(False)
+        combo.setEnabled(bool(ready) and not dialog.controller.ocr.busy)
+
+    update_choices()
+    dialog.controller.ocr.changed.connect(update_choices)
+    dialog.controller.ocr.busy_changed.connect(update_choices)
+    dialog._cb_ocr_backend.currentTextChanged.connect(lambda name: on_ocr_backend_changed(dialog, name))
     grp_engine.addSettingCard(
         WidgetSettingCard(
             load_qta_icon("mdi6.text-recognition"),
             "OCR backend",
-            "Choose which OCR engine Screen Translate should use.",
+            "Only ready engines can be selected. Use the tabs below to set up another engine.",
             dialog._cb_ocr_backend,
             grp_engine,
         )
     )
 
-    dialog._tes_path = bind_line_with_callback(
-        "tesseract_loc",
-        dialog.s,
-        dialog.controller.reset_ocr_backend,
-        "Leave empty to use system PATH",
-    )
-    btn_browse = PushButton("Browse…")
-    btn_browse.clicked.connect(lambda: browse_tesseract(dialog))
+    timeout = bind_spin("ocr_timeout", dialog.s, 10, 900)
+
+    def refresh_timeout(_value: int) -> None:
+        for engine in ("PaddleOCR", "EasyOCR"):
+            dialog.controller.ocr.refresh(engine)
+
+    timeout.valueChanged.connect(refresh_timeout)
     grp_engine.addSettingCard(
         WidgetSettingCard(
-            load_qta_icon("mdi6.file-find-outline"),
-            "Tesseract path",
-            "Point to a specific Tesseract executable, or leave empty to use PATH.",
-            make_row_widget(dialog._tes_path, btn_browse, stretch_first=False),
-            grp_engine,
-        )
-    )
-
-    grp_engine.addSettingCard(
-        WidgetSettingCard(
-            load_qta_icon("mdi6.tune"),
-            "Extra config",
-            "Pass additional Tesseract command-line options.",
-            bind_line_with_callback(
-                "tesseract_config",
-                dialog.s,
-                dialog.controller.reset_ocr_backend,
-                "--psm 6",
-            ),
-            grp_engine,
-        )
-    )
-
-    grp_engine.addSettingCards(
-        [
-            make_switch_setting_card(
-                icon=load_qta_icon("mdi6.format-text-rotation-angle-up"),
-                title="Auto PSM 5 for vertical scripts",
-                content="Automatically use a layout mode better suited for vertical text.",
-                checked=bool(dialog.s.get("tesseract_psm5_vertical", False)),
-                on_changed=lambda _value: (
-                    dialog.s.set("tesseract_psm5_vertical", _value),
-                    dialog.controller.reset_ocr_backend(),
-                ),
-                parent=grp_engine,
-            ),
-            make_switch_setting_card(
-                icon=load_qta_icon("mdi6.image-filter-hdr"),
-                title="Grayscale + autocontrast preprocessing",
-                content="Preprocess the image before OCR to improve readability.",
-                checked=bool(dialog.s.get("enhance_with_grayscale", False)),
-                on_changed=lambda _value: (
-                    dialog.s.set("enhance_with_grayscale", _value),
-                    dialog.controller.reset_ocr_backend(),
-                ),
-                parent=grp_engine,
-            ),
-            make_switch_setting_card(
-                icon=load_qta_icon("mdi6.vector-polyline"),
-                title="Use OpenCV contour text detection",
-                content="Use OpenCV contour detection to isolate text regions before OCR.",
-                checked=bool(dialog.s.get("enhance_with_cv2_contour", False)),
-                on_changed=lambda _value: (
-                    dialog.s.set("enhance_with_cv2_contour", _value),
-                    dialog.controller.reset_ocr_backend(),
-                ),
-                parent=grp_engine,
-            ),
-            make_switch_setting_card(
-                icon=load_qta_icon("mdi6.bug-outline"),
-                title="Save OpenCV contoured debug image",
-                content="Save the intermediate OpenCV contour result for debugging.",
-                checked=bool(dialog.s.get("save_cv2_contour_image", False)),
-                on_changed=lambda _value: (
-                    dialog.s.set("save_cv2_contour_image", _value),
-                    dialog.controller.reset_ocr_backend(),
-                ),
-                parent=grp_engine,
-            ),
-        ]
-    )
-
-    grp_engine.addSettingCard(
-        WidgetSettingCard(
-            load_qta_icon("mdi6.invert-colors"),
-            "Background type",
-            "Tell OCR whether the image background should be treated as light, dark, or auto-detected.",
-            bind_combo_with_callback(
-                "enhance_background",
-                ["Auto-Detect", "Light", "Dark"],
-                dialog.s,
-                dialog.controller.reset_ocr_backend,
-            ),
+            load_qta_icon("mdi6.timer-outline"),
+            "Neural OCR timeout (seconds)",
+            "Maximum time for a model to load and recognize a capture.",
+            timeout,
             grp_engine,
         )
     )
     vl.addWidget(grp_engine)
-
+    dialog._ocr_sections = SegmentedWidget()
+    dialog._ocr_stack = QStackedWidget()
+    pages = [
+        build_tesseract_page(dialog),
+        NeuralOCRSettings(dialog, "PaddleOCR"),
+        NeuralOCRSettings(dialog, "EasyOCR"),
+        VisionSettings(dialog),
+    ]
+    for index, (engine, page) in enumerate(zip(OCR_ENGINES, pages, strict=True)):
+        dialog._ocr_stack.addWidget(page)
+        dialog._ocr_sections.addItem(
+            routeKey=engine, text=engine, onClick=lambda _checked=False, i=index: dialog._ocr_stack.setCurrentIndex(i)
+        )
+    active = dialog.controller.active_ocr_backend_name()
+    dialog._ocr_sections.setCurrentItem(active)
+    dialog._ocr_stack.setCurrentIndex(OCR_ENGINES.index(active) if active in OCR_ENGINES else 0)
+    vl.addWidget(dialog._ocr_sections)
+    vl.addWidget(dialog._ocr_stack)
     grp_offset = SettingsCardGroup("Capture Offset Correction", w)
     grp_offset.addSettingCards(
         [

@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import logging
+import os
 import platform
 import shutil
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -16,8 +20,10 @@ from platformdirs import user_data_dir
 from screen_translate.core.ocr_images import append_ocr_image_record
 
 from .base import OCRBackend, OCRError
+from .tesseract_setup import default_tessdata_directory, installed_app_tessdata_languages
 
 logger = logging.getLogger(__name__)
+_TESSDATA_ENV_LOCK = threading.Lock()
 
 
 def _platform_install_instructions() -> str:
@@ -45,32 +51,69 @@ def _platform_install_instructions() -> str:
         )
 
 
-def check_tesseract(custom_path: str = "") -> None:
+def find_tesseract_executable(custom_path: str = "", install_dir: str = "") -> str | None:
+    """Locate the Tesseract executable from a custom path, configured folder, PATH, or OS defaults."""
+    candidate = custom_path.strip()
+    if candidate:
+        if Path(candidate).is_file():
+            return candidate
+        return shutil.which(candidate)
+
+    exe_name = "tesseract.exe" if platform.system() == "Windows" else "tesseract"
+    cleaned_dir = install_dir.strip()
+    if cleaned_dir:
+        in_dir = Path(cleaned_dir).expanduser() / exe_name
+        if in_dir.is_file():
+            return str(in_dir)
+
+    if on_path := shutil.which("tesseract"):
+        return on_path
+
+    sys_name = platform.system()
+    defaults: list[str] = []
+    if sys_name == "Windows":
+        local_app_data = os.environ.get("LOCALAPPDATA", "")
+        if local_app_data:
+            defaults.append(str(Path(local_app_data) / "Programs" / "Tesseract-OCR" / "tesseract.exe"))
+        defaults.extend(
+            [
+                r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+                r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+                str(Path.home() / "AppData" / "Local" / "Programs" / "Tesseract-OCR" / "tesseract.exe"),
+            ]
+        )
+    elif sys_name == "Darwin":
+        defaults.extend(["/opt/homebrew/bin/tesseract", "/usr/local/bin/tesseract"])
+    else:
+        defaults.extend(["/usr/bin/tesseract", "/usr/local/bin/tesseract"])
+
+    for path in defaults:
+        if Path(path).is_file():
+            return path
+        if resolved := shutil.which(path):
+            return resolved
+    return None
+
+
+def check_tesseract(custom_path: str = "", install_dir: str = "") -> None:
     """Verify that Tesseract is available.
 
     Args:
         custom_path: If non-empty, use this path as the tesseract executable.
+        install_dir: Optional configured installation directory.
 
     Raises:
         OCRError: Human-readable error with install instructions.
     """
     import pytesseract
 
-    if custom_path:
-        pytesseract.pytesseract.tesseract_cmd = custom_path
-        return
-
-    if shutil.which("tesseract") is None:
-        # Try common default paths before giving up
-        defaults = {
-            "Windows": r"C:\Program Files\Tesseract-OCR\tesseract.exe",
-            "Darwin": "/usr/local/bin/tesseract",
-        }
-        fallback = defaults.get(platform.system(), "")
-        if fallback and shutil.which(fallback):
-            pytesseract.pytesseract.tesseract_cmd = fallback
-        else:
-            raise OCRError(_platform_install_instructions())
+    cleaned = custom_path.strip()
+    resolved = find_tesseract_executable(cleaned, install_dir)
+    if resolved is None:
+        if cleaned:
+            raise OCRError(f"Tesseract executable not found at '{cleaned}'.")
+        raise OCRError(_platform_install_instructions())
+    pytesseract.pytesseract.tesseract_cmd = resolved
 
 
 def _preprocess(image: Image.Image, grayscale: bool = True) -> Image.Image:
@@ -198,6 +241,8 @@ class TesseractOCRBackend(OCRBackend):
         use_cv2_contour: bool = False,
         save_cv2_contour_image: bool = False,
         background_mode: str = "Auto-Detect",
+        install_dir: str = "",
+        tessdata_dir: str = "",
     ) -> None:
         """Initialise the backend.
 
@@ -208,8 +253,17 @@ class TesseractOCRBackend(OCRBackend):
             use_cv2_contour: Whether to use OpenCV contour-based text block OCR.
             save_cv2_contour_image: Whether to save the contour-annotated debug image.
             background_mode: Threshold background hint: Auto-Detect, Light, or Dark.
+            install_dir: Optional custom Tesseract installation directory.
+            tessdata_dir: Optional custom directory for app-downloaded language packs.
         """
-        check_tesseract(tesseract_path)
+        check_tesseract(tesseract_path, install_dir) if install_dir else check_tesseract(tesseract_path)
+        resolved_exe = (
+            find_tesseract_executable(tesseract_path, install_dir)
+            if install_dir
+            else find_tesseract_executable(tesseract_path)
+        )
+        self._executable_path = resolved_exe or tesseract_path.strip() or "tesseract"
+        self._tessdata_dir = default_tessdata_directory(tessdata_dir)
         self._config = extra_config
         self._grayscale = grayscale
         self._use_cv2_contour = use_cv2_contour
@@ -221,7 +275,7 @@ class TesseractOCRBackend(OCRBackend):
         self._pytesseract = pytesseract
         logger.debug(
             "TesseractOCRBackend initialised (path=%r, config=%r, grayscale=%r, cv2_contour=%r, background=%r)",
-            tesseract_path,
+            self._executable_path,
             extra_config,
             grayscale,
             use_cv2_contour,
@@ -234,13 +288,52 @@ class TesseractOCRBackend(OCRBackend):
         """Return backend display name."""
         return "Tesseract"
 
+    @property
+    def executable_path(self) -> str:
+        """Return resolved Tesseract executable path."""
+        return self._executable_path
+
+    def detect_system_languages(self) -> list[str]:
+        """Return language codes installed in Tesseract's default tessdata directory."""
+        return _get_installed_languages(self._pytesseract, self._executable_path)
+
     def detect_languages(self) -> list[str]:
-        """Return raw language codes of installed data.
+        """Return raw language codes of installed system and app-managed data.
 
         Returns:
             Sorted list of codes, e.g. ``["eng", "jpn", ...]``.
         """
-        return _get_installed_languages(self._pytesseract)
+        combined = set(self.detect_system_languages()) | set(installed_app_tessdata_languages(self._tessdata_dir))
+        return sorted(combined)
+
+    @contextmanager
+    def _tessdata_env(self, lang_code: str, config: str) -> Iterator[None]:
+        if "--tessdata-dir" in config:
+            yield
+            return
+        app_langs = set(installed_app_tessdata_languages(self._tessdata_dir))
+        if not app_langs:
+            yield
+            return
+        parts = [part.strip() for part in lang_code.split("+") if part.strip()]
+        if parts:
+            sys_langs = set(self.detect_system_languages())
+            use_app = all(part in app_langs for part in parts) and not all(part in sys_langs for part in parts)
+        else:
+            use_app = not self.detect_system_languages()
+        if not use_app:
+            yield
+            return
+        with _TESSDATA_ENV_LOCK:
+            previous = os.environ.get("TESSDATA_PREFIX")
+            os.environ["TESSDATA_PREFIX"] = str(self._tessdata_dir)
+            try:
+                yield
+            finally:
+                if previous is None:
+                    os.environ.pop("TESSDATA_PREFIX", None)
+                else:
+                    os.environ["TESSDATA_PREFIX"] = previous
 
     def extract_text(
         self,
@@ -259,22 +352,23 @@ class TesseractOCRBackend(OCRBackend):
             OCRError: If tesseract fails or is unavailable.
         """
         try:
-            if self._use_cv2_contour:
-                result = _run_cv2_contour_ocr(
-                    image,
-                    self._pytesseract,
-                    "",
-                    self._config,
-                    self._grayscale,
-                    self._background_mode,
-                    self._save_cv2_contour_image,
-                    run_id,
-                )
-            else:
-                processed = _preprocess(image, grayscale=self._grayscale)
-                result = str(
-                    self._pytesseract.image_to_string(processed, config=self._config)
-                )
+            with self._tessdata_env("", self._config):
+                if self._use_cv2_contour:
+                    result = _run_cv2_contour_ocr(
+                        image,
+                        self._pytesseract,
+                        "",
+                        self._config,
+                        self._grayscale,
+                        self._background_mode,
+                        self._save_cv2_contour_image,
+                        run_id,
+                    )
+                else:
+                    processed = _preprocess(image, grayscale=self._grayscale)
+                    result = str(
+                        self._pytesseract.image_to_string(processed, config=self._config)
+                    )
             return result.strip()
         except Exception as exc:
             raise OCRError(str(exc)) from exc
@@ -306,31 +400,32 @@ class TesseractOCRBackend(OCRBackend):
             config = (config + " --psm 5").strip()
 
         try:
-            if self._use_cv2_contour:
-                result = _run_cv2_contour_ocr(
-                    image,
-                    self._pytesseract,
-                    lang_code,
-                    config,
-                    self._grayscale,
-                    self._background_mode,
-                    self._save_cv2_contour_image,
-                    run_id,
-                )
-            else:
-                processed = _preprocess(image, grayscale=self._grayscale)
-                result = str(
-                    self._pytesseract.image_to_string(
-                        processed, lang=lang_code, config=config
+            with self._tessdata_env(lang_code, config):
+                if self._use_cv2_contour:
+                    result = _run_cv2_contour_ocr(
+                        image,
+                        self._pytesseract,
+                        lang_code,
+                        config,
+                        self._grayscale,
+                        self._background_mode,
+                        self._save_cv2_contour_image,
+                        run_id,
                     )
-                )
+                else:
+                    processed = _preprocess(image, grayscale=self._grayscale)
+                    result = str(
+                        self._pytesseract.image_to_string(
+                            processed, lang=lang_code, config=config
+                        )
+                    )
             return result.strip()
         except Exception as exc:
             raise OCRError(str(exc)) from exc
 
 
-@lru_cache(maxsize=1)
-def _get_installed_languages(pytesseract_module: object) -> list[str]:  # type: ignore[type-arg]
+@lru_cache(maxsize=4)
+def _get_installed_languages(pytesseract_module: object, executable_path: str = "") -> list[str]:  # type: ignore[type-arg]
     """Cache the result of get_languages() as it requires a subprocess call.
 
     Args:

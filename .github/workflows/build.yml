@@ -14,6 +14,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  package:
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.ref, 'refs/tags/v') ||
+      contains(github.event.head_commit.message, '[ci build]')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Build Python wheel and source archive
+        run: uv build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-package
+          path: dist/*
+
   build:
     # Run on tag push, workflow_dispatch, OR commit message contains [ci build]
     if: |
@@ -31,11 +47,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.14
+      - name: Set up Python 3.13
         uses: actions/setup-python@v5
         with:
-          python-version: '3.14'
-          allow-prereleases: true
+          python-version: '3.13'
 
       - name: Install system Tesseract (Linux)
         if: runner.os == 'Linux'
@@ -72,25 +87,37 @@ jobs:
             --name screen-translate \
             --add-data "screen_translate/assets:screen_translate/assets" \
             --add-data "screen_translate/ui/qss:screen_translate/ui/qss" \
+            --add-data "screen_translate/core/ocr/runtime_worker.py:screen_translate/core/ocr" \
             screen_translate/__main__.py
 
-      - name: Upload build artifact (Linux/macOS)
-        if: runner.os != 'Windows'
-        uses: actions/upload-artifact@v4
-        with:
-          name: screen-translate-${{ matrix.os }}
-          path: dist/screen-translate
+      - name: Archive executable with a unique platform name
+        shell: python
+        run: |
+          import os
+          import shutil
+          from pathlib import Path
+          system = os.environ['RUNNER_OS']
+          arch = os.environ['RUNNER_ARCH']
+          target = {'Windows': 'screen-translate.exe', 'macOS': 'screen-translate.app', 'Linux': 'screen-translate'}[system]
+          staging = Path('release-content')
+          staging.mkdir()
+          source = Path('dist') / target
+          if source.is_dir():
+              shutil.copytree(source, staging / target, symlinks=True)
+          else:
+              shutil.copy2(source, staging / target)
+          Path('release').mkdir()
+          shutil.make_archive(f'release/screen-translate-{system}-{arch}', 'zip' if system == 'Windows' else 'gztar', staging)
 
-      - name: Upload build artifact (Windows)
-        if: runner.os == 'Windows'
+      - name: Upload executable archive
         uses: actions/upload-artifact@v4
         with:
           name: screen-translate-${{ matrix.os }}
-          path: dist/screen-translate.exe
+          path: release/*
 
   release:
     name: Create GitHub Release
-    needs: build
+    needs: [build, package]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
 
@@ -107,7 +134,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/screen-translate-ubuntu-latest/screen-translate
-            dist/screen-translate-macos-latest/screen-translate
-            dist/screen-translate-windows-latest/screen-translate.exe
+            dist/screen-translate-*/*
+            dist/python-package/*
           generate_release_notes: true

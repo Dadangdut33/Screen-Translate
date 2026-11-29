@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from PyQt6.QtWidgets import QVBoxLayout, QWidget
+from qfluentwidgets import PushButton
 
 from screen_translate.ui.widgets import (
     SettingsCardGroup,
@@ -33,6 +34,26 @@ def build_general_page(dialog: Any) -> QWidget:
             checked=bool(dialog.s.get("checkUpdateOnStart", False)),
             on_changed=lambda value: dialog.s.set("checkUpdateOnStart", value),
             parent=grp_app,
+        )
+    )
+    reset_size = PushButton("Use initial size now")
+
+    def apply_initial_size() -> None:
+        window = dialog.controller.main_window
+        if window is not None:
+            window.showNormal()
+        dialog.s.set("main_window_size", "")
+        if window is not None:
+            window._apply_initial_size()
+
+    reset_size.clicked.connect(apply_initial_size)
+    grp_app.addSettingCard(
+        WidgetSettingCard(
+            load_qta_icon("mdi6.resize"),
+            "Reset remembered size",
+            "Clear the saved size and apply your initial width and height.",
+            reset_size,
+            grp_app,
         )
     )
     grp_app.addSettingCard(

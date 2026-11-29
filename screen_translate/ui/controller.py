@@ -10,11 +10,12 @@ from typing import TYPE_CHECKING, Any
 import pyperclip
 from PyQt6.QtCore import (
     QObject,
-    QRect,
     QProcess,
     QProcessEnvironment,
-    QThreadPool,
+    QRect,
     QRunnable,
+    QThreadPool,
+    QTimer,
     pyqtSignal,
     pyqtSlot,
 )
@@ -22,17 +23,16 @@ from PyQt6.QtWidgets import QApplication, QMessageBox
 
 from screen_translate.config.settings import SettingsManager
 from screen_translate.core.history import append_history
+from screen_translate.core.ocr.catalog import NEURAL_ENGINES, OCR_ENGINES, VISION_ENGINE, resolve_neural_language
+from screen_translate.core.ocr.language_compat import (
+    resolve_tesseract_language_code,
+)
+from screen_translate.core.ocr.vision import ImageTranslation
 from screen_translate.core.ocr_images import (
     link_history_to_ocr_run,
     list_ocr_images_for_run,
     new_ocr_run_id,
 )
-from screen_translate.core.ocr.language_compat import (
-    is_tesseract_language_compatible,
-    resolve_tesseract_language_code,
-)
-from screen_translate.core.ocr.base import OCRError
-from screen_translate.core.ocr.tesseract import TesseractOCRBackend
 from screen_translate.core.translation.argos_backend import (
     argos_package_dir_from_setting,
     load_argos_backend,
@@ -65,13 +65,14 @@ from screen_translate.core.translation.proxy import (
 from screen_translate.core.translation.translators_backend import (
     get_all_translators_backends,
 )
+from screen_translate.ui.ocr_controller import OCRController
 from screen_translate.ui.screen_capture import (
     CaptureCancelledError,
     capture_filename,
     capture_interactive_region_image,
+    captured_dir,
     preferred_interactive_snip_backend,
     save_cropped_image,
-    captured_dir,
 )
 
 if TYPE_CHECKING:
@@ -129,53 +130,6 @@ class _BackendDiscoverySignals(QObject):
     error: pyqtSignal = pyqtSignal(str)
 
 
-class _OCRWorker(QRunnable):
-    """Runs OCR in a thread-pool thread and emits the result."""
-
-    def __init__(
-        self,
-        backend: TesseractOCRBackend,
-        pil_image: Any,  # PIL.Image.Image - avoiding Qt in core
-        source_lang: str,
-        extra_config: str,
-        psm5_vertical: bool,
-        run_id: str | None,
-    ) -> None:
-        """Initialise the worker.
-
-        Args:
-            backend: TesseractOCRBackend instance.
-            pil_image: Pillow image to process.
-            source_lang: Language display name used for tesseract.
-            extra_config: Extra tesseract config flags.
-            psm5_vertical: Pass --psm 5 for vertical-script languages.
-        """
-        super().__init__()
-        self.backend = backend
-        self.pil_image = pil_image
-        self.source_lang = source_lang
-        self.extra_config = extra_config
-        self.psm5_vertical = psm5_vertical
-        self.run_id = run_id
-        self.signals = _WorkerSignals()
-        self.setAutoDelete(True)
-
-    @pyqtSlot()
-    def run(self) -> None:
-        """Execute OCR and emit result or error signal."""
-        try:
-            text = self.backend.extract_text_with_lang(
-                self.pil_image,
-                self.source_lang,
-                extra_config=self.extra_config,
-                psm5_vertical=self.psm5_vertical,
-                run_id=self.run_id,
-            )
-            self.signals.finished.emit(text)
-        except (OCRError, Exception) as exc:
-            self.signals.error.emit(str(exc))
-
-
 class _TranslationWorker(QRunnable):
     """Runs translation in a thread-pool thread and emits the result."""
 
@@ -217,9 +171,16 @@ class _TranslationWorker(QRunnable):
 class _BackendDiscoveryWorker(QRunnable):
     """Discover translation backends off the UI thread."""
 
-    def __init__(self, settings_snapshot: dict[str, object]) -> None:
+    def __init__(
+        self,
+        settings_snapshot: dict[str, object],
+        cached_translators_key: tuple[object, ...] | None = None,
+        cached_translators: list[TranslationBackend] | None = None,
+    ) -> None:
         super().__init__()
         self.settings_snapshot = settings_snapshot
+        self.cached_translators_key = cached_translators_key
+        self.cached_translators = cached_translators
         self.signals = _BackendDiscoverySignals()
         self.setAutoDelete(True)
 
@@ -228,7 +189,9 @@ class _BackendDiscoveryWorker(QRunnable):
         """Discover translation backends and emit them back to the UI thread."""
         try:
             backends = AppController.discover_translation_backends_from_snapshot(
-                self.settings_snapshot
+                self.settings_snapshot,
+                cached_translators_key=self.cached_translators_key,
+                cached_translators=self.cached_translators,
             )
             self.signals.finished.emit(backends)
         except Exception as exc:
@@ -290,8 +253,14 @@ class AppController(QObject):
         self.settings_page: SettingsPage | None = None
         self.about_page: AboutPage | None = None
 
-        # OCR backend (lazy-init)
-        self._ocr_backend: TesseractOCRBackend | None = None
+        self.ocr = OCRController(settings, self)
+        self.ocr.recognized.connect(self._on_ocr_done)
+        self.ocr.image_translated.connect(self._on_image_translated)
+        self.ocr.image_translation_failed.connect(self._report_ocr_error)
+        self.ocr.recognition_failed.connect(self._on_ocr_error)
+        self.ocr.changed.connect(self._on_ocr_settings_changed)
+        self.ocr.busy_changed.connect(self._on_ocr_settings_changed)
+        QTimer.singleShot(0, self.ocr.refresh_all)
         self._capture_region_rect: QRect | None = self._load_capture_region_rect()
         self._pending_history_query: str = ""
         self._pending_ocr_run_id: str = ""
@@ -302,6 +271,10 @@ class AppController(QObject):
         self._backends: dict[str, TranslationBackend] = {}
         self._active_backend_name: str = settings.get("engine", "translators-google")
         self._backend_load_in_progress = False
+        self._backend_reload_pending = False
+        self._translators_cache_key: tuple[object, ...] | None = None
+        self._translators_cache: list[TranslationBackend] = []
+        self._pending_translators_key: tuple[object, ...] | None = None
 
     # ------------------------------------------------------------------
     # Backend management
@@ -320,8 +293,21 @@ class AppController(QObject):
         )
 
     @staticmethod
+    def _translators_key_from_snapshot(snapshot: dict[str, object]) -> tuple[object, ...]:
+        return (
+            bool(snapshot.get("translation_proxy_enabled", False)),
+            str(snapshot.get("translation_proxy_http", "")),
+            str(snapshot.get("translation_proxy_https", "")),
+            str(snapshot.get("translation_proxy_no_proxy", "")),
+            str(snapshot.get("translators_region", "")),
+        )
+
+    @staticmethod
     def discover_translation_backends_from_snapshot(
         snapshot: dict[str, object],
+        *,
+        cached_translators_key: tuple[object, ...] | None = None,
+        cached_translators: list[TranslationBackend] | None = None,
     ) -> list[TranslationBackend]:
         """Discover translation backends from a plain settings snapshot."""
         class _SettingsProxy:
@@ -334,8 +320,11 @@ class AppController(QObject):
         settings = _SettingsProxy(snapshot)
         proxies = build_translation_proxies(settings)
         no_proxy = translation_no_proxy(settings)
-
-        backends: list[TranslationBackend] = get_all_translators_backends(proxies=proxies)
+        key = AppController._translators_key_from_snapshot(snapshot)
+        if cached_translators and cached_translators_key == key:
+            backends: list[TranslationBackend] = list(cached_translators)
+        else:
+            backends = get_all_translators_backends(proxies=proxies)
 
         argos = load_argos_backend(
             package_dir=str(settings.get("argos_package_dir", ""))
@@ -425,13 +414,22 @@ class AppController(QObject):
         ]
         return {key: self.settings.get(key, "") for key in keys}
 
-    def start_async_translation_backends_load(self) -> None:
+    def start_async_translation_backends_load(self, *, queue_if_busy: bool = False) -> None:
         """Load translation backends in the background for smoother startup."""
         if self._backend_load_in_progress:
+            if queue_if_busy:
+                self._backend_reload_pending = True
             return
         self._backend_load_in_progress = True
+        self._backend_reload_pending = False
+        snapshot = self._translation_backend_settings_snapshot()
+        self._pending_translators_key = self._translators_key_from_snapshot(snapshot)
         self.translation_backends_loading.emit(True)
-        worker = _BackendDiscoveryWorker(self._translation_backend_settings_snapshot())
+        worker = _BackendDiscoveryWorker(
+            snapshot,
+            cached_translators_key=self._translators_cache_key,
+            cached_translators=list(self._translators_cache),
+        )
         worker.signals.finished.connect(self._on_async_backends_loaded)
         worker.signals.error.connect(self._on_async_backends_error)
         self._pool.start(worker)
@@ -445,11 +443,22 @@ class AppController(QObject):
             logger.warning("Async backend discovery returned unexpected result")
             return
         self._backends = {b.name: b for b in backends if hasattr(b, "name")}
+        self._translators_cache_key = self._pending_translators_key
+        self._translators_cache = [
+            b for b in backends if hasattr(b, "name") and str(b.name).startswith("translators-")
+        ]
         logger.info("Loaded translation backends: %s", list(self._backends))
-        if self._active_backend_name not in self._backends and self._backends:
+        if (
+            self._active_backend_name != "None"
+            and self._active_backend_name not in self._backends
+            and self._backends
+        ):
             self._active_backend_name = next(iter(self._backends))
             self.settings.set("engine", self._active_backend_name)
         self.translation_backends_reloaded.emit()
+        if self._backend_reload_pending:
+            self._backend_reload_pending = False
+            self.start_async_translation_backends_load()
 
     @pyqtSlot(str)
     def _on_async_backends_error(self, error: str) -> None:
@@ -457,19 +466,14 @@ class AppController(QObject):
         self._backend_load_in_progress = False
         self.translation_backends_loading.emit(False)
         logger.warning("Async translation backend discovery failed: %s", error)
+        if self._backend_reload_pending:
+            self._backend_reload_pending = False
+            self.start_async_translation_backends_load()
 
     def reload_translation_backends(self) -> None:
-        """Reload translation backends after settings changes."""
-        previous = self._active_backend_name
+        """Reload translation backends asynchronously after settings changes."""
         self._reconcile_local_libretranslate_server()
-        self._load_backends()
-        if previous in self._backends or previous == "None":
-            self._active_backend_name = previous
-        elif self._backends:
-            self._active_backend_name = next(iter(self._backends))
-        else:
-            self._active_backend_name = "None"
-        self.settings.set("engine", self._active_backend_name)
+        self.start_async_translation_backends_load(queue_if_busy=True)
 
     def invalidate_translation_backend_languages(self, backend_name: str) -> None:
         """Clear cached language data for a specific backend, if supported."""
@@ -644,53 +648,58 @@ class AppController(QObject):
         self.settings.set("engine", name)
         logger.debug("Active backend → %s", name)
 
-    def get_ocr_backend(self) -> TesseractOCRBackend:
-        """Return (and lazily create) the Tesseract OCR backend.
-
-        Returns:
-            Initialised TesseractOCRBackend.
-
-        Raises:
-            OCRError: If Tesseract is not found on PATH.
-        """
-        if self._ocr_backend is None:
-            self._ocr_backend = self._build_ocr_backend()
-        return self._ocr_backend
-
-    def _build_ocr_backend(self) -> TesseractOCRBackend:
-        """Create a Tesseract backend from current settings."""
-        return TesseractOCRBackend(
-            tesseract_path=self.settings.get("tesseract_loc", ""),
-            extra_config=self.settings.get("tesseract_config", ""),
-            grayscale=self.settings.get("enhance_with_grayscale", True),
-            use_cv2_contour=self.settings.get("enhance_with_cv2_contour", False),
-            save_cv2_contour_image=self.settings.get("save_cv2_contour_image", False),
-            background_mode=self.settings.get("enhance_background", "Auto-Detect"),
-        )
-
     def available_ocr_backend_names(self) -> list[str]:
-        """Return the available OCR backend names."""
-        return ["Tesseract"]
+        return list(OCR_ENGINES)
 
     def active_ocr_backend_name(self) -> str:
-        """Return the current OCR backend selection."""
         return str(self.settings.get("ocr_backend", "Tesseract"))
 
     def set_active_ocr_backend(self, name: str) -> None:
-        """Persist the current OCR backend selection."""
+        if name not in OCR_ENGINES:
+            raise ValueError(f"Unknown OCR engine: {name}")
+        if not self.ocr.is_ready(name):
+            return
         self.settings.set("ocr_backend", name)
-        self.reset_ocr_backend()
+        self.ocr.changed.emit()
 
-    def installed_ocr_languages(self) -> list[str]:
-        """Return installed language codes for the active OCR backend."""
-        try:
-            return self.get_ocr_backend().detect_languages()
-        except OCRError:
-            return []
+    def installed_ocr_languages(self, ocr_engine: str | None = None) -> list[str]:
+        """Cached Tesseract languages or supported neural model keys; never probes on the GUI thread."""
+        return self.ocr.languages(ocr_engine or self.active_ocr_backend_name())
 
-    def ocr_language_overrides(self) -> dict[str, dict[str, str]]:
+    @pyqtSlot()
+    @pyqtSlot(bool)
+    def _on_ocr_settings_changed(self, *_args: object) -> None:
+        if self.main_window is not None:
+            self.main_window.refresh_ocr_engines()
+            self.main_window.refresh_ocr_compatibility_state()
+        elif self.capture_window is not None:
+            self.capture_window.refresh_ocr_readiness()
+
+    def capture_unavailable_reason(self, selected: str | None = None) -> str:
+        """One gate for buttons, hotkeys, IPC, snipping and continuous capture."""
+        engine = self.active_ocr_backend_name()
+        reason = self.ocr.readiness_reason(engine)
+        if reason:
+            return reason
+        if self.ocr.busy:
+            return "OCR is busy. Wait for the current operation or cancel it in OCR settings."
+        if engine == VISION_ENGINE:
+            target = str(self.settings.get("targetLang", "en")).strip()
+            return "Choose a target language for image translation." if not target or target.lower() == "auto" else ""
+        selected = selected or str(self.settings.get("sourceLang", "auto"))
+        language = self.resolve_ocr_language_for_backend(self.active_backend_name(), selected)
+        if language is None:
+            return f"The source language is incompatible with {engine}. Choose another language or set an OCR Key Override."
+        return self.ocr.readiness_reason(engine, language)
+
+    def ocr_language_overrides(self, ocr_engine: str | None = None) -> dict[str, dict[str, str]]:
         """Return the configured per-backend OCR language overrides."""
-        raw = self.settings.get("ocr_language_overrides", {})
+        engine = ocr_engine or self.active_ocr_backend_name()
+        if engine == "Tesseract":
+            raw = self.settings.get("ocr_language_overrides", {})
+        else:
+            all_engines = self.settings.get("ocr_language_overrides_by_engine", {})
+            raw = all_engines.get(engine, {}) if isinstance(all_engines, dict) else {}
         if not isinstance(raw, dict):
             return {}
         normalized: dict[str, dict[str, str]] = {}
@@ -705,9 +714,9 @@ class AppController(QObject):
             normalized[backend_name] = cleaned
         return normalized
 
-    def backend_ocr_overrides(self, backend_name: str) -> dict[str, str]:
+    def backend_ocr_overrides(self, backend_name: str, ocr_engine: str | None = None) -> dict[str, str]:
         """Return OCR language overrides for a specific translation backend."""
-        return dict(self.ocr_language_overrides().get(backend_name, {}))
+        return dict(self.ocr_language_overrides(ocr_engine).get(backend_name, {}))
 
     def normalize_backend_language_code(
         self,
@@ -731,9 +740,11 @@ class AppController(QObject):
         backend_name: str,
         language_code: str,
         tesseract_code: str,
+        ocr_engine: str | None = None,
     ) -> None:
-        """Persist a Tesseract override for a backend/language pair."""
-        overrides = self.ocr_language_overrides()
+        """Persist an override scoped to both OCR and translation engines."""
+        engine = ocr_engine or self.active_ocr_backend_name()
+        overrides = self.ocr_language_overrides(engine)
         backend_overrides = dict(overrides.get(backend_name, {}))
         normalized_lang = language_code.strip()
         normalized_tesseract = tesseract_code.strip()
@@ -746,32 +757,39 @@ class AppController(QObject):
             overrides[backend_name] = backend_overrides
         else:
             overrides.pop(backend_name, None)
-        self.settings.set("ocr_language_overrides", overrides)
+        if engine == "Tesseract":
+            self.settings.set("ocr_language_overrides", overrides)
+        else:
+            existing = self.settings.get("ocr_language_overrides_by_engine", {})
+            by_engine = dict(existing) if isinstance(existing, dict) else {}
+            by_engine[engine] = overrides
+            self.settings.set("ocr_language_overrides_by_engine", by_engine)
+        self.ocr.changed.emit()
 
-    def incompatible_languages_for_backend(
-        self,
-        backend_name: str,
-    ) -> list[tuple[str, str | None]]:
-        """Return backend language codes with their resolved Tesseract code or None."""
+    def resolve_ocr_language_for_backend(self, backend_name: str, selected: str, ocr_engine: str | None = None) -> str | None:
+        """Apply the exact selection override before normalizing translation aliases."""
+        engine = ocr_engine or self.active_ocr_backend_name()
+        if engine == VISION_ENGINE:
+            return selected  # Vision models use prompt languages, not installed OCR pack keys.
+        normalized = self.normalize_backend_language_code(backend_name, selected)
+        overrides = self.backend_ocr_overrides(backend_name, engine)
+        if selected in overrides:
+            overrides[normalized] = overrides[selected]
+        if engine in NEURAL_ENGINES:
+            return resolve_neural_language(engine, normalized, self.ocr.config(engine).language, overrides)
+        return resolve_tesseract_language_code(normalized, self.installed_ocr_languages(engine), overrides)
+
+    def incompatible_languages_for_backend(self, backend_name: str) -> list[tuple[str, str | None]]:
         backend = self._backends.get(backend_name)
         if backend is None:
             return []
-        installed = self.installed_ocr_languages()
-        overrides = self.backend_ocr_overrides(backend_name)
-        result: list[tuple[str, str | None]] = []
-        for lang_code in backend.available_languages():
-            resolved = resolve_tesseract_language_code(
-                self.normalize_backend_language_code(backend_name, lang_code),
-                installed,
-                overrides=overrides,
-            )
-            if resolved is None:
-                result.append((lang_code, None))
-        return result
+        return [(code, None) for code in backend.available_languages()
+                if self.resolve_ocr_language_for_backend(backend_name, code) is None]
 
     def reset_ocr_backend(self) -> None:
-        """Force re-creation of the OCR backend (e.g. after settings change)."""
-        self._ocr_backend = None
+        """Refresh Tesseract after edits to its settings, even when another engine is active."""
+        self.ocr.refresh("Tesseract")
+        self.ocr.changed.emit()
 
     def _load_capture_region_rect(self) -> QRect | None:
         raw = str(self.settings.get("capture_region_geometry", "")).strip()
@@ -803,6 +821,8 @@ class AppController(QObject):
 
     def start_capture_region_selection(self) -> bool:
         """Launch the persistent capture-region selector across all screens."""
+        if self.capture_unavailable_reason():
+            return False
         if not self.capture_region_overlays:
             logger.warning("No capture region overlays available")
             return False
@@ -810,35 +830,9 @@ class AppController(QObject):
             overlay.start_selection()
         return True
 
-    def _resolve_ocr_language(self, selected_lang: str) -> str:
-        """Map the UI language selection to an installed Tesseract language code."""
-        installed = self.installed_ocr_languages()
-        resolved = resolve_tesseract_language_code(
-            self.normalize_backend_language_code(self.active_backend_name(), selected_lang),
-            installed,
-            overrides=self.backend_ocr_overrides(self.active_backend_name()),
-        )
-        return resolved or selected_lang
-
-    def is_selected_source_ocr_compatible(
-        self,
-        selected_lang: str | None = None,
-        backend_name: str | None = None,
-    ) -> bool:
-        """Return True if the current source language can be OCRed by the active backend."""
-        ocr_backend_name = self.active_ocr_backend_name()
-        lang = selected_lang or str(self.settings.get("sourceLang", "auto"))
-        translation_backend = backend_name or self.active_backend_name()
-        if ocr_backend_name == "Tesseract":
-            normalized_lang = self.normalize_backend_language_code(
-                translation_backend, lang
-            )
-            return is_tesseract_language_compatible(
-                normalized_lang,
-                self.installed_ocr_languages(),
-                overrides=self.backend_ocr_overrides(translation_backend),
-            )
-        return True
+    def is_selected_source_ocr_compatible(self, selected_lang: str | None = None, backend_name: str | None = None) -> bool:
+        selected = selected_lang or str(self.settings.get("sourceLang", "auto"))
+        return self.resolve_ocr_language_for_backend(backend_name or self.active_backend_name(), selected) is not None
 
     # ------------------------------------------------------------------
     # Async OCR
@@ -853,41 +847,53 @@ class AppController(QObject):
         Args:
             pil_image: Pillow Image to process.
         """
-        try:
-            backend = self.get_ocr_backend()
-        except OCRError as exc:
-            self._show_critical("Tesseract Not Found", str(exc))
+        if self.capture_unavailable_reason():
+            return  # Continuous capture must not queue stale images behind a slow model.
+        selected = str(self.settings.get("sourceLang", "auto"))
+        backend_name = self.active_backend_name()
+        if self.active_ocr_backend_name() == VISION_ENGINE:
+            source = self.normalize_backend_language_code(backend_name, selected)
+            target = self.normalize_backend_language_code(backend_name, str(self.settings.get("targetLang", "en")))
+            if self.ocr.translate_image(pil_image, source, target, run_id or new_ocr_run_id()):
+                self.ocr_started.emit()
+                self.status_busy.emit()
             return
+        normalized = self.normalize_backend_language_code(backend_name, selected)
+        overrides = self.backend_ocr_overrides(backend_name)
+        if selected in overrides:
+            overrides[normalized] = overrides[selected]
+        effective_run_id = run_id or new_ocr_run_id()
+        if self.ocr.recognize(pil_image, normalized, overrides, effective_run_id):
+            self._pending_ocr_run_id = effective_run_id
+            self.ocr_started.emit()
+            self.status_busy.emit()
 
-        source_lang: str = self._resolve_ocr_language(
-            str(self.settings.get("sourceLang", "auto"))
-        )
-        extra_config: str = self.settings.get("tesseract_config", "")
-        psm5: bool = self.settings.get("tesseract_psm5_vertical", True)
+    @pyqtSlot(object)
+    def _on_image_translated(self, result: ImageTranslation) -> None:
+        """Complete one image request without sending the result through text translation.
 
-        effective_run_id = run_id or self._pending_ocr_run_id or new_ocr_run_id()
-        self._pending_ocr_run_id = effective_run_id
-        if bool(self.settings.get("save_cropped_image", False)):
-            save_cropped_image(
-                pil_image,
-                prefix="ocr_input",
-                run_id=effective_run_id,
-                tag="ocr_input",
-                source="ocr",
-            )
-        worker = _OCRWorker(
-            backend,
-            pil_image,
-            source_lang,
-            extra_config,
-            psm5,
-            effective_run_id,
-        )
-        worker.signals.finished.connect(self._on_ocr_done)
-        worker.signals.error.connect(self._on_ocr_error)
-        self.ocr_started.emit()
-        self.status_busy.emit()
-        self._pool.start(worker)
+        Its immutable context keeps history accurate if the user changes languages
+        or translates typed text while the image request is running.
+        """
+        if self.settings.get("auto_copy_translated", False):
+            pyperclip.copy(result.text)
+        if self.settings.get("save_history", True):
+            records = list_ocr_images_for_run(result.run_id)
+            entry = append_history({
+                "from": result.source_language, "to": result.target_language, "query": "",
+                "result": result.text, "engine": f"{VISION_ENGINE}: {result.model}",
+                "ocr_run_id": result.run_id,
+                "ocr_image_tags": [record.tag for record in records],
+                "ocr_image_paths": [record.path for record in records],
+            })
+            link_history_to_ocr_run(result.run_id, entry.id)
+            if self.history_window is not None:
+                self.history_window._load()
+        if self.ocr_images_page is not None:
+            self.ocr_images_page.refresh_gallery()
+        self.ocr_completed.emit("")  # There is no separate transcription in direct-image mode.
+        self.translation_completed.emit(result.text)
+        self.status_idle.emit()
 
     @pyqtSlot(str)
     def _on_ocr_done(self, text: str) -> None:
@@ -924,6 +930,11 @@ class AppController(QObject):
 
     @pyqtSlot(str)
     def _on_ocr_error(self, error: str) -> None:
+        self._pending_ocr_run_id = ""
+        self._report_ocr_error(error)
+
+    @pyqtSlot(str)
+    def _report_ocr_error(self, error: str) -> None:
         """Handle OCR failure.
 
         Args:
@@ -932,10 +943,9 @@ class AppController(QObject):
         logger.error("OCR failed: %s", error)
         self.ocr_failed.emit(error)
         self.status_idle.emit()
-        self._pending_ocr_run_id = ""
         if self.ocr_images_page is not None:
             self.ocr_images_page.refresh_gallery()
-        if "not installed" in error or "not in your PATH" in error:
+        if "Tesseract is not installed" in error or "Tesseract is not in your PATH" in error:
             from screen_translate.core.ocr.tesseract import (
                 _platform_install_instructions,
             )
@@ -1096,6 +1106,8 @@ class AppController(QObject):
 
     def start_snip_capture(self) -> bool:
         """Start snip capture, using external region tools when needed on Wayland."""
+        if self.capture_unavailable_reason():
+            return False
         native_backend = preferred_interactive_snip_backend()
         if native_backend is not None:
             return self._start_native_snip_capture(native_backend)
@@ -1112,7 +1124,6 @@ class AppController(QObject):
 
         try:
             run_id = new_ocr_run_id()
-            self._pending_ocr_run_id = run_id
             pil_image = capture_interactive_region_image(
                 keep_full_image=options.keep_full_image,
                 backend=backend,
@@ -1230,4 +1241,5 @@ class AppController(QObject):
 
     def shutdown(self) -> None:
         """Release managed runtime processes owned by the controller."""
+        self.ocr.shutdown()
         self.stop_local_libretranslate_server()

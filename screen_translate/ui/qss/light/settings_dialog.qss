@@ -1,9 +1,9 @@
-QWidget#SettingsPage {
+QWidget#SettingsPage, QDialog#OCROnboardingWindow {
     background-color: rgb(249, 249, 249);
     color: rgb(32, 32, 32);
 }
 
-QWidget#SettingsPage QGroupBox {
+QWidget#SettingsPage QGroupBox, QDialog#OCROnboardingWindow QGroupBox {
     background-color: rgba(255, 255, 255, 0.82);
     border: 1px solid rgba(0, 0, 0, 0.08);
     border-radius: 10px;
@@ -12,7 +12,7 @@ QWidget#SettingsPage QGroupBox {
     font: 600 13px --FontFamilies;
 }
 
-QWidget#SettingsPage QGroupBox::title {
+QWidget#SettingsPage QGroupBox::title, QDialog#OCROnboardingWindow QGroupBox::title {
     subcontrol-origin: margin;
     left: 12px;
     padding: 0 6px;
@@ -22,6 +22,8 @@ QWidget#SettingsPage QGroupBox::title {
 QWidget#SettingsPage QLabel,
 QWidget#SettingsPage BodyLabel,
 QWidget#SettingsPage QCheckBox,
-QWidget#SettingsPage QRadioButton {
+QWidget#SettingsPage QRadioButton,
+QDialog#OCROnboardingWindow QLabel,
+QDialog#OCROnboardingWindow QGroupBox {
     color: rgb(32, 32, 32);
 }

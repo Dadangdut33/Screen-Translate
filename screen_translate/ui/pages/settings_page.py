@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any, Callable
 
+import qtawesome as qta
 from PyQt6.QtCore import QEvent, QSize, Qt, QTimer
 from PyQt6.QtGui import QBrush, QColor, QIcon, QPalette
 from PyQt6.QtWidgets import (
@@ -19,7 +20,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 from qfluentwidgets import ListWidget
-import qtawesome as qta
+
 from screen_translate.ui.pages.settings import (
     build_appearance_page,
     build_capture_page,
@@ -34,7 +35,10 @@ from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.widgets.icons import load_qta_icon
 
 if TYPE_CHECKING:
+    from qfluentwidgets import BodyLabel, CheckBox, ComboBox, LineEdit, SegmentedWidget, TableWidget
+
     from screen_translate.ui.controller import AppController
+    from screen_translate.ui.pages.settings.ocr_overrides import _OverrideDelegate, _OverrideLoader
 
 logger = logging.getLogger(__name__)
 _SETTINGS_NAV_ICONS: dict[str, str] = {
@@ -50,6 +54,20 @@ _SETTINGS_NAV_ICONS: dict[str, str] = {
 
 class SettingsPage(QWidget):
     """Embedded settings page that persists changes immediately."""
+
+    # Created by the OCR section builders; declared here for their shared typed interface.
+    _ocr_sections: SegmentedWidget
+    _ocr_stack: QStackedWidget
+    _cb_ocr_backend: ComboBox
+    _override_ocr_engine: str
+    _override_ocr_sections: SegmentedWidget
+    _tbl_ocr_overrides: TableWidget
+    _cb_override_backend: ComboBox
+    _le_ocr_override_search: LineEdit
+    _chk_show_incompatible: CheckBox
+    _override_status: BodyLabel
+    _override_delegate: _OverrideDelegate
+    _override_loader: _OverrideLoader
 
     def __init__(
         self, controller: AppController, parent: QWidget | None = None
@@ -78,6 +96,16 @@ class SettingsPage(QWidget):
         self._build_ui()
 
     # ------------------------------------------------------------------
+
+    def open_ocr_setup(self, engine: str) -> None:
+        """Open setup without activating an engine that is still being installed."""
+        from screen_translate.core.ocr.catalog import OCR_ENGINES
+
+        if self._nav_list is not None:
+            self._nav_list.setCurrentRow(2)
+        if engine in OCR_ENGINES:
+            self._ocr_sections.setCurrentItem(engine)
+            self._ocr_stack.setCurrentIndex(OCR_ENGINES.index(engine))
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -302,6 +330,8 @@ class SettingsPage(QWidget):
         self._ensure_page_built(row)
         self._pages.setCurrentIndex(row)
         self._sync_nav_item_colors()
+        if row == 3 and hasattr(self, "_override_loader"):
+            self._override_loader.refresh_if_dirty()
 
     def _ensure_page_built(self, row: int) -> None:
         """Build a lazy settings subpage if it has not been created yet."""

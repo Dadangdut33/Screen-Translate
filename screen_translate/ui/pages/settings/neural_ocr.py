@@ -1,0 +1,503 @@
+"""Reusable model-management settings for PaddleOCR and EasyOCR."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import Any
+
+import pycountry
+from PyQt6.QtCore import QUrl
+from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtWidgets import QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from qfluentwidgets import (
+    CheckBox,
+    ComboBox,
+    DoubleSpinBox,
+    HyperlinkLabel,
+    IndeterminateProgressBar,
+    LineEdit,
+    MessageBox,
+    PushButton,
+    SpinBox,
+)
+
+from screen_translate.config.settings import DEFAULTS
+from screen_translate.core.ocr.catalog import engine_key, language_codes
+from screen_translate.core.ocr.neural import runtime_directory
+from screen_translate.core.ocr.uv_runtime import find_uv, uv_directory
+from screen_translate.ui.pages.settings.translation_sections.shared import (
+    confirm_directory_move,
+    directory_has_content,
+    move_directory_contents,
+    paths_equivalent,
+)
+from screen_translate.ui.widgets import InfoBannerCard
+
+
+def ocr_language_label(code: str) -> str:
+    aliases = {
+        "ch": "Chinese (Simplified)",
+        "ch_sim": "Chinese (Simplified)",
+        "chinese_cht": "Chinese (Traditional)",
+        "ch_tra": "Chinese (Traditional)",
+        "japan": "Japanese",
+        "korean": "Korean",
+        "rs_latin": "Serbian (Latin)",
+        "rs_cyrillic": "Serbian (Cyrillic)",
+        "tjk": "Tajik",
+    }
+    language = pycountry.languages.get(alpha_2=code) or pycountry.languages.get(alpha_3=code)
+    return aliases.get(code, str(language.name) if language else code)
+
+
+class NeuralOCRSettings(QWidget):
+    def __init__(self, dialog: Any, engine: str) -> None:
+        super().__init__()
+        self.dialog, self.engine, self.key = dialog, engine, engine_key(engine)
+        self.service = dialog.controller.ocr
+        self.controls: list[QWidget] = []
+        layout = QVBoxLayout(self)
+        layout.addWidget(
+            InfoBannerCard(
+                engine,
+                "Install the runtime once, then download models for the languages you need. "
+                "Capture uses downloaded models only. With source language Auto, OCR uses the language selected below; "
+                "neural OCR does not detect every possible language automatically.",
+                self,
+                icon_name="mdi6.text-recognition",
+            )
+        )
+        runtime_group = QGroupBox("Runtime", self)
+        runtime_form = QFormLayout(runtime_group)
+        self.runtime_status = QLabel("Checking runtime…", runtime_group)
+        self.runtime_status.setWordWrap(True)
+        runtime_form.addRow("Status:", self.runtime_status)
+
+        self.runtime_dir = LineEdit(runtime_group)
+        self.runtime_dir.setObjectName(f"{self.key}_runtime_directory")
+        self.runtime_dir.setText(str(dialog.s.get(f"{self.key}_runtime_directory", "")))
+        self.runtime_dir.setPlaceholderText("Default application data directory")
+        self.runtime_dir.editingFinished.connect(lambda: self.apply_runtime_directory_change(self.runtime_dir.text()))
+        self.browse_runtime = PushButton("Browse…", runtime_group)
+        self.browse_runtime.clicked.connect(self.browse_runtime_folder)
+        self.open_runtime = PushButton("Open folder", runtime_group)
+        self.open_runtime.clicked.connect(self.open_runtime_folder)
+        runtime_row = QWidget(runtime_group)
+        runtime_row_layout = QHBoxLayout(runtime_row)
+        runtime_row_layout.setContentsMargins(0, 0, 0, 0)
+        runtime_row_layout.addWidget(self.runtime_dir, 1)
+        runtime_row_layout.addWidget(self.browse_runtime)
+        runtime_row_layout.addWidget(self.open_runtime)
+        runtime_form.addRow("Runtime directory:", runtime_row)
+        self.controls.extend([self.runtime_dir, self.browse_runtime, self.open_runtime])
+        self.runtime_path_label = QLabel(runtime_group)
+        self.runtime_path_label.setWordWrap(True)
+        runtime_form.addRow("Location:", self.runtime_path_label)
+
+        runtime_buttons = QWidget(runtime_group)
+        runtime_btn_layout = QHBoxLayout(runtime_buttons)
+        runtime_btn_layout.setContentsMargins(0, 0, 0, 0)
+        self.install = PushButton("Install / repair runtime", runtime_buttons)
+        self.uninstall = PushButton("Uninstall runtime", runtime_buttons)
+        self.install.clicked.connect(self.install_runtime)
+        self.uninstall.clicked.connect(self.uninstall_runtime)
+        runtime_btn_layout.addWidget(self.install)
+        runtime_btn_layout.addWidget(self.uninstall)
+        runtime_btn_layout.addStretch(1)
+        runtime_form.addRow(runtime_buttons)
+
+        uv_help = HyperlinkLabel("uv installation guide", runtime_group)
+        uv_help.setUrl("https://docs.astral.sh/uv/getting-started/installation/")
+        runtime_form.addRow(uv_help)
+        layout.addWidget(runtime_group)
+
+        models_group = QGroupBox("Languages and models", self)
+        form = QFormLayout(models_group)
+        self.models_status = QLabel("Checking downloaded models…", models_group)
+        self.models_status.setWordWrap(True)
+        form.addRow("Downloaded:", self.models_status)
+
+        self.language = ComboBox(models_group)
+        self.language.setObjectName(f"{self.key}_language")
+        for code in sorted(language_codes(engine), key=ocr_language_label):
+            self.language.addItem(f"{ocr_language_label(code)} ({code})", userData=code)
+        self.language.setCurrentIndex(max(0, self.language.findData(dialog.s.get(f"{self.key}_language", "en"))))
+        self.language.currentIndexChanged.connect(lambda _index: self.save("language", self.language.currentData()))
+        form.addRow("Language for Auto / download:", self.language)
+        self.controls.append(self.language)
+
+        self.download_all = CheckBox("Download all languages", models_group)
+        self.download_all.setObjectName(f"{self.key}_download_all")
+        self.download_all.toggled.connect(self._on_download_all_toggled)
+        form.addRow("", self.download_all)
+        self.controls.append(self.download_all)
+
+        self.directory = LineEdit(models_group)
+        self.directory.setObjectName(f"{self.key}_model_directory")
+        self.directory.setText(str(dialog.s.get(f"{self.key}_model_directory", "")))
+        self.directory.setPlaceholderText("Default application data directory")
+        self.directory.editingFinished.connect(lambda: self.apply_model_directory_change(self.directory.text()))
+        browse = PushButton("Browse…", models_group)
+        browse.clicked.connect(self.browse)
+        self.open_folder = PushButton("Open folder", models_group)
+        self.open_folder.clicked.connect(self.open_model_folder)
+        row = QWidget(models_group)
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.addWidget(self.directory, 1)
+        row_layout.addWidget(browse)
+        row_layout.addWidget(self.open_folder)
+        form.addRow("Model directory:", row)
+        self.controls.extend([self.directory, browse, self.open_folder])
+        self.path_label = QLabel(models_group)
+        self.path_label.setWordWrap(True)
+        form.addRow("Location:", self.path_label)
+
+        actions = QWidget(models_group)
+        actions_layout = QHBoxLayout(actions)
+        actions_layout.setContentsMargins(0, 0, 0, 0)
+        self.download = PushButton("Download / validate models", actions)
+        self.delete = PushButton("Delete downloaded models", actions)
+        self.download.clicked.connect(self.download_models)
+        self.delete.clicked.connect(self.delete_models)
+        actions_layout.addWidget(self.download)
+        actions_layout.addWidget(self.delete)
+        actions_layout.addStretch(1)
+        form.addRow(actions)
+        layout.addWidget(models_group)
+
+        activity_group = QGroupBox("Setup status", self)
+        activity_layout = QVBoxLayout(activity_group)
+        self.progress_bar = IndeterminateProgressBar(activity_group)
+        activity_layout.addWidget(self.progress_bar)
+        self.status = QLabel("Checking OCR runtime and downloaded models…", activity_group)
+        self.status.setWordWrap(True)
+        self.status.setObjectName(f"{self.key}_status")
+        activity_layout.addWidget(self.status)
+        self.message = QLabel(activity_group)
+        self.message.setWordWrap(True)
+        self.message.setTextInteractionFlags(self.message.textInteractionFlags())
+        activity_layout.addWidget(self.message)
+        activity_buttons = QHBoxLayout()
+        activity_buttons.setContentsMargins(0, 0, 0, 0)
+        self.refresh_button = PushButton("Refresh", activity_group)
+        self.cancel = PushButton("Cancel", activity_group)
+        self.refresh_button.clicked.connect(lambda: self.service.refresh(engine))
+        self.cancel.clicked.connect(self.service.cancel)
+        activity_buttons.addWidget(self.refresh_button)
+        activity_buttons.addWidget(self.cancel)
+        activity_buttons.addStretch(1)
+        activity_layout.addLayout(activity_buttons)
+        layout.addWidget(activity_group)
+
+        tuning = QGroupBox("Performance and recognition")
+        form = QFormLayout(tuning)
+        self.device = ComboBox()
+        devices = (
+            ["cpu", "mps"]
+            if engine == "EasyOCR" and sys.platform == "darwin"
+            else ["cpu", "cuda" if engine == "EasyOCR" else "gpu:0"]
+        )
+        self.device.addItems(devices)
+        self.device.setCurrentText(str(dialog.s.get(f"{self.key}_device", "cpu")))
+        self.device.currentTextChanged.connect(lambda value: self.save("device", value))
+        form.addRow("Device:", self.device)
+        self.controls.append(self.device)
+        hint = QLabel(
+            "CPU works with the managed runtime. GPU requires compatible hardware and a GPU-enabled framework in that runtime."
+        )
+        hint.setWordWrap(True)
+        form.addRow(hint)
+        self._perf_spins: dict[str, SpinBox] = {}
+        for label, key, low, high, default in (
+            ("CPU threads:", "cpu_threads", 1, 32, 2),
+            ("Maximum image side (pixels):", "max_image_size", 320, 4096, 1600),
+        ):
+            spin = SpinBox()
+            spin.setRange(low, high)
+            spin.setValue(int(dialog.s.get(f"{self.key}_{key}", default)))
+            spin.setObjectName(f"{self.key}_{key}")
+            spin.valueChanged.connect(lambda value, k=key: self.save(k, value))
+            form.addRow(label, spin)
+            self._perf_spins[key] = spin
+            self.controls.append(spin)
+        self.confidence = DoubleSpinBox()
+        self.confidence.setRange(0, 1)
+        self.confidence.setSingleStep(0.05)
+        self.confidence.setValue(float(dialog.s.get(f"{self.key}_confidence", 0.3)))
+        self.confidence.valueChanged.connect(lambda value: self.save("confidence", value))
+        form.addRow("Minimum text confidence:", self.confidence)
+        self.controls.append(self.confidence)
+        self.orientation = CheckBox("Recognize rotated text (slower)")
+        self.orientation.setChecked(bool(dialog.s.get(f"{self.key}_orientation", False)))
+        self.orientation.toggled.connect(lambda value: self.save("orientation", value))
+        form.addRow(self.orientation)
+        self.controls.append(self.orientation)
+        self.variant: ComboBox | None = None
+        if engine == "PaddleOCR":
+            self.variant = ComboBox()
+            self.variant.addItems(["mobile", "server"])
+            self.variant.setCurrentText(str(dialog.s.get("paddleocr_variant", "mobile")))
+            self.variant.currentTextChanged.connect(lambda value: self.save("variant", value))
+            form.addRow("PP-OCRv5 model size:", self.variant)
+            self.controls.append(self.variant)
+        self.reset_performance = PushButton("Reset to defaults", tuning)
+        self.reset_performance.setObjectName(f"{self.key}_reset_performance")
+        self.reset_performance.clicked.connect(self.reset_performance_defaults)
+        form.addRow("", self.reset_performance)
+        self.controls.append(self.reset_performance)
+        layout.addWidget(tuning)
+        layout.addStretch()
+        self.service.changed.connect(self.refresh)
+        self.service.busy_changed.connect(self.refresh)
+        self.service.progress.connect(self.on_progress)
+        self.service.operation_finished.connect(self.on_finished)
+        self.refresh()
+        self.service.refresh(engine)
+
+    def save(self, key: str, value: object) -> None:
+        self.dialog.s.set(f"{self.key}_{key}", value)
+        self.service.refresh(self.engine)
+        self.service.changed.emit()
+        self.refresh()
+
+    def reset_performance_defaults(self) -> None:
+        defaults: dict[str, object] = {
+            "device": DEFAULTS.get(f"{self.key}_device", "cpu"),
+            "cpu_threads": DEFAULTS.get(f"{self.key}_cpu_threads", 2),
+            "max_image_size": DEFAULTS.get(f"{self.key}_max_image_size", 1600),
+            "confidence": DEFAULTS.get(f"{self.key}_confidence", 0.3),
+            "orientation": DEFAULTS.get(f"{self.key}_orientation", False),
+        }
+        if self.variant is not None:
+            defaults["variant"] = DEFAULTS.get("paddleocr_variant", "mobile")
+
+        widgets: list[QWidget] = [self.device, self.confidence, self.orientation, *self._perf_spins.values()]
+        if self.variant is not None:
+            widgets.append(self.variant)
+        for widget in widgets:
+            widget.blockSignals(True)
+        try:
+            self.device.setCurrentText(str(defaults["device"]))
+            for key, spin in self._perf_spins.items():
+                spin.setValue(int(defaults[key]))  # type: ignore[call-overload]
+            self.confidence.setValue(float(defaults["confidence"]))  # type: ignore[arg-type]
+            self.orientation.setChecked(bool(defaults["orientation"]))
+            if self.variant is not None:
+                self.variant.setCurrentText(str(defaults["variant"]))
+            for key, value in defaults.items():
+                self.dialog.s.set(f"{self.key}_{key}", value)
+        finally:
+            for widget in widgets:
+                widget.blockSignals(False)
+
+        self.service.refresh(self.engine)
+        self.service.changed.emit()
+        self.refresh()
+        self.message.setText("Performance and recognition settings reset to defaults.")
+
+    def _on_download_all_toggled(self, checked: bool) -> None:
+        self.download.setText("Download / validate all models" if checked else "Download / validate models")
+        self.language.setEnabled(not checked and not self.service.busy)
+
+    def download_models(self) -> None:
+        if self.download_all.isChecked():
+            total = len(language_codes(self.engine))
+            box = MessageBox(
+                f"Download all {self.engine} models?",
+                f"Download and validate all {total} supported {self.engine} language models?\n\n"
+                "This may take several minutes and use substantial disk space.",
+                self.window(),
+            )
+            box.yesButton.setText("Download all")
+            box.cancelButton.setText("Cancel")
+            if not box.exec():
+                return
+            self.service.download_all(self.engine)
+            return
+        self.service.download(self.engine, str(self.language.currentData()))
+
+    def install_runtime(self) -> None:
+        missing_uv = find_uv() is None
+        if missing_uv:
+            box = MessageBox(
+                "Install uv for Screen Translate?",
+                "uv creates the isolated Python environment for this OCR engine. "
+                "Download it using Astral's official installer and continue setup?\n\n"
+                f"App data directory:\n{uv_directory()}\n\n"
+                "No administrator access is needed. Your system PATH and shell settings stay unchanged.",
+                self.window(),
+            )
+            box.yesButton.setText("Install and continue")
+            box.cancelButton.setText("Cancel")
+            if not box.exec():
+                return
+        self.service.install(self.engine, allow_uv_install=missing_uv)
+
+    def uninstall_runtime(self) -> None:
+        path = self.service.config(self.engine).runtime_root
+        box = MessageBox(
+            f"Uninstall {self.engine} runtime?",
+            f"Remove the {self.engine} runtime environment in:\n{path}\n\n"
+            "Downloaded language models are kept unless you also delete them.",
+            self.window(),
+        )
+        box.yesButton.setText("Uninstall")
+        box.cancelButton.setText("Cancel")
+        if box.exec():
+            self.service.uninstall(self.engine)
+
+    def browse_runtime_folder(self) -> None:
+        current = str(self.service.config(self.engine).runtime_root.parent)
+        directory = QFileDialog.getExistingDirectory(self, "Choose runtime storage parent directory", current)
+        if directory:
+            self.apply_runtime_directory_change(directory)
+
+    def apply_runtime_directory_change(self, raw_value: str) -> None:
+        cleaned = raw_value.strip()
+        old_raw = str(self.dialog.s.get(f"{self.key}_runtime_directory", ""))
+        old_root = runtime_directory(self.engine, old_raw)
+        new_root = runtime_directory(self.engine, cleaned)
+
+        if paths_equivalent(old_root, new_root):
+            self.runtime_dir.blockSignals(True)
+            self.runtime_dir.setText(cleaned)
+            self.runtime_dir.blockSignals(False)
+            self.save("runtime_directory", cleaned)
+            return
+
+        if directory_has_content(old_root):
+            confirmed = confirm_directory_move(
+                self,
+                title=f"Move {self.engine} Runtime",
+                subject=f"The managed {self.engine} Python runtime environment",
+                source=old_root,
+                destination=new_root,
+            )
+            if not confirmed:
+                self.runtime_dir.blockSignals(True)
+                self.runtime_dir.setText(old_raw)
+                self.runtime_dir.blockSignals(False)
+                return
+            self.service.close_worker()
+            try:
+                move_directory_contents(old_root, new_root)
+            except Exception as exc:
+                self.message.setText(f"Could not move {self.engine} runtime: {exc}")
+                self.runtime_dir.blockSignals(True)
+                self.runtime_dir.setText(old_raw)
+                self.runtime_dir.blockSignals(False)
+                return
+
+        self.runtime_dir.blockSignals(True)
+        self.runtime_dir.setText(cleaned)
+        self.runtime_dir.blockSignals(False)
+        self.save("runtime_directory", cleaned)
+
+    def open_runtime_folder(self) -> None:
+        path = self.service.config(self.engine).runtime_root
+        target = path if path.is_dir() else path.parent
+        target.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+    def browse(self) -> None:
+        current = str(self.service.config(self.engine).model_root.parent)
+        directory = QFileDialog.getExistingDirectory(self, "Choose model storage parent directory", current)
+        if directory:
+            self.apply_model_directory_change(directory)
+
+    def apply_model_directory_change(self, raw_value: str) -> None:
+        cleaned = raw_value.strip()
+        old_raw = str(self.dialog.s.get(f"{self.key}_model_directory", ""))
+        old_root = self.service.config(self.engine).model_root
+        base = Path(cleaned).expanduser() if cleaned else self.service.config(self.engine).model_root.parent
+        if not cleaned:
+            from screen_translate.core.ocr.catalog import default_ocr_directory
+
+            base = default_ocr_directory() / "models"
+        new_root = base / engine_key(self.engine)
+
+        if paths_equivalent(old_root, new_root):
+            self.directory.blockSignals(True)
+            self.directory.setText(cleaned)
+            self.directory.blockSignals(False)
+            self.save("model_directory", cleaned)
+            return
+
+        if directory_has_content(old_root):
+            confirmed = confirm_directory_move(
+                self,
+                title=f"Move {self.engine} Models",
+                subject=f"Downloaded {self.engine} language models",
+                source=old_root,
+                destination=new_root,
+            )
+            if not confirmed:
+                self.directory.blockSignals(True)
+                self.directory.setText(old_raw)
+                self.directory.blockSignals(False)
+                return
+            self.service.close_worker()
+            try:
+                move_directory_contents(old_root, new_root)
+            except Exception as exc:
+                self.message.setText(f"Could not move {self.engine} models: {exc}")
+                self.directory.blockSignals(True)
+                self.directory.setText(old_raw)
+                self.directory.blockSignals(False)
+                return
+
+        self.directory.blockSignals(True)
+        self.directory.setText(cleaned)
+        self.directory.blockSignals(False)
+        self.save("model_directory", cleaned)
+
+    def open_model_folder(self) -> None:
+        path = self.service.config(self.engine).model_root
+        path.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    def delete_models(self) -> None:
+        path = self.service.config(self.engine).model_root
+        box = MessageBox(
+            "Delete downloaded models",
+            f"Delete {self.engine} models in:\n{path}\n\nYou will need to download them again.",
+            self.window(),
+        )
+        if box.exec():
+            self.service.delete_models(self.engine)
+
+    def refresh(self, *_args: object) -> None:
+        busy = self.service.busy
+        state = self.service.status.get(self.engine, {})
+        ready = bool(state.get("runtime_ready", False))
+        runtime_exists = bool(state.get("runtime_exists", False))
+        downloaded = state.get("downloaded", [])
+        self.runtime_status.setText("Installed" if ready else "Not installed")
+        self.models_status.setText(", ".join(downloaded) or "None")
+        self.status.setText(
+            f"Runtime: {'installed' if ready else 'not installed'}. "
+            f"Downloaded languages: {', '.join(downloaded) or 'none'}. " + str(state.get("error", ""))
+        )
+        cfg = self.service.config(self.engine)
+        self.runtime_path_label.setText(str(cfg.runtime_root))
+        self.path_label.setText(str(cfg.model_root))
+        self.install.setEnabled(not busy)
+        self.uninstall.setEnabled(not busy and (ready or runtime_exists))
+        self.download.setEnabled(not busy and ready)
+        self.delete.setEnabled(not busy and bool(state.get("model_cache_exists", False)))
+        self.refresh_button.setEnabled(not busy)
+        self.cancel.setEnabled(busy)
+        self.progress_bar.setVisible(busy)
+        for control in self.controls:
+            control.setEnabled(not busy)
+        self.language.setEnabled(not busy and not self.download_all.isChecked())
+
+    def on_progress(self, engine: str, message: str) -> None:
+        if engine == self.engine:
+            self.message.setText(message)
+
+    def on_finished(self, engine: str, action: str, error: str) -> None:
+        if engine == self.engine:
+            self.message.setText(error or f"{action.capitalize()} completed.")

@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Card-based OCR onboarding with Fluent hyperlink labels and an optional app-local uv installation flow for Windows, macOS, and Linux.
+- LLM vision capture mode for direct screenshot translation through OpenRouter or OpenAI-compatible endpoints, with independent settings, image capability tests, resizing, and normal result/history integration.
+- PaddleOCR and EasyOCR with isolated runtimes, cancellable model setup, per-engine settings and language override tabs, and reusable background OCR workers.
+- OCR setup guide, a main-window chooser restricted to ready engines, and release installation instructions for executable assets, pipx, and uvx.
+- Release wheel/source artifacts and platform-specific executable archive names.
 - OpenAI-compatible translation provider for local LLM servers and hosted connectors, with a configurable API base URL, model ID, optional bearer key, timeout, prompt templates, and translation proxy support.
 - **PyQt6 UI** - Complete migration from `tkinter` to PyQt6.
   - `MainWindow` with menubar, toolbar, system tray icon, and split query/result editor.
@@ -41,6 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- OCR onboarding now opens in its own non-modal window on first launch and remembers completion. Setup instructions and model controls stay outside the compact translation workspace; capture status is shown in tooltips.
+- All capture entry points require a ready OCR engine and language model; typed translation remains available without OCR.
+- Main-window size is restored after the native window is shown, with explicit defaults and a settings action to reset the remembered size.
+- Settings can also be opened after a tray-only startup.
 - Translation history stored in the `platformdirs` user data directory (previously `user/` subdirectory relative to the install path).
 - Settings stored as an INI file (previously `user/settings.json`).
 - Captured images stored in the `platformdirs` user data directory.

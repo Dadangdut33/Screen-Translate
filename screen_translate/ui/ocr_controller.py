@@ -1,0 +1,504 @@
+"""Qt orchestration for OCR, isolated runtimes and per-engine model status.
+
+Settings are copied before dispatch. Workers never touch QSettings or widgets.
+Only one inference/install/download job can run at a time; status probes are small,
+independent background jobs. A warm neural worker is reused between captures.
+"""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable
+from dataclasses import asdict
+from typing import Any
+
+from PIL.Image import Image
+from PyQt6.QtCore import QObject, QRunnable, QThreadPool, pyqtSignal, pyqtSlot
+
+from screen_translate.config.settings import SettingsManager
+from screen_translate.core.ocr.base import OCRError
+from screen_translate.core.ocr.catalog import (
+    NEURAL_ENGINES,
+    OCR_ENGINES,
+    VISION_ENGINE,
+    NeuralOCRConfig,
+    engine_key,
+    language_codes,
+    resolve_neural_language,
+)
+from screen_translate.core.ocr.language_compat import resolve_tesseract_language_code
+from screen_translate.core.ocr.neural import (
+    NeuralOCRBackend,
+    install_runtime,
+    model_ready,
+    runtime_directory,
+    runtime_ready,
+    uninstall_runtime,
+)
+from screen_translate.core.ocr.tesseract import (
+    TesseractOCRBackend,
+    _get_installed_languages,
+    find_tesseract_executable,
+)
+from screen_translate.core.ocr.tesseract_setup import (
+    delete_app_tessdata,
+    download_all_tessdata_languages,
+    download_tessdata_language,
+    has_app_tessdata_cache,
+    install_tesseract,
+    installed_app_tessdata_languages,
+    uninstall_tesseract,
+)
+from screen_translate.core.ocr.uv_runtime import install_uv
+from screen_translate.core.ocr.vision import DEFAULT_VISION_PROMPT, ImageTranslation, VisionConfig, VisionTranslator
+from screen_translate.core.translation.proxy import parse_proxy_list, translation_no_proxy
+
+Progress = Callable[[str], None]
+JobFunction = Callable[[threading.Event, Progress], Any]
+
+
+class _Signals(QObject):
+    finished = pyqtSignal(str, str, object, str)
+    progress = pyqtSignal(str, str)
+
+
+class _Job(QRunnable):
+    def __init__(self, engine: str, action: str, fn: JobFunction, cancel: threading.Event) -> None:
+        super().__init__()
+        self.engine, self.action, self.fn, self.cancel = engine, action, fn, cancel
+        self.signals = _Signals()
+
+    @pyqtSlot()
+    def run(self) -> None:
+        result, error = None, ""
+        try:
+            if self.cancel.is_set():
+                raise OCRError("OCR operation cancelled.")
+            result = self.fn(self.cancel, lambda message: self.signals.progress.emit(self.engine, message))
+        except Exception as exc:
+            error = str(exc)
+        self.signals.finished.emit(self.engine, self.action, result, error)
+
+
+class OCRController(QObject):
+    changed = pyqtSignal()
+    busy_changed = pyqtSignal(bool)
+    progress = pyqtSignal(str, str)
+    operation_finished = pyqtSignal(str, str, str)
+    recognized = pyqtSignal(str)
+    image_translated = pyqtSignal(object)
+    image_translation_failed = pyqtSignal(str)
+    recognition_failed = pyqtSignal(str)
+
+    def __init__(self, settings: SettingsManager, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.settings = settings
+        self.pool = QThreadPool(self)
+        self.pool.setMaxThreadCount(1)
+        self.busy = False
+        self.cancel_event = threading.Event()
+        self._backend: NeuralOCRBackend | None = None
+        self._jobs: dict[tuple[str, str], _Job] = {}
+        self.status: dict[str, dict[str, Any]] = {}
+        self._probe_again: set[str] = set()
+        self._closed = False
+
+    def config(self, engine: str) -> NeuralOCRConfig:
+        key = engine_key(engine)
+        return NeuralOCRConfig(
+            engine=engine,
+            model_directory=str(self.settings.get(f"{key}_model_directory", "")),
+            language=str(self.settings.get(f"{key}_language", "en")),
+            device=str(self.settings.get(f"{key}_device", "cpu")),
+            cpu_threads=int(self.settings.get(f"{key}_cpu_threads", 2)),
+            max_image_size=int(self.settings.get(f"{key}_max_image_size", 1600)),
+            confidence=float(self.settings.get(f"{key}_confidence", 0.3)),
+            variant=str(self.settings.get("paddleocr_variant", "mobile")) if engine == "PaddleOCR" else "mobile",
+            orientation=bool(self.settings.get(f"{key}_orientation", False)),
+            timeout=int(self.settings.get("ocr_timeout", 120)),
+            runtime_directory=str(self.settings.get(f"{key}_runtime_directory", "")),
+        )
+
+    def _tesseract_options(self) -> dict[str, Any]:
+        return {
+            "tesseract_path": str(self.settings.get("tesseract_loc", "")),
+            "install_dir": str(self.settings.get("tesseract_install_dir", "")),
+            "tessdata_dir": str(self.settings.get("tesseract_tessdata_dir", "")),
+            "extra_config": str(self.settings.get("tesseract_config", "")),
+            "grayscale": bool(self.settings.get("enhance_with_grayscale", True)),
+            "use_cv2_contour": bool(self.settings.get("enhance_with_cv2_contour", False)),
+            "save_cv2_contour_image": bool(self.settings.get("save_cv2_contour_image", False)),
+            "background_mode": str(self.settings.get("enhance_background", "Auto-Detect")),
+        }
+
+    def vision_config(self) -> VisionConfig:
+        # Keep readiness deterministic when translation settings contain a proxy list.
+        enabled = bool(self.settings.get("translation_proxy_enabled", False))
+        http = parse_proxy_list(self.settings.get("translation_proxy_http", "")) if enabled else []
+        https = parse_proxy_list(self.settings.get("translation_proxy_https", "")) if enabled else []
+        return VisionConfig(
+            base_url=str(self.settings.get("vision_base_url", "http://127.0.0.1:1234/v1")),
+            api_key=str(self.settings.get("vision_api_key", "")),
+            model=str(self.settings.get("vision_model", "")),
+            timeout=int(self.settings.get("vision_timeout", 120)),
+            max_image_size=int(self.settings.get("vision_max_image_size", 2048)),
+            prompt=str(self.settings.get("vision_prompt", "")) or DEFAULT_VISION_PROMPT,
+            proxy_http=http[0] if http else "", proxy_https=https[0] if https else "",
+            no_proxy=translation_no_proxy(self.settings),
+        )
+
+    def _config_snapshot(self, engine: str) -> dict[str, Any]:
+        if engine == VISION_ENGINE:
+            return asdict(self.vision_config())
+        return asdict(self.config(engine)) if engine in NEURAL_ENGINES else self._tesseract_options()
+
+    def languages(self, engine: str) -> list[str]:
+        if engine in NEURAL_ENGINES:
+            return language_codes(engine)
+        return list(self.status.get(engine, {}).get("languages", []))
+
+    def readiness_reason(self, engine: str, language: str | None = None) -> str:
+        """An empty reason means the selected runtime and model are ready for use."""
+        if engine not in OCR_ENGINES:
+            return "Choose a ready OCR engine, or use Set up OCR."
+        if engine == VISION_ENGINE:
+            config = self.vision_config()
+            if error := config.validation_error():
+                return error
+            if self.settings.get("vision_verified_config", "") != config.fingerprint():
+                return "Test the image connection in LLM vision settings before capturing."
+            return ""
+        state = self.status.get(engine)
+        if state is None:
+            return f"Checking {engine} readiness…"
+        expected = self._config_snapshot(engine)
+        if state.get("config") != expected:
+            return f"Checking the updated {engine} settings…"
+        if not state.get("runtime_ready"):
+            return str(state.get("error") or f"Install the {engine} runtime in OCR settings.")
+        if engine == "Tesseract":
+            if not state.get("languages"):
+                return "Download or install at least one Tesseract language pack, then refresh OCR status."
+            if language is not None and language not in state["languages"]:
+                return f"The Tesseract language pack '{language}' is not installed."
+        else:
+            language = language or self.config(engine).language
+            if language not in state.get("downloaded", []):
+                return f"Download {engine} models for '{language}' in OCR settings."
+        return ""
+
+    def is_ready(self, engine: str, language: str | None = None) -> bool:
+        return not self.readiness_reason(engine, language)
+
+    def ready_engines(self) -> list[str]:
+        return [engine for engine in OCR_ENGINES if self.is_ready(engine)]
+
+    def _neural(self, config: NeuralOCRConfig) -> NeuralOCRBackend:
+        """Called exclusively from the serial OCR pool."""
+        if self._backend is None or self._backend.config != config:
+            if self._backend is not None:
+                self._backend.close()
+            self._backend = NeuralOCRBackend(config)
+        return self._backend
+
+    def _start(self, engine: str, action: str, fn: JobFunction) -> bool:
+        if self.busy or self._closed:
+            return False
+        self.busy = True
+        self.cancel_event = threading.Event()
+        job = _Job(engine, action, fn, self.cancel_event)
+        job.signals.finished.connect(self._finished)
+        job.signals.progress.connect(self.progress)
+        self._jobs[(engine, action)] = job
+        if action in {"install", "uninstall", "download", "download_all", "delete", "test"}:
+            self.status.pop(engine, None)
+            self.changed.emit()
+        self.busy_changed.emit(True)
+        self.pool.start(job)
+        return True
+
+    @pyqtSlot(str, str, object, str)
+    def _finished(self, engine: str, action: str, result: Any, error: str) -> None:
+        self._jobs.pop((engine, action), None)
+        if self._closed:
+            return
+        if action == "status":
+            if engine in self._probe_again:
+                self._probe_again.discard(engine)
+                self.refresh(engine)
+                return
+            self.status[engine] = result or {
+                "error": error, "languages": [], "runtime_ready": False, "downloaded": [],
+                "config": self._config_snapshot(engine),
+            }
+            self.changed.emit()
+            return
+        if self.cancel_event.is_set() and not error:
+            error = "OCR operation cancelled."
+        if action == "test" and not error:
+            if result == self.vision_config().fingerprint():
+                self.settings.set("vision_verified_config", result)
+            else:
+                error = "Settings changed during the image test. Test the current configuration again."
+        if action == "uninstall" and engine == "Tesseract" and not error:
+            loc = str(self.settings.get("tesseract_loc", "")).strip()
+            if loc and find_tesseract_executable(loc) is None:
+                self.settings.set("tesseract_loc", "")
+        if action == "translate_image" and error and not self.cancel_event.is_set():
+            self.settings.set("vision_verified_config", "")
+        self.busy = False
+        self.busy_changed.emit(False)
+        if action in {"recognize", "translate_image"}:
+            if error:
+                if action == "translate_image":
+                    self.image_translation_failed.emit(error)
+                else:
+                    self.recognition_failed.emit(error)
+                self.refresh(engine)
+            elif action == "translate_image":
+                self.image_translated.emit(result)
+            else:
+                self.recognized.emit(str(result))
+        else:
+            self.operation_finished.emit(engine, action, error)
+            self.refresh(engine)
+
+    def refresh(self, engine: str) -> None:
+        """Probe filesystem/runtime status without importing ML packages in the app."""
+        if self._closed:
+            return
+        if engine == VISION_ENGINE:
+            # Configuration/digest checks need no network probe or worker at startup.
+            self.changed.emit()
+            return
+        if (engine, "status") in self._jobs:
+            self._probe_again.add(engine)
+            return
+        self.status.pop(engine, None)
+        self.changed.emit()
+        if engine == "Tesseract":
+            options = self._tesseract_options()
+
+            def inspect(_cancel: threading.Event, _progress: Progress) -> dict[str, Any]:
+                _get_installed_languages.cache_clear()
+                custom_path = str(options.get("tesseract_path", "")).strip()
+                install_dir = str(options.get("install_dir", "")).strip()
+                tessdata_dir = str(options.get("tessdata_dir", "")).strip()
+                resolved = find_tesseract_executable(custom_path, install_dir)
+                app_languages = installed_app_tessdata_languages(tessdata_dir)
+                tessdata_exists = has_app_tessdata_cache(tessdata_dir) or bool(app_languages)
+                if resolved is None:
+                    error = (
+                        f"Tesseract executable not found at '{custom_path}'."
+                        if custom_path
+                        else "Tesseract is not installed. Use Install Tesseract or Alternative manual setup."
+                    )
+                    return {
+                        "languages": [],
+                        "app_languages": app_languages,
+                        "runtime_ready": False,
+                        "downloaded": app_languages,
+                        "tessdata_exists": tessdata_exists,
+                        "executable_path": "",
+                        "error": error,
+                        "config": options,
+                    }
+                backend = TesseractOCRBackend(**options)
+                return {
+                    "languages": backend.detect_languages(),
+                    "app_languages": app_languages,
+                    "runtime_ready": True,
+                    "downloaded": app_languages,
+                    "tessdata_exists": tessdata_exists,
+                    "executable_path": backend.executable_path,
+                    "config": options,
+                }
+        else:
+            config = self.config(engine)
+
+            def inspect(_cancel: threading.Event, _progress: Progress) -> dict[str, Any]:
+                rt_dir = runtime_directory(engine, config.runtime_directory)
+                rt_exists = (rt_dir / "screen-translate-runtime.json").is_file() or (rt_dir / "pyvenv.cfg").is_file()
+                return {
+                    "languages": language_codes(engine),
+                    "runtime_ready": (
+                        runtime_ready(engine, config.runtime_directory)
+                        if config.runtime_directory
+                        else runtime_ready(engine)
+                    ),
+                    "runtime_exists": rt_exists,
+                    "downloaded": [language for language in language_codes(engine) if model_ready(config, language)],
+                    "model_cache_exists": (config.model_root / ".screen-translate-models").is_file(),
+                    "config": asdict(config),
+                }
+
+        job = _Job(engine, "status", inspect, threading.Event())
+        job.signals.finished.connect(self._finished)
+        self._jobs[(engine, "status")] = job
+        pool = QThreadPool.globalInstance()
+        assert pool is not None
+        pool.start(job)
+
+    def refresh_all(self) -> None:
+        for engine in OCR_ENGINES:
+            self.refresh(engine)
+
+    def close_worker(self) -> None:
+        """Stop any warm neural OCR worker before moving or removing files."""
+        if self._backend is not None:
+            self._backend.close()
+            self._backend = None
+
+    def install(self, engine: str, *, allow_uv_install: bool = False) -> bool:
+        if engine == "Tesseract":
+            install_dir = str(self.settings.get("tesseract_install_dir", ""))
+            tessdata_dir = str(self.settings.get("tesseract_tessdata_dir", ""))
+
+            def install_tess(cancel: threading.Event, progress: Progress) -> None:
+                _get_installed_languages.cache_clear()
+                install_tesseract(cancel, progress, install_dir=install_dir, tessdata_dir=tessdata_dir)
+
+            return self._start(engine, "install", install_tess)
+
+        runtime_dir = self.config(engine).runtime_directory
+
+        def install(cancel: threading.Event, progress: Progress) -> None:
+            self.close_worker()
+            if allow_uv_install:
+                install_uv(cancel, progress)
+            if runtime_dir:
+                install_runtime(engine, cancel, progress, custom_directory=runtime_dir)
+            else:
+                install_runtime(engine, cancel, progress)
+
+        return self._start(engine, "install", install)
+
+    def uninstall(self, engine: str) -> bool:
+        if engine == "Tesseract":
+            custom_path = str(self.settings.get("tesseract_loc", ""))
+            install_dir = str(self.settings.get("tesseract_install_dir", ""))
+
+            def uninstall_tess(cancel: threading.Event, progress: Progress) -> None:
+                _get_installed_languages.cache_clear()
+                uninstall_tesseract(cancel, progress, custom_path=custom_path, install_dir=install_dir)
+
+            return self._start(engine, "uninstall", uninstall_tess)
+
+        runtime_dir = self.config(engine).runtime_directory
+
+        def remove(_cancel: threading.Event, progress: Progress) -> None:
+            self.close_worker()
+            progress(f"Removing {engine} runtime…")
+            uninstall_runtime(engine, custom_directory=runtime_dir)
+
+        return self._start(engine, "uninstall", remove)
+
+    def test_vision(self) -> bool:
+        if self.busy or self._closed:
+            return False
+        config = self.vision_config()
+        self.settings.set("vision_verified_config", "")
+
+        def test(cancel: threading.Event, progress: Progress) -> str:
+            progress("Testing image input with a generated sample…")
+            return VisionTranslator(config).test_connection(cancel)
+
+        return self._start(VISION_ENGINE, "test", test)
+
+    def translate_image(self, image: Image, source: str, target: str, run_id: str) -> bool:
+        config = self.vision_config()
+        save_image = bool(self.settings.get("save_cropped_image", False))
+
+        def translate(cancel: threading.Event, progress: Progress) -> ImageTranslation:
+            if save_image:
+                from screen_translate.ui.screen_capture import save_cropped_image
+
+                save_cropped_image(image, prefix="ocr_input", run_id=run_id, tag="ocr_input", source="vision")
+            progress("Translating the screenshot with the vision model…")
+            result = VisionTranslator(config).translate(image, source, target, cancel)
+            return ImageTranslation(result, source, target, config.model, run_id)
+
+        return self._start(VISION_ENGINE, "translate_image", translate)
+
+    def download(self, engine: str, language: str) -> bool:
+        if engine == "Tesseract":
+            tessdata_dir = str(self.settings.get("tesseract_tessdata_dir", ""))
+            return self._start(
+                engine,
+                "download",
+                lambda cancel, progress: download_tessdata_language(language, cancel, progress, tessdata_dir),
+            )
+        config = self.config(engine)
+        return self._start(
+            engine, "download", lambda cancel, progress: self._neural(config).prepare(language, cancel, progress)
+        )
+
+    def download_all(self, engine: str) -> bool:
+        if engine == "Tesseract":
+            tessdata_dir = str(self.settings.get("tesseract_tessdata_dir", ""))
+            return self._start(
+                engine,
+                "download_all",
+                lambda cancel, progress: download_all_tessdata_languages(cancel, progress, tessdata_dir),
+            )
+        config = self.config(engine)
+        return self._start(
+            engine, "download_all", lambda cancel, progress: self._neural(config).prepare_all(cancel, progress)
+        )
+
+    def delete_models(self, engine: str) -> bool:
+        if engine == "Tesseract":
+            tessdata_dir = str(self.settings.get("tesseract_tessdata_dir", ""))
+            return self._start(engine, "delete", lambda _cancel, _progress: delete_app_tessdata(tessdata_dir))
+        config = self.config(engine)
+        return self._start(engine, "delete", lambda _cancel, _progress: self._neural(config).delete_models())
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    def recognize(self, image: Image, selected: str, overrides: dict[str, str], run_id: str | None) -> bool:
+        engine = str(self.settings.get("ocr_backend", "Tesseract"))
+        psm5 = bool(self.settings.get("tesseract_psm5_vertical", True))
+        options = self._tesseract_options()
+        config = self.config(engine) if engine in NEURAL_ENGINES else None
+        save_image = bool(self.settings.get("save_cropped_image", False))
+
+        def extract(cancel: threading.Event, progress: Progress) -> str:
+            if save_image:
+                from screen_translate.ui.screen_capture import save_cropped_image
+
+                save_cropped_image(image, prefix="ocr_input", run_id=run_id, tag="ocr_input", source="ocr")
+            if config is not None:
+                language = resolve_neural_language(engine, selected, config.language, overrides)
+                if language is None:
+                    raise OCRError(
+                        f"Source language '{selected}' is incompatible with {engine}. Set an OCR Key Override."
+                    )
+                progress(f"Recognizing text with {engine}…")
+                return self._neural(config).recognize(image, language, cancel)
+            if engine != "Tesseract":
+                raise OCRError(f"Unknown OCR engine: {engine}")
+            if self._backend is not None:
+                self._backend.close()
+                self._backend = None
+            backend = TesseractOCRBackend(**options)
+            language = resolve_tesseract_language_code(selected, backend.detect_languages(), overrides)
+            if language is None:
+                raise OCRError(
+                    f"Source language '{selected}' has no installed Tesseract language. Set an OCR Key Override."
+                )
+            return backend.extract_text_with_lang(image, language, psm5_vertical=psm5, run_id=run_id)
+
+        return self._start(engine, "recognize", extract)
+
+    def shutdown(self) -> None:
+        self._closed = True
+        self.cancel()
+
+        # Do not wait for subprocess teardown on the GUI thread.
+        def release() -> None:
+            self.pool.waitForDone()
+            if self._backend is not None:
+                self._backend.close()
+
+        threading.Thread(target=release, daemon=True).start()

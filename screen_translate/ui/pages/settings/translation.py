@@ -25,7 +25,11 @@ from .translation_sections.libre import (
     refresh_libre_local_info,
 )
 from .translation_sections.openai_compatible import build_openai_compatible_section
-from .translation_sections.openrouter import build_openrouter_section
+from .translation_sections.openrouter import (
+    apply_openrouter_default_languages,
+    build_openrouter_section,
+    collect_openrouter_default_languages,
+)
 from .translation_sections.proxy import build_proxy_section
 from .translation_sections.shared import update_libre_mode_visibility
 from .translation_sections.translators import build_translators_section
@@ -86,6 +90,8 @@ def _on_section_loaded(dialog: "SettingsPage", key: str, payload: object) -> Non
         apply_argos_package_index(dialog, payload)
     elif key == "libre_info" and isinstance(payload, dict):
         apply_libre_local_info(dialog, payload)
+    elif key == "openrouter_langs" and isinstance(payload, dict):
+        apply_openrouter_default_languages(dialog, payload)
 
 
 def _on_section_error(dialog: "SettingsPage", key: str, error: str) -> None:
@@ -101,6 +107,10 @@ def _on_section_error(dialog: "SettingsPage", key: str, error: str) -> None:
     elif key == "libre_info":
         dialog._lbl_libre_local_status.setText("LibreTranslate status unavailable")
         dialog._lbl_libre_local_running.setText(error)
+    elif key == "openrouter_langs":
+        hint = getattr(dialog, "_lbl_openrouter_custom_hint", None)
+        if hint is not None:
+            hint.setText(f"Could not load default language list: {error}")
 
 
 def _ensure_translation_section_loaded(
@@ -119,6 +129,12 @@ def _ensure_translation_section_loaded(
             )
     elif route_key == "libre" and "libre_info" not in loaded:
         _start_translation_section_load(dialog, "libre_info", lambda: collect_libre_local_info(dialog))
+    elif route_key == "openrouter" and "openrouter_langs" not in loaded:
+        _start_translation_section_load(
+            dialog,
+            "openrouter_langs",
+            collect_openrouter_default_languages,
+        )
 
 
 def _on_translation_section_changed(

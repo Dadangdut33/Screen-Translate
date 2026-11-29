@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from dataclasses import dataclass
 from functools import lru_cache
@@ -153,6 +154,7 @@ def _base_language_entries() -> tuple[tuple[str, str], ...]:
     """Return a cached Google Translate language list from the translators library."""
     entries: dict[str, str] = {}
     try:
+        os.environ.setdefault("translators_default_region", "EN")
         ts = _import_translators()
         langs = ts.get_languages(translator="google")
         if isinstance(langs, dict):

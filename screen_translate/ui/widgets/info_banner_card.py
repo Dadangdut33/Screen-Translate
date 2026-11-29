@@ -41,6 +41,7 @@ class InfoBannerCard(QFrame):
         self.titleLabel.setStyleSheet("font-weight: 600;")
         self.contentLabel = BodyLabel(content, self)
         self.contentLabel.setWordWrap(True)
+        self.contentLabel.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 
         text_layout.addWidget(self.titleLabel)
         text_layout.addWidget(self.contentLabel)

@@ -48,21 +48,16 @@ def resolve_tesseract_language_code(
         if key and value
     }
 
-    if normalized in installed_languages:
-        return normalized
-
     lowered_installed = {lang.lower(): lang for lang in installed_languages}
-    direct_match = lowered_installed.get(normalized.lower())
-    if direct_match is not None:
-        return direct_match
-
     override_match = normalized_overrides.get(normalized) or normalized_overrides.get(
         normalized.lower()
     )
     if override_match:
-        override_direct = lowered_installed.get(override_match.lower())
-        if override_direct is not None:
-            return override_direct
+        return lowered_installed.get(override_match.lower())
+
+    direct_match = lowered_installed.get(normalized.lower())
+    if direct_match is not None:
+        return direct_match
 
     alias_keys = [normalized, normalized.lower()]
     if "-" in normalized or "_" in normalized:

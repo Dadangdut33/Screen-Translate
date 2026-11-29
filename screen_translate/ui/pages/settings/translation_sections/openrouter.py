@@ -106,6 +106,21 @@ def _set_openrouter_custom_languages(
             pass
 
 
+def collect_openrouter_default_languages() -> dict[str, object]:
+    """Collect OpenRouter default languages off the UI thread."""
+    return {"entries": list(language_entries([]))}
+
+
+def apply_openrouter_default_languages(
+    dialog: SettingsPage, payload: dict[str, object]
+) -> None:
+    """Apply background-loaded default OpenRouter languages on the UI thread."""
+    entries = payload.get("entries", [])
+    if isinstance(entries, list):
+        dialog._openrouter_default_entries = entries  # type: ignore[attr-defined]
+    _refresh_openrouter_language_table(dialog)
+
+
 def _refresh_openrouter_language_table(dialog: SettingsPage) -> None:
     """Rebuild the OpenRouter language preview table."""
     table: TableWidget | None = getattr(dialog, "_tbl_openrouter_languages", None)
@@ -113,7 +128,18 @@ def _refresh_openrouter_language_table(dialog: SettingsPage) -> None:
         return
 
     custom_rows = _openrouter_custom_languages(dialog)
-    default_entries = list(language_entries([]))
+    default_entries = getattr(dialog, "_openrouter_default_entries", None)
+    if not isinstance(default_entries, list):
+        default_entries = []
+        hint = getattr(dialog, "_lbl_openrouter_custom_hint", None)
+        if hint is not None:
+            hint.setText("Loading default language list…")
+    else:
+        hint = getattr(dialog, "_lbl_openrouter_custom_hint", None)
+        if hint is not None:
+            hint.setText(
+                "Default languages come from Google Translate List. Only custom rows can be deleted."
+            )
     custom_entries = sorted(
         [(row["code"], row["name"]) for row in custom_rows],
         key=lambda item: item[1].lower(),
@@ -122,31 +148,38 @@ def _refresh_openrouter_language_table(dialog: SettingsPage) -> None:
         (code, label, "Custom") for code, label in custom_entries
     ]
 
-    table.setRowCount(len(rows))
-    for row, (code, label, source) in enumerate(rows):
-        for col, value in enumerate((code, label, source)):
-            item = QTableWidgetItem(value)
-            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            table.setItem(row, col, item)
+    sorting = table.isSortingEnabled()
+    table.setUpdatesEnabled(False)
+    table.setSortingEnabled(False)
+    try:
+        table.setRowCount(len(rows))
+        for row, (code, label, source) in enumerate(rows):
+            for col, value in enumerate((code, label, source)):
+                item = QTableWidgetItem(value)
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                table.setItem(row, col, item)
 
-        if source == "Custom":
-            btn = PushButton("Delete")
-            btn.clicked.connect(
-                lambda _checked=False, c=code, l=label: _delete_openrouter_custom_language(
-                    dialog, c, l
+            if source == "Custom":
+                btn = PushButton("Delete")
+                btn.clicked.connect(
+                    lambda _checked=False, c=code, l=label: _delete_openrouter_custom_language(
+                        dialog, c, l
+                    )
                 )
-            )
-            table.setCellWidget(row, 3, btn)
-        else:
-            table.setCellWidget(row, 3, None)
-    _filter_openrouter_language_table(
-        dialog,
-        (
-            dialog._openrouter_language_search.text()
-            if hasattr(dialog, "_openrouter_language_search")
-            else ""
-        ),
-    )
+                table.setCellWidget(row, 3, btn)
+            else:
+                table.setCellWidget(row, 3, None)
+        _filter_openrouter_language_table(
+            dialog,
+            (
+                dialog._openrouter_language_search.text()
+                if hasattr(dialog, "_openrouter_language_search")
+                else ""
+            ),
+        )
+    finally:
+        table.setSortingEnabled(sorting)
+        table.setUpdatesEnabled(True)
 
 
 def _filter_openrouter_language_table(dialog: SettingsPage, text: str = "") -> None:
@@ -155,14 +188,19 @@ def _filter_openrouter_language_table(dialog: SettingsPage, text: str = "") -> N
     if table is None:
         return
     needle = text.strip().lower()
-    for row in range(table.rowCount()):
-        values: list[str] = []
-        for column in range(3):
-            item = table.item(row, column)
-            if item is not None:
-                values.append(item.text())
-        haystack = " ".join(values).lower()
-        table.setRowHidden(row, bool(needle) and needle not in haystack)
+    was_updates_enabled = table.updatesEnabled()
+    table.setUpdatesEnabled(False)
+    try:
+        for row in range(table.rowCount()):
+            values: list[str] = []
+            for column in range(3):
+                item = table.item(row, column)
+                if item is not None:
+                    values.append(item.text())
+            haystack = " ".join(values).lower()
+            table.setRowHidden(row, bool(needle) and needle not in haystack)
+    finally:
+        table.setUpdatesEnabled(was_updates_enabled)
 
 
 def _add_openrouter_custom_language(dialog: SettingsPage) -> None:

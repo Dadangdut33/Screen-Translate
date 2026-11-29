@@ -136,11 +136,8 @@ def move_directory_contents(source: str | Path, destination: str | Path) -> int:
 
 
 def refresh_translation_runtime(dialog: "SettingsPage") -> None:
-    """Reload translation backends and refresh the main-window comboboxes."""
+    """Reload translation backends asynchronously after a settings change."""
     dialog.controller.reload_translation_backends()
-    main_window = getattr(dialog.controller, "main_window", None)
-    if main_window is not None and hasattr(main_window, "_restore_state"):
-        main_window._restore_state()
 
 
 def persist_backend_setting(

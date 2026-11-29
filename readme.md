@@ -12,13 +12,17 @@
     <a href="https://github.com/Dadangdut33/Screen-Translate/actions/workflows/build.yml"><img alt="Build Status" src="https://github.com/Dadangdut33/Screen-Translate/actions/workflows/build.yml/badge.svg"></a>
 </p>
 
-Screen Translate is an OCR translator tool utilizing Tesseract and a variety of translation engines. It has been newly rewritten in modern **PyQt6** for a blazing fast, asynchronous, and scalable Desktop experience.
+Screen Translate turns screen captures into translated text using **Tesseract, PaddleOCR, or EasyOCR** and a variety of translation providers. The desktop app uses **PyQt6** and Fluent Widgets, with OCR setup and recognition running in the background.
 
 <h1>Jump to</h1>
 
 - [Features](#features)
 - [Requirements](#requirements)
 - [Installation](#installation)
+  - [GitHub releases](#github-releases)
+  - [pipx from a release](#pipx-from-a-release)
+  - [uvx from a release](#uvx-from-a-release)
+  - [Choose and set up OCR](#choose-and-set-up-ocr)
   - [Capture Backends](#capture-backends)
   - [Network Notes](#network-notes)
   - [Wayland](#wayland)
@@ -32,7 +36,7 @@ Screen Translate is an OCR translator tool utilizing Tesseract and a variety of 
 
 - **Multi-Engine Translation**: 39 available translation engines with the help of [Translators](https://github.com/UlionTse/translators) library, Support for Argos Translate (Offline Neural), DeepL (Official API).
 - **OpenAI-compatible translation**: Connect local LLM servers and hosted provider connectors using your own base URL, model ID, and optional API key.
-- **OCR Detection**: Tesseract OCR with built-in Pillow image preprocessing (Grayscale + Autocontrast).
+- **Three OCR engines**: Tesseract, PaddleOCR and EasyOCR, with a workspace chooser, readiness checks, model management, and separate language overrides for each engine.
 - **Multi-Monitor**: Multi monitor should now be supported.
 - **Continuous Capture**: Frameless overlay window designed to read continuously updating text zones.
 - **Detached Result Windows**: Floating, frameless, opacity-adjustable query and result windows.
@@ -40,34 +44,139 @@ Screen Translate is an OCR translator tool utilizing Tesseract and a variety of 
 
 # Requirements
 
-- **Python 3.12+** (if running from source)
-- **[Tesseract OCR](https://github.com/UB-Mannheim/tesseract/wiki)** installed and available on your system `PATH`.
-  - Windows:
-    - Basic install: `winget install UB-Mannheim.TesseractOCR`
-    - Install all language packs from the UB Mannheim installer options.
-  - macOS:
-    - `brew install tesseract tesseract-lang`
-  - Linux:
-    - Arch Linux: `sudo pacman -S tesseract tesseract-data`
-    - Debian / Ubuntu: `sudo apt install tesseract-ocr tesseract-ocr-all`
-    - Fedora: `sudo dnf install tesseract tesseract-langpack-*`
-
-If you install only a subset of language packs, OCR will only work for the languages that are actually available in your local Tesseract data directory.
+- **Python 3.12+** for source, pipx, or uvx installation; **Python 3.13 is recommended** for native dependency wheels. Packaged executables include Python.
+- A desktop running Windows, macOS, or Linux with Qt support. Native dependency availability varies by CPU architecture.
+- **One ready OCR engine** for capture. Tesseract is optional if you use PaddleOCR or EasyOCR. Typing or pasting text for translation requires no OCR.
+- For managed neural OCR setup, install [uv](https://docs.astral.sh/uv/getting-started/installation/) and restart the app. Python 3.12 / 3.13 source or pipx installs can use a venv/pip fallback; packaged executables need uv.
 
 # Installation
 
-From a cloned checkout, install with `pipx`:
+## GitHub releases
+
+Open [GitHub Releases](https://github.com/Dadangdut33/Screen-Translate/releases) and read the notes for the version you want.
+Download the executable archive matching your OS and architecture, extract it, and run `screen-translate.exe` on Windows,
+`screen-translate.app` on macOS, or `screen-translate` on Linux. These packages include the app, but OCR engines and models still need the setup below.
+
+The latest published release may still be the older **2.x tkinter app**. The instructions and OCR setup on this branch describe **3.x**;
+use the source instructions under [Development](#development) until a 3.x release is published. Available assets, supported platforms, and installation details are listed on each release.
+
+## pipx from a release
+
+Install [pipx](https://pipx.pypa.io/) and Python 3.13. In a **3.x release's Assets**, copy the link to
+`screen_translate-<VERSION>-py3-none-any.whl`. Replace `RELEASE_WHEEL_URL` below with that complete HTTPS link:
 
 ```bash
-pipx install .
+pipx install --python 3.13 "RELEASE_WHEEL_URL"
 screen-translate
 ```
 
-For silent startup (system tray only), run with `-s`:
+The link has the form
+`https://github.com/Dadangdut33/Screen-Translate/releases/download/<TAG>/screen_translate-<VERSION>-py3-none-any.whl`.
+Use the actual tag and asset filename; an executable archive is not a Python wheel.
+To move to another release, run `pipx install --force --python 3.13 "NEW_RELEASE_WHEEL_URL"`.
+
+## uvx from a release
+
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then use the same wheel asset link:
+
+```bash
+uvx --python 3.13 --from "RELEASE_WHEEL_URL" screen-translate
+```
+
+uv can download Python automatically. To install a persistent command instead:
+
+```bash
+uv tool install --python 3.13 "RELEASE_WHEEL_URL"
+screen-translate
+```
+
+See the [uv tools guide](https://docs.astral.sh/uv/guides/tools/) for tool environments and upgrades.
+For silent startup (system tray only), append `-s` to the app command:
 
 ```bash
 screen-translate -s
 ```
+
+## Choose and set up OCR
+
+On first launch, a separate **OCR setup** window helps you choose and configure an engine.
+Runtime installation, model downloads, and setup instructions stay in that window.
+Click **Finish** when the selected engine is ready, or **Use text translation only** to finish without OCR.
+The app remembers completion; closing setup without finishing leaves it pending for the next launch.
+Tray-only startup defers onboarding until you open the main window.
+
+You can reopen setup at any time using the **gear icon** beside the compact OCR chooser.
+Capture availability details appear in tooltips, keeping the translation workspace free of setup text.
+
+| Engine | Start here when… | Setup |
+| --- | --- | --- |
+| Tesseract | You want a lightweight option for clear printed text | Click **Install Tesseract** in setup and download any needed language packs, or use **Show alternative manual setup** |
+| PaddleOCR | You want to try neural OCR for scene text or varied layouts | Install its runtime in Settings, then download language models; start with CPU and mobile models |
+| EasyOCR | You want another neural option for supported scripts and scene text | Install its runtime in Settings, then download language models; start with CPU |
+| LLM vision | You want a vision model to translate a screenshot directly | Configure an image-capable OpenRouter or OpenAI-compatible model and test the image connection |
+
+Results depend on the image and language. Neural runtimes can take several minutes to install and use substantial disk space.
+Tesseract, PaddleOCR, and EasyOCR run locally after setup. LLM vision sends screenshots to your configured endpoint;
+hosted providers receive those images and may charge per request. Local vision servers can keep processing on your computer.
+
+**Tesseract:**
+
+1. In the separate setup window, choose **Tesseract** and click **Open setup**, or open **Settings → OCR → Tesseract**.
+2. Click **Install Tesseract** to install Tesseract directly from the app (`winget` / UB-Mannheim installer fallback on Windows, Homebrew on macOS, or `pkexec` with your package manager on Linux). You can open or change the **Runtime / install folder** (Windows), or remove it with **Uninstall Tesseract**.
+3. Select a language (or check **Download all languages**) and click **Download language pack** to download `.traineddata` packs into your configured **Language packs folder** (`ocr/tessdata` by default). You can open or move this folder at any time.
+4. Or click **Show alternative manual setup** to copy manual commands, browse to an existing `tesseract` executable, and click **Refresh OCR status**:
+
+```powershell
+# Windows
+winget install UB-Mannheim.TesseractOCR
+```
+
+```bash
+# macOS
+brew install tesseract tesseract-lang
+# Debian / Ubuntu
+sudo apt install tesseract-ocr tesseract-ocr-all
+```
+
+On other distributions, use the corresponding Tesseract and language-data packages. On Windows, you can also run the
+[Tesseract installer](https://github.com/UB-Mannheim/tesseract/wiki) manually and browse to `C:\Program Files\Tesseract-OCR\tesseract.exe`.
+
+**PaddleOCR / EasyOCR:**
+
+1. In the separate setup window, choose an engine and click **Open setup**, or use its tab in **Settings → OCR**.
+   You can configure an engine before it is selectable.
+2. Click **Install / repair runtime**. The app creates an isolated environment; these frameworks are not installed into the app's Python environment.
+   If uv is missing, accept **Install and continue** to download a private copy into the app's data directory.
+   This works with packaged executables too; no administrator access, PATH changes, or restart is needed.
+3. Choose **Language for Auto / download** (or check **Download all languages**), optionally change or open the **Runtime directory** or **Model directory**, and leave **Device** on **cpu** initially.
+4. Click **Download / validate models** and wait for completion. Progress and errors appear in the tab; **Cancel** stops the operation, and **Uninstall runtime** / **Delete downloaded models** can remove them later.
+5. Click **Finish** in onboarding to select the ready engine, or select it from the main window's **OCR** chooser.
+   Explicit source languages require their own downloaded models.
+
+For neural OCR, **Auto uses your configured OCR language**; it does not automatically load models for every language.
+Download each language you intend to use. **Settings → OCR Key Override** has separate tabs for Tesseract, PaddleOCR, and EasyOCR,
+with independent mappings for each translation provider. Double-click an override cell to edit it; overrides take priority over automatic matching.
+
+**LLM vision (direct image translation):**
+
+1. Choose **LLM vision → Open setup**, or open **Settings → OCR → LLM vision**.
+2. Enter an API base URL, optional API key, and an **image-capable model ID**. You can copy the connection from
+   your OpenRouter or OpenAI-compatible translation settings, then change the model for vision.
+3. Click **Test image connection**. It sends a generated sample, not a screen capture, and checks that the model can read it.
+4. Finish setup or select **LLM vision** in the OCR chooser. Choose a target language in the main window and capture.
+
+The screenshot is translated in one request. Results appear in the usual result area, floating result window, clipboard
+(when enabled), and history. There is no separate source transcription, so the query area is cleared.
+Typed text still uses the selected text translation provider; image translation also works when that provider is **None**.
+The vision prompt, timeout, and maximum image size are configurable. Connection or prompt changes require another image test.
+OCR language overrides do not apply to this mode. **Cancel** discards the result when the request returns or times out.
+
+Only ready engines appear in the OCR chooser. Capture, snipping, hotkeys, and continuous capture wait until the selected engine
+and source-language model are ready (or the vision connection has passed its image test). You can still type or paste text and translate. Use the refresh button after an external installation
+or model change. See [INSTALL.md](INSTALL.md#neural-ocr-runtimes-and-models) for runtime locations, device requirements, and troubleshooting.
+
+**Window size:** adjust **Settings → General → Initial main window size**. A remembered size takes precedence when
+**Save main window size** is enabled. **Use initial size now** clears the remembered value and reapplies your chosen dimensions.
 
 ## OpenAI-compatible translation
 

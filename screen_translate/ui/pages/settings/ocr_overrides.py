@@ -2,18 +2,40 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any
 
 import pycountry
-from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QHeaderView, QTableWidgetItem, QVBoxLayout, QWidget
-from qfluentwidgets import BodyLabel, CheckBox, ComboBox, LineEdit, TableWidget
+from PyQt6.QtCore import (
+    QAbstractItemModel,
+    QModelIndex,
+    QObject,
+    QPersistentModelIndex,
+    QRunnable,
+    Qt,
+    QThreadPool,
+    QTimer,
+    pyqtSignal,
+    pyqtSlot,
+)
+from PyQt6.QtWidgets import (
+    QHeaderView,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+from qfluentwidgets import BodyLabel, CheckBox, ComboBox, LineEdit, SegmentedWidget, TableWidget
 
+from screen_translate.core.ocr.catalog import NEURAL_ENGINES, OCR_ENGINES, VISION_ENGINE, resolve_neural_language
 from screen_translate.core.ocr.language_compat import resolve_tesseract_language_code
 from screen_translate.core.translation.base import TranslationBackend
 
 if TYPE_CHECKING:
     from screen_translate.ui.pages.settings_page import SettingsPage
+
+type OverrideRow = tuple[str, str, str, str, str]
 
 _LANGUAGE_NAME_OVERRIDES: dict[str, str] = {
     "auto": "Auto Detect",
@@ -34,6 +56,34 @@ _LANGUAGE_NAME_OVERRIDES: dict[str, str] = {
 }
 
 
+@lru_cache(maxsize=512)
+def _cached_language_name(code: str) -> str:
+    override = _LANGUAGE_NAME_OVERRIDES.get(code)
+    if override:
+        return override
+
+    normalized = code.replace("_", "-")
+    try:
+        if "-" in normalized:
+            language_part, script_or_region = normalized.split("-", 1)
+            language = pycountry.languages.get(alpha_2=language_part.lower()) or pycountry.languages.get(
+                alpha_3=language_part.lower()
+            )
+            if language is not None:
+                region = pycountry.countries.get(alpha_2=script_or_region.upper())
+                if region is not None:
+                    return f"{language.name} ({region.name})"
+        language = pycountry.languages.get(alpha_2=normalized.lower()) or pycountry.languages.get(
+            alpha_3=normalized.lower()
+        )
+        if language is not None:
+            return str(language.name)
+    except (KeyError, AttributeError):
+        pass
+
+    return code
+
+
 def language_name(code: str, backend: TranslationBackend | None = None) -> str:
     """Return a human-friendly language name for a backend language code."""
     backend_label = getattr(backend, "language_display_name", None)
@@ -45,30 +95,7 @@ def language_name(code: str, backend: TranslationBackend | None = None) -> str:
         except Exception:
             pass
 
-    override = _LANGUAGE_NAME_OVERRIDES.get(code)
-    if override:
-        return override
-
-    normalized = code.replace("_", "-")
-    try:
-        if "-" in normalized:
-            language_part, script_or_region = normalized.split("-", 1)
-            language = pycountry.languages.get(
-                alpha_2=language_part.lower()
-            ) or pycountry.languages.get(alpha_3=language_part.lower())
-            if language is not None:
-                region = pycountry.countries.get(alpha_2=script_or_region.upper())
-                if region is not None:
-                    return f"{language.name} ({region.name})"
-        language = pycountry.languages.get(
-            alpha_2=normalized.lower()
-        ) or pycountry.languages.get(alpha_3=normalized.lower())
-        if language is not None:
-            return str(language.name)
-    except (KeyError, AttributeError):
-        pass
-
-    return code
+    return _cached_language_name(code)
 
 
 def language_code_display(code: str, backend: TranslationBackend | None = None) -> str:
@@ -84,15 +111,13 @@ def language_code_display(code: str, backend: TranslationBackend | None = None) 
     return code
 
 
-def refresh_ocr_override_backend_combo(dialog: "SettingsPage") -> None:
+def refresh_ocr_override_backend_combo(dialog: SettingsPage) -> None:
     """Rebuild the translation-backend selector from the live controller state."""
     if not hasattr(dialog, "_cb_override_backend"):
         return
     combo = dialog._cb_override_backend
     current = combo.currentText().strip()
-    names = [
-        name for name in dialog.controller.available_backend_names() if name != "None"
-    ]
+    names = [name for name in dialog.controller.available_backend_names() if name != "None"]
     combo.blockSignals(True)
     combo.clear()
     combo.addItems(names)
@@ -103,242 +128,292 @@ def refresh_ocr_override_backend_combo(dialog: "SettingsPage") -> None:
     combo.blockSignals(False)
 
 
-def refresh_ocr_override_table(dialog: "SettingsPage", backend_name: str) -> None:
-    """Refresh the override table for the selected translation backend."""
-    if not hasattr(dialog, "_tbl_ocr_overrides"):
-        return
+class _OverrideSignals(QObject):
+    finished = pyqtSignal(int, object, str)
 
-    backend = dialog.controller._backends.get(backend_name)
-    installed = dialog.controller.installed_ocr_languages()
-    backend_overrides = dialog.controller.backend_ocr_overrides(backend_name)
-    languages = backend.available_languages() if backend is not None else []
-    sorting_was_enabled = dialog._tbl_ocr_overrides.isSortingEnabled()
-    dialog._tbl_ocr_overrides.setSortingEnabled(False)
 
-    rows: list[tuple[str, str, str, str]] = []
-    for language_code in languages:
-        current_override = backend_overrides.get(language_code, "")
-        normalized_code = dialog.controller.normalize_backend_language_code(
-            backend_name, language_code
-        )
-        resolved_with_override = resolve_tesseract_language_code(
-            normalized_code,
-            installed,
-            overrides=backend_overrides,
-        )
-        resolved_display = resolved_with_override or "[Incompatible]"
-        rows.append(
-            (
-                language_code,
-                language_name(language_code, backend),
-                resolved_display,
-                current_override,
+class _OverrideJob(QRunnable):
+    def __init__(
+        self, request_id: int, backend: TranslationBackend | None, engine: str,
+        codes: list[str], overrides: dict[str, str], default: str,
+    ) -> None:
+        super().__init__()
+        self.request_id, self.backend, self.engine = request_id, backend, engine
+        self.codes, self.overrides, self.default = codes, overrides, default
+        self.signals = _OverrideSignals()
+
+    def run(self) -> None:
+        rows: list[OverrideRow] = []
+        error = ""
+        try:
+            languages = self.backend.available_languages() if self.backend is not None else []
+            normalizer = getattr(self.backend, "resolve_language_code", lambda code: code)
+            for code in languages:
+                normalized = str(normalizer(code))
+                overrides = dict(self.overrides)
+                if code in overrides:
+                    overrides[normalized] = overrides[code]
+                if self.engine in NEURAL_ENGINES:
+                    resolved = resolve_neural_language(self.engine, normalized, self.default, overrides)
+                else:
+                    resolved = resolve_tesseract_language_code(normalized, self.codes, overrides)
+                rows.append(
+                    (
+                        code,
+                        language_code_display(code, self.backend),
+                        language_name(code, self.backend),
+                        resolved or "[Incompatible]",
+                        self.overrides.get(code, ""),
+                    )
+                )
+        except Exception as exc:
+            error = str(exc)
+        self.signals.finished.emit(self.request_id, rows, error)
+
+
+class _OverrideLoader(QObject):
+    """Load provider languages off-thread and discard outdated tab/filter requests."""
+
+    def __init__(self, dialog: SettingsPage) -> None:
+        super().__init__(dialog)
+        self.dialog = dialog
+        self.request_id = 0
+        self.jobs: dict[int, _OverrideJob] = {}
+        self.dirty = False
+        self._last_key: tuple[object, ...] | None = None
+        self._coalesce_timer = QTimer(self)
+        self._coalesce_timer.setSingleShot(True)
+        self._coalesce_timer.timeout.connect(self._run_coalesced_refresh)
+
+    def schedule_refresh(self) -> None:
+        """Coalesce rapid OCR/backend change signals and skip hidden-tab work."""
+        dialog = self.dialog
+        if dialog.isVisible() and not dialog._tbl_ocr_overrides.isVisible():
+            self.dirty = True
+            return
+        self._coalesce_timer.start(40)
+
+    def refresh_if_dirty(self) -> None:
+        if self.dirty:
+            self.dirty = False
+            self.refresh(self.dialog._cb_override_backend.currentText())
+
+    def _run_coalesced_refresh(self) -> None:
+        self.refresh(self.dialog._cb_override_backend.currentText())
+
+    def refresh(self, backend_name: str, *, force: bool = False) -> None:
+        dialog = self.dialog
+        if dialog.isVisible() and not dialog._tbl_ocr_overrides.isVisible():
+            self.dirty = True
+            return
+        self.dirty = False
+        engine = dialog._override_ocr_engine
+        if engine == VISION_ENGINE:
+            self.request_id += 1
+            self._last_key = (engine,)
+            dialog._tbl_ocr_overrides.setRowCount(0)
+            dialog._tbl_ocr_overrides.setEnabled(False)
+            dialog._override_status.setText(
+                "LLM vision translates images directly using the source and target languages. "
+                "It does not use OCR language keys or overrides."
             )
+            return
+        codes = dialog.controller.installed_ocr_languages(engine)
+        default = dialog.controller.ocr.config(engine).language if engine in NEURAL_ENGINES else ""
+        overrides = dialog.controller.backend_ocr_overrides(backend_name, engine)
+        backend = dialog.controller._backends.get(backend_name)
+        snapshot_key = (engine, backend_name, id(backend), tuple(codes), tuple(sorted(overrides.items())), default)
+        if not force and snapshot_key == self._last_key and dialog._tbl_ocr_overrides.rowCount() > 0:
+            return
+        self._last_key = snapshot_key
+        self.request_id += 1
+        job = _OverrideJob(
+            self.request_id,
+            backend,
+            engine,
+            codes,
+            overrides,
+            default,
         )
-    dialog._tbl_ocr_overrides.setRowCount(len(rows))
-    for row_index, (
-        language_code,
-        resolved_display_name,
-        resolved_display,
-        current_override,
-    ) in enumerate(rows):
-        code_item = QTableWidgetItem(language_code_display(language_code, backend))
-        code_item.setFlags(code_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-        name_item = QTableWidgetItem(resolved_display_name)
-        name_item.setFlags(name_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-        resolved_item = QTableWidgetItem(resolved_display)
-        resolved_item.setFlags(resolved_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-        dialog._tbl_ocr_overrides.setItem(row_index, 0, code_item)
-        dialog._tbl_ocr_overrides.setItem(row_index, 1, name_item)
-        dialog._tbl_ocr_overrides.setItem(row_index, 2, resolved_item)
+        job.signals.finished.connect(self.apply)
+        self.jobs[self.request_id] = job
+        dialog._override_status.setText("Loading language mappings…")
+        dialog._tbl_ocr_overrides.setEnabled(False)
+        dialog._override_delegate.codes = codes
+        pool = QThreadPool.globalInstance()
+        assert pool is not None
+        pool.start(job)
 
-        combo = ComboBox()
-        combo.blockSignals(True)
-        combo.addItem("(none)", userData="")
-        for tesseract_code in installed:
-            combo.addItem(tesseract_code, userData=tesseract_code)
-        combo.setProperty("backendName", backend_name)
-        combo.setProperty("languageCode", language_code)
-        current_index = combo.findData(current_override)
-        combo.setCurrentIndex(max(0, current_index))
-        combo.blockSignals(False)
-        combo.currentIndexChanged.connect(
-            lambda _idx, c=combo: _on_ocr_override_combo_changed(dialog, c)
+    @pyqtSlot(int, object, str)
+    def apply(self, request_id: int, rows: list[OverrideRow], error: str) -> None:
+        self.jobs.pop(request_id, None)
+        if request_id != self.request_id:
+            return
+        dialog = self.dialog
+        table = dialog._tbl_ocr_overrides
+        sorting = table.isSortingEnabled()
+        table.setUpdatesEnabled(False)
+        table.setSortingEnabled(False)
+        try:
+            table.setRowCount(len(rows))
+            for row, (code, display_code, name, resolved, override) in enumerate(rows):
+                for column, value in enumerate((display_code, name, resolved, override or "(none)")):
+                    item = QTableWidgetItem(value)
+                    item.setData(Qt.ItemDataRole.UserRole, code if column == 0 else override)
+                    if column != 3:
+                        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    table.setItem(row, column, item)
+            table.setEnabled(True)
+            dialog._override_status.setText(
+                error or f"{len(rows)} language mappings. Double-click an override cell to edit."
+            )
+            apply_ocr_override_filter(dialog)
+        finally:
+            table.setSortingEnabled(sorting)
+            table.setUpdatesEnabled(True)
+
+
+class _OverrideDelegate(QStyledItemDelegate):
+    """Create an editor only for the active cell, instead of hundreds of combo widgets."""
+
+    def __init__(self, dialog: SettingsPage) -> None:
+        super().__init__(dialog)
+        self.dialog = dialog
+        self.codes: list[str] = []
+
+    def createEditor(
+        self, parent: QWidget | None, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex,
+    ) -> ComboBox:
+        editor = ComboBox(parent)
+        code = self.dialog._tbl_ocr_overrides.item(index.row(), 0).data(Qt.ItemDataRole.UserRole)
+        editor.setProperty("overrideContext", (
+            self.dialog._override_ocr_engine, self.dialog._cb_override_backend.currentText(), str(code),
+        ))
+        editor.setUpdatesEnabled(False)
+        editor.blockSignals(True)
+        editor.setMaxVisibleItems(15)
+        editor.addItem("(none)", userData="")
+        for item_code in self.codes:
+            editor.addItem(item_code, userData=item_code)
+        editor.blockSignals(False)
+        editor.setUpdatesEnabled(True)
+        editor.currentIndexChanged.connect(lambda _index: self.commitData.emit(editor))
+        return editor
+
+    def setEditorData(self, editor: Any, index: QModelIndex | QPersistentModelIndex) -> None:
+        editor.blockSignals(True)
+        editor.setCurrentIndex(max(0, editor.findData(index.data(Qt.ItemDataRole.UserRole))))
+        editor.blockSignals(False)
+
+    def setModelData(
+        self, editor: Any, model: QAbstractItemModel | None, index: QModelIndex | QPersistentModelIndex,
+    ) -> None:
+        # A tab switch can commit an old editor. Always save to the scope it was opened for.
+        engine, provider, code = editor.property("overrideContext")
+        self.dialog.controller.set_backend_ocr_override(
+            provider, code, str(editor.currentData() or ""), ocr_engine=engine,
         )
-        dialog._tbl_ocr_overrides.setCellWidget(row_index, 3, combo)
-    dialog._tbl_ocr_overrides.setSortingEnabled(sorting_was_enabled)
-    apply_ocr_override_filter(dialog)
 
 
-def apply_ocr_override_filter(dialog: "SettingsPage", text: str = "") -> None:
-    """Filter OCR override rows by search text."""
+def refresh_ocr_override_table(dialog: SettingsPage, backend_name: str) -> None:
+    if hasattr(dialog, "_override_loader"):
+        dialog._override_loader.refresh(backend_name)
+
+
+def select_override_engine(dialog: SettingsPage, engine: str) -> None:
+    dialog._override_ocr_engine = engine
+    dialog._override_ocr_sections.setCurrentItem(engine)
+    dialog._tbl_ocr_overrides.setHorizontalHeaderLabels(["Code", "Name", "Resolved", f"{engine} Key Override"])
+    for control in (dialog._cb_override_backend, dialog._le_ocr_override_search, dialog._chk_show_incompatible):
+        control.setEnabled(engine != VISION_ENGINE)
+    refresh_ocr_override_table(dialog, dialog._cb_override_backend.currentText())
+
+
+def apply_ocr_override_filter(dialog: SettingsPage, text: str = "") -> None:
     if not hasattr(dialog, "_tbl_ocr_overrides"):
         return
-
-    needle = text.strip().lower()
-    show_incompatible = (
-        dialog._chk_show_incompatible.isChecked()
-        if hasattr(dialog, "_chk_show_incompatible")
-        else True
-    )
-    for row_index in range(dialog._tbl_ocr_overrides.rowCount()):
-        values: list[str] = []
-        for column in range(3):
-            item = dialog._tbl_ocr_overrides.item(row_index, column)
-            if item is not None:
-                values.append(item.text())
-        combo = dialog._tbl_ocr_overrides.cellWidget(row_index, 3)
-        if isinstance(combo, ComboBox):
-            values.append(combo.currentText())
-            current_data = combo.currentData()
-            if isinstance(current_data, str):
-                values.append(current_data)
-        haystack = " ".join(values).lower()
-        resolved_item = dialog._tbl_ocr_overrides.item(row_index, 2)
-        is_incompatible = (
-            resolved_item is not None and resolved_item.text() == "[Incompatible]"
-        )
-        dialog._tbl_ocr_overrides.setRowHidden(
-            row_index,
-            (not show_incompatible and is_incompatible)
-            or (bool(needle) and needle not in haystack),
-        )
+    table = dialog._tbl_ocr_overrides
+    needle = dialog._le_ocr_override_search.text().strip().lower()
+    show_incompatible = dialog._chk_show_incompatible.isChecked()
+    was_updates_enabled = table.updatesEnabled()
+    table.setUpdatesEnabled(False)
+    try:
+        for row in range(table.rowCount()):
+            values = [
+                table.item(row, column).text()
+                for column in range(4)
+                if table.item(row, column) is not None
+            ]
+            incompatible = "[Incompatible]" in values
+            hidden = (not show_incompatible and incompatible) or (
+                bool(needle) and needle not in " ".join(values).lower()
+            )
+            table.setRowHidden(row, hidden)
+    finally:
+        table.setUpdatesEnabled(was_updates_enabled)
 
 
 def set_ocr_override(
-    dialog: "SettingsPage",
-    backend_name: str,
-    language_code: str,
-    tesseract_code: str,
-    row_index: int | None = None,
+    dialog: SettingsPage, backend_name: str, language_code: str, ocr_code: str, row_index: int | None = None
 ) -> None:
-    """Persist an OCR override and refresh dependent UI."""
     dialog.controller.set_backend_ocr_override(
-        backend_name,
-        language_code,
-        tesseract_code,
-    )
-    if dialog.controller.main_window:
-        dialog.controller.main_window._refresh_lang_combos()
-
-    installed = dialog.controller.installed_ocr_languages()
-    normalized_code = dialog.controller.normalize_backend_language_code(
-        backend_name, language_code
-    )
-    resolved = resolve_tesseract_language_code(
-        normalized_code,
-        installed,
-        overrides=dialog.controller.backend_ocr_overrides(backend_name),
-    )
-    resolved_display = resolved or "[Incompatible]"
-
-    if row_index is not None and 0 <= row_index < dialog._tbl_ocr_overrides.rowCount():
-        resolved_item = dialog._tbl_ocr_overrides.item(row_index, 2)
-        if resolved_item is not None:
-            resolved_item.setText(resolved_display)
-        combo = dialog._tbl_ocr_overrides.cellWidget(row_index, 3)
-        if isinstance(combo, ComboBox):
-            combo.blockSignals(True)
-            current_index = combo.findData(tesseract_code)
-            combo.setCurrentIndex(max(0, current_index))
-            combo.blockSignals(False)
-        apply_ocr_override_filter(dialog)
-        return
-
-    refresh_ocr_override_table(dialog, backend_name)
-
-
-def _find_override_combo_row(dialog: "SettingsPage", combo: ComboBox) -> int | None:
-    """Return the row index for a combo embedded in the override table."""
-    for row_index in range(dialog._tbl_ocr_overrides.rowCount()):
-        if dialog._tbl_ocr_overrides.cellWidget(row_index, 3) is combo:
-            return row_index
-    return None
-
-
-def _on_ocr_override_combo_changed(dialog: "SettingsPage", combo: ComboBox) -> None:
-    """Handle override combo changes using combo properties instead of lambda-captured rows."""
-    backend_name = combo.property("backendName")
-    language_code = combo.property("languageCode")
-    if not isinstance(backend_name, str) or not isinstance(language_code, str):
-        return
-
-    row_index = _find_override_combo_row(dialog, combo)
-    set_ocr_override(
-        dialog,
-        backend_name,
-        language_code,
-        str(combo.currentData() or ""),
-        row_index=row_index,
+        backend_name, language_code, ocr_code, ocr_engine=dialog._override_ocr_engine
     )
 
 
-def build_ocr_overrides_page(dialog: "SettingsPage") -> QWidget:
-    """Build the per-backend OCR override page."""
+def build_ocr_overrides_page(dialog: SettingsPage) -> QWidget:
     w = QWidget()
-    vl = QVBoxLayout(w)
-
-    grp_tl_backend, fl_tl_backend = dialog._group_form(
-        "Per-Backend OCR Language Overrides"
+    layout = QVBoxLayout(w)
+    dialog._override_ocr_engine = dialog.controller.active_ocr_backend_name()
+    dialog._override_ocr_sections = SegmentedWidget()
+    for engine in OCR_ENGINES:
+        dialog._override_ocr_sections.addItem(
+            routeKey=engine,
+            text=engine,
+            onClick=lambda _checked=False, name=engine: select_override_engine(dialog, name),
+        )
+    layout.addWidget(dialog._override_ocr_sections)
+    group, form = dialog._group_form("OCR language overrides")
+    description = BodyLabel(
+        "Mappings are independent for each OCR engine and translation provider. "
+        "An explicit override takes priority over automatic language matching. "
+        "Neural model keys can be mapped before downloading; download their models in OCR settings."
     )
+    description.setWordWrap(True)
+    form.addRow(description)
     dialog._cb_override_backend = ComboBox()
     refresh_ocr_override_backend_combo(dialog)
-    dialog._cb_override_backend.currentTextChanged.connect(
-        lambda name: refresh_ocr_override_table(dialog, name)
-    )
-    dialog.controller.translation_backends_reloaded.connect(
-        lambda: (
-            refresh_ocr_override_backend_combo(dialog),
-            refresh_ocr_override_table(dialog, dialog._cb_override_backend.currentText()),
-        )
-    )
-    fl_tl_backend.addRow("Translation backend:", dialog._cb_override_backend)
-    label_desc = BodyLabel(
-        "All backend language codes are shown here. In this menu, "
-        "you can set custom overrides to resolve them to compatible Tesseract codes. "
-        "This is useful when a backend's language code doesn't match the standard."
-    )
-    label_desc.setWordWrap(True)
-    fl_tl_backend.addRow(label_desc)
-    vl.addWidget(grp_tl_backend)
-
-    grp_data_filter, fl_data_filter = dialog._group_form(
-        "Filtering and Display Options"
-    )
+    dialog._cb_override_backend.currentTextChanged.connect(lambda name: refresh_ocr_override_table(dialog, name))
+    form.addRow("Translation provider:", dialog._cb_override_backend)
     dialog._le_ocr_override_search = LineEdit()
-    dialog._le_ocr_override_search.setPlaceholderText(
-        "Search by language code, name, resolved code, or override…"
-    )
-    dialog._le_ocr_override_search.textChanged.connect(
-        lambda text: apply_ocr_override_filter(dialog, text)
-    )
-
-    fl_data_filter.addRow("Search:", dialog._le_ocr_override_search)
+    dialog._le_ocr_override_search.setPlaceholderText("Search language code, name, resolved key, or override…")
+    dialog._le_ocr_override_search.textChanged.connect(lambda text: apply_ocr_override_filter(dialog, text))
+    form.addRow("Search:", dialog._le_ocr_override_search)
     dialog._chk_show_incompatible = CheckBox("Show incompatible languages")
     dialog._chk_show_incompatible.setChecked(True)
-    dialog._chk_show_incompatible.toggled.connect(
-        lambda _checked: apply_ocr_override_filter(dialog)
-    )
-    fl_data_filter.addRow(dialog._chk_show_incompatible)
-    vl.addWidget(grp_data_filter)
-
-    dialog._tbl_ocr_overrides = TableWidget()
-    dialog._tbl_ocr_overrides.setRowCount(0)
-    dialog._tbl_ocr_overrides.setColumnCount(4)
-    dialog._tbl_ocr_overrides.setHorizontalHeaderLabels(
-        ["Code", "Name", "Resolved", "Tesseract Key Override"]
-    )
-    header = dialog._tbl_ocr_overrides.horizontalHeader()
+    dialog._chk_show_incompatible.toggled.connect(lambda _checked: apply_ocr_override_filter(dialog))
+    form.addRow(dialog._chk_show_incompatible)
+    dialog._override_status = BodyLabel()
+    form.addRow(dialog._override_status)
+    layout.addWidget(group)
+    table = dialog._tbl_ocr_overrides = TableWidget()
+    table.setColumnCount(4)
+    table.verticalHeader().setVisible(False)
+    table.setSortingEnabled(True)
+    header = table.horizontalHeader()
     header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
     header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-    header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
-    header.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
-    dialog._tbl_ocr_overrides.setColumnWidth(2, 130)
-    dialog._tbl_ocr_overrides.setColumnWidth(3, 230)
-    header.setSortIndicatorShown(True)
-    dialog._tbl_ocr_overrides.setSortingEnabled(True)
-    dialog._tbl_ocr_overrides.verticalHeader().setVisible(False)
+    table.setColumnWidth(2, 130)
+    table.setColumnWidth(3, 200)
+    dialog._override_delegate = _OverrideDelegate(dialog)
+    table.setItemDelegateForColumn(3, dialog._override_delegate)
+    layout.addWidget(table, 1)
+    dialog._override_loader = _OverrideLoader(dialog)
+    def refresh_providers() -> None:
+        refresh_ocr_override_backend_combo(dialog)
+        dialog._override_loader.schedule_refresh()
 
-    vl.addWidget(dialog._tbl_ocr_overrides, 1)
-    refresh_ocr_override_table(dialog, dialog._cb_override_backend.currentText())
+    dialog.controller.translation_backends_reloaded.connect(refresh_providers)
+    dialog.controller.ocr.changed.connect(dialog._override_loader.schedule_refresh)
+    select_override_engine(dialog, dialog._override_ocr_engine)
     return w

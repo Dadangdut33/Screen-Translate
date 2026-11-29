@@ -78,6 +78,14 @@ class CaptureWindow(QWidget):
 
         self._build_ui()
         self._build_context_menu()
+        self.refresh_ocr_readiness()
+
+    def refresh_ocr_readiness(self, *_args: object) -> None:
+        """Keep a previously opened overlay in sync with OCR setup and jobs."""
+        reason = self.controller.capture_unavailable_reason()
+        self._btn_capture.setEnabled(not reason)
+        self._btn_capture.setToolTip(reason)
+        self._btn_set_region.setEnabled(not reason)
 
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
@@ -175,6 +183,8 @@ class CaptureWindow(QWidget):
     def trigger_capture(self) -> None:
         """Grab the screen region beneath this window and start OCR."""
 
+        if self.controller.capture_unavailable_reason():
+            return
         self._sync_mode_ui()
         geo = self.geometry()
         global_top_left = self.mapToGlobal(QPoint(0, 0))
@@ -247,7 +257,6 @@ class CaptureWindow(QWidget):
             )
         if screen:
             run_id = new_ocr_run_id()
-            self.controller._pending_ocr_run_id = run_id
             pil_img = capture_rect_image(
                 capture_rect,
                 screen,
