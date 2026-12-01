@@ -26,6 +26,7 @@ from screen_translate.ui.pages.settings import (
     build_capture_page,
     build_general_page,
     build_hotkeys_page,
+    build_monitor_debug_page,
     build_ocr_overrides_page,
     build_ocr_page,
     build_snip_menu_page,
@@ -45,6 +46,7 @@ logger = logging.getLogger(__name__)
 _SETTINGS_NAV_ICONS: dict[str, str] = {
     "General": "mdi6.cog-outline",
     "Capture": "mdi6.camera-outline",
+    "Monitor Debug": "mdi6.monitor-dashboard",
     "OCR": "mdi6.text-recognition",
     "OCR Key Override": "mdi6.key-variant",
     "Translation": "mdi6.translate",
@@ -152,6 +154,7 @@ class SettingsPage(QWidget):
             ("Hotkeys", build_hotkeys_page(self)),
             ("Quick Menu", build_snip_menu_page(self)),
             ("Appearance", build_appearance_page(self)),
+            ("Monitor Debug", lambda: build_monitor_debug_page(self)),
         ]
 
         for label, page_or_builder in pages:

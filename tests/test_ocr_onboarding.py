@@ -90,7 +90,13 @@ def test_first_launch_and_completion_persist_across_windows(controller, create_m
     next_launch.show()
     app.processEvents()
     assert next_launch._ocr_onboarding.isVisible()
+    # Step 1 Welcome -> Step 2 Choose OCR -> Use text translation only skips OCR setup to Step 4 -> Keybinds -> Ready -> Finish
+    next_launch._ocr_onboarding.get_started_button.click()
     next_launch._ocr_onboarding.text_only_button.click()
+    assert next_launch._ocr_onboarding._current_step == 3
+    next_launch._ocr_onboarding.next_keybinds_button.click()
+    next_launch._ocr_onboarding.next_ready_button.click()
+    next_launch._ocr_onboarding.finish_button.click()
     assert SettingsManager().get("ocr_onboarding_completed") is True
     assert not next_launch._ocr_onboarding.isVisible()
     next_launch.hide()
@@ -161,7 +167,7 @@ def test_setup_controls_stay_in_onboarding_window(controller, app, engine):
             assert settings.service is controller.ocr
             assert settings.install.isEnabled()
         onboarding.back_button.click()
-        assert onboarding.pages.currentIndex() == 0
+        assert onboarding.pages.currentWidget() is onboarding._choose_ocr_page
         onboarding.setup_button.click()
         assert onboarding.pages.currentWidget() is setup_page
     finally:

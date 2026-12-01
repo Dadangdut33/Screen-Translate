@@ -48,7 +48,10 @@ class CaptureRegionOverlay(QWidget):
         self._start = None
         self._current = None
         self._active = True
+        self.setWindowTitle(f"Capture Region Overlay (Screen {self.screen_index + 1})")
         self.setGeometry(screen.geometry())
+        if self.windowHandle() is not None:
+            self.windowHandle().setScreen(screen)
         self.showFullScreen()
         self.raise_()
         self.activateWindow()

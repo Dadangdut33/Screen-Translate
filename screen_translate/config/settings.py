@@ -177,6 +177,11 @@ DEFAULTS: dict[str, Any] = {
     # Mask window
     "mask_window_bg_color": "#555555",
     "capture_window_bg_color": "#000000",
+    "capture_window_border_color": "#38bdf8",
+    "capture_window_border_opacity": 0.85,
+    "capture_window_idle_opacity": 0.08,
+    "capture_window_hover_opacity": 0.35,
+    "capture_window_show_controls_on_hover": True,
     # LibreTranslate
     "libre_api_key": "",
     "libre_host": "translate.argosopentech.com",

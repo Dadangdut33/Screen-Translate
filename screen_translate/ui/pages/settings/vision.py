@@ -15,11 +15,15 @@ from qfluentwidgets import (
     PrimaryPushButton,
     PushButton,
     SpinBox,
+    ToolButton,
 )
 
+from screen_translate.config.settings import DEFAULTS
 from screen_translate.core.ocr.catalog import VISION_ENGINE
 from screen_translate.core.ocr.vision import DEFAULT_VISION_PROMPT
+from screen_translate.ui.pages.settings.common import confirm_action
 from screen_translate.ui.widgets import InfoBannerCard
+from screen_translate.ui.widgets.icons import load_qta_icon
 
 
 class VisionSettings(QWidget):
@@ -50,14 +54,24 @@ class VisionSettings(QWidget):
             field.textChanged.connect(lambda value, k=key: self.save(k, value.strip()))
             self.fields[key] = field
             self.controls.append(field)
-            form.addRow(title, field)
-        copy_row = QHBoxLayout()
-        for title, prefix in (("Copy OpenRouter settings", "openrouter"), ("Copy compatible settings", "openai_compatible")):
-            button = PushButton(title, self)
-            button.clicked.connect(lambda _checked=False, value=prefix: self.copy_connection(value))
-            copy_row.addWidget(button)
-            self.controls.append(button)
-        form.addRow(copy_row)
+            if key == "base_url":
+                url_row = QHBoxLayout()
+                url_row.setContentsMargins(0, 0, 0, 0)
+                url_row.setSpacing(6)
+                url_row.addWidget(field, 1)
+                self.openrouter_preset_button = ToolButton(load_qta_icon("mdi6.auto-fix"), self)
+                self.openrouter_preset_button.setObjectName("vision_openrouter_preset_button")
+                self.openrouter_preset_button.setFixedSize(34, 34)
+                self.openrouter_preset_button.setAccessibleName("Apply OpenRouter Free preset")
+                self.openrouter_preset_button.setToolTip(
+                    "Apply default OpenRouter Free settings (https://openrouter.ai/api/v1 · openrouter/free)"
+                )
+                self.openrouter_preset_button.clicked.connect(self.apply_openrouter_free_preset)
+                url_row.addWidget(self.openrouter_preset_button)
+                self.controls.append(self.openrouter_preset_button)
+                form.addRow(title, url_row)
+            else:
+                form.addRow(title, field)
         hint = BodyLabel("Hosted providers receive your screenshots and may charge per request. "
                          "A local endpoint can keep images on your computer. Translation proxy settings also apply.", self)
         hint.setWordWrap(True)
@@ -121,12 +135,33 @@ class VisionSettings(QWidget):
             self.dialog.s.set("vision_verified_config", "")
             self.service.changed.emit()
 
-    def copy_connection(self, prefix: str) -> None:
-        for key, field in self.fields.items():
-            value = str(self.dialog.s.get(f"{prefix}_{key}", ""))
-            field.setText(value)
-            self.save(key, value)
-        self.message.setText("Connection copied. Choose an image-capable model and test it before capturing.")
+    def apply_openrouter_free_preset(self) -> None:
+        """Confirm and fill the Vision fields with the default OpenRouter Free preset."""
+        default_url = str(DEFAULTS.get("openrouter_base_url", "https://openrouter.ai/api/v1"))
+        default_model = str(DEFAULTS.get("openrouter_model", "openrouter/free"))
+        if not confirm_action(
+            self,
+            "Apply OpenRouter Free settings?",
+            (
+                "Replace your current Vision endpoint and model with the default OpenRouter Free preset?\n\n"
+                f"• API base URL: {default_url}\n"
+                f"• Image model ID: {default_model}\n\n"
+                "If you already saved an OpenRouter API key in Translation settings, it will also be filled in."
+            ),
+            yes_text="Apply preset",
+        ):
+            return
+        self.fields["base_url"].setText(default_url)
+        self.save("base_url", default_url)
+        self.fields["model"].setText(default_model)
+        self.save("model", default_model)
+        saved_key = str(self.dialog.s.get("openrouter_api_key", "")).strip()
+        if saved_key and not self.fields["api_key"].text().strip():
+            self.fields["api_key"].setText(saved_key)
+            self.save("api_key", saved_key)
+        self.message.setText(
+            "Applied default OpenRouter Free settings. Enter your API key (if needed) and test the connection."
+        )
 
     def test_connection(self) -> None:
         for key, field in self.fields.items():

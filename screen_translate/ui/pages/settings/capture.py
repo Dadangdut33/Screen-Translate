@@ -5,8 +5,9 @@ from __future__ import annotations
 import sys
 from typing import Any
 
-from PyQt6.QtWidgets import QVBoxLayout, QWidget
-from qfluentwidgets import ComboBox, PushButton
+from PyQt6.QtGui import QColor
+from PyQt6.QtWidgets import QColorDialog, QVBoxLayout, QWidget
+from qfluentwidgets import ComboBox, PushButton, SpinBox
 
 from screen_translate.ui.widgets import (
     SettingsCardGroup,
@@ -29,9 +30,46 @@ _SNIP_ACTION_ITEMS: tuple[tuple[str, str], ...] = (
 
 
 def refresh_capture_window_ui(dialog: Any) -> None:
-    """Apply capture-mode UI changes immediately to the capture window."""
+    """Apply capture-mode and appearance UI changes immediately to the capture window."""
     if dialog.controller.capture_window:
-        dialog.controller.capture_window._sync_mode_ui()
+        dialog.controller.capture_window.refresh_appearance()
+
+
+def _make_opacity_percent_spin(
+    dialog: Any,
+    key: str,
+    default: float,
+    min_pct: int = 0,
+    max_pct: int = 100,
+) -> SpinBox:
+    spin = SpinBox()
+    spin.setRange(min_pct, max_pct)
+    spin.setSuffix("%")
+    spin.setValue(max(min_pct, min(max_pct, round(float(dialog.s.get(key, default)) * 100))))
+
+    def _on_changed(val: int) -> None:
+        dialog.s.set(key, round(val / 100.0, 2))
+        refresh_capture_window_ui(dialog)
+
+    spin.valueChanged.connect(_on_changed)
+    return spin
+
+
+def _make_color_picker_button(dialog: Any, key: str, default_hex: str, title: str) -> PushButton:
+    btn = PushButton(str(dialog.s.get(key, default_hex)))
+    btn.setIcon(load_qta_icon("mdi6.palette-outline"))
+
+    def _pick() -> None:
+        current = QColor(str(dialog.s.get(key, default_hex)))
+        chosen = QColorDialog.getColor(current, btn.window(), title)
+        if chosen.isValid():
+            hex_val = chosen.name()
+            dialog.s.set(key, hex_val)
+            btn.setText(hex_val)
+            refresh_capture_window_ui(dialog)
+
+    btn.clicked.connect(_pick)
+    return btn
 
 
 def _build_snip_menu_editor_button(dialog: Any) -> PushButton:
@@ -80,6 +118,20 @@ def build_capture_page(dialog: Any) -> QWidget:
                 dialog.s,
                 lambda: refresh_capture_window_ui(dialog),
             ),
+            grp_mode,
+        )
+    )
+    open_monitor_debug = PushButton("Open Monitor Debug…")
+    open_monitor_debug.setIcon(load_qta_icon("mdi6.monitor-dashboard"))
+    open_monitor_debug.clicked.connect(
+        lambda: dialog.open_page("Monitor Debug") if hasattr(dialog, "open_page") else None
+    )
+    grp_mode.addSettingCard(
+        WidgetSettingCard(
+            load_qta_icon("mdi6.monitor-dashboard"),
+            "Monitor layout & capture diagnostics",
+            "Inspect connected displays, DPI scaling, virtual desktop bounds, and test capture modes.",
+            open_monitor_debug,
             grp_mode,
         )
     )
@@ -152,6 +204,69 @@ def build_capture_page(dialog: Any) -> QWidget:
         ]
     )
     vl.addWidget(grp_mode)
+
+    grp_overlay = SettingsCardGroup("Capture Window Appearance", w)
+    grp_overlay.addSettingCards(
+        [
+            make_switch_setting_card(
+                icon=load_qta_icon("mdi6.cursor-default-click-outline"),
+                title="Show capture window buttons on hover",
+                content="Reveal the action toolbar and resize handle when hovering. Turn off to keep the overlay minimal and use right-click instead.",
+                checked=bool(dialog.s.get("capture_window_show_controls_on_hover", True)),
+                on_changed=lambda value: (
+                    dialog.s.set("capture_window_show_controls_on_hover", value),
+                    refresh_capture_window_ui(dialog),
+                ),
+                parent=grp_overlay,
+            ),
+            WidgetSettingCard(
+                load_qta_icon("mdi6.opacity"),
+                "Idle fill opacity",
+                "Subtle background opacity when the mouse is not over the capture window.",
+                _make_opacity_percent_spin(dialog, "capture_window_idle_opacity", 0.08, 0, 100),
+                grp_overlay,
+            ),
+            WidgetSettingCard(
+                load_qta_icon("mdi6.brightness-6"),
+                "Hover fill opacity",
+                "Background opacity while hovering over the capture window.",
+                _make_opacity_percent_spin(dialog, "capture_window_hover_opacity", 0.35, 0, 100),
+                grp_overlay,
+            ),
+            WidgetSettingCard(
+                load_qta_icon("mdi6.border-all-variant"),
+                "Border opacity",
+                "Visibility of the capture boundary border so you can always see the exact capture region.",
+                _make_opacity_percent_spin(dialog, "capture_window_border_opacity", 0.85, 10, 100),
+                grp_overlay,
+            ),
+            WidgetSettingCard(
+                load_qta_icon("mdi6.border-color"),
+                "Border color",
+                "Color of the capture window outline and corner brackets.",
+                _make_color_picker_button(
+                    dialog,
+                    "capture_window_border_color",
+                    "#38bdf8",
+                    "Choose Capture Window Border Color",
+                ),
+                grp_overlay,
+            ),
+            WidgetSettingCard(
+                load_qta_icon("mdi6.format-color-fill"),
+                "Background tint color",
+                "Subtle tint color used inside the capture window.",
+                _make_color_picker_button(
+                    dialog,
+                    "capture_window_bg_color",
+                    "#000000",
+                    "Choose Capture Window Background Color",
+                ),
+                grp_overlay,
+            ),
+        ]
+    )
+    vl.addWidget(grp_overlay)
 
     grp_visibility = SettingsCardGroup("Window Visibility", w)
     grp_visibility.addSettingCards(

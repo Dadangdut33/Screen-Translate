@@ -21,17 +21,20 @@ logger = logging.getLogger(__name__)
 
 HOTKEY_ACTIONS: tuple[tuple[str, str, str], ...] = (
     ("snip", "Capture region (Snip)", "snip"),
-    ("capture", "Capture window", "capture"),
+    ("snip_translate", "Snip & Translate (Direct)", "snip-translate"),
+    ("snip_lens", "Area Translate Overlay (Lens)", "snip-lens"),
+    ("snip_ocr", "Snip OCR Only (Copy Text)", "snip-ocr"),
+    ("capture", "Capture Window: Capture and Translate", "capture"),
+    ("capture_lens", "Capture Window: Lens Overlay", "capture-lens"),
+    ("capture_ocr", "Capture Window: OCR Only (Copy Text)", "capture-ocr"),
+    ("capture_grab", "Capture Window: Grab Result (Copy Translation)", "capture-grab"),
+    ("capture_toggle", "Capture Window: Show / Hide", "capture-toggle"),
     ("capture_screen", "Capture entire screen", "capture-screen"),
     ("capture_monitor", "Capture active monitor", "capture-monitor"),
     ("capture_region", "Capture saved region", "capture-region"),
     ("grab_result", "Grab result (Copy latest translation)", "grab-result"),
     ("show_main", "Show / Focus main window", "show"),
     ("toggle_main", "Toggle main window", "toggle"),
-    ("snip_translate", "Snip & Translate (Direct)", "snip-translate"),
-    ("snip_lens", "Area Translate Overlay (Lens)", "snip-lens"),
-    ("snip_ocr", "Snip OCR Only (Copy Text)", "snip-ocr"),
-    ("capture_lens", "Capture Window Overlay (Lens)", "capture-lens"),
 )
 HOTKEY_ACTION_LABELS: dict[str, str] = {action_id: label for action_id, label, _cli in HOTKEY_ACTIONS}
 HOTKEY_ACTION_CLI: dict[str, str] = {action_id: cli for action_id, _label, cli in HOTKEY_ACTIONS}
@@ -58,6 +61,9 @@ DEFAULT_ACTION_ICONS: dict[str, str] = {
     "snip_ocr": "mdi6.text-recognition",
     "capture": "mdi6.camera-outline",
     "capture_lens": "mdi6.google-lens",
+    "capture_ocr": "mdi6.text-recognition",
+    "capture_grab": "mdi6.clipboard-text-outline",
+    "capture_toggle": "mdi6.monitor-screenshot",
     "capture_screen": "mdi6.monitor-screenshot",
     "capture_monitor": "mdi6.monitor",
     "capture_region": "mdi6.selection-drag",
@@ -109,6 +115,8 @@ _LEGACY_DIRECT_ACTIONS: dict[str, str] = {
     "snip_lens": "lens",
     "snip_ocr": "ocr_only",
     "capture_lens": "lens",
+    "capture_ocr": "ocr_only",
+    "capture_grab": "grab_result",
 }
 
 _MODIFIER_MAP: dict[str, str] = {
@@ -690,7 +698,11 @@ def dispatch_hotkey_action(
         controller.start_capture_window_ocr(lens=False)
     elif action == "capture_lens":
         controller.start_capture_window_ocr(lens=True)
-    elif action in {"capture_screen", "capture_monitor", "capture_region", "grab_result", "toggle_main"}:
+    elif action == "capture_ocr":
+        controller.start_capture_window_ocr(lens=False, after_action="ocr_only")
+    elif action == "capture_grab":
+        controller.start_capture_window_ocr(lens=False, after_action="grab_result")
+    elif action in {"capture_toggle", "capture_screen", "capture_monitor", "capture_region", "grab_result", "toggle_main"}:
         if hasattr(controller, "execute_task_binding"):
             controller.execute_task_binding({"action": action, "shortcut": "", "delay_ms": 0, "enabled": True})
     elif action == "show_main":

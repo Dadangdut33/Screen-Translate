@@ -338,6 +338,7 @@ class AppController(QObject):
         self._pending_lens_image: Any = None
         self._pending_lens_rect: QRect | None = None
         self._pending_lens_blocks: list[OCRTextBlock] = []
+        self._pending_lens_in_capture_window: bool = False
         self._lens_overlays: list[LensOverlayWindow] = []
         self._libre_server_process: QProcess | None = None
         self._libre_server_port: str = ""
@@ -894,10 +895,56 @@ class AppController(QObject):
             f"{normalized.x()},{normalized.y()},{normalized.width()},{normalized.height()}",
         )
 
+    def sync_screen_overlays(self, *_args: object) -> None:
+        """Keep SnipOverlay and CaptureRegionOverlay lists in sync with live QApplication.screens()."""
+        from screen_translate.ui.overlays.capture_region_overlay import CaptureRegionOverlay
+        from screen_translate.ui.overlays.snip_overlay import SnipOverlay
+
+        screens = list(QApplication.screens())
+        count = len(screens)
+
+        # Trim stale overlays for disconnected monitors.
+        while len(self.snip_overlays) > count:
+            old = self.snip_overlays.pop()
+            old.cancel()
+            old.close()
+            old.deleteLater()
+        while len(self.capture_region_overlays) > count:
+            old_reg = self.capture_region_overlays.pop()
+            old_reg.cancel()
+            old_reg.close()
+            old_reg.deleteLater()
+
+        # Add overlays for newly attached monitors.
+        for idx in range(len(self.snip_overlays), count):
+            self.snip_overlays.append(SnipOverlay(self, screen_index=idx))
+        for idx in range(len(self.capture_region_overlays), count):
+            self.capture_region_overlays.append(CaptureRegionOverlay(self, screen_index=idx))
+
+        # Refresh geometry and screen indices in case monitor arrangement/resolution changed.
+        for idx, screen in enumerate(screens):
+            geo = screen.geometry()
+            snip = self.snip_overlays[idx]
+            snip.screen_index = idx
+            if not snip.isVisible():
+                snip.setGeometry(geo)
+            reg = self.capture_region_overlays[idx]
+            reg.screen_index = idx
+            if not reg.isVisible():
+                reg.setGeometry(geo)
+
+    def reopen_onboarding(self, *, reset_completed: bool = False) -> None:
+        """Open (or reopen) the guided OCR & shortcuts onboarding wizard."""
+        if reset_completed:
+            self.settings.set("ocr_onboarding_completed", False)
+        if self.main_window is not None:
+            self.main_window.open_onboarding(reset_to_start=True)
+
     def start_capture_region_selection(self) -> bool:
         """Launch the persistent capture-region selector across all screens."""
         if self.capture_unavailable_reason():
             return False
+        self.sync_screen_overlays()
         if not self.capture_region_overlays:
             logger.warning("No capture region overlays available")
             return False
@@ -964,6 +1011,7 @@ class AppController(QObject):
         run_id: str | None = None,
         *,
         task_context: dict[str, Any] | None = None,
+        in_capture_window: bool = False,
     ) -> None:
         """Run bounding-box OCR + translation and display results overlaid on the captured image."""
         ctx = task_context if task_context is not None else self._active_task_context
@@ -978,6 +1026,7 @@ class AppController(QObject):
         self._pending_lens_image = pil_image
         self._pending_lens_rect = QRect(anchor_rect) if anchor_rect is not None else None
         self._pending_lens_blocks = []
+        self._pending_lens_in_capture_window = bool(in_capture_window)
 
         if effective_ocr == VISION_ENGINE:
             source = self.normalize_backend_language_code(backend_name, selected)
@@ -1137,14 +1186,20 @@ class AppController(QObject):
         )
 
         anchor_rect = self._pending_lens_rect
+        in_capture_window = self._pending_lens_in_capture_window
         self._pending_lens_image = None
         self._pending_lens_rect = None
         self._pending_lens_blocks = []
+        self._pending_lens_in_capture_window = False
 
         blocks: list[TranslatedBlock] = []
         for blk, translated in pairs:
             bg_rgb, fg_rgb = sample_region_colors(image, blk)
             blocks.append(TranslatedBlock(blk, translated, bg_rgb, fg_rgb))
+
+        if in_capture_window and self.capture_window is not None:
+            self.capture_window.show_lens_result(image, blocks, original_text, translated_text)
+            return
 
         for existing in list(self._lens_overlays):
             existing.close()
@@ -1245,6 +1300,7 @@ class AppController(QObject):
         self._pending_lens_image = None
         self._pending_lens_rect = None
         self._pending_lens_blocks = []
+        self._pending_lens_in_capture_window = False
         self._report_ocr_error(error)
 
     @pyqtSlot(str)
@@ -1613,6 +1669,17 @@ class AppController(QObject):
                 return True
             return False
 
+        if action == "capture_toggle":
+            if self.capture_window is not None:
+                if self.capture_window.isVisible():
+                    self.capture_window.hide()
+                else:
+                    self.capture_window.refresh_appearance()
+                    self.capture_window.show()
+                    self.capture_window.raise_()
+                return True
+            return False
+
         if action == "grab_result":
             copied = self.grab_latest_result_to_clipboard()
             if task_settings.get("override_visibility"):
@@ -1632,16 +1699,19 @@ class AppController(QObject):
                 "snip_ocr": "ocr_only",
                 "capture": "translate",
                 "capture_lens": "lens",
+                "capture_ocr": "ocr_only",
+                "capture_grab": "grab_result",
             }.get(action, str(task_settings.get("after_capture_action", "translate")))
 
         if action in {"snip", "snip_translate", "snip_lens", "snip_ocr"}:
             self._apply_pre_capture_visibility(task_settings)
             return self.start_snip_capture(mode=direct_mode, task_context=task_settings)
 
-        if action in {"capture", "capture_lens"}:
+        if action in {"capture", "capture_lens", "capture_ocr", "capture_grab"}:
             self._apply_pre_capture_visibility(task_settings)
             return self.start_capture_window_ocr(
                 lens=(direct_mode == "lens"),
+                after_action=direct_mode,
                 task_context=task_settings,
             )
 
@@ -1660,7 +1730,7 @@ class AppController(QObject):
         """Capture full screen, active monitor, or saved virtual region and run after-capture tasks."""
         from PyQt6.QtGui import QCursor
 
-        from screen_translate.ui.screen_capture import capture_rect_image
+        from screen_translate.ui.screen_capture import capture_rect_image, virtual_desktop_geometry
 
         if direct_mode != "copy_image" and self.capture_unavailable_reason():
             return False
@@ -1679,7 +1749,9 @@ class AppController(QObject):
         else:
             if screen is None:
                 return False
-            rect = screen.geometry()
+            rect = virtual_desktop_geometry()
+            if rect.isNull():
+                rect = screen.geometry()
 
         self._apply_pre_capture_visibility(task_context)
         QApplication.processEvents()
@@ -1716,6 +1788,7 @@ class AppController(QObject):
         if native_backend is not None:
             return self._start_native_snip_capture(native_backend, mode=mode, task_context=task_context)
 
+        self.sync_screen_overlays()
         for overlay in self.snip_overlays:
             overlay.start_snip(mode=mode, task_context=task_context)
         return True
@@ -1724,13 +1797,18 @@ class AppController(QObject):
         self,
         *,
         lens: bool = False,
+        after_action: str | None = None,
         task_context: dict[str, Any] | None = None,
     ) -> bool:
-        """Trigger the capture window workflow (standard or Lens overlay)."""
+        """Trigger the capture window workflow (standard, Lens overlay, OCR-only, or Grab Result)."""
         if not (task_context and task_context.get("ocr_engine")) and self.capture_unavailable_reason():
             return False
         if self.capture_window is not None:
-            self.capture_window.trigger_capture(lens=lens, task_context=task_context)
+            self.capture_window.trigger_capture(
+                lens=lens,
+                after_action=after_action,
+                task_context=task_context,
+            )
             return True
         return False
 

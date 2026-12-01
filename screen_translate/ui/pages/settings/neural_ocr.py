@@ -113,7 +113,7 @@ class NeuralOCRSettings(QWidget):
         runtime_buttons = QWidget(runtime_group)
         runtime_btn_layout = QHBoxLayout(runtime_buttons)
         runtime_btn_layout.setContentsMargins(0, 0, 0, 0)
-        self.install = PushButton("Install / repair runtime", runtime_buttons)
+        self.install = PushButton("Install runtime with uv", runtime_buttons)
         self.check_updates = PushButton("Check for updates", runtime_buttons)
         self.uninstall = PushButton("Uninstall runtime", runtime_buttons)
         self.install.clicked.connect(self.install_runtime)
@@ -126,9 +126,17 @@ class NeuralOCRSettings(QWidget):
         runtime_form.addRow(runtime_buttons)
         self.controls.append(self.check_updates)
 
-        uv_help = HyperlinkLabel("uv installation guide", runtime_group)
-        uv_help.setUrl("https://docs.astral.sh/uv/getting-started/installation/")
-        runtime_form.addRow(uv_help)
+        uv_row = QWidget(runtime_group)
+        uv_row_layout = QHBoxLayout(uv_row)
+        uv_row_layout.setContentsMargins(0, 0, 0, 0)
+        uv_row_layout.setSpacing(8)
+        self.uv_status_label = QLabel("", uv_row)
+        self.uv_status_label.setWordWrap(True)
+        self.uv_help_link = HyperlinkLabel("Install uv (docs.astral.sh/uv)", uv_row)
+        self.uv_help_link.setUrl("https://docs.astral.sh/uv/getting-started/installation/")
+        uv_row_layout.addWidget(self.uv_status_label, 1)
+        uv_row_layout.addWidget(self.uv_help_link)
+        runtime_form.addRow("uv:", uv_row)
         layout.addWidget(runtime_group)
 
         models_group = QGroupBox("Languages and models", self)
@@ -563,14 +571,25 @@ class NeuralOCRSettings(QWidget):
         cfg = self.service.config(self.engine)
         self.runtime_path_label.setText(str(cfg.runtime_root))
         self.path_label.setText(str(cfg.model_root))
-        if not ready:
-            self.install.setText("Install runtime")
-        elif selected_ver != "latest" and installed_ver and selected_ver != installed_ver:
-            self.install.setText(f"Install {selected_ver}")
-        elif update_info.get("update_available"):
-            self.install.setText("Update runtime")
+
+        uv_exe = find_uv()
+        if uv_exe:
+            self.uv_status_label.setText(f"Installed ({uv_exe})")
+            self.uv_help_link.setText("uv documentation")
         else:
-            self.install.setText("Install / repair runtime")
+            self.uv_status_label.setText(
+                "uv is not installed. Please install uv first, or click Install runtime with uv to install a private copy."
+            )
+            self.uv_help_link.setText("Install uv →")
+
+        if not ready:
+            self.install.setText("Install runtime with uv")
+        elif selected_ver != "latest" and installed_ver and selected_ver != installed_ver:
+            self.install.setText(f"Install {selected_ver} with uv")
+        elif update_info.get("update_available"):
+            self.install.setText("Update runtime with uv")
+        else:
+            self.install.setText("Install / repair runtime with uv")
         self.install.setEnabled(not busy)
         self.uninstall.setEnabled(not busy and (ready or runtime_exists))
         self.download.setEnabled(not busy and ready)

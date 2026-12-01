@@ -6,7 +6,7 @@ from pathlib import Path
 
 import qtawesome as qta
 from PyQt6.QtGui import QIcon
-from qfluentwidgets import isDarkTheme
+from qfluentwidgets import isDarkTheme, themeColor
 
 
 def load_colored_qta_icon(
@@ -44,5 +44,13 @@ def load_colored_qta_icon(
 def load_qta_icon(icon_name: str, fallback: str = "mdi6.application-outline") -> QIcon:
     """Create a theme-aware icon with an explicit disabled-state color."""
     color = "#f4f4f4" if isDarkTheme() else "#1c1c1c"
+    return load_colored_qta_icon(icon_name, color, fallback=fallback)
+
+
+def load_primary_qta_icon(icon_name: str, fallback: str = "mdi6.application-outline") -> QIcon:
+    """Create a high-contrast icon suited for Fluent PrimaryPushButton / PrimaryToolButton."""
+    accent = themeColor()
+    luminance = 0.299 * accent.red() + 0.587 * accent.green() + 0.114 * accent.blue()
+    color = "#111111" if luminance >= 145 else "#ffffff"
     return load_colored_qta_icon(icon_name, color, fallback=fallback)
 

@@ -230,6 +230,8 @@ class SnipOverlay(QWidget):
 
         self.setWindowTitle(f"Snip Overlay (Screen {self.screen_index + 1})")
         self.setGeometry(screen.geometry())
+        if self.windowHandle() is not None:
+            self.windowHandle().setScreen(screen)
         self.showFullScreen()
         self.raise_()
         self.activateWindow()

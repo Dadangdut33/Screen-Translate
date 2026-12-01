@@ -5,29 +5,34 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
-from PyQt6.QtCore import QPoint, QRect, Qt, pyqtSlot
+from PyQt6.QtCore import QEvent, QPoint, QRect, QRectF, Qt, QTimer, pyqtSlot
 from PyQt6.QtGui import (
-    QAction,
     QColor,
     QContextMenuEvent,
+    QKeyEvent,
     QMouseEvent,
     QPainter,
+    QPen,
+    QPixmap,
 )
 from PyQt6.QtWidgets import (
     QApplication,
+    QColorDialog,
     QHBoxLayout,
     QLabel,
     QMenu,
     QSizeGrip,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
-from qfluentwidgets import PrimaryPushButton, PushButton
+from qfluentwidgets import PrimaryPushButton, PrimaryToolButton, PushButton, Slider, ToolButton
 
 from screen_translate.core.ocr_images import new_ocr_run_id
 from screen_translate.ui.screen_capture import capture_rect_image, save_cropped_image
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
+from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
 
 if TYPE_CHECKING:
     from screen_translate.ui.controller import AppController
@@ -36,11 +41,11 @@ logger = logging.getLogger(__name__)
 
 
 class CaptureWindow(QWidget):
-    """Floating semi-transparent overlay used for continuous OCR capture.
+    """Subtle, border-focused floating capture overlay used for continuous OCR capture.
 
-    The user positions and resizes this window over the region of interest.
-    Clicking *Capture & Translate* grabs pixels exactly under the window
-    and submits them to the OCR pipeline.
+    At rest, the window renders mostly as a crisp translucent border so the
+    underlying content remains readable. Hovering reveals the action toolbar
+    (unless disabled in settings or via the right-click menu).
     """
 
     def __init__(self, controller: AppController) -> None:
@@ -58,9 +63,18 @@ class CaptureWindow(QWidget):
         self.controller = controller
         self._drag_pos: QPoint | None = None
         self._is_hidden_titlebar = False
-        self._overlay_opacity = 0.8
+        self._hovered = False
+        self._menu_open = False
         self._pinned = True
         self._always_on_top = True
+        self._lens_translated_pixmap: QPixmap | None = None
+        self._lens_original_pixmap: QPixmap | None = None
+        self._lens_translated_text: str = ""
+        self._lens_showing_translated: bool = True
+        self._hover_leave_timer = QTimer(self)
+        self._hover_leave_timer.setSingleShot(True)
+        self._hover_leave_timer.setInterval(150)
+        self._hover_leave_timer.timeout.connect(self._on_hover_leave_timeout)
         StyleSheet.FLOATING_WINDOW.apply(self)
 
         icon = load_icon()
@@ -69,6 +83,7 @@ class CaptureWindow(QWidget):
 
         self.setMinimumSize(200, 80)
         self.resize(600, 150)
+        self.setMouseTracking(True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -77,105 +92,478 @@ class CaptureWindow(QWidget):
         )
 
         self._build_ui()
-        self._build_context_menu()
+        self.refresh_appearance()
         self.refresh_ocr_readiness()
 
     def refresh_ocr_readiness(self, *_args: object) -> None:
         """Keep a previously opened overlay in sync with OCR setup and jobs."""
         reason = self.controller.capture_unavailable_reason()
-        self._btn_capture.setEnabled(not reason)
-        self._btn_capture.setToolTip(reason)
-        self._btn_capture_lens.setEnabled(not reason)
-        self._btn_capture_lens.setToolTip(reason or "Translate and overlay text directly over the capture area")
-        self._btn_set_region.setEnabled(not reason)
+        for btn in (self._btn_capture, self._btn_capture_icon):
+            btn.setEnabled(not reason)
+            btn.setToolTip(reason or "Capture and Translate")
+        for btn in (self._btn_capture_lens, self._btn_capture_lens_icon):
+            btn.setEnabled(not reason)
+            btn.setToolTip(reason or "Translate and overlay text directly inside this capture window")
+        for btn in (self._btn_set_region, self._btn_set_region_icon):
+            btn.setEnabled(not reason)
+            btn.setToolTip(reason or "Select persistent virtual capture region")
 
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(4)
 
-        top_row = QHBoxLayout()
+        self._controls_bar = QWidget(self)
+        self._controls_bar.setObjectName("CaptureControlsBar")
+        top_row = QHBoxLayout(self._controls_bar)
+        top_row.setContentsMargins(6, 4, 6, 4)
+        top_row.setSpacing(6)
 
-        self._drag_label = QLabel("▶ Drag")
-        self._drag_label.setToolTip("Drag here to move the window")
-        self._drag_label.setCursor(Qt.CursorShape.OpenHandCursor)
-        top_row.addWidget(self._drag_label)
+        self._btn_drag = ToolButton(load_qta_icon("mdi6.drag"), self._controls_bar)
+        self._btn_drag.setObjectName("capture_drag_button")
+        self._btn_drag.setFixedSize(32, 32)
+        self._btn_drag.setToolTip("Drag to move the capture window")
+        self._btn_drag.setCursor(Qt.CursorShape.OpenHandCursor)
+        top_row.addWidget(self._btn_drag)
 
-        self._btn_capture = PrimaryPushButton("Capture & Translate")
+        # Full text + icon buttons (wide mode) and pixel-centered ToolButton twins (compact mode)
+        self._btn_capture = PrimaryPushButton("Capture and Translate", self._controls_bar)
+        self._btn_capture.setIcon(load_primary_qta_icon("mdi6.camera-outline"))
+        self._btn_capture.setToolTip("Capture and Translate")
         self._btn_capture.clicked.connect(lambda: self.trigger_capture(lens=False))
         top_row.addWidget(self._btn_capture)
 
-        self._btn_capture_lens = PushButton("Overlay (Lens)")
+        self._btn_capture_icon = PrimaryToolButton(load_primary_qta_icon("mdi6.camera-outline"), self._controls_bar)
+        self._btn_capture_icon.setFixedSize(32, 32)
+        self._btn_capture_icon.setToolTip("Capture and Translate")
+        self._btn_capture_icon.clicked.connect(lambda: self.trigger_capture(lens=False))
+        self._btn_capture_icon.hide()
+        top_row.addWidget(self._btn_capture_icon)
+
+        self._btn_capture_lens = PushButton("Overlay (Lens)", self._controls_bar)
+        self._btn_capture_lens.setIcon(load_qta_icon("mdi6.google-lens"))
+        self._btn_capture_lens.setToolTip("Translate and overlay text directly inside this capture window")
         self._btn_capture_lens.clicked.connect(lambda: self.trigger_capture(lens=True))
         top_row.addWidget(self._btn_capture_lens)
 
-        self._btn_set_region = PushButton("Set Region")
+        self._btn_capture_lens_icon = ToolButton(load_qta_icon("mdi6.google-lens"), self._controls_bar)
+        self._btn_capture_lens_icon.setFixedSize(32, 32)
+        self._btn_capture_lens_icon.setToolTip("Translate and overlay text directly inside this capture window")
+        self._btn_capture_lens_icon.clicked.connect(lambda: self.trigger_capture(lens=True))
+        self._btn_capture_lens_icon.hide()
+        top_row.addWidget(self._btn_capture_lens_icon)
+
+        self._btn_set_region = PushButton("Set Region", self._controls_bar)
+        self._btn_set_region.setIcon(load_qta_icon("mdi6.selection-drag"))
+        self._btn_set_region.setToolTip("Select persistent virtual capture region")
         self._btn_set_region.clicked.connect(self._open_virtual_region_selector)
         top_row.addWidget(self._btn_set_region)
 
+        self._btn_set_region_icon = ToolButton(load_qta_icon("mdi6.selection-drag"), self._controls_bar)
+        self._btn_set_region_icon.setFixedSize(32, 32)
+        self._btn_set_region_icon.setToolTip("Select persistent virtual capture region")
+        self._btn_set_region_icon.clicked.connect(self._open_virtual_region_selector)
+        self._btn_set_region_icon.hide()
+        top_row.addWidget(self._btn_set_region_icon)
+
+        # Embedded Lens result controls (visible only when a Lens result is displayed inside CaptureWindow)
+        self._btn_lens_toggle = PushButton("Original", self._controls_bar)
+        self._btn_lens_toggle.setIcon(load_qta_icon("mdi6.eye-outline"))
+        self._btn_lens_toggle.setToolTip("Toggle between translated overlay and original screenshot")
+        self._btn_lens_toggle.clicked.connect(self.toggle_lens_original)
+        self._btn_lens_toggle.hide()
+        top_row.addWidget(self._btn_lens_toggle)
+
+        self._btn_lens_toggle_icon = ToolButton(load_qta_icon("mdi6.eye-outline"), self._controls_bar)
+        self._btn_lens_toggle_icon.setFixedSize(32, 32)
+        self._btn_lens_toggle_icon.setToolTip("Toggle between translated overlay and original screenshot")
+        self._btn_lens_toggle_icon.clicked.connect(self.toggle_lens_original)
+        self._btn_lens_toggle_icon.hide()
+        top_row.addWidget(self._btn_lens_toggle_icon)
+
+        self._btn_lens_copy = ToolButton(load_qta_icon("mdi6.content-copy"), self._controls_bar)
+        self._btn_lens_copy.setFixedSize(32, 32)
+        self._btn_lens_copy.setToolTip("Copy translated overlay text")
+        self._btn_lens_copy.clicked.connect(self.copy_lens_text)
+        self._btn_lens_copy.hide()
+        top_row.addWidget(self._btn_lens_copy)
+
+        self._btn_lens_clear = ToolButton(load_qta_icon("mdi6.close"), self._controls_bar)
+        self._btn_lens_clear.setFixedSize(32, 32)
+        self._btn_lens_clear.setToolTip("Clear Lens overlay and return to transparent capture box (Esc)")
+        self._btn_lens_clear.clicked.connect(self.clear_lens_result)
+        self._btn_lens_clear.hide()
+        top_row.addWidget(self._btn_lens_clear)
+
         top_row.addStretch()
 
-        self._lbl_opacity = QLabel("Opacity 80%")
-        top_row.addWidget(self._lbl_opacity)
-
-        self._lbl_mode = QLabel("")
-        top_row.addWidget(self._lbl_mode)
-
-        layout.addLayout(top_row)
+        layout.addWidget(self._controls_bar)
         layout.addStretch()
 
         # Size grip in bottom-right corner
         grip_row = QHBoxLayout()
+        grip_row.setContentsMargins(0, 0, 0, 0)
         grip_row.addStretch()
-        grip_row.addWidget(QSizeGrip(self))
+        self._size_grip = QSizeGrip(self)
+        grip_row.addWidget(self._size_grip)
         layout.addLayout(grip_row)
 
-        # Drag interactions
-        self._drag_label.mousePressEvent = self._drag_press  # type: ignore[method-assign]
-        self._drag_label.mouseMoveEvent = self._drag_move  # type: ignore[method-assign]
-        self._drag_label.mouseReleaseEvent = self._drag_release  # type: ignore[method-assign]
+        # Drag interactions on both the drag icon button and window body
+        self._btn_drag.mousePressEvent = self._drag_press  # type: ignore[method-assign]
+        self._btn_drag.mouseMoveEvent = self._drag_move  # type: ignore[method-assign]
+        self._btn_drag.mouseReleaseEvent = self._drag_release  # type: ignore[method-assign]
 
-    def _build_context_menu(self) -> None:
-        self._ctx_menu = QMenu(self)
-        self._act_topmost = QAction("Always on Top", self, checkable=True, checked=True)
-        self._act_topmost.triggered.connect(self._toggle_topmost)
-        self._ctx_menu.addAction(self._act_topmost)
-        self._ctx_menu.addSeparator()
-        self._ctx_menu.addAction(
-            "Increase Opacity (+10%)", lambda: self._adjust_opacity(0.1)
+    def has_lens_result(self) -> bool:
+        """Return True when a Lens translated overlay is currently displayed inside CaptureWindow."""
+        return self._lens_translated_pixmap is not None and not self._lens_translated_pixmap.isNull()
+
+    def show_lens_result(
+        self,
+        image: Any,
+        blocks: list[Any],
+        original_text: str,
+        translated_text: str,
+    ) -> None:
+        """Render the Lens translated overlay directly inside this CaptureWindow."""
+        from screen_translate.ui.windows.lens_overlay import pil_to_qpixmap, render_lens_pixmap
+
+        self._lens_original_pixmap = pil_to_qpixmap(image)
+        self._lens_translated_pixmap = render_lens_pixmap(image, blocks)
+        self._lens_translated_text = translated_text or original_text
+        self._lens_showing_translated = True
+        self._update_controls_visibility()
+        self.show()
+        self.raise_()
+        self.update()
+
+    def toggle_lens_original(self) -> None:
+        """Switch between translated Lens overlay and original captured screenshot."""
+        if not self.has_lens_result():
+            return
+        self._lens_showing_translated = not self._lens_showing_translated
+        self._update_controls_visibility()
+        self.update()
+
+    def copy_lens_text(self) -> None:
+        """Copy the current embedded Lens translated text to clipboard."""
+        if not self._lens_translated_text:
+            return
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(self._lens_translated_text)
+
+    def clear_lens_result(self) -> None:
+        """Clear the embedded Lens overlay and return to transparent capture mode."""
+        self._lens_translated_pixmap = None
+        self._lens_original_pixmap = None
+        self._lens_translated_text = ""
+        self._lens_showing_translated = True
+        self._update_controls_visibility()
+        self.update()
+
+    def _refresh_button_icons(self) -> None:
+        """Keep primary and standard toolbar icons high-contrast for the active theme."""
+        cam_primary = load_primary_qta_icon("mdi6.camera-outline")
+        self._btn_capture.setIcon(cam_primary)
+        self._btn_capture_icon.setIcon(cam_primary)
+        self._btn_drag.setIcon(load_qta_icon("mdi6.drag"))
+        lens_ico = load_qta_icon("mdi6.google-lens")
+        self._btn_capture_lens.setIcon(lens_ico)
+        self._btn_capture_lens_icon.setIcon(lens_ico)
+        reg_ico = load_qta_icon("mdi6.selection-drag")
+        self._btn_set_region.setIcon(reg_ico)
+        self._btn_set_region_icon.setIcon(reg_ico)
+        eye_ico = load_qta_icon("mdi6.eye-outline")
+        self._btn_lens_toggle.setIcon(eye_ico)
+        self._btn_lens_toggle_icon.setIcon(eye_ico)
+        self._btn_lens_copy.setIcon(load_qta_icon("mdi6.content-copy"))
+        self._btn_lens_clear.setIcon(load_qta_icon("mdi6.close"))
+
+    def _update_compact_buttons(self) -> None:
+        """Swap between full text+icon buttons and centered icon ToolButtons based on width."""
+        compact = self.width() < 430
+        is_virtual = str(self.controller.settings.get("capture_mode", "Floating Window")) == "Virtual Overlay"
+        has_lens = self.has_lens_result()
+        lens_label = "Original" if self._lens_showing_translated else "Translated"
+
+        self._btn_capture.setVisible(not compact)
+        self._btn_capture_icon.setVisible(compact)
+
+        self._btn_capture_lens.setVisible(not compact)
+        self._btn_capture_lens_icon.setVisible(compact)
+
+        self._btn_set_region.setVisible(is_virtual and not compact)
+        self._btn_set_region_icon.setVisible(is_virtual and compact)
+
+        self._btn_lens_toggle.setText(lens_label)
+        self._btn_lens_toggle.setVisible(has_lens and not compact)
+        self._btn_lens_toggle_icon.setVisible(has_lens and compact)
+        self._btn_lens_toggle_icon.setToolTip(
+            "Show original screenshot" if self._lens_showing_translated else "Show translated overlay"
         )
-        self._ctx_menu.addAction(
-            "Decrease Opacity (-10%)", lambda: self._adjust_opacity(-0.1)
+
+    def _update_controls_visibility(self) -> None:
+        show_controls = self._hovered and self.show_controls_on_hover()
+        self._controls_bar.setVisible(show_controls)
+        self._size_grip.setVisible(show_controls)
+        has_lens = self.has_lens_result()
+        self._btn_lens_copy.setVisible(has_lens and bool(self._lens_translated_text))
+        self._btn_lens_clear.setVisible(has_lens)
+        self._update_compact_buttons()
+        self._controls_bar.setStyleSheet(
+            "QWidget#CaptureControlsBar { background-color: rgba(20, 22, 28, 210); border-radius: 6px; }"
         )
-        self._ctx_menu.addSeparator()
-        self._ctx_menu.addAction(
-            "Set Capture Region", self._open_virtual_region_selector
-        )
-        self._ctx_menu.addSeparator()
-        self._ctx_menu.addAction("Close", self.hide)
+
+    def changeEvent(self, event: QEvent) -> None:  # type: ignore[override]
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.PaletteChange, QEvent.Type.StyleChange):
+            if hasattr(self, "_btn_capture"):
+                self._refresh_button_icons()
+
+    def resizeEvent(self, event: object) -> None:  # type: ignore[override]
+        super().resizeEvent(event)  # type: ignore[arg-type]
+        self._update_compact_buttons()
+
+    def refresh_appearance(self) -> None:
+        """Sync controls visibility, mode labels, and repaint from current settings."""
+        self._sync_mode_ui()
+        self._update_controls_visibility()
+        self.update()
 
     # ------------------------------------------------------------------
+    # Hover & drag events
+    # ------------------------------------------------------------------
+
+    def enterEvent(self, event: QEvent) -> None:  # type: ignore[override]
+        self._hover_leave_timer.stop()
+        if not self._hovered:
+            self._hovered = True
+            self._update_controls_visibility()
+            self.update()
+        super().enterEvent(event)  # type: ignore[arg-type]
+
+    def leaveEvent(self, event: QEvent) -> None:  # type: ignore[override]
+        if not self._menu_open and self._drag_pos is None:
+            self._hover_leave_timer.start()
+        super().leaveEvent(event)
+
+    def _on_hover_leave_timeout(self) -> None:
+        if self._menu_open or self._drag_pos is not None:
+            return
+        if self.rect().contains(self.mapFromGlobal(self.cursor().pos())):
+            return
+        self._hovered = False
+        self._update_controls_visibility()
+        self.update()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_press(event)
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if self._drag_pos is not None:
+            self._drag_move(event)
+            return
+        super().mouseMoveEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # type: ignore[override]
+        if event.key() == Qt.Key.Key_Escape and self.has_lens_result():
+            self.clear_lens_result()
+            return
+        super().keyPressEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if self._drag_pos is not None:
+            self._drag_release(event)
+            return
+        super().mouseReleaseEvent(event)
+
+    # ------------------------------------------------------------------
+    # Right-click context menu (matching Query / Result floating windows)
+    # ------------------------------------------------------------------
+
+    def _add_opacity_submenu(
+        self,
+        parent_menu: QMenu,
+        title: str,
+        current_val: float,
+        min_pct: int,
+        presets: tuple[int, ...],
+        setter: Any,
+    ) -> None:
+        cur_pct = round(current_val * 100)
+        sub = parent_menu.addMenu(f"{title} ({cur_pct}%)")
+        if sub is None:
+            return
+        slider_host = QWidget(sub)
+        slider_layout = QHBoxLayout(slider_host)
+        slider_layout.setContentsMargins(10, 6, 10, 6)
+        slider_layout.setSpacing(8)
+        slider = Slider(Qt.Orientation.Horizontal, slider_host)
+        slider.setRange(min_pct, 100)
+        slider.setValue(max(min_pct, min(100, cur_pct)))
+        slider.setMinimumWidth(140)
+        pct_lbl = QLabel(f"{slider.value()}%", slider_host)
+        pct_lbl.setMinimumWidth(36)
+
+        def _on_slider(val: int) -> None:
+            pct_lbl.setText(f"{val}%")
+            setter(val / 100.0)
+
+        slider.valueChanged.connect(_on_slider)
+        slider_layout.addWidget(slider, 1)
+        slider_layout.addWidget(pct_lbl)
+        slider_action = QWidgetAction(sub)
+        slider_action.setDefaultWidget(slider_host)
+        sub.addAction(slider_action)
+        sub.addSeparator()
+        for pct in presets:
+            act = sub.addAction(f"{pct}%", lambda _checked=False, p=pct: setter(p / 100.0))
+            if act is not None:
+                act.setCheckable(True)
+                act.setChecked(abs(cur_pct - pct) <= 3)
+
+    def _build_context_menu(self) -> QMenu:
+        """Build the full right-click popup menu matching Query/Result windows."""
+        menu = QMenu(self)
+        reason = self.controller.capture_unavailable_reason()
+
+        if (act_cap := menu.addAction("Capture & Translate", lambda: self.trigger_capture(lens=False))) is not None:
+            act_cap.setEnabled(not reason)
+        if (act_lens := menu.addAction("Area Translate Overlay (Lens)", lambda: self.trigger_capture(lens=True))) is not None:
+            act_lens.setEnabled(not reason)
+        if (act_reg := menu.addAction("Set Capture Region", self._open_virtual_region_selector)) is not None:
+            act_reg.setEnabled(not reason)
+        if self.has_lens_result():
+            menu.addSeparator()
+            menu.addAction(
+                "Show Original Image" if self._lens_showing_translated else "Show Translated Overlay",
+                self.toggle_lens_original,
+            )
+            if self._lens_translated_text:
+                menu.addAction("Copy Lens Text", self.copy_lens_text)
+            menu.addAction("Clear Lens Overlay", self.clear_lens_result)
+        menu.addSeparator()
+
+        if (act_hover_ctrl := menu.addAction("Show Controls on Hover")) is not None:
+            act_hover_ctrl.setCheckable(True)
+            act_hover_ctrl.setChecked(self.show_controls_on_hover())
+            act_hover_ctrl.triggered.connect(self.set_show_controls_on_hover)
+
+        if (act_pin := menu.addAction("Pinned (Frameless)")) is not None:
+            act_pin.setCheckable(True)
+            act_pin.setChecked(self.is_pinned())
+            act_pin.triggered.connect(self.set_pinned)
+
+        if (act_top := menu.addAction("Always on Top")) is not None:
+            act_top.setCheckable(True)
+            act_top.setChecked(self.is_always_on_top())
+            act_top.triggered.connect(self.set_always_on_top)
+
+        menu.addSeparator()
+        self._add_opacity_submenu(
+            menu,
+            "Idle Fill Opacity",
+            self.idle_opacity(),
+            0,
+            (0, 8, 20, 40, 60),
+            self.set_idle_opacity,
+        )
+        self._add_opacity_submenu(
+            menu,
+            "Hover Fill Opacity",
+            self.hover_opacity(),
+            0,
+            (15, 35, 50, 70, 85),
+            self.set_hover_opacity,
+        )
+        self._add_opacity_submenu(
+            menu,
+            "Border Opacity",
+            self.border_opacity(),
+            10,
+            (100, 85, 60, 40, 20),
+            self.set_border_opacity,
+        )
+        menu.addAction("Change Border Color…", self._pick_border_color)
+        menu.addAction("Change Background Color…", self._pick_bg_color)
+        menu.addSeparator()
+
+        if self.controller.main_window is not None:
+            menu.addAction("Show Main Window", self.controller.main_window.show_and_raise)
+            menu.addAction("Settings", self.controller.main_window._open_settings)
+        menu.addAction("Close", self.hide)
+        return menu
+
     def contextMenuEvent(self, event: QContextMenuEvent) -> None:  # type: ignore[override]
-        """Show the context menu on right-click."""
-        self._ctx_menu.exec(event.globalPos())
+        """Show the full context menu on right-click."""
+        self._menu_open = True
+        self._hover_leave_timer.stop()
+        try:
+            menu = self._build_context_menu()
+            menu.exec(event.globalPos())
+        finally:
+            self._menu_open = False
+            if not self.rect().contains(self.mapFromGlobal(self.cursor().pos())):
+                self._hover_leave_timer.start()
 
     def paintEvent(self, event: object) -> None:  # type: ignore[override]
-        """Draw a semi-transparent tinted background."""
+        """Draw a subtle translucent overlay focused on a crisp boundary border."""
         painter = QPainter(self)
-        alpha = max(20, min(220, int(160 * self._overlay_opacity)))
-        color = QColor(
-            str(self.controller.settings.get("capture_window_bg_color", "#000000"))
-        )
-        color.setAlpha(alpha)
-        painter.fillRect(self.rect(), color)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        fill_opacity = self.hover_opacity() if self._hovered else self.idle_opacity()
+        fill_color = QColor(self.background_color())
+        # Keep alpha >= 1 so Qt/OS still delivers hover & right-click hit-testing across the interior.
+        fill_alpha = max(1, min(230, round(255 * fill_opacity)))
+        fill_color.setAlpha(fill_alpha)
+
+        outer = QRectF(1.5, 1.5, max(1.0, self.width() - 3.0), max(1.0, self.height() - 3.0))
+        if self.has_lens_result():
+            active_pm = (
+                self._lens_translated_pixmap
+                if self._lens_showing_translated
+                else self._lens_original_pixmap
+            )
+            if active_pm is not None and not active_pm.isNull():
+                painter.drawPixmap(self.rect(), active_pm)
+        else:
+            painter.setBrush(fill_color)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(outer, 6.0, 6.0)
+
+        border_opacity = min(1.0, self.border_opacity() + (0.15 if self._hovered else 0.0))
+        border_color = QColor(self.border_color())
+        border_color.setAlpha(max(20, min(255, round(255 * border_opacity))))
+        pen_width = 2.5 if self._hovered else 2.0
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(border_color, pen_width))
+        painter.drawRoundedRect(outer, 6.0, 6.0)
+
+        # Subtle corner brackets so the exact capture boundary stays unmistakable even at very low fill opacity
+        corner_len = min(14.0, outer.width() / 4.0, outer.height() / 4.0)
+        if corner_len >= 6.0:
+            bracket_pen = QPen(border_color, pen_width + 0.8)
+            painter.setPen(bracket_pen)
+            left, top, right, bottom = outer.left(), outer.top(), outer.right(), outer.bottom()
+            painter.drawLine(QPoint(round(left), round(top)), QPoint(round(left + corner_len), round(top)))
+            painter.drawLine(QPoint(round(left), round(top)), QPoint(round(left), round(top + corner_len)))
+            painter.drawLine(QPoint(round(right), round(top)), QPoint(round(right - corner_len), round(top)))
+            painter.drawLine(QPoint(round(right), round(top)), QPoint(round(right), round(top + corner_len)))
+            painter.drawLine(QPoint(round(left), round(bottom)), QPoint(round(left + corner_len), round(bottom)))
+            painter.drawLine(QPoint(round(left), round(bottom)), QPoint(round(left), round(bottom - corner_len)))
+            painter.drawLine(QPoint(round(right), round(bottom)), QPoint(round(right - corner_len), round(bottom)))
+            painter.drawLine(QPoint(round(right), round(bottom)), QPoint(round(right), round(bottom - corner_len)))
 
     def _drag_press(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_pos = (
                 event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             )
-            self._drag_label.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self._btn_drag.setCursor(Qt.CursorShape.ClosedHandCursor)
 
     def _drag_move(self, event: QMouseEvent) -> None:
         if self._drag_pos and event.buttons() == Qt.MouseButton.LeftButton:
@@ -183,13 +571,14 @@ class CaptureWindow(QWidget):
 
     def _drag_release(self, event: QMouseEvent) -> None:
         self._drag_pos = None
-        self._drag_label.setCursor(Qt.CursorShape.OpenHandCursor)
+        self._btn_drag.setCursor(Qt.CursorShape.OpenHandCursor)
 
     @pyqtSlot()
     @pyqtSlot(bool)
     def trigger_capture(
         self,
         lens: bool = False,
+        after_action: str | None = None,
         task_context: dict[str, Any] | None = None,
     ) -> None:
         """Grab the screen region beneath this window and start OCR."""
@@ -283,18 +672,19 @@ class CaptureWindow(QWidget):
                         tag="capture_cropped",
                         source="capture-window",
                     )
-                if lens:
+                if lens or after_action == "lens":
                     self.controller.run_lens_ocr(
                         pil_img,
                         anchor_rect=capture_rect,
                         run_id=run_id,
                         task_context=task_context,
+                        in_capture_window=True,
                     )
                 else:
                     action = (
                         str(task_context.get("after_capture_action", "translate"))
                         if task_context and task_context.get("override_after_capture")
-                        else "translate"
+                        else (after_action or "translate")
                     )
                     self.controller.execute_snip_action(
                         action,
@@ -319,19 +709,67 @@ class CaptureWindow(QWidget):
     def _toggle_topmost(self, checked: bool) -> None:
         self.set_always_on_top(checked)
 
-    def set_overlay_opacity(self, opacity: float) -> None:
-        """Adjust the overlay tint strength without relying on window-manager opacity."""
-        self._overlay_opacity = min(1.0, max(0.1, opacity))
-        pct = int(self._overlay_opacity * 100)
-        self._lbl_opacity.setText(f"Opacity {pct}%")
+    def show_controls_on_hover(self) -> bool:
+        """Return whether action controls appear when hovering over the capture window."""
+        return bool(self.controller.settings.get("capture_window_show_controls_on_hover", True))
+
+    def set_show_controls_on_hover(self, enabled: bool) -> None:
+        """Persist and apply hover-control visibility."""
+        self.controller.settings.set("capture_window_show_controls_on_hover", bool(enabled))
+        self._update_controls_visibility()
         self.update()
 
+    def idle_opacity(self) -> float:
+        """Return background fill opacity when not hovered (0.0-1.0)."""
+        return min(1.0, max(0.0, float(self.controller.settings.get("capture_window_idle_opacity", 0.08))))
+
+    def set_idle_opacity(self, opacity: float) -> None:
+        """Persist and apply idle background fill opacity."""
+        val = min(1.0, max(0.0, float(opacity)))
+        self.controller.settings.set("capture_window_idle_opacity", round(val, 2))
+        self._update_controls_visibility()
+        self.update()
+
+    def hover_opacity(self) -> float:
+        """Return background fill opacity when hovered (0.0-1.0)."""
+        return min(1.0, max(0.0, float(self.controller.settings.get("capture_window_hover_opacity", 0.35))))
+
+    def set_hover_opacity(self, opacity: float) -> None:
+        """Persist and apply hover background fill opacity."""
+        val = min(1.0, max(0.0, float(opacity)))
+        self.controller.settings.set("capture_window_hover_opacity", round(val, 2))
+        self._update_controls_visibility()
+        self.update()
+
+    def border_opacity(self) -> float:
+        """Return border opacity (0.1-1.0)."""
+        return min(1.0, max(0.1, float(self.controller.settings.get("capture_window_border_opacity", 0.85))))
+
+    def set_border_opacity(self, opacity: float) -> None:
+        """Persist and apply border opacity."""
+        val = min(1.0, max(0.1, float(opacity)))
+        self.controller.settings.set("capture_window_border_opacity", round(val, 2))
+        self.update()
+
+    def border_color(self) -> str:
+        """Return the configured capture border color."""
+        return str(self.controller.settings.get("capture_window_border_color", "#38bdf8"))
+
+    def set_border_color(self, color: str) -> None:
+        """Persist and apply a new capture border color."""
+        self.controller.settings.set("capture_window_border_color", color)
+        self.update()
+
+    def set_overlay_opacity(self, opacity: float) -> None:
+        """Adjust hover fill opacity (legacy alias kept for Tools menu compatibility)."""
+        self.set_hover_opacity(opacity)
+
     def _adjust_opacity(self, delta: float) -> None:
-        self.set_overlay_opacity(self._overlay_opacity + delta)
+        self.set_hover_opacity(self.hover_opacity() + delta)
 
     def overlay_opacity(self) -> float:
-        """Return the current overlay opacity."""
-        return self._overlay_opacity
+        """Return the current hover fill opacity."""
+        return self.hover_opacity()
 
     def background_color(self) -> str:
         """Return the configured capture tint color."""
@@ -341,6 +779,18 @@ class CaptureWindow(QWidget):
         """Persist and apply a new capture tint color."""
         self.controller.settings.set("capture_window_bg_color", color)
         self.update()
+
+    def _pick_border_color(self) -> None:
+        current = QColor(self.border_color())
+        chosen = QColorDialog.getColor(current, self, "Choose Capture Window Border Color")
+        if chosen.isValid():
+            self.set_border_color(chosen.name())
+
+    def _pick_bg_color(self) -> None:
+        current = QColor(self.background_color())
+        chosen = QColorDialog.getColor(current, self, "Choose Capture Window Background Color")
+        if chosen.isValid():
+            self.set_background_color(chosen.name())
 
     def is_pinned(self) -> bool:
         """Return whether the window is using the Tool flag."""
@@ -380,13 +830,11 @@ class CaptureWindow(QWidget):
             self.controller.settings.get("capture_mode", "Floating Window")
         )
         is_virtual = capture_mode == "Virtual Overlay"
-        self._btn_set_region.setVisible(is_virtual)
-        self._lbl_mode.setText("Virtual Overlay" if is_virtual else "Floating Window")
-        self._drag_label.setText("Set with overlay" if is_virtual else "▶ Drag")
-        self._drag_label.setToolTip(
+        self._update_compact_buttons()
+        self._btn_drag.setToolTip(
             "Use Set Region to define the virtual capture area"
             if is_virtual
-            else "Drag here to move the window"
+            else "Drag to move the capture window"
         )
 
     def _open_virtual_region_selector(self) -> None:

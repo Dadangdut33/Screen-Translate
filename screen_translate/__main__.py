@@ -41,7 +41,6 @@ from screen_translate.ipc import (
 from screen_translate.logging_setup import setup_logging
 from screen_translate.ui.controller import AppController
 from screen_translate.ui.hotkeys import HotkeyManager
-from screen_translate.ui.overlays import CaptureRegionOverlay, SnipOverlay
 from screen_translate.ui.pages import (
     AboutPage,
     HistoryPage,
@@ -171,14 +170,10 @@ def main() -> None:
             _pump_ui("Preparing capture tools…")
             capture_win = CaptureWindow(controller)
             controller.capture_window = capture_win
-
-            for i, _ in enumerate(app.screens()):
-                region_overlay = CaptureRegionOverlay(controller, screen_index=i)
-                controller.capture_region_overlays.append(region_overlay)
-
-            for i, _ in enumerate(app.screens()):
-                overlay = SnipOverlay(controller, screen_index=i)
-                controller.snip_overlays.append(overlay)
+            controller.sync_screen_overlays()
+            app.screenAdded.connect(controller.sync_screen_overlays)
+            app.screenRemoved.connect(controller.sync_screen_overlays)
+            app.primaryScreenChanged.connect(controller.sync_screen_overlays)
 
             _pump_ui("Preparing floating windows…")
             query_win = FloatingTextWindow(controller, role="q")

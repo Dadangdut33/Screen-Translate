@@ -28,6 +28,7 @@ from qfluentwidgets import (
     PushButton,
     SpinBox,
     SubtitleLabel,
+    ToolButton,
     isDarkTheme,
     setCustomStyleSheet,
     themeColor,
@@ -205,9 +206,24 @@ class HotkeyTaskDialog(QDialog):
             self._ed_desc.setPlaceholderText("Optional custom workflow name…")
             self._ed_desc.setText(str(self._binding.get("description", "")))
 
+            from screen_translate.ui.pages.settings.hotkeys import ShortcutRecorderButton
+
+            shortcut_row = QHBoxLayout()
+            shortcut_row.setContentsMargins(0, 0, 0, 0)
+            shortcut_row.setSpacing(6)
             self._ed_shortcut = LineEdit(page)
             self._ed_shortcut.setPlaceholderText("Optional global shortcut (e.g. ctrl+alt+g)")
             self._ed_shortcut.setText(str(self._binding.get("shortcut", "")))
+            self._shortcut_recorder = ShortcutRecorderButton(page)
+            self._shortcut_recorder.setObjectName("dialog_shortcut_recorder")
+            self._shortcut_recorder.recorded.connect(self._ed_shortcut.setText)
+            btn_clear_sc = ToolButton(load_qta_icon("mdi6.close"), page)
+            btn_clear_sc.setFixedSize(32, 32)
+            btn_clear_sc.setToolTip("Clear shortcut")
+            btn_clear_sc.clicked.connect(self._ed_shortcut.clear)
+            shortcut_row.addWidget(self._ed_shortcut, 1)
+            shortcut_row.addWidget(self._shortcut_recorder)
+            shortcut_row.addWidget(btn_clear_sc)
 
             ipc_row = QHBoxLayout()
             ipc_row.setContentsMargins(0, 0, 0, 0)
@@ -234,7 +250,7 @@ class HotkeyTaskDialog(QDialog):
 
             form.addRow("Task:", self._cb_action)
             form.addRow("Description:", self._ed_desc)
-            form.addRow("Hotkey:", self._ed_shortcut)
+            form.addRow("Hotkey:", shortcut_row)
             form.addRow("IPC name:", ipc_row)
             form.addRow("Icon:", self._btn_icon)
             form.addRow("Delay (ms):", self._sp_delay)

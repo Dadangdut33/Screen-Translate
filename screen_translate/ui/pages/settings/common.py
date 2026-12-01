@@ -116,10 +116,12 @@ def confirm_action(
     *,
     yes_text: str = "Confirm",
     cancel_text: str = "Cancel",
-    box_cls: type[MessageBox] = MessageBox,
+    box_cls: type[MessageBox] | None = None,
 ) -> bool:
-    """Prompt the user with a modal confirmation before a destructive action."""
-    box = box_cls(title, message, parent)
+    """Prompt the user with a full-window modal confirmation before a destructive action."""
+    modal_parent = parent.window() if isinstance(parent, QWidget) else parent
+    dialog_cls = box_cls if box_cls is not None else MessageBox
+    box = dialog_cls(title, message, modal_parent)
     box.yesButton.setText(yes_text)
     box.cancelButton.setText(cancel_text)
     return bool(box.exec())
@@ -130,7 +132,7 @@ def confirm_reset_defaults(
     title: str = "Reset to defaults?",
     message: str = "Are you sure you want to restore these settings to their default values?",
     *,
-    box_cls: type[MessageBox] = MessageBox,
+    box_cls: type[MessageBox] | None = None,
 ) -> bool:
     """Prompt the user with a modal confirmation before resetting settings."""
     return confirm_action(

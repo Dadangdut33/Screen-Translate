@@ -1,35 +1,242 @@
-"""Independent, non-modal OCR onboarding with persistent completion state."""
+"""Independent, non-modal step-by-step onboarding wizard with persistent completion state."""
 
 from __future__ import annotations
 
+import os
+import sys
 from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QApplication, QDialog, QGridLayout, QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget
+from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt
+from PyQt6.QtGui import QColor, QFont, QPainter, QPen
+from PyQt6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QSizePolicy,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
 from qfluentwidgets import (
     BodyLabel,
+    CaptionLabel,
     CardWidget,
     ComboBox,
     HyperlinkLabel,
     PrimaryPushButton,
     PushButton,
+    SegmentedWidget,
     SmoothScrollArea,
     StrongBodyLabel,
     SubtitleLabel,
+    SwitchButton,
+    Theme,
+    isDarkTheme,
+    setCustomStyleSheet,
+    setTheme,
+    themeColor,
 )
 
 from screen_translate.core.ocr.catalog import OCR_ENGINES, VISION_ENGINE
 from screen_translate.ui.hotkeys import load_hotkey_bindings, platform_hotkey_status
+from screen_translate.ui.screen_capture import detect_display_environment
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
 from screen_translate.ui.widgets import InfoBannerCard
+from screen_translate.ui.widgets.icons import load_colored_qta_icon, load_primary_qta_icon
 
 if TYPE_CHECKING:
     from screen_translate.ui.controller import AppController
 
+_STEP_META: tuple[tuple[str, str, str], ...] = (
+    (
+        "Welcome",
+        "Step 1 of 6 — Welcome to Screen Translate",
+        "Translate text anywhere on your screen with local or AI OCR, floating capture overlays, and customizable shortcuts.",
+    ),
+    (
+        "Choose OCR",
+        "Step 2 of 6 — Choose your OCR engine",
+        "Click an OCR engine below to jump straight into its setup, or skip OCR to use typed translation only.",
+    ),
+    (
+        "OCR Setup",
+        "Step 3 of 6 — Set up your OCR engine",
+        "Install the runtime and download language packs (or enter your vision endpoint). Switch tabs above to set up more than one OCR engine.",
+    ),
+    (
+        "OS & Capture",
+        "Step 4 of 6 — Platform capture setup",
+        "Screen capture works differently on Windows, macOS, Linux X11, and Wayland. Review your OS guidance and choose your capture defaults.",
+    ),
+    (
+        "Keybinds",
+        "Step 5 of 6 — Customize shortcuts & keybinds",
+        "Record or edit global shortcuts for Snip, Area Translate Overlay (Lens), and Capture Window.",
+    ),
+    (
+        "Ready",
+        "Step 6 of 6 — Appearance & review",
+        "Pick your preferred theme, check your ready OCR engines and shortcuts, and click Finish to start.",
+    ),
+)
+
+
+def _contrast_on_color(color: QColor) -> QColor:
+    luminance = 0.299 * color.red() + 0.587 * color.green() + 0.114 * color.blue()
+    return QColor("#111318") if luminance >= 155 else QColor("#ffffff")
+
+
+def _detect_os_key() -> str:
+    if sys.platform == "win32":
+        return "windows"
+    if sys.platform == "darwin":
+        return "macos"
+    if os.environ.get("XDG_SESSION_TYPE", "").strip().lower() == "wayland":
+        return "wayland"
+    return "x11"
+
+
+def _os_capture_guidance(os_key: str) -> tuple[str, str]:
+    """Return (title, detailed guidance) for how screen capture works on *os_key*."""
+    if os_key == "windows":
+        return (
+            "Windows — Native multi-monitor capture",
+            "• Screen capture and global shortcuts work directly out of the box — no extra permissions required.\n"
+            "• Multi-monitor setups (including negative coordinates and mixed DPI scaling) are detected dynamically.\n"
+            "• Choose between Floating Window (resizable capture box) or Virtual Overlay (persistent region) below.\n"
+            "• You can inspect displays and run live capture tests anytime under Settings → Monitor Debug.",
+        )
+    if os_key == "macos":
+        return (
+            "macOS — Screen Recording & Accessibility permissions",
+            "• Grant Screen Recording permission in System Settings → Privacy & Security → Screen Recording "
+            "so Screen Translate can capture screen areas.\n"
+            "• Grant Accessibility permission in System Settings → Privacy & Security → Accessibility "
+            "to enable global keyboard shortcuts.\n"
+            "• Restart the app after granting macOS permissions if captures appear blank.\n"
+            "• You can also trigger captures via macOS Shortcuts using CLI commands: screen-translate --action snip",
+        )
+    if os_key == "wayland":
+        return (
+            "Linux (Wayland) — Compositor capture & desktop shortcuts",
+            "• Wayland compositors restrict direct screen grabbing and global hotkeys for security.\n"
+            "• Screen Translate integrates with desktop-native tools: Spectacle (KDE Plasma), GNOME Shell (GNOME), "
+            "and grim (Hyprland / Sway / wlroots). Choose your backend below or leave it on Auto.\n"
+            "• Because Wayland blocks global hotkeys, bind your desktop environment shortcuts to:\n"
+            "    screen-translate --action snip\n"
+            "    screen-translate --action snip-lens\n"
+            "    screen-translate --action capture",
+        )
+    return (
+        "Linux (X11) — Direct capture & rootless shortcuts",
+        "• Direct Qt screen capture and global hotkeys work without root privileges on X11.\n"
+        "• Both Floating Window and Virtual Overlay capture modes are supported across multiple monitors.\n"
+        "• If you ever switch to a Wayland session, set Capture Backend to Auto (Spectacle / GNOME Shell / grim) "
+        "and bind desktop shortcuts via screen-translate --action …",
+    )
+
+
+class _OnboardingStepper(QWidget):
+    """Read-only horizontal numbered progress indicator (non-clickable so steps stay guided)."""
+
+    def __init__(self, labels: list[str], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._labels = list(labels)
+        self._current_step = 0
+        self.setFixedHeight(34)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def set_step(self, step: int) -> None:
+        self._current_step = max(0, min(step, len(self._labels) - 1))
+        self.update()
+
+    def reset(self) -> None:
+        self._current_step = 0
+        self.update()
+
+    def paintEvent(self, _event: object) -> None:  # type: ignore[override]
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        dark = isDarkTheme()
+        accent = themeColor()
+        accent_fg = _contrast_on_color(accent)
+
+        circle_muted_bg = QColor("#2f333d") if dark else QColor("#dfe4ec")
+        circle_muted_fg = QColor("#98a0b2") if dark else QColor("#5d6675")
+        label_active = QColor("#f4f6fa") if dark else QColor("#161922")
+        label_muted = QColor("#8790a2") if dark else QColor("#677080")
+        line_muted = QColor("#363a45") if dark else QColor("#d5dbe6")
+
+        n = len(self._labels)
+        if n == 0:
+            return
+
+        label_font = QFont(self.font())
+        label_font.setPointSize(9)
+        bold_font = QFont(label_font)
+        bold_font.setBold(True)
+        num_font = QFont(self.font())
+        num_font.setPointSize(8)
+        num_font.setBold(True)
+
+        radius = 10.5
+        gap_circle_text = 7.0
+        cy = self.height() / 2.0
+
+        painter.setFont(bold_font)
+        fm_bold = painter.fontMetrics()
+        item_widths: list[float] = [
+            radius * 2 + gap_circle_text + fm_bold.horizontalAdvance(text) for text in self._labels
+        ]
+
+        total_items_w = sum(item_widths)
+        avail_w = max(total_items_w + (n - 1) * 18.0, float(self.width()) - 4.0)
+        line_gap = max(12.0, (avail_w - total_items_w) / max(1, n - 1)) if n > 1 else 0.0
+
+        x = 2.0
+        for idx, text in enumerate(self._labels):
+            is_current = idx == self._current_step
+            is_done = idx < self._current_step
+            item_w = item_widths[idx]
+
+            cx = x + radius
+            circle_rect = QRectF(cx - radius, cy - radius, radius * 2, radius * 2)
+            if is_current or is_done:
+                painter.setBrush(accent)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawEllipse(circle_rect)
+                painter.setPen(accent_fg)
+            else:
+                painter.setBrush(circle_muted_bg)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawEllipse(circle_rect)
+                painter.setPen(circle_muted_fg)
+
+            painter.setFont(num_font)
+            painter.drawText(circle_rect, Qt.AlignmentFlag.AlignCenter, "✓" if is_done else str(idx + 1))
+
+            text_x = x + radius * 2 + gap_circle_text
+            text_rect = QRectF(text_x, 0.0, item_w - (radius * 2 + gap_circle_text) + 4.0, float(self.height()))
+            painter.setFont(bold_font if is_current else label_font)
+            painter.setPen(label_active if is_current else label_muted)
+            painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+
+            if idx < n - 1:
+                line_start = x + item_w + 8.0
+                line_end = x + item_w + line_gap - 8.0
+                if line_end > line_start:
+                    pen_color = accent if is_done else line_muted
+                    painter.setPen(QPen(pen_color, 1.5))
+                    painter.drawLine(QPointF(line_start, cy), QPointF(line_end, cy))
+
+            x += item_w + line_gap
+
 
 class OCROnboardingWindow(QDialog):
-    """Guide, setup controls and completion live outside the translation workspace.
+    """Focused Fluent step-by-step setup & onboarding wizard outside the main workspace.
 
     Closing the window leaves onboarding pending. Explicitly finishing with a
     ready engine or choosing text-only translation persists completion. The same
@@ -41,118 +248,407 @@ class OCROnboardingWindow(QDialog):
         self.controller = controller
         self.s = controller.settings
         self._setup_pages: dict[str, QWidget] = {}
+        self._choose_ocr_page: QWidget | None = None
+        self._os_capture_page: QWidget | None = None
         self._shortcuts_page: QWidget | None = None
+        self._ready_page: QWidget | None = None
+        self._current_step: int = 0
+        self._shortcuts_return_step: int = 3
+        self._text_only_mode: bool = False
+        self._card_icon_labels: list[tuple[BodyLabel, str]] = []
+        self._applying_surface_theme: bool = False
         self.setObjectName("OCROnboardingWindow")
-        self.setWindowTitle("Screen Translate — OCR setup")
+        self.setWindowTitle("Screen Translate — Setup & Onboarding")
         self.setWindowIcon(load_icon())
         self.setModal(False)
-        self.resize(760, 640)
-        self.setMinimumSize(620, 440)
+        self.resize(860, 690)
+        self.setMinimumSize(680, 520)
         StyleSheet.SETTINGS_DIALOG.apply(self)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 20, 24, 20)
-        layout.setSpacing(14)
-        layout.addWidget(SubtitleLabel("Set up screen recognition", self))
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(10)
+
+        # Compact Fluent header
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_col = QVBoxLayout()
+        header_col.setSpacing(2)
+        header_col.addWidget(SubtitleLabel("Set up Screen Translate", self))
+        header_sub = CaptionLabel(
+            "Follow these quick steps to get ready. You can change everything later in Settings.",
+            self,
+        )
+        header_sub.setWordWrap(True)
+        header_col.addWidget(header_sub)
+        header_row.addLayout(header_col, 1)
+        layout.addLayout(header_row)
+
+        # Read-only numbered progress stepper
+        self.stepper = _OnboardingStepper([m[0] for m in _STEP_META], self)
+        layout.addWidget(self.stepper)
+
+        self._top_divider = QFrame(self)
+        self._top_divider.setObjectName("OnboardingDivider")
+        self._top_divider.setFrameShape(QFrame.Shape.HLine)
+        self._top_divider.setFixedHeight(1)
+        layout.addWidget(self._top_divider)
+
+        # Clear direction banner for the current step
+        self._step_heading = StrongBodyLabel("", self)
+        self._step_subtitle = CaptionLabel("", self)
+        self._step_subtitle.setWordWrap(True)
+        layout.addWidget(self._step_heading)
+        layout.addWidget(self._step_subtitle)
+
+        # OCR engine switcher bar (shown only on Step 2 so users can set up multiple OCR engines)
+        self._setup_switcher_bar = QWidget(self)
+        sw_layout = QVBoxLayout(self._setup_switcher_bar)
+        sw_layout.setContentsMargins(0, 0, 0, 4)
+        sw_layout.setSpacing(6)
+        sw_top = QHBoxLayout()
+        sw_top.setContentsMargins(0, 0, 0, 0)
+        sw_top.setSpacing(10)
+        sw_top.addWidget(CaptionLabel("Switch OCR engine to set up another:", self._setup_switcher_bar))
+        self.setup_engine_tabs = SegmentedWidget(self._setup_switcher_bar)
+        for eng in OCR_ENGINES:
+            self.setup_engine_tabs.addItem(
+                routeKey=eng,
+                text=eng,
+                onClick=lambda _c=False, value=eng: self._select_and_open_setup(value),
+            )
+        sw_top.addWidget(self.setup_engine_tabs, 1)
+        self.help_link = HyperlinkLabel("Installation guide", self._setup_switcher_bar)
+        sw_top.addWidget(self.help_link)
+        sw_layout.addLayout(sw_top)
+        self.instructions = CaptionLabel(self._setup_switcher_bar)
+        self.instructions.setWordWrap(True)
+        self.instructions.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        sw_layout.addWidget(self.instructions)
+        self._setup_switcher_bar.hide()
+        layout.addWidget(self._setup_switcher_bar)
+
+        # Main step pages
         self.pages = QStackedWidget(self)
         layout.addWidget(self.pages, 1)
+
+        # ── Step 0: Welcome & Features Overview ──
+        welcome = QWidget(self)
+        welcome_layout = QVBoxLayout(welcome)
+        welcome_layout.setContentsMargins(0, 4, 8, 4)
+        welcome_layout.setSpacing(10)
+
+        features_grid = QGridLayout()
+        features_grid.setSpacing(10)
+        feature_items = (
+            (
+                "Capture Window",
+                "Place a subtle, frameless border overlay over games, videos, or subtitles. Hover for controls or right-click to capture and adjust opacity & border color.",
+                "mdi6.monitor-screenshot",
+            ),
+            (
+                "Snip & Quick Menu",
+                "Drag any region across single or multi-monitor setups, then pick OCR & Translate, Grab Result, OCR Only, Copy Image, or Save Image from a customizable toolbar.",
+                "mdi6.crop",
+            ),
+            (
+                "Area Translate Overlay (Lens)",
+                "Translate a region and overlay the translated text directly over the original screenshot in-place with a borderless hover-only toolbar.",
+                "mdi6.google-lens",
+            ),
+            (
+                "Customizable Hotkeys & IPC",
+                "Create custom task workflows with global shortcuts on Windows, macOS, and X11 — or bind desktop shortcuts via CLI (--action) on Wayland.",
+                "mdi6.keyboard-outline",
+            ),
+        )
+        for idx, (ftitle, fdesc, ficon) in enumerate(feature_items):
+            fcard = CardWidget(welcome)
+            fc_vl = QVBoxLayout(fcard)
+            fc_vl.setContentsMargins(14, 12, 14, 12)
+            fc_vl.setSpacing(6)
+            frow = QHBoxLayout()
+            frow.setSpacing(8)
+            ficon_lbl = BodyLabel("", fcard)
+            ficon_lbl.setFixedSize(20, 20)
+            self._card_icon_labels.append((ficon_lbl, ficon))
+            frow.addWidget(ficon_lbl)
+            frow.addWidget(StrongBodyLabel(ftitle, fcard), 1)
+            fc_vl.addLayout(frow)
+            fbody = BodyLabel(fdesc, fcard)
+            fbody.setWordWrap(True)
+            fc_vl.addWidget(fbody, 1)
+            features_grid.addWidget(fcard, idx // 2, idx % 2)
+        features_grid.setColumnStretch(0, 1)
+        features_grid.setColumnStretch(1, 1)
+        welcome_layout.addLayout(features_grid)
+
+        detected_os = _detect_os_key()
+        os_short = {
+            "windows": "Windows: Native multi-monitor capture and global hotkeys work directly out of the box.",
+            "macos": "macOS: Grant Screen Recording & Accessibility permissions in System Settings (guided in Step 4).",
+            "x11": "Linux (X11): Direct multi-monitor capture and rootless global hotkeys are supported.",
+            "wayland": "Linux (Wayland): Uses Spectacle / GNOME Shell / grim for capture and CLI --action commands for shortcuts (guided in Step 4).",
+        }[detected_os]
+        welcome_layout.addWidget(
+            InfoBannerCard(
+                "How Screen Translate works on your OS",
+                f"{os_short}\nClick Get Started to pick an OCR engine and configure capture & shortcuts.",
+                welcome,
+                icon_name="mdi6.laptop",
+            )
+        )
+        welcome_layout.addStretch(1)
+        self.pages.addWidget(self._scroll_page(welcome))
+
+        # ── Step 1: Choose OCR (focused purely on the 4 OCR engine cards) ──
         guide = QWidget(self)
         guide_layout = QVBoxLayout(guide)
-        guide_layout.setContentsMargins(0, 0, 12, 0)
-        guide_layout.setSpacing(16)
-        intro = BodyLabel(
-            "Choose an OCR engine for screen capture, or continue with typed translation. "
-            "You can change this later.", guide,
-        )
-        intro.setWordWrap(True)
-        guide_layout.addWidget(intro)
+        guide_layout.setContentsMargins(0, 4, 8, 4)
+        guide_layout.setSpacing(10)
+
         self.engine = ComboBox(guide)
         cards = QGridLayout()
         cards.setSpacing(10)
         self.engine_cards: dict[str, CardWidget] = {}
         descriptions = (
-            ("Tesseract", "Lightweight · local", "A good starting point for clear printed text. Requires Tesseract and language packs."),
-            ("PaddleOCR", "Neural · local", "For scene text and varied layouts. Install its runtime and download a language model."),
-            ("EasyOCR", "Neural · local", "An alternative for supported scripts and scene text. Install its runtime and language models."),
-            (VISION_ENGINE, "Image → translation", "Send screenshots to a vision model through OpenRouter or your own compatible endpoint."),
+            (
+                "Tesseract",
+                "Recommended · Lightweight · Local",
+                "Fast and reliable for printed text, UI labels, and documents. Installs directly from this app.",
+                "mdi6.text-recognition",
+            ),
+            (
+                "PaddleOCR",
+                "Neural · Local",
+                "Strong for stylized fonts, game text, vertical scripts, and complex layouts.",
+                "mdi6.brain",
+            ),
+            (
+                "EasyOCR",
+                "Neural · Local",
+                "Alternative local neural OCR with broad multi-language scene-text support.",
+                "mdi6.eye-outline",
+            ),
+            (
+                VISION_ENGINE,
+                "Cloud or Local AI · Image → Translation",
+                "Sends screenshots directly to an image-capable LLM via OpenRouter or a custom endpoint.",
+                "mdi6.image-search-outline",
+            ),
         )
-        for index, (name, subtitle, description) in enumerate(descriptions):
+        for index, (name, subtitle, description, icon_name) in enumerate(descriptions):
             card = CardWidget(guide)
             card.setClickEnabled(True)
             card.setAccessibleName(f"Choose {name}")
             card_layout = QVBoxLayout(card)
-            card_layout.setContentsMargins(16, 12, 16, 14)
-            card_layout.addWidget(StrongBodyLabel(name, card))
-            card_layout.addWidget(BodyLabel(subtitle, card))
+            card_layout.setContentsMargins(14, 12, 14, 12)
+            card_layout.setSpacing(6)
+
+            title_row = QHBoxLayout()
+            title_row.setSpacing(8)
+            icon_lbl = BodyLabel("", card)
+            icon_lbl.setFixedSize(20, 20)
+            self._card_icon_labels.append((icon_lbl, icon_name))
+            title_row.addWidget(icon_lbl)
+            title_row.addWidget(StrongBodyLabel(name, card), 1)
+            card_layout.addLayout(title_row)
+
+            card_layout.addWidget(CaptionLabel(subtitle, card))
+
             body = BodyLabel(description, card)
             body.setWordWrap(True)
             card_layout.addWidget(body, 1)
-            select = PushButton(f"Choose {name}", card)
-            select.clicked.connect(lambda _checked=False, value=name: self.engine.setCurrentText(value))
-            card.clicked.connect(lambda value=name: self.engine.setCurrentText(value))
+
+            select = PrimaryPushButton(f"Set up {name} →", card)
+            select.setIcon(load_primary_qta_icon(icon_name))
+            select.clicked.connect(lambda _checked=False, value=name: self._select_and_open_setup(value))
+            card.clicked.connect(lambda value=name: self._select_and_open_setup(value))
             card_layout.addWidget(select)
             self.engine_cards[name] = card
             cards.addWidget(card, index // 2, index % 2)
         cards.setColumnStretch(0, 1)
         cards.setColumnStretch(1, 1)
         guide_layout.addLayout(cards)
-        guide_layout.addWidget(StrongBodyLabel("Selected engine", guide))
+        guide_layout.addStretch(1)
+
         self.engine.addItems(list(OCR_ENGINES))
         active = controller.active_ocr_backend_name()
         self.engine.setCurrentText(active if active in OCR_ENGINES else "Tesseract")
-        guide_layout.addWidget(self.engine)
-        next_steps = CardWidget(guide)
-        steps_layout = QVBoxLayout(next_steps)
-        steps_layout.setContentsMargins(16, 12, 16, 14)
-        steps_layout.addWidget(StrongBodyLabel("Get ready to capture", next_steps))
-        self.instructions = BodyLabel(next_steps)
-        self.instructions.setWordWrap(True)
-        self.instructions.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        steps_layout.addWidget(self.instructions)
-        self.help_link = HyperlinkLabel("Installation guide", next_steps)
-        steps_layout.addWidget(self.help_link, 0, Qt.AlignmentFlag.AlignLeft)
-        guide_layout.addWidget(next_steps)
+        self.engine.hide()
 
-        shortcuts_card = CardWidget(guide)
-        shortcuts_layout = QVBoxLayout(shortcuts_card)
-        shortcuts_layout.setContentsMargins(16, 12, 16, 14)
-        shortcuts_layout.addWidget(StrongBodyLabel("Shortcuts & OS notice", shortcuts_card))
-        self.shortcut_notice = BodyLabel(shortcuts_card)
+        self._choose_ocr_page = self._scroll_page(guide)
+        self.pages.addWidget(self._choose_ocr_page)
+
+        # Eagerly create shortcut_notice & shortcuts_button (displayed on Step 4 Keybinds)
+        self.shortcut_notice = CaptionLabel(self)
         self.shortcut_notice.setWordWrap(True)
         self.shortcut_notice.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        shortcuts_layout.addWidget(self.shortcut_notice)
-        self.shortcuts_button = PushButton("Customize shortcuts & OS guide", shortcuts_card)
+        self.shortcut_notice.hide()
+        self.shortcuts_button = PushButton("Keybinds", self)
         self.shortcuts_button.setObjectName("onboarding_shortcuts_button")
         self.shortcuts_button.clicked.connect(self._open_shortcuts_guide)
-        shortcuts_layout.addWidget(self.shortcuts_button, 0, Qt.AlignmentFlag.AlignLeft)
-        guide_layout.addWidget(shortcuts_card)
+        self.shortcuts_button.hide()
 
-        guide_layout.addStretch()
-        self.pages.addWidget(self._scroll_page(guide))
+        # Bottom divider + status + footer buttons
+        self._bottom_divider = QFrame(self)
+        self._bottom_divider.setObjectName("OnboardingDivider")
+        self._bottom_divider.setFrameShape(QFrame.Shape.HLine)
+        self._bottom_divider.setFixedHeight(1)
+        layout.addWidget(self._bottom_divider)
 
-        self.status = BodyLabel(self)
+        self.status = CaptionLabel(self)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+
         buttons = QHBoxLayout()
+        buttons.setSpacing(8)
         self.back_button = PushButton("Back", self)
-        self.back_button.clicked.connect(self._show_guide)
+        self.back_button.clicked.connect(self._go_back)
+
         self.text_only_button = PushButton("Use text translation only", self)
-        self.text_only_button.clicked.connect(self._finish_text_only)
+        self.text_only_button.setIcon(load_colored_qta_icon("mdi6.alert-outline", "#d97706"))
+        self.text_only_button.setToolTip(
+            "Skips OCR setup and continues to OS & Capture and Keybinds — you can set up an OCR engine later in Settings."
+        )
+        self.text_only_button.clicked.connect(self._on_text_only_clicked)
+
+        self.get_started_button = PrimaryPushButton("Get Started →", self)
+        self.get_started_button.clicked.connect(self._show_choose_ocr)
+
         self.setup_button = PushButton("Open setup", self)
         self.setup_button.clicked.connect(self._open_setup)
+
+        self.next_capture_button = PrimaryPushButton("Next: OS & Capture →", self)
+        self.next_capture_button.clicked.connect(self._open_os_capture_page)
+
+        self.next_keybinds_button = PrimaryPushButton("Next: Keybinds →", self)
+        self.next_keybinds_button.setIcon(load_primary_qta_icon("mdi6.keyboard-outline"))
+        self.next_keybinds_button.clicked.connect(self._open_shortcuts_guide)
+
+        self.next_ready_button = PrimaryPushButton("Next: Review →", self)
+        self.next_ready_button.clicked.connect(self._open_ready_page)
+
         self.finish_button = PrimaryPushButton("Finish", self)
         self.finish_button.clicked.connect(self._finish_with_ocr)
+
         buttons.addWidget(self.back_button)
+        buttons.addStretch(1)
         buttons.addWidget(self.text_only_button)
-        buttons.addStretch()
+        buttons.addWidget(self.get_started_button)
         buttons.addWidget(self.setup_button)
+        buttons.addWidget(self.next_capture_button)
+        buttons.addWidget(self.next_keybinds_button)
+        buttons.addWidget(self.next_ready_button)
         buttons.addWidget(self.finish_button)
         layout.addLayout(buttons)
+
         self.engine.currentTextChanged.connect(self._update_instructions)
         self.controller.ocr.changed.connect(self.refresh_status)
         self.controller.ocr.busy_changed.connect(self.refresh_status)
-        self._show_guide()
+        self._apply_surface_theme()
+        self._show_welcome()
         self._update_instructions(self.engine.currentText())
+
+    def changeEvent(self, event: QEvent) -> None:  # type: ignore[override]
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.PaletteChange, QEvent.Type.StyleChange):
+            if hasattr(self, "_top_divider") and not self._applying_surface_theme:
+                self._apply_surface_theme()
+
+    def _apply_surface_theme(self) -> None:
+        if self._applying_surface_theme:
+            return
+        self._applying_surface_theme = True
+        try:
+            dark = isDarkTheme()
+            accent_hex = themeColor().name()
+            div_color = "rgba(255, 255, 255, 22)" if dark else "rgba(0, 0, 0, 20)"
+            div_qss = f"QFrame#OnboardingDivider {{ background-color: {div_color}; border: none; }}"
+            self._top_divider.setStyleSheet(div_qss)
+            self._bottom_divider.setStyleSheet(div_qss)
+
+            # Style "Use text translation only" as a clear warning button
+            if dark:
+                warn_bg = "rgba(245, 158, 11, 42)"
+                warn_hover = "rgba(245, 158, 11, 68)"
+                warn_border = "rgba(245, 158, 11, 140)"
+                warn_text = "#fcd34d"
+                warn_icon = "#fbbf24"
+            else:
+                warn_bg = "rgba(245, 158, 11, 34)"
+                warn_hover = "rgba(245, 158, 11, 58)"
+                warn_border = "rgba(217, 119, 6, 150)"
+                warn_text = "#92400e"
+                warn_icon = "#b45309"
+            warn_qss = (
+                f"PushButton {{ background-color: {warn_bg}; color: {warn_text}; "
+                f"border: 1px solid {warn_border}; border-radius: 6px; }} "
+                f"PushButton:hover {{ background-color: {warn_hover}; }}"
+            )
+            setCustomStyleSheet(self.text_only_button, warn_qss, warn_qss)
+            self.text_only_button.setIcon(load_colored_qta_icon("mdi6.alert-outline", warn_icon))
+
+            for lbl, icon_name in self._card_icon_labels:
+                lbl.setPixmap(load_colored_qta_icon(icon_name, accent_hex).pixmap(18, 18))
+            self.stepper.update()
+        finally:
+            self._applying_surface_theme = False
+
+    def _set_step_header(self, step_index: int) -> None:
+        self._current_step = step_index
+        self.stepper.set_step(step_index)
+        _short, heading, subtitle = _STEP_META[step_index]
+        if step_index == 2:
+            heading = f"Step 3 of 6 — Set up {self.engine.currentText()}"
+        self._step_heading.setText(heading)
+        self._step_subtitle.setText(subtitle)
+        self._setup_switcher_bar.setVisible(step_index == 2)
+        self.refresh_status()
+
+    def reset_to_start(self) -> None:
+        """Reset the wizard back to Step 1 (Welcome) and refresh readiness."""
+        self._text_only_mode = False
+        self.stepper.reset()
+        self._show_welcome()
+        self.refresh_status()
+
+    def _select_and_open_setup(self, engine: str) -> None:
+        """Select *engine* and continue directly to its setup page in one click."""
+        self._text_only_mode = False
+        self.engine.setCurrentText(engine)
+        self._open_setup()
+
+    def _on_text_only_clicked(self) -> None:
+        """Skip OCR setup and advance to Step 4 (OS & Capture), or finish if already on Step 6."""
+        if self.controller.ocr.busy:
+            return
+        self._text_only_mode = True
+        if self._current_step == 5:
+            self._finish_text_only()
+            return
+        self._open_os_capture_page()
+
+    def _go_back(self) -> None:
+        """Navigate back one step in the guided onboarding flow."""
+        if self._current_step == 5:
+            self._open_shortcuts_guide()
+        elif self._current_step == 4:
+            if self._shortcuts_return_step == 0:
+                self._show_welcome()
+            elif self._shortcuts_return_step == 1:
+                self._show_choose_ocr()
+            else:
+                self._open_os_capture_page()
+        elif self._current_step == 3:
+            if self._text_only_mode:
+                self._show_choose_ocr()
+            else:
+                self._open_setup()
+        elif self._current_step == 2:
+            self._show_choose_ocr()
+        else:
+            self._show_welcome()
 
     def _scroll_page(self, page: QWidget) -> SmoothScrollArea:
         scroll = SmoothScrollArea(self)
@@ -167,31 +663,25 @@ class OCROnboardingWindow(QDialog):
     def _update_instructions(self, engine: str) -> None:
         if engine == "Tesseract":
             text = (
-                "1. Click Open setup, then click Install Tesseract to set it up directly from this app "
-                "(or expand alternative manual setup).\n"
-                "2. Download any language packs you need, or point to an existing Tesseract installation.\n"
-                "Refresh OCR status if you installed Tesseract outside the app, then finish setup."
+                "Install Tesseract directly from this app (or expand alternative manual setup), "
+                "then download any language packs you need."
             )
             link = "https://tesseract-ocr.github.io/tessdoc/Installation.html"
-            title = "Tesseract installation guide"
+            title = "Tesseract docs"
         elif engine == VISION_ENGINE:
             text = (
-                "1. Enter your endpoint, API key (if required), and a model that accepts images.\n"
-                "2. Test the image connection, then finish setup.\n"
-                "Captures go directly to this model for translation into the target language in the main window. "
-                "Hosted providers receive your screenshots; local endpoints can keep them on your computer."
+                "Enter your endpoint, API key (if required), and an image-capable model, then test the connection. "
+                "Captures go directly to this model for translation."
             )
             link = "https://openrouter.ai/models?fmt=cards&input_modalities=image"
-            title = "Browse image-capable models on OpenRouter"
+            title = "OpenRouter image models"
         else:
             text = (
-                "1. Install the runtime. If uv is missing, setup can install a private copy for this app.\n"
-                "2. Choose your language, then download and validate its models. Start with CPU.\n"
-                "The first setup can take several minutes and substantial disk space. "
-                "With source language Auto, OCR uses your configured language."
+                "Install the runtime, choose your language, then download and validate its models. "
+                "Start with CPU for the smoothest first setup."
             )
             link = "https://docs.astral.sh/uv/getting-started/installation/"
-            title = "About uv installation"
+            title = "About uv"
         self.instructions.setText(text)
         self.help_link.setText(title)
         self.help_link.setUrl(link)
@@ -199,6 +689,7 @@ class OCROnboardingWindow(QDialog):
 
     def _open_setup(self) -> None:
         """Reuse the settings controls; installing and downloading still run off-thread."""
+        self._text_only_mode = False
         engine = self.engine.currentText()
         if engine not in self._setup_pages:
             if engine == "Tesseract":
@@ -216,10 +707,159 @@ class OCROnboardingWindow(QDialog):
             page = self._scroll_page(content)
             self._setup_pages[engine] = page
             self.pages.addWidget(page)
+        self.setup_engine_tabs.setCurrentItem(engine)
         self.pages.setCurrentWidget(self._setup_pages[engine])
+        self._set_step_header(2)
         self.back_button.show()
+        self.text_only_button.hide()
+        self.get_started_button.hide()
         self.setup_button.hide()
+        self.next_capture_button.show()
+        self.next_keybinds_button.hide()
+        self.next_ready_button.hide()
+        self.finish_button.hide()
         self.controller.ocr.refresh(engine)
+
+    def _open_os_capture_page(self) -> None:
+        if self._os_capture_page is None:
+            content = QWidget(self)
+            vl = QVBoxLayout(content)
+            vl.setContentsMargins(0, 4, 8, 4)
+            vl.setSpacing(12)
+
+            detected_os = _detect_os_key()
+            env = detect_display_environment()
+            os_labels = {
+                "windows": "Windows",
+                "macos": "macOS",
+                "x11": "Linux (X11)",
+                "wayland": "Linux (Wayland)",
+            }
+
+            # Detected OS banner + switcher to inspect other platforms
+            os_card = CardWidget(content)
+            oc_vl = QVBoxLayout(os_card)
+            oc_vl.setContentsMargins(14, 12, 14, 12)
+            oc_vl.setSpacing(8)
+            oc_top = QHBoxLayout()
+            oc_top.addWidget(
+                StrongBodyLabel(f"Detected platform: {os_labels[detected_os]}", os_card), 1
+            )
+            self._os_guide_tabs = SegmentedWidget(os_card)
+            for key, label in os_labels.items():
+                self._os_guide_tabs.addItem(
+                    routeKey=key,
+                    text=label,
+                    onClick=lambda _c=False, k=key: self._show_os_guidance(k),
+                )
+            oc_top.addWidget(self._os_guide_tabs)
+            oc_vl.addLayout(oc_top)
+
+            self._os_guide_title = StrongBodyLabel("", os_card)
+            self._os_guide_body = BodyLabel("", os_card)
+            self._os_guide_body.setWordWrap(True)
+            self._os_guide_body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            oc_vl.addWidget(self._os_guide_title)
+            oc_vl.addWidget(self._os_guide_body)
+
+            if detected_os == "wayland" or sys.platform.startswith("linux"):
+                tools = env["external_tools"]
+                found = ", ".join(k for k, ok in tools.items() if ok) or "none detected"
+                oc_vl.addWidget(CaptionLabel(f"Detected Linux capture tools: {found}", os_card))
+
+            self._os_guide_tabs.setCurrentItem(detected_os)
+            self._show_os_guidance(detected_os)
+            vl.addWidget(os_card)
+
+            # Capture defaults card
+            cap_card = CardWidget(content)
+            cc_vl = QVBoxLayout(cap_card)
+            cc_vl.setContentsMargins(14, 12, 14, 12)
+            cc_vl.setSpacing(10)
+            cc_vl.addWidget(StrongBodyLabel("Capture preferences", cap_card))
+
+            mode_row = QHBoxLayout()
+            mode_col = QVBoxLayout()
+            mode_col.setSpacing(2)
+            mode_col.addWidget(BodyLabel("Capture Window mode", cap_card))
+            mode_col.addWidget(
+                CaptionLabel(
+                    "Floating Window lets you position a resizable frame; Virtual Overlay remembers a screen region.",
+                    cap_card,
+                )
+            )
+            mode_row.addLayout(mode_col, 1)
+            self._cb_capture_mode = ComboBox(cap_card)
+            self._cb_capture_mode.addItems(["Floating Window", "Virtual Overlay"])
+            self._cb_capture_mode.setCurrentText(str(self.s.get("capture_mode", "Floating Window")))
+            self._cb_capture_mode.currentTextChanged.connect(lambda v: self.s.set("capture_mode", v))
+            mode_row.addWidget(self._cb_capture_mode)
+            cc_vl.addLayout(mode_row)
+
+            if sys.platform.startswith("linux"):
+                backend_row = QHBoxLayout()
+                backend_col = QVBoxLayout()
+                backend_col.setSpacing(2)
+                backend_col.addWidget(BodyLabel("Linux capture backend", cap_card))
+                backend_col.addWidget(
+                    CaptionLabel("Auto picks Spectacle, GNOME Shell, or grim for your desktop session.", cap_card)
+                )
+                backend_row.addLayout(backend_col, 1)
+                self._cb_linux_backend = ComboBox(cap_card)
+                self._cb_linux_backend.addItems(["Auto", "Spectacle", "GNOME Shell", "grim"])
+                self._cb_linux_backend.setCurrentText(str(self.s.get("capture_backend", "Auto")))
+                self._cb_linux_backend.currentTextChanged.connect(lambda v: self.s.set("capture_backend", v))
+                backend_row.addWidget(self._cb_linux_backend)
+                cc_vl.addLayout(backend_row)
+
+            menu_row = QHBoxLayout()
+            menu_col = QVBoxLayout()
+            menu_col.setSpacing(2)
+            menu_col.addWidget(BodyLabel("Show Quick Menu after snip selection", cap_card))
+            menu_col.addWidget(
+                CaptionLabel(
+                    "Choose OCR & Translate, Area Translate Overlay (Lens), Grab Result, or Copy Image right after snipping.",
+                    cap_card,
+                )
+            )
+            menu_row.addLayout(menu_col, 1)
+            self._sw_snip_menu = SwitchButton(cap_card)
+            self._sw_snip_menu.setChecked(bool(self.s.get("snip_show_action_menu", True)))
+            self._sw_snip_menu.checkedChanged.connect(lambda v: self.s.set("snip_show_action_menu", v))
+            menu_row.addWidget(self._sw_snip_menu)
+            cc_vl.addLayout(menu_row)
+            vl.addWidget(cap_card)
+
+            vl.addWidget(
+                InfoBannerCard(
+                    "Multi-monitor & capture debugging",
+                    "Having trouble with multi-monitor coordinates, DPI scaling, or blank captures? "
+                    "You can debug your display layout, identify screens, sync capture overlays, and run live "
+                    "capture tests anytime in Settings → Monitor Debug.",
+                    content,
+                    icon_name="mdi6.monitor-dashboard",
+                )
+            )
+            vl.addStretch(1)
+
+            self._os_capture_page = self._scroll_page(content)
+            self.pages.addWidget(self._os_capture_page)
+
+        self.pages.setCurrentWidget(self._os_capture_page)
+        self._set_step_header(3)
+        self.back_button.show()
+        self.text_only_button.hide()
+        self.get_started_button.hide()
+        self.setup_button.hide()
+        self.next_capture_button.hide()
+        self.next_keybinds_button.show()
+        self.next_ready_button.hide()
+        self.finish_button.hide()
+
+    def _show_os_guidance(self, os_key: str) -> None:
+        title, body = _os_capture_guidance(os_key)
+        self._os_guide_title.setText(title)
+        self._os_guide_body.setText(body)
 
     def _open_shortcuts_guide(self) -> None:
         if self._shortcuts_page is None:
@@ -227,23 +867,25 @@ class OCROnboardingWindow(QDialog):
 
             content = QWidget(self)
             vl = QVBoxLayout(content)
-            vl.setContentsMargins(0, 0, 12, 0)
-            vl.setSpacing(12)
+            vl.setContentsMargins(0, 0, 8, 0)
+            vl.setSpacing(10)
+
+            self.shortcut_notice.setParent(content)
+            self.shortcut_notice.show()
+            vl.addWidget(self.shortcut_notice)
 
             tutorial_text = (
                 "• Windows: Global shortcuts work directly. Customize or add bindings below.\n"
-                "• macOS: Grant Accessibility (for global shortcuts) and Screen Recording (for capture) in "
-                "System Settings → Privacy & Security. You can also trigger actions via macOS Shortcuts.\n"
+                "• macOS: Grant Accessibility in System Settings → Privacy & Security for global shortcuts.\n"
                 "• Linux (X11): Global shortcuts work without root.\n"
-                "• Linux (Wayland): Wayland blocks global hotkeys. Bind your desktop shortcut (GNOME, KDE, "
-                "Hyprland, Sway) to:\n"
+                "• Linux (Wayland): Bind your desktop shortcut (GNOME, KDE, Hyprland, Sway) to:\n"
                 "    screen-translate --action snip\n"
                 "    screen-translate --action snip-lens\n"
                 "    screen-translate --action capture"
             )
             vl.addWidget(
                 InfoBannerCard(
-                    "Shortcut availability & OS setup guide",
+                    "Shortcut availability & CLI commands",
                     tutorial_text,
                     content,
                     icon_name="mdi6.information-outline",
@@ -266,9 +908,132 @@ class OCROnboardingWindow(QDialog):
             self._shortcuts_page = self._scroll_page(content)
             self.pages.addWidget(self._shortcuts_page)
 
+        if self._current_step != 5:
+            self._shortcuts_return_step = self._current_step if self._current_step in (0, 1) else 3
+        self._refresh_shortcut_notice()
         self.pages.setCurrentWidget(self._shortcuts_page)
+        self._set_step_header(4)
         self.back_button.show()
+        self.text_only_button.hide()
+        self.get_started_button.hide()
         self.setup_button.hide()
+        self.next_capture_button.hide()
+        self.next_keybinds_button.hide()
+        self.next_ready_button.show()
+        self.finish_button.hide()
+
+    def _open_ready_page(self) -> None:
+        if self._ready_page is None:
+            content = QWidget(self)
+            vl = QVBoxLayout(content)
+            vl.setContentsMargins(0, 4, 8, 4)
+            vl.setSpacing(12)
+
+            theme_card = CardWidget(content)
+            tc_vl = QVBoxLayout(theme_card)
+            tc_vl.setContentsMargins(14, 12, 14, 12)
+            tc_vl.setSpacing(8)
+            tc_vl.addWidget(StrongBodyLabel("Appearance mode", theme_card))
+            tc_vl.addWidget(CaptionLabel("Switch between Dark and Light themes immediately.", theme_card))
+            self._theme_segment = SegmentedWidget(theme_card)
+            self._theme_segment.addItem(
+                routeKey="Dark",
+                text="Dark",
+                onClick=lambda _c=False: self._set_app_theme("Dark"),
+            )
+            self._theme_segment.addItem(
+                routeKey="Light",
+                text="Light",
+                onClick=lambda _c=False: self._set_app_theme("Light"),
+            )
+            current_theme = "Light" if str(self.s.get("theme", "Dark")).title() == "Light" else "Dark"
+            self._theme_segment.setCurrentItem(current_theme)
+            tc_vl.addWidget(self._theme_segment, 0, Qt.AlignmentFlag.AlignLeft)
+            vl.addWidget(theme_card)
+
+            summary_card = CardWidget(content)
+            sc_vl = QVBoxLayout(summary_card)
+            sc_vl.setContentsMargins(14, 12, 14, 12)
+            sc_vl.setSpacing(6)
+            sc_vl.addWidget(StrongBodyLabel("Your setup summary", summary_card))
+            self._summary_ocr_lbl = BodyLabel("", summary_card)
+            self._summary_ocr_lbl.setWordWrap(True)
+            self._summary_capture_lbl = BodyLabel("", summary_card)
+            self._summary_capture_lbl.setWordWrap(True)
+            self._summary_keys_lbl = BodyLabel("", summary_card)
+            self._summary_keys_lbl.setWordWrap(True)
+            sc_vl.addWidget(self._summary_ocr_lbl)
+            sc_vl.addWidget(self._summary_capture_lbl)
+            sc_vl.addWidget(self._summary_keys_lbl)
+            vl.addWidget(summary_card)
+
+            tips_card = CardWidget(content)
+            tips_vl = QVBoxLayout(tips_card)
+            tips_vl.setContentsMargins(14, 12, 14, 12)
+            tips_vl.setSpacing(6)
+            tips_vl.addWidget(StrongBodyLabel("Quick tips", tips_card))
+            tips = BodyLabel(
+                "• Use Snip & Translate to drag any screen area and pick an action from the Quick Menu.\n"
+                "• Use Area Translate Overlay (Lens) to overlay translated text directly on the screenshot.\n"
+                "• Inspect connected displays or test capture modes anytime under Settings → Monitor Debug.\n"
+                "• Redo this onboarding wizard anytime from Settings → General or Settings → OCR.",
+                tips_card,
+            )
+            tips.setWordWrap(True)
+            tips_vl.addWidget(tips)
+            vl.addWidget(tips_card)
+            vl.addStretch(1)
+
+            self._ready_page = self._scroll_page(content)
+            self.pages.addWidget(self._ready_page)
+
+        self._refresh_ready_summary()
+        self.pages.setCurrentWidget(self._ready_page)
+        self._set_step_header(5)
+        self.back_button.show()
+        self.text_only_button.show()
+        self.get_started_button.hide()
+        self.setup_button.hide()
+        self.next_capture_button.hide()
+        self.next_keybinds_button.hide()
+        self.next_ready_button.hide()
+        self.finish_button.show()
+
+    def _set_app_theme(self, theme_name: str) -> None:
+        self.s.set("theme", theme_name)
+        setTheme(Theme.DARK if theme_name == "Dark" else Theme.LIGHT, save=False, lazy=True)
+        self._apply_surface_theme()
+
+    def _refresh_ready_summary(self) -> None:
+        if self._ready_page is None:
+            return
+        if self._text_only_mode:
+            ocr_state = "Skipped (Text translation only — you can set up an OCR engine anytime in Settings → OCR)"
+        else:
+            ready_list = self.controller.ocr.ready_engines()
+            chosen = self._preferred_ready_engine()
+            if chosen is not None:
+                others = [e for e in ready_list if e != chosen]
+                extra = f" (also ready: {', '.join(others)})" if others else ""
+                ocr_state = f"Ready — {chosen}{extra}"
+            else:
+                engine = self.engine.currentText()
+                reason = self.controller.ocr.readiness_reason(engine)
+                ocr_state = f"Not ready yet ({engine}) — {reason}"
+        self._summary_ocr_lbl.setText(f"OCR Engine: {ocr_state}")
+        self._summary_capture_lbl.setText(
+            f"Capture Mode: {self.s.get('capture_mode', 'Floating Window')} · "
+            f"Snip Quick Menu: {'On' if self.s.get('snip_show_action_menu', True) else 'Off'}"
+        )
+        bindings = [b for b in load_hotkey_bindings(self.s) if b.get("enabled") and b.get("shortcut")]
+        keys_text = (
+            ", ".join(
+                f"{b.get('description') or b.get('action', '')}: {b.get('shortcut', '')}"
+                for b in bindings[:4]
+            )
+            or "No active global shortcuts"
+        )
+        self._summary_keys_lbl.setText(f"Active Keybinds: {keys_text}")
 
     @staticmethod
     def _copy_cli_command(command: str) -> None:
@@ -276,36 +1041,98 @@ class OCROnboardingWindow(QDialog):
         if clipboard is not None:
             clipboard.setText(command)
 
-    def _show_guide(self) -> None:
+    def _show_welcome(self) -> None:
         self.pages.setCurrentIndex(0)
+        self._set_step_header(0)
         self.back_button.hide()
-        self.setup_button.show()
+        self.text_only_button.hide()
+        self.get_started_button.show()
+        self.setup_button.hide()
+        self.next_capture_button.hide()
+        self.next_keybinds_button.hide()
+        self.next_ready_button.hide()
+        self.finish_button.hide()
         self._refresh_shortcut_notice()
+
+    def _show_choose_ocr(self) -> None:
+        if self._choose_ocr_page is not None:
+            self.pages.setCurrentWidget(self._choose_ocr_page)
+        self._set_step_header(1)
+        self.back_button.show()
+        self.text_only_button.show()
+        self.get_started_button.hide()
+        self.setup_button.show()
+        self.next_capture_button.hide()
+        self.next_keybinds_button.hide()
+        self.next_ready_button.hide()
+        self.finish_button.hide()
+        self._refresh_shortcut_notice()
+
+    def _show_guide(self) -> None:
+        self._show_choose_ocr()
 
     def _refresh_shortcut_notice(self) -> None:
         status = platform_hotkey_status()
         bindings = [b for b in load_hotkey_bindings(self.s) if b.get("enabled") and b.get("shortcut")]
         active_text = ", ".join(f"{b['action']}: {b['shortcut']}" for b in bindings[:3]) or "none"
         self.shortcut_notice.setText(
-            f"{status['platform']}: {status['summary']}\n"
-            f"{status['guidance']}\n"
+            f"{status['platform']}: {status['summary']} {status['guidance']}\n"
             f"Configured shortcuts: {active_text}"
         )
+
+    def _preferred_ready_engine(self) -> str | None:
+        engine = self.engine.currentText()
+        if self.controller.ocr.is_ready(engine):
+            return engine
+        ready = self.controller.ocr.ready_engines()
+        return ready[0] if ready else None
 
     def refresh_status(self, *_args: object) -> None:
         engine = self.engine.currentText()
         reason = self.controller.ocr.readiness_reason(engine)
         busy = self.controller.ocr.busy
-        self.status.setText("OCR setup is running…" if busy else reason or f"{engine} is ready. Finish to use it.")
-        self.finish_button.setEnabled(not reason and not busy)
+        ready_list = self.controller.ocr.ready_engines()
+        ready_set = set(ready_list)
+        for eng in OCR_ENGINES:
+            item = self.setup_engine_tabs.items.get(eng)
+            if item is not None:
+                item.setText(f"{eng} ✓" if eng in ready_set else eng)
+
+        effective_ready = self._preferred_ready_engine()
+        if self._current_step == 0:
+            self.status.setText("")
+            self.status.hide()
+        else:
+            self.status.show()
+            if busy:
+                self.status.setText("OCR setup is running…")
+            elif self._text_only_mode:
+                self.status.setText("Text translation only selected (OCR skipped).")
+            elif self._current_step >= 3 and effective_ready is not None:
+                # Once past OCR setup, if any OCR engine is ready, clear any stale install warning.
+                self.status.setText(f"Ready to capture with {effective_ready}.")
+            elif not reason:
+                self.status.setText(f"{engine} is ready.")
+            elif ready_list:
+                self.status.setText(f"Ready: {', '.join(ready_list)} · ({engine} is not set up yet)")
+            else:
+                self.status.setText(reason)
+
+        self.finish_button.setEnabled((self._text_only_mode or effective_ready is not None) and not busy)
         self.text_only_button.setEnabled(not busy)
         self._refresh_shortcut_notice()
+        self._refresh_ready_summary()
 
     def _finish_with_ocr(self) -> None:
-        engine = self.engine.currentText()
-        if self.controller.ocr.busy or not self.controller.ocr.is_ready(engine):
+        if self.controller.ocr.busy:
             return
-        self.controller.set_active_ocr_backend(engine)
+        if self._text_only_mode:
+            self._complete()
+            return
+        chosen = self._preferred_ready_engine()
+        if chosen is None:
+            return
+        self.controller.set_active_ocr_backend(chosen)
         self._complete()
 
     def _finish_text_only(self) -> None:

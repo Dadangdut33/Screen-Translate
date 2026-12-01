@@ -4,6 +4,7 @@ from .appearance import build_appearance_page
 from .capture import build_capture_page
 from .general import build_general_page
 from .hotkeys import build_hotkeys_page
+from .monitor_debug import build_monitor_debug_page
 from .ocr import build_ocr_page
 from .ocr_overrides import build_ocr_overrides_page
 from .snip_menu import build_snip_menu_page
@@ -14,6 +15,7 @@ __all__ = [
     "build_capture_page",
     "build_general_page",
     "build_hotkeys_page",
+    "build_monitor_debug_page",
     "build_ocr_overrides_page",
     "build_ocr_page",
     "build_snip_menu_page",

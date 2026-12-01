@@ -34,6 +34,9 @@ IPC_ACTIONS: tuple[str, ...] = (
     "snip-ocr",
     "capture",
     "capture-lens",
+    "capture-ocr",
+    "capture-grab",
+    "capture-toggle",
     "capture-screen",
     "capture-monitor",
     "capture-region",
@@ -53,6 +56,9 @@ _ACTION_TO_HOTKEY: dict[str, str] = {
     "snip-ocr": "snip_ocr",
     "capture": "capture",
     "capture-lens": "capture_lens",
+    "capture-ocr": "capture_ocr",
+    "capture-grab": "capture_grab",
+    "capture-toggle": "capture_toggle",
     "capture-screen": "capture_screen",
     "capture-monitor": "capture_monitor",
     "capture-region": "capture_region",
@@ -254,6 +260,10 @@ def handle_ipc_request(controller: AppController, request: dict[str, Any]) -> di
                 return {"ok": True, "message": "Copied latest translation result.", "text": copied}
             return {"ok": False, "error": "No translated result is available yet."}
 
+    if action == "capture-toggle":
+        QTimer.singleShot(0, lambda: dispatch_hotkey_action(controller, "capture_toggle"))
+        return {"ok": True, "message": "Toggled capture window."}
+
     if action in {
         "snip",
         "snip-translate",
@@ -261,6 +271,8 @@ def handle_ipc_request(controller: AppController, request: dict[str, Any]) -> di
         "snip-ocr",
         "capture",
         "capture-lens",
+        "capture-ocr",
+        "capture-grab",
         "capture-screen",
         "capture-monitor",
         "capture-region",

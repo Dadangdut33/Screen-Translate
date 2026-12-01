@@ -649,7 +649,7 @@ class MainWindow(FluentWindow):
         self.cb_source.committed.connect(self._on_source_changed)
         self.cb_target.committed.connect(self._on_target_changed)
         self.cb_ocr.currentTextChanged.connect(self._on_ocr_engine_changed)
-        self.btn_ocr_setup.clicked.connect(self._show_ocr_setup)
+        self.btn_ocr_setup.clicked.connect(self._open_ocr_settings)
         self.btn_ocr_refresh.clicked.connect(self.controller.ocr.refresh_all)
 
         ctrl = self.controller
@@ -948,16 +948,23 @@ class MainWindow(FluentWindow):
         if name:
             self.controller.set_active_ocr_backend(name)
 
-    def _show_ocr_setup(self) -> None:
-        """Open or raise the standalone setup window without blocking translation."""
+    def open_onboarding(self, *, reset_to_start: bool = False) -> None:
+        """Open or raise the standalone setup & onboarding wizard without blocking translation."""
         from screen_translate.ui.windows.ocr_onboarding import OCROnboardingWindow
 
         if self._ocr_onboarding is None:
             self._ocr_onboarding = OCROnboardingWindow(self.controller, self)
-        self._ocr_onboarding.refresh_status()
+        if reset_to_start:
+            self._ocr_onboarding.reset_to_start()
+        else:
+            self._ocr_onboarding.refresh_status()
         self._ocr_onboarding.showNormal()
         self._ocr_onboarding.raise_()
         self._ocr_onboarding.activateWindow()
+
+    def _show_ocr_setup(self) -> None:
+        """Open or raise the standalone setup window without blocking translation."""
+        self.open_onboarding(reset_to_start=False)
 
     def _maybe_show_ocr_onboarding(self) -> None:
         """Check persistent completion on the first visible launch (including tray startup)."""
@@ -1277,6 +1284,12 @@ class MainWindow(FluentWindow):
             self.controller.create_settings_page()  # type: ignore[attr-defined]
         if self.controller.settings_page and self._settings_page is not None:
             self._show_stack_page(self._settings_page, "settings")
+
+    def _open_ocr_settings(self) -> None:
+        """Open Settings -> OCR directly instead of relaunching the full onboarding wizard."""
+        self._open_settings()
+        if self.controller.settings_page is not None:
+            self.controller.settings_page.open_ocr_setup(self.controller.active_ocr_backend_name())
 
     def _open_history(self) -> None:
         if self.controller.history_window and self._history_page is not None:

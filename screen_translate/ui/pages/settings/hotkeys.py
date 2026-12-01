@@ -168,6 +168,8 @@ class ShortcutRecorderButton(PushButton):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setText("Record")
+        self.setAutoDefault(False)
+        self.setDefault(False)
         self._recording = False
         self._listener: Any = None
         self._pressed_mods: set[str] = set()
@@ -207,20 +209,23 @@ class ShortcutRecorderButton(PushButton):
         try:
             from pynput import keyboard as pynput_keyboard
 
-            def on_press(key: object) -> None:
+            def on_press(key: object) -> bool | None:
                 if not self._recording:
-                    return
+                    return False
                 key_name, is_mod = pynput_key_to_name(key)
                 if key_name is None:
-                    return
+                    return None
                 if is_mod:
                     self._pressed_mods.add(key_name)
-                    return
+                    return None
                 if key_name == "esc" and not self._pressed_mods:
+                    self._recording = False
                     self._pynput_cancelled.emit()
-                    return
+                    return False
                 ordered = [m for m in ("ctrl", "alt", "shift", "super") if m in self._pressed_mods]
+                self._recording = False
                 self._pynput_captured.emit("+".join([*ordered, key_name]))
+                return False
 
             def on_release(key: object) -> None:
                 key_name, is_mod = pynput_key_to_name(key)
@@ -235,7 +240,7 @@ class ShortcutRecorderButton(PushButton):
             return False
 
     def _finish_pynput_capture(self, shortcut: str) -> None:
-        if not self._recording:
+        if self._listener is None and not self._recording:
             return
         self._stop_recording()
         self.recorded.emit(shortcut)
@@ -273,8 +278,16 @@ class ShortcutRecorderButton(PushButton):
             self.recorded.emit(shortcut)
 
     def focusOutEvent(self, event: Any) -> None:
-        # Keep recording alive while pynput low-level hook listens (e.g. Windows key opens Start Menu).
-        if self._listener is None:
+        # Only keep recording alive when focus leaves the app window (e.g. Win key opens Start Menu).
+        # Clicking/tabbing to another field in the dialog (Description, IPC Name, etc.) must stop recording.
+        reason = event.reason() if event is not None and hasattr(event, "reason") else None
+        internal_focus = reason in (
+            Qt.FocusReason.MouseFocusReason,
+            Qt.FocusReason.TabFocusReason,
+            Qt.FocusReason.BacktabFocusReason,
+            Qt.FocusReason.ShortcutFocusReason,
+        )
+        if self._listener is None or internal_focus:
             self._stop_recording()
         super().focusOutEvent(event)
 
@@ -386,7 +399,8 @@ class HotkeyBindingsEditor(QWidget):
         self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         header = self.table.horizontalHeader()
         header.setStretchLastSection(False)
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(0, 48)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
@@ -458,8 +472,10 @@ class HotkeyBindingsEditor(QWidget):
 
         enabled_wrap = QWidget(self.table)
         enabled_layout = QHBoxLayout(enabled_wrap)
-        enabled_layout.setContentsMargins(8, 0, 8, 0)
+        enabled_layout.setContentsMargins(0, 0, 0, 0)
+        enabled_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         chk = CheckBox(enabled_wrap)
+        chk.setFixedSize(22, 22)
         chk.setChecked(bool(entry.get("enabled", True)))
         chk.toggled.connect(lambda _v: self._commit())
         enabled_layout.addWidget(chk)

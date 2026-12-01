@@ -36,6 +36,21 @@ def build_general_page(dialog: Any) -> QWidget:
             parent=grp_app,
         )
     )
+    redo_onboarding = PushButton("Redo onboarding…")
+    redo_onboarding.setObjectName("btn_redo_onboarding_general")
+    redo_onboarding.setIcon(load_qta_icon("mdi6.rocket-launch-outline"))
+    redo_onboarding.clicked.connect(
+        lambda: dialog.controller.reopen_onboarding(reset_completed=True)
+    )
+    grp_app.addSettingCard(
+        WidgetSettingCard(
+            load_qta_icon("mdi6.rocket-launch-outline"),
+            "Setup & onboarding wizard",
+            "Reopen the guided setup wizard to pick an OCR engine and configure keybinds.",
+            redo_onboarding,
+            grp_app,
+        )
+    )
     reset_size = PushButton("Use initial size now")
 
     def apply_initial_size() -> None:

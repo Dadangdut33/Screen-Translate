@@ -8,14 +8,17 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from PIL import Image
 from platformdirs import user_data_dir
 from PyQt6.QtCore import QRect
-from PyQt6.QtGui import QImage, QPixmap
-from PIL import Image
+from PyQt6.QtGui import QGuiApplication, QImage, QPixmap
 
 from screen_translate.core.ocr_images import (
     OCRImageRecord,
@@ -24,6 +27,102 @@ from screen_translate.core.ocr_images import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class MonitorInfo:
+    """Live snapshot of one display reported by Qt."""
+
+    index: int
+    name: str
+    manufacturer: str
+    model: str
+    is_primary: bool
+    geometry: QRect
+    available_geometry: QRect
+    device_pixel_ratio: float
+    logical_dpi_x: float
+    logical_dpi_y: float
+    refresh_rate: float
+
+    @property
+    def physical_width(self) -> int:
+        return max(1, round(self.geometry.width() * self.device_pixel_ratio))
+
+    @property
+    def physical_height(self) -> int:
+        return max(1, round(self.geometry.height() * self.device_pixel_ratio))
+
+    @property
+    def scale_percent(self) -> int:
+        return max(1, round(self.device_pixel_ratio * 100))
+
+
+def get_display_layout() -> tuple[list[MonitorInfo], QRect]:
+    """Query the live display layout from Qt without caching."""
+    screens = list(QGuiApplication.screens())
+    primary = QGuiApplication.primaryScreen()
+    monitors: list[MonitorInfo] = []
+    virtual_rect = QRect()
+
+    for idx, scr in enumerate(screens):
+        geo = QRect(scr.geometry())
+        avail = QRect(scr.availableGeometry())
+        dpr = float(scr.devicePixelRatio() or 1.0)
+        dpi_x = float(scr.logicalDotsPerInchX() or 96.0)
+        dpi_y = float(scr.logicalDotsPerInchY() or 96.0)
+        refresh = float(scr.refreshRate() or 0.0)
+        monitors.append(
+            MonitorInfo(
+                index=idx,
+                name=str(scr.name() or f"Display {idx + 1}"),
+                manufacturer=str(scr.manufacturer() or "").strip(),
+                model=str(scr.model() or "").strip(),
+                is_primary=(scr == primary),
+                geometry=geo,
+                available_geometry=avail,
+                device_pixel_ratio=dpr,
+                logical_dpi_x=dpi_x,
+                logical_dpi_y=dpi_y,
+                refresh_rate=refresh,
+            )
+        )
+        virtual_rect = geo if virtual_rect.isNull() else virtual_rect.united(geo)
+
+    return monitors, virtual_rect
+
+
+def virtual_desktop_geometry() -> QRect:
+    """Return the live bounding rectangle covering all connected monitors."""
+    _monitors, virtual_rect = get_display_layout()
+    if not virtual_rect.isNull():
+        return virtual_rect
+    primary = QGuiApplication.primaryScreen()
+    return QRect(primary.virtualGeometry()) if primary is not None else QRect()
+
+
+def detect_display_environment() -> dict[str, Any]:
+    """Return live OS, display-server, Qt plugin, and external capture tool info."""
+    session_type = os.environ.get("XDG_SESSION_TYPE", "").strip()
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").strip()
+    qt_platform = ""
+    try:
+        qt_platform = str(QGuiApplication.platformName() or "")
+    except Exception:
+        pass
+    tools = {
+        "spectacle": shutil.which("spectacle") is not None,
+        "gdbus": shutil.which("gdbus") is not None,
+        "grim": shutil.which("grim") is not None,
+    }
+    return {
+        "platform": sys.platform,
+        "qt_platform": qt_platform,
+        "session_type": session_type or ("windows" if sys.platform == "win32" else ("darwin" if sys.platform == "darwin" else "unknown")),
+        "desktop": desktop or ("Windows" if sys.platform == "win32" else ("macOS" if sys.platform == "darwin" else "unknown")),
+        "preferred_native_snip_backend": preferred_interactive_snip_backend(),
+        "external_tools": tools,
+    }
 
 
 class CaptureCancelledError(Exception):
@@ -91,6 +190,50 @@ def save_cropped_image(
     return None
 
 
+def _grab_single_screen_rect(screen: Any, global_rect: QRect) -> object | None:
+    """Grab *global_rect* from *screen* using coordinates local to that screen."""
+    screen_geo = screen.geometry()
+    local_x = global_rect.x() - screen_geo.x()
+    local_y = global_rect.y() - screen_geo.y()
+    pixmap: QPixmap = screen.grabWindow(
+        0,
+        local_x,
+        local_y,
+        max(1, global_rect.width()),
+        max(1, global_rect.height()),
+    )
+    if pixmap.isNull():
+        return None
+    return pixmap_to_pil(pixmap)
+
+
+def _grab_multi_screen_rect(capture_rect: QRect) -> object | None:
+    """Stitch grabs from every live QScreen intersecting *capture_rect*."""
+    screens = list(QGuiApplication.screens())
+    intersections: list[tuple[Any, QRect]] = []
+    for scr in screens:
+        inter = capture_rect.intersected(scr.geometry())
+        if not inter.isEmpty() and inter.width() > 0 and inter.height() > 0:
+            intersections.append((scr, inter))
+    if not intersections:
+        return None
+    if len(intersections) == 1:
+        scr, inter = intersections[0]
+        return _grab_single_screen_rect(scr, inter)
+
+    canvas = Image.new("RGB", (max(1, capture_rect.width()), max(1, capture_rect.height())), (0, 0, 0))
+    any_grabbed = False
+    for scr, inter in intersections:
+        piece = _grab_single_screen_rect(scr, inter)
+        if piece is None or not isinstance(piece, Image.Image):
+            continue
+        any_grabbed = True
+        if piece.size != (inter.width(), inter.height()):
+            piece = piece.resize((inter.width(), inter.height()), Image.Resampling.LANCZOS)
+        canvas.paste(piece, (inter.x() - capture_rect.x(), inter.y() - capture_rect.y()))
+    return canvas if any_grabbed else None
+
+
 def capture_rect_image(
     capture_rect: QRect,
     screen: Any,
@@ -99,19 +242,27 @@ def capture_rect_image(
     backend: str,
     run_id: str | None = None,
 ) -> object | None:
-    """Capture a global rectangle, falling back to external tools when needed."""
+    """Capture a global rectangle, handling multi-monitor coords and external fallbacks."""
     if screen is None:
         return None
 
-    pixmap: QPixmap = screen.grabWindow(
-        0,
-        capture_rect.x(),
-        capture_rect.y(),
-        capture_rect.width(),
-        capture_rect.height(),
-    )
-    if not pixmap.isNull():
-        return pixmap_to_pil(pixmap)
+    # Check live screens so spanning rectangles and negative-offset secondary monitors work accurately.
+    live_screens = list(QGuiApplication.screens())
+    if live_screens:
+        intersecting = [s for s in live_screens if capture_rect.intersects(s.geometry())]
+        if len(intersecting) > 1:
+            stitched = _grab_multi_screen_rect(capture_rect)
+            if stitched is not None:
+                return stitched
+        elif len(intersecting) == 1:
+            target_screen = intersecting[0]
+            grabbed = _grab_single_screen_rect(target_screen, capture_rect)
+            if grabbed is not None:
+                return grabbed
+
+    grabbed = _grab_single_screen_rect(screen, capture_rect)
+    if grabbed is not None:
+        return grabbed
 
     return _capture_with_external_tool(
         capture_rect,
@@ -120,6 +271,60 @@ def capture_rect_image(
         backend=backend,
         run_id=run_id,
     )
+
+
+def capture_rect_image_diagnostic(
+    capture_rect: QRect,
+    *,
+    backend: str = "Auto",
+) -> tuple[object | None, dict[str, Any]]:
+    """Run a diagnostic capture and return ``(pil_image, info_dict)`` without saving files."""
+    t0 = time.perf_counter()
+    live_screens = list(QGuiApplication.screens())
+    intersecting = [s for s in live_screens if capture_rect.intersects(s.geometry())]
+    screen = (
+        intersecting[0]
+        if intersecting
+        else (QGuiApplication.screenAt(capture_rect.center()) or QGuiApplication.primaryScreen())
+    )
+    method = "none"
+    error = ""
+    image: object | None = None
+
+    try:
+        if len(intersecting) > 1:
+            image = _grab_multi_screen_rect(capture_rect)
+            if image is not None:
+                method = f"Qt multi-screen stitch ({len(intersecting)} displays)"
+        if image is None and screen is not None:
+            image = _grab_single_screen_rect(screen, capture_rect)
+            if image is not None:
+                method = f"Qt QScreen.grabWindow ({screen.name()})"
+        if image is None and screen is not None:
+            image = _capture_with_external_tool(
+                capture_rect,
+                screen,
+                keep_full_image=False,
+                backend=backend,
+                run_id=None,
+            )
+            if image is not None:
+                method = f"External tool ({backend})"
+    except Exception as exc:
+        error = str(exc)
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    size = getattr(image, "size", None)
+    info = {
+        "rect": capture_rect.getRect(),
+        "intersecting_screens": [str(s.name()) for s in intersecting],
+        "method": method,
+        "elapsed_ms": elapsed_ms,
+        "captured_size": size,
+        "success": image is not None,
+        "error": error or ("" if image is not None else "No capture backend returned an image."),
+    }
+    return image, info
 
 
 def capture_interactive_region_image(
