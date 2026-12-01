@@ -112,14 +112,64 @@ jobs:
           Path('release').mkdir()
           shutil.make_archive(f'release/screen-translate-{system}-{arch}', 'zip' if system == 'Windows' else 'gztar', staging)
 
-      - name: Upload executable archive
+      - name: Build Windows Installer (Inno Setup)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ver = python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']['version'])"
+          iscc "/DAppVersion=$ver" packaging/windows/screen_translate.iss
+
+      - name: Build macOS DMG Installer
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir -p dmg-staging
+          cp -R dist/screen-translate.app dmg-staging/
+          ln -s /Applications dmg-staging/Applications
+          hdiutil create -volname "Screen Translate" -srcfolder dmg-staging -ov -format UDZO "release/screen-translate-macOS-${RUNNER_ARCH}.dmg"
+
+      - name: Build Linux .deb Installer
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          VER=$(python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']['version'])")
+          DEB_ARCH=$(dpkg --print-architecture)
+          PKG_DIR="deb-staging/screen-translate_${VER}_${DEB_ARCH}"
+          mkdir -p "${PKG_DIR}/DEBIAN" "${PKG_DIR}/opt/screen-translate" "${PKG_DIR}/usr/local/bin" \
+                   "${PKG_DIR}/usr/share/applications" "${PKG_DIR}/usr/share/icons/hicolor/256x256/apps"
+          cp -R dist/screen-translate/* "${PKG_DIR}/opt/screen-translate/"
+          ln -s /opt/screen-translate/screen-translate "${PKG_DIR}/usr/local/bin/screen-translate"
+          cp screen_translate/assets/logo.png "${PKG_DIR}/usr/share/icons/hicolor/256x256/apps/screen-translate.png"
+          cat > "${PKG_DIR}/usr/share/applications/screen-translate.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Screen Translate
+          Comment=Desktop screen OCR and translation
+          Exec=/opt/screen-translate/screen-translate
+          Icon=screen-translate
+          Terminal=false
+          Categories=Utility;Office;Translation;
+          StartupWMClass=screen-translate
+          EOF
+          cat > "${PKG_DIR}/DEBIAN/control" <<EOF
+          Package: screen-translate
+          Version: ${VER}
+          Section: utils
+          Priority: optional
+          Architecture: ${DEB_ARCH}
+          Maintainer: Dadangdut33
+          Description: Screen Translate desktop OCR and translation app
+          EOF
+          dpkg-deb --build "${PKG_DIR}" "release/screen-translate-Linux-${RUNNER_ARCH}.deb"
+
+      - name: Upload executable and installer artifacts
         uses: actions/upload-artifact@v7
         with:
           name: screen-translate-${{ matrix.os }}
           path: release/*
 
   release:
-    name: Create GitHub Release
+    name: Create Draft GitHub Release
     needs: [build, package]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
@@ -128,15 +178,23 @@ jobs:
       contents: write
 
     steps:
+      - name: Checkout repository (full history for changelog)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
           path: dist/
 
-      - name: Create Release
+      - name: Generate draft release notes and stage assets
+        run: python3 scripts/generate_release_notes.py "${GITHUB_REF_NAME}" "${GITHUB_REPOSITORY}" dist release-assets
+
+      - name: Upload to Draft Release
         uses: softprops/action-gh-release@v3
         with:
-          files: |
-            dist/screen-translate-*/*
-            dist/python-package/*
-          generate_release_notes: true
+          draft: true
+          name: Release ${{ github.ref_name }}
+          body_path: release-assets/release-notes.md
+          files: release-assets/assets/*

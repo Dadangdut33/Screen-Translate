@@ -4,9 +4,17 @@ from __future__ import annotations
 
 from typing import Any
 
-from PyQt6.QtWidgets import QVBoxLayout, QWidget
-from qfluentwidgets import PushButton
+from PyQt6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
+from qfluentwidgets import InfoBar, InfoBarPosition, PushButton
 
+from screen_translate.core.os_integration import (
+    desktop_entry_path,
+    install_desktop_entry,
+    is_desktop_entry_installed,
+    is_run_at_startup_enabled,
+    remove_desktop_entry,
+    set_run_at_startup,
+)
 from screen_translate.ui.widgets import (
     SettingsCardGroup,
     WidgetSettingCard,
@@ -33,6 +41,16 @@ def build_general_page(dialog: Any) -> QWidget:
             content="Look for newer app releases when Screen Translate launches.",
             checked=bool(dialog.s.get("checkUpdateOnStart", False)),
             on_changed=lambda value: dialog.s.set("checkUpdateOnStart", value),
+            parent=grp_app,
+        )
+    )
+    grp_app.addSettingCard(
+        make_switch_setting_card(
+            icon=load_qta_icon("mdi6.bell-ring-outline"),
+            title="Notify when minimized to tray",
+            content="Show a tray notification when closing the window keeps Screen Translate running in the background.",
+            checked=bool(dialog.s.get("notify_on_minimize_to_tray", True)),
+            on_changed=lambda value: dialog.s.set("notify_on_minimize_to_tray", value),
             parent=grp_app,
         )
     )
@@ -117,6 +135,137 @@ def build_general_page(dialog: Any) -> QWidget:
         )
     )
     vl.addWidget(grp_app)
+
+    # ── System Integration (Startup, Background Launch, Desktop Entry) ──
+    grp_sys = SettingsCardGroup("System Integration", w)
+
+    def _on_startup_toggled(enabled: bool) -> None:
+        dialog.s.set("run_at_startup", enabled)
+        try:
+            set_run_at_startup(
+                enabled,
+                start_in_background=bool(dialog.s.get("start_in_background", False)),
+            )
+            InfoBar.success(
+                "Startup updated",
+                "Screen Translate will launch at OS login." if enabled else "Removed from OS startup.",
+                parent=w.window(),
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=2500,
+            )
+        except Exception as exc:
+            InfoBar.error(
+                "Startup update failed",
+                str(exc),
+                parent=w.window(),
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=4000,
+            )
+
+    def _on_start_bg_toggled(enabled: bool) -> None:
+        dialog.s.set("start_in_background", enabled)
+        if bool(dialog.s.get("run_at_startup", False)) or is_run_at_startup_enabled():
+            try:
+                set_run_at_startup(True, start_in_background=enabled)
+            except Exception:
+                pass
+
+    startup_checked = bool(dialog.s.get("run_at_startup", False)) or is_run_at_startup_enabled()
+    grp_sys.addSettingCard(
+        make_switch_setting_card(
+            icon=load_qta_icon("mdi6.power"),
+            title="Run at system startup",
+            content="Automatically launch Screen Translate when you log into your computer.",
+            checked=startup_checked,
+            on_changed=_on_startup_toggled,
+            parent=grp_sys,
+        )
+    )
+    grp_sys.addSettingCard(
+        make_switch_setting_card(
+            icon=load_qta_icon("mdi6.tray-arrow-down"),
+            title="Start in background (system tray)",
+            content="Launch silently in the system tray without opening the main window on startup.",
+            checked=bool(dialog.s.get("start_in_background", False)),
+            on_changed=_on_start_bg_toggled,
+            parent=grp_sys,
+        )
+    )
+
+    shortcut_row = QWidget(grp_sys)
+    sc_hl = QHBoxLayout(shortcut_row)
+    sc_hl.setContentsMargins(0, 0, 0, 0)
+    sc_hl.setSpacing(6)
+    btn_add_entry = PushButton("Add App Shortcut", shortcut_row)
+    btn_add_entry.setObjectName("btn_install_desktop_entry")
+    btn_remove_entry = PushButton("Remove", shortcut_row)
+    btn_remove_entry.setObjectName("btn_remove_desktop_entry")
+    sc_hl.addWidget(btn_add_entry)
+    sc_hl.addWidget(btn_remove_entry)
+
+    entry_card = WidgetSettingCard(
+        load_qta_icon("mdi6.application-export"),
+        "Application menu / desktop entry",
+        "",
+        shortcut_row,
+        grp_sys,
+    )
+
+    def _refresh_entry_ui() -> None:
+        installed = is_desktop_entry_installed()
+        entry_card.setContent(
+            f"Installed at: {desktop_entry_path()}"
+            if installed
+            else "Create a Start Menu / Applications desktop entry (useful for pipx, uv tool, or portable installs)."
+        )
+        btn_add_entry.setText("Update Shortcut" if installed else "Add App Shortcut")
+        btn_remove_entry.setEnabled(installed)
+
+    def _install_entry() -> None:
+        try:
+            path = install_desktop_entry()
+            _refresh_entry_ui()
+            InfoBar.success(
+                "App shortcut created",
+                f"Created desktop entry at:\n{path}",
+                parent=w.window(),
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=3000,
+            )
+        except Exception as exc:
+            InfoBar.error(
+                "Could not create app shortcut",
+                str(exc),
+                parent=w.window(),
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=4000,
+            )
+
+    def _remove_entry() -> None:
+        try:
+            remove_desktop_entry()
+            _refresh_entry_ui()
+            InfoBar.success(
+                "App shortcut removed",
+                "Removed the user-level application shortcut.",
+                parent=w.window(),
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=2500,
+            )
+        except Exception as exc:
+            InfoBar.error(
+                "Could not remove app shortcut",
+                str(exc),
+                parent=w.window(),
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=4000,
+            )
+
+    btn_add_entry.clicked.connect(_install_entry)
+    btn_remove_entry.clicked.connect(_remove_entry)
+    _refresh_entry_ui()
+    grp_sys.addSettingCard(entry_card)
+    vl.addWidget(grp_sys)
 
     grp_clipboard = SettingsCardGroup("Clipboard and History", w)
     grp_clipboard.addSettingCards(

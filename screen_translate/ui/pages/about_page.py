@@ -16,6 +16,7 @@ from PyQt6.QtCore import Qt, QThreadPool, QUrl, pyqtSlot
 from PyQt6.QtGui import QAction, QDesktopServices
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -30,6 +31,7 @@ from qfluentwidgets import (
     BodyLabel,
     Dialog,
     HyperlinkLabel,
+    IndeterminateProgressBar,
     InfoBar,
     InfoBarIcon,
     InfoBarPosition,
@@ -42,18 +44,23 @@ from qfluentwidgets import (
 
 from screen_translate import __version__
 from screen_translate.config.settings import SETTINGS_PATH
+from screen_translate.ui.pages.settings.common import confirm_action
 from screen_translate.ui.screen_capture import captured_dir
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
 from screen_translate.ui.update_check import (
+    AppUpgradeWorker,
     UpdateCheckWorker,
+    describe_upgrade_action,
     detect_install_method,
     detect_run_method,
     is_newer_version,
     releases_url,
-    update_instructions,
+    restart_application,
+    select_release_asset,
 )
-from screen_translate.ui.widgets.icons import load_qta_icon
+from screen_translate.ui.widgets import OCRSetupConsole
+from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
 
 _SOURCE_FUNDING_FILE = Path(__file__).resolve().parents[3] / ".github" / "FUNDING.yml"
 _SOURCE_PYPROJECT_FILE = Path(__file__).resolve().parents[3] / "pyproject.toml"
@@ -373,8 +380,11 @@ class AboutPage(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._latest_version = ""
         self._latest_release_url = releases_url()
+        self._latest_release_assets: list[dict[str, str]] = []
         self._update_worker_running = False
+        self._upgrade_worker_running = False
         self._funding_links = _load_funding_links()
 
         self._dependency_credits = load_dependency_credits()
@@ -451,11 +461,32 @@ class AboutPage(QWidget):
             parent=hero,
             isClosable=False,
         )
+        self._btn_upgrade_now = PrimaryPushButton("Upgrade Now", self._update_banner)
+        self._btn_upgrade_now.setObjectName("btn_upgrade_now")
+        self._btn_upgrade_now.setIcon(load_primary_qta_icon("mdi6.download-circle-outline"))
+        self._btn_upgrade_now.clicked.connect(self._start_in_app_upgrade)
+        self._update_banner.addWidget(self._btn_upgrade_now)
+
+        self._btn_restart_now = PrimaryPushButton("Restart Now", self._update_banner)
+        self._btn_restart_now.setObjectName("btn_restart_after_upgrade")
+        self._btn_restart_now.setIcon(load_primary_qta_icon("mdi6.restart"))
+        self._btn_restart_now.clicked.connect(self._restart_now)
+        self._btn_restart_now.hide()
+        self._update_banner.addWidget(self._btn_restart_now)
+
         self._btn_open_release = PushButton("Open Release Page", self._update_banner)
         self._btn_open_release.clicked.connect(self._open_release_page)
         self._update_banner.addWidget(self._btn_open_release)
         self._update_banner.hide()
         hero_layout.addWidget(self._update_banner)
+
+        self._upgrade_progress = IndeterminateProgressBar(hero)
+        self._upgrade_progress.hide()
+        hero_layout.addWidget(self._upgrade_progress)
+
+        self._upgrade_console = OCRSetupConsole("Upgrade output", hero)
+        self._upgrade_console.hide()
+        hero_layout.addWidget(self._upgrade_console)
 
         outer.addWidget(hero)
 
@@ -655,43 +686,50 @@ class AboutPage(QWidget):
         self._update_status.setText("Checking GitHub releases...")
 
         worker = UpdateCheckWorker()
-        worker.signals.finished.connect(self._on_update_check_finished)
+        worker.signals.finished_with_assets.connect(self._on_update_check_finished)
         worker.signals.error.connect(self._on_update_check_error)
         QThreadPool.globalInstance().start(worker)
 
-    @pyqtSlot(str, str, str)
+    @pyqtSlot(str, str, str, object)
     def _on_update_check_finished(
         self,
         latest_version: str,
         release_url: str,
         release_title: str,
+        assets: object = None,
     ) -> None:
         """Handle a completed update check."""
         self._update_worker_running = False
         self._btn_check_update.setEnabled(True)
+        self._latest_version = latest_version
         self._latest_release_url = release_url
+        self._latest_release_assets = list(assets) if isinstance(assets, list) else []
 
         if is_newer_version(latest_version, __version__):
             self._update_status.setText(
                 f"Update available: {latest_version} ({release_title})"
             )
             self._update_banner.contentLabel.setText(
-                f"Version {latest_version} is available. Open the release page for download and notes."
+                f"Version {latest_version} is available ({detect_install_method()})."
             )
+            self._btn_upgrade_now.show()
+            self._btn_restart_now.hide()
             self._update_banner.show()
+            method = detect_install_method()
+            asset = select_release_asset(self._latest_release_assets, method)
             dialog = Dialog(
                 "Update Available",
                 (
                     f"A newer version is available: {latest_version}\n\n"
-                    f"Detected install method:\n{detect_install_method()}\n\n"
-                    f"How to update:\n{update_instructions()}"
+                    f"Detected install method:\n{method}\n\n"
+                    f"In-app upgrade action:\n{describe_upgrade_action(method, latest_version, asset)}"
                 ),
-                self,
+                self.window(),
             )
-            dialog.yesButton.setText("Open Release Page")
+            dialog.yesButton.setText("Upgrade Now")
             dialog.cancelButton.setText("Later")
             if dialog.exec():
-                self._open_release_page()
+                self._start_in_app_upgrade(skip_confirm=True)
             return
 
         self._update_banner.hide()
@@ -701,6 +739,92 @@ class AboutPage(QWidget):
             "Up To Date",
             "You are already running the latest available version.",
         )
+
+    def _start_in_app_upgrade(self, *, skip_confirm: bool = False) -> None:
+        """Run the install-method-aware in-app upgrade off the GUI thread."""
+        if self._upgrade_worker_running or not self._latest_version:
+            return
+        method = detect_install_method()
+        asset = select_release_asset(self._latest_release_assets, method)
+        if not skip_confirm and not confirm_action(
+            self,
+            f"Upgrade to {self._latest_version}?",
+            f"Detected install method: {method}\n\n{describe_upgrade_action(method, self._latest_version, asset)}",
+            yes_text="Upgrade Now",
+        ):
+            return
+
+        self._upgrade_worker_running = True
+        self._btn_check_update.setEnabled(False)
+        self._btn_upgrade_now.setEnabled(False)
+        self._btn_restart_now.hide()
+        self._upgrade_progress.show()
+        self._upgrade_console.clear()
+        self._upgrade_console.show()
+        self._upgrade_console.set_expanded(True)
+        self._update_status.setText(f"Upgrading to {self._latest_version}…")
+
+        worker = AppUpgradeWorker(
+            self._latest_version,
+            self._latest_release_assets,
+            install_method=method,
+        )
+        worker.signals.progress.connect(self._on_upgrade_progress)
+        worker.signals.finished.connect(self._on_upgrade_finished)
+        QThreadPool.globalInstance().start(worker)
+
+    @pyqtSlot(str)
+    def _on_upgrade_progress(self, message: str) -> None:
+        self._update_status.setText(message)
+        self._upgrade_console.append_line(message)
+
+    @pyqtSlot(bool, str, bool)
+    def _on_upgrade_finished(self, ok: bool, message: str, needs_exit_to_apply: bool) -> None:
+        self._upgrade_worker_running = False
+        self._upgrade_progress.hide()
+        self._btn_check_update.setEnabled(True)
+        self._btn_upgrade_now.setEnabled(True)
+        self._update_status.setText(message)
+        self._upgrade_console.append_line(f"✓ {message}" if ok else f"ERROR: {message}")
+
+        if ok and needs_exit_to_apply:
+            InfoBar.success(
+                "Applying Update",
+                message,
+                parent=self.window(),
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=2500,
+            )
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
+            return
+
+        if ok:
+            self._btn_upgrade_now.hide()
+            self._btn_restart_now.show()
+            InfoBar.success(
+                "Upgrade Complete",
+                message,
+                parent=self.window(),
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=4500,
+            )
+        else:
+            InfoBar.error(
+                "Upgrade Failed",
+                message,
+                parent=self.window(),
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=5000,
+            )
+
+    def _restart_now(self) -> None:
+        """Relaunch Screen Translate and quit the current process."""
+        if restart_application():
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
 
     @pyqtSlot(str)
     def _on_update_check_error(self, error: str) -> None:

@@ -1412,9 +1412,12 @@ class MainWindow(FluentWindow):
         self.activateWindow()
 
     def _hide_to_tray(self) -> None:
-        """Minimise to tray (show notification once)."""
+        """Minimise to tray (optionally show notification once)."""
         self.hide()
-        if not self._notified_hidden:
+        if (
+            not self._notified_hidden
+            and bool(self.controller.settings.get("notify_on_minimize_to_tray", True))
+        ):
             self._tray.showMessage(
                 _APP_NAME,
                 "Screen Translate is still running in the background.",
