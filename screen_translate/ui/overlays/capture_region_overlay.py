@@ -140,3 +140,5 @@ class CaptureRegionOverlay(QWidget):
     def _cancel_all(self) -> None:
         for overlay in self.controller.capture_region_overlays:
             overlay.cancel()
+        if hasattr(self.controller, "finish_capture_region_selection"):
+            self.controller.finish_capture_region_selection()

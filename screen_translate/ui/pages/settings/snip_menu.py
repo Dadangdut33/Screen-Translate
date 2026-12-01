@@ -36,12 +36,12 @@ from qfluentwidgets import (
 from screen_translate.ui.hotkeys import (
     SNIP_BUTTON_COLOR_PRESETS,
     SNIP_FG_COLOR_PRESETS,
-    SNIP_MENU_ACTIONS,
     color_choice_label,
     default_icon_for_action,
     default_snip_menu_items,
     load_snip_menu_items,
     normalize_snip_menu_item,
+    populate_grouped_snip_action_combo,
     resolve_snip_item_colors,
     save_snip_menu_items,
 )
@@ -53,6 +53,7 @@ from screen_translate.ui.widgets import (
 )
 
 from .common import confirm_action, confirm_reset_defaults
+from .custom_task_dialog import CustomActionsManagerDialog
 from .hotkey_task_dialog import HotkeyTaskDialog
 
 
@@ -317,7 +318,7 @@ class SnipMenuEditorWidget(QWidget):
         self.btn_remove.setIcon(load_qta_icon("mdi6.delete-outline"))
         self.btn_remove.clicked.connect(self._remove_selected)
 
-        self.btn_edit_item = PushButton("Edit item…", self)
+        self.btn_edit_item = PushButton("Edit", self)
         self.btn_edit_item.setIcon(load_qta_icon("mdi6.cog-outline"))
         self.btn_edit_item.clicked.connect(self._edit_selected_item)
 
@@ -333,7 +334,15 @@ class SnipMenuEditorWidget(QWidget):
         self.btn_down.setToolTip("Move down")
         self.btn_down.clicked.connect(lambda: self._move_selected(1))
 
-        self.btn_reset = PushButton("Reset defaults", self)
+        self.btn_custom_actions = PushButton("Custom Tasks", self)
+        self.btn_custom_actions.setObjectName("snip_custom_actions_button")
+        self.btn_custom_actions.setIcon(load_qta_icon("mdi6.star-plus-outline"))
+        self.btn_custom_actions.setToolTip(
+            "Create or edit reusable custom tasks for Hotkeys and Quick Menu"
+        )
+        self.btn_custom_actions.clicked.connect(self._open_custom_actions_manager)
+
+        self.btn_reset = PushButton("Reset", self)
         self.btn_reset.setIcon(load_qta_icon("mdi6.refresh"))
         self.btn_reset.clicked.connect(self._reset_defaults)
 
@@ -347,6 +356,7 @@ class SnipMenuEditorWidget(QWidget):
         ):
             toolbar.addWidget(btn)
         toolbar.addStretch(1)
+        toolbar.addWidget(self.btn_custom_actions)
         toolbar.addWidget(self.btn_reset)
         layout.addLayout(toolbar)
 
@@ -387,6 +397,19 @@ class SnipMenuEditorWidget(QWidget):
         if watched is self.table.viewport() and event is not None and event.type() == QEvent.Type.Resize:
             self._update_column_widths()
         return super().eventFilter(watched, event)
+
+    def _reset_table_scroll(self) -> None:
+        """Reset horizontal scroll to the left edge and force cell widgets to realign."""
+        hbar = self.table.horizontalScrollBar()
+        if hbar is not None:
+            hbar.setValue(0)
+        self._update_column_widths()
+        self.table.updateGeometries()
+        self.table.viewport().update()
+
+    def showEvent(self, event: object) -> None:  # type: ignore[override]
+        super().showEvent(event)  # type: ignore[arg-type]
+        self._reset_table_scroll()
 
     def resizeEvent(self, event: object) -> None:  # type: ignore[override]
         super().resizeEvent(event)  # type: ignore[arg-type]
@@ -485,9 +508,7 @@ class SnipMenuEditorWidget(QWidget):
 
         cb_act = ComboBox(self.table)
         cb_act.setMinimumWidth(150)
-        for act_id, label in SNIP_MENU_ACTIONS:
-            cb_act.addItem(label, userData=act_id)
-        cb_act.setCurrentIndex(max(0, cb_act.findData(action)))
+        populate_grouped_snip_action_combo(cb_act, self.s, action, with_icons=False)
         self.table.setCellWidget(row, 3, cb_act)
 
         txt_wrap = QWidget(self.table)
@@ -753,6 +774,11 @@ class SnipMenuEditorWidget(QWidget):
             self._items[row], self._items[target] = self._items[target], self._items[row]
             self._populate_table(select_row=target)
             self._commit_if_auto()
+
+    def _open_custom_actions_manager(self) -> None:
+        dlg = CustomActionsManagerDialog(self.controller, self)
+        dlg.exec()
+        self.reload_from_settings(select_row=max(0, self.table.currentRow()))
 
     def _reset_defaults(self) -> None:
         if not confirm_reset_defaults(

@@ -23,6 +23,7 @@ from qfluentwidgets import ListWidget
 
 from screen_translate.ui.pages.settings import (
     build_appearance_page,
+    build_backup_page,
     build_capture_page,
     build_general_page,
     build_hotkeys_page,
@@ -46,13 +47,14 @@ logger = logging.getLogger(__name__)
 _SETTINGS_NAV_ICONS: dict[str, str] = {
     "General": "mdi6.cog-outline",
     "Capture": "mdi6.camera-outline",
-    "Monitor Debug": "mdi6.monitor-dashboard",
     "OCR": "mdi6.text-recognition",
     "OCR Key Override": "mdi6.key-variant",
     "Translation": "mdi6.translate",
     "Hotkeys": "mdi6.keyboard-outline",
     "Quick Menu": "mdi6.menu",
     "Appearance": "mdi6.palette-outline",
+    "Backup & Transfer": "mdi6.database-export-outline",
+    "Monitor Debug": "mdi6.monitor-dashboard",
 }
 
 
@@ -154,6 +156,7 @@ class SettingsPage(QWidget):
             ("Hotkeys", build_hotkeys_page(self)),
             ("Quick Menu", build_snip_menu_page(self)),
             ("Appearance", build_appearance_page(self)),
+            ("Backup & Transfer", lambda: build_backup_page(self)),
             ("Monitor Debug", lambda: build_monitor_debug_page(self)),
         ]
 

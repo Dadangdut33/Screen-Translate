@@ -231,6 +231,7 @@ DEFAULTS: dict[str, Any] = {
     "hk_cap_window_delay": 1000,
     "hk_snip_cap": "ctrl+alt+t",
     "hk_snip_cap_delay": 0,
+    "custom_actions": [],
     "hotkey_bindings": [
         {"action": "snip", "shortcut": "ctrl+alt+t", "delay_ms": 0, "enabled": True},
         {"action": "snip_lens", "shortcut": "ctrl+alt+l", "delay_ms": 0, "enabled": True},

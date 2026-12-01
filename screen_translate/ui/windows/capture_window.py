@@ -224,10 +224,18 @@ class CaptureWindow(QWidget):
         blocks: list[Any],
         original_text: str,
         translated_text: str,
+        *,
+        anchor_rect: QRect | None = None,
     ) -> None:
         """Render the Lens translated overlay directly inside this CaptureWindow."""
         from screen_translate.ui.windows.lens_overlay import pil_to_qpixmap, render_lens_pixmap
 
+        if (
+            str(self.controller.settings.get("capture_mode", "Floating Window")) == "Virtual Overlay"
+            and anchor_rect is not None
+            and not anchor_rect.isEmpty()
+        ):
+            self.setGeometry(anchor_rect)
         self._lens_original_pixmap = pil_to_qpixmap(image)
         self._lens_translated_pixmap = render_lens_pixmap(image, blocks)
         self._lens_translated_text = translated_text or original_text

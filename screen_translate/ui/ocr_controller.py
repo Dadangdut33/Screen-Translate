@@ -660,6 +660,60 @@ class OCRController(QObject):
 
         return self._start(engine, "recognize_blocks", extract)
 
+    def run_sync_ocr(
+        self,
+        image: Image,
+        selected: str,
+        overrides: dict[str, str],
+        run_id: str | None,
+        *,
+        ocr_engine: str | None = None,
+        lens: bool = False,
+    ) -> tuple[str, list[OCRTextBlock]]:
+        """Run OCR synchronously (intended to be called from a background QRunnable)."""
+        engine = ocr_engine or str(self.settings.get("ocr_backend", "Tesseract"))
+        cancel = threading.Event()
+        if engine == VISION_ENGINE:
+            target = str(self.settings.get("targetLang", "en"))
+            config = self.vision_config()
+            if lens:
+                pairs = VisionTranslator(config).translate_blocks(image, selected, target, cancel)
+                blocks = [blk for blk, _tr in pairs]
+                text = "\n".join(tr for _blk, tr in pairs if tr.strip()).strip()
+                return text, blocks
+            text = VisionTranslator(config).translate(image, selected, target, cancel)
+            return str(text or "").strip(), []
+
+        if engine in NEURAL_ENGINES:
+            config = self.config(engine)
+            language = resolve_neural_language(engine, selected, config.language, overrides)
+            if language is None:
+                raise OCRError(
+                    f"Source language '{selected}' is incompatible with {engine}. Set an OCR Key Override."
+                )
+            if lens:
+                blocks = self._neural(config).recognize_blocks(image, language, cancel)
+                text = "\n".join(b.text for b in blocks if b.text.strip()).strip()
+                return text, list(blocks)
+            text = self._neural(config).recognize(image, language, cancel)
+            return str(text or "").strip(), []
+
+        if engine != "Tesseract":
+            raise OCRError(f"Unknown OCR engine: {engine}")
+        psm5 = bool(self.settings.get("tesseract_psm5_vertical", True))
+        backend = TesseractOCRBackend(**self._tesseract_options())
+        language = resolve_tesseract_language_code(selected, backend.detect_languages(), overrides)
+        if language is None:
+            raise OCRError(
+                f"Source language '{selected}' has no installed Tesseract language. Set an OCR Key Override."
+            )
+        if lens:
+            blocks = backend.extract_blocks_with_lang(image, language, psm5_vertical=psm5, run_id=run_id)
+            text = "\n".join(b.text for b in blocks if b.text.strip()).strip()
+            return text, list(blocks)
+        text = backend.extract_text_with_lang(image, language, psm5_vertical=psm5, run_id=run_id)
+        return str(text or "").strip(), []
+
     def shutdown(self) -> None:
         self._closed = True
         self.cancel()

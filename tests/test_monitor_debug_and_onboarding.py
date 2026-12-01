@@ -530,6 +530,243 @@ def test_capture_window_specific_hotkey_actions_and_labels(controller, app):
         app.processEvents()
 
 
+def test_virtual_overlay_region_selection_hides_and_syncs_capture_window(controller, app):
+    from screen_translate.ui.windows.capture_window import CaptureWindow
+
+    controller.settings.set("capture_mode", "Virtual Overlay")
+    win = CaptureWindow(controller)
+    controller.capture_window = win
+    try:
+        win.show()
+        app.processEvents()
+        controller.capture_unavailable_reason = lambda *_a, **_kw: ""  # type: ignore[method-assign]
+        assert controller.start_capture_region_selection() is True
+        assert not win.isVisible()
+
+        chosen = QRect(100, 120, 420, 180)
+        controller.set_capture_region(chosen)
+        controller.finish_capture_region_selection()
+        app.processEvents()
+        assert win.isVisible()
+        assert win.geometry() == chosen
+    finally:
+        win._hover_leave_timer.stop()
+        controller.capture_window = None
+        win.close()
+        win.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
+def test_grouped_dropdown_and_custom_actions_in_hotkeys_and_quick_menu(controller, app):
+    from unittest.mock import Mock
+
+    from qfluentwidgets import ComboBox
+
+    from screen_translate.ui.hotkeys import (
+        load_custom_actions,
+        populate_grouped_hotkey_action_combo,
+        populate_grouped_snip_action_combo,
+        save_custom_actions,
+    )
+
+    saved = save_custom_actions(
+        controller.settings,
+        [
+            {
+                "name": "JA Lens Preset",
+                "icon": "mdi6.star-outline",
+                "steps": [
+                    {"type": "hide_window", "target": "main"},
+                    {"type": "capture", "source": "capture_window"},
+                    {"type": "ocr", "engine": "", "source_lang": "ja", "lens": True},
+                    {"type": "translate", "engine": "", "source_lang": "ja", "target_lang": "en"},
+                    {"type": "show_lens"},
+                ],
+            }
+        ],
+    )
+    assert len(saved) == 1
+    custom_id = saved[0]["id"]
+    assert custom_id.startswith("custom:")
+    loaded = load_custom_actions(controller.settings)
+    assert len(loaded) == 1
+    assert len(loaded[0]["steps"]) == 5
+
+    # Grouped hotkey combo has disabled section headers and includes Custom Actions
+    cb_hk = ComboBox()
+    populate_grouped_hotkey_action_combo(cb_hk, controller.settings, custom_id)
+    header_items = [it for it in cb_hk.items if not it.isEnabled]
+    assert len(header_items) >= 5
+    assert cb_hk.currentData() == custom_id
+
+    # Grouped quick menu combo also includes Custom Actions
+    cb_qm = ComboBox()
+    populate_grouped_snip_action_combo(cb_qm, controller.settings, custom_id)
+    assert cb_qm.currentData() == custom_id
+
+    # Executing a binding with a custom task routes to run_custom_task
+    spy = Mock(return_value=True)
+    controller.run_custom_task = spy  # type: ignore[method-assign]
+    assert controller.execute_task_binding({"action": custom_id, "enabled": True}) is True
+    spy.assert_called_once()
+    assert spy.call_args.args[0]["id"] == custom_id
+
+
+def test_custom_task_pipeline_runner_and_builder_ui(controller, app, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from PyQt6.QtCore import QEventLoop
+    from PyQt6.QtWidgets import QWidget
+
+    from screen_translate.core.custom_tasks import CUSTOM_TASK_PRESETS, CustomTaskRunner
+    from screen_translate.ui.pages.settings.custom_task_dialog import (
+        CustomActionEditorDialog,
+        CustomActionsManagerDialog,
+    )
+
+    # 1. Verify visual Pipeline Builder dialog: add steps, move, apply preset, serialize
+    dlg = CustomActionEditorDialog(controller)
+    mgr = CustomActionsManagerDialog(controller)
+    try:
+        initial_steps = dlg.step_list.count()
+        dlg.add_step("delay")
+        assert dlg.step_list.count() == initial_steps + 1
+        dlg._apply_preset(CUSTOM_TASK_PRESETS[0])
+        res = dlg.result_action()
+        assert res["name"] == CUSTOM_TASK_PRESETS[0]["name"]
+        assert len(res["steps"]) == len(CUSTOM_TASK_PRESETS[0]["steps"])
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        mgr.close()
+        mgr.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+    # 2. Execute a real multi-step pipeline end-to-end (hide -> delay -> save_image -> ocr -> translate -> copy_text -> show)
+    fake_main = QWidget()
+    fake_main.show()
+    fake_cap = QWidget()
+    fake_cap.hide()
+    controller.main_window = fake_main  # type: ignore[assignment]
+    controller.capture_window = fake_cap  # type: ignore[assignment]
+
+    fake_trans_backend = SimpleNamespace(
+        translate=lambda text, src, tgt: "Hello",
+    )
+    monkeypatch.setattr(
+        controller.ocr,
+        "run_sync_ocr",
+        lambda img, sel, ov, run_id, *, ocr_engine=None, lens=False: ("こんにちは", []),
+    )
+    controller._backends["mock-trans"] = fake_trans_backend  # type: ignore[assignment]
+    copied: list[str] = []
+    monkeypatch.setattr("screen_translate.core.custom_tasks.pyperclip.copy", copied.append)
+
+    task_def = {
+        "id": "custom:test-pipeline",
+        "name": "Test Pipeline",
+        "icon": "mdi6.star-outline",
+        "steps": [
+            {"type": "hide_window", "target": "main"},
+            {"type": "delay", "ms": 10},
+            {"type": "save_image", "folder": str(tmp_path)},
+            {"type": "copy_image"},
+            {"type": "ocr", "engine": "Tesseract", "source_lang": "ja", "lens": False},
+            {"type": "translate", "engine": "mock-trans", "source_lang": "ja", "target_lang": "en"},
+            {"type": "copy_text", "which": "translated"},
+            {"type": "show_window", "target": "capture"},
+        ],
+    }
+
+    loop = QEventLoop()
+    outcome: list[tuple[bool, str]] = []
+    runner = CustomTaskRunner(
+        controller,
+        task_def,
+        initial_image=Image.new("RGB", (120, 60), (40, 50, 60)),
+    )
+    runner.finished.connect(lambda ok, msg: (outcome.append((ok, msg)), loop.quit()))
+    try:
+        runner.start()
+        loop.exec()
+        assert outcome == [(True, "")]
+        assert not fake_main.isVisible()
+        assert fake_cap.isVisible()
+        assert runner.ctx.saved_image_path and tmp_path in list(
+            __import__("pathlib").Path(runner.ctx.saved_image_path).parents
+        )
+        assert runner.ctx.ocr_text == "こんにちは"
+        assert runner.ctx.translated_text == "Hello"
+        assert copied == ["Hello"]
+    finally:
+        controller.main_window = None
+        controller.capture_window = None
+        fake_main.close()
+        fake_main.deleteLater()
+        fake_cap.close()
+        fake_cap.deleteLater()
+        runner.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
+def test_backup_export_import_selective_categories_and_credentials_guard(controller, app):
+    from screen_translate.ui.pages.settings.backup import (
+        BackupTransferWidget,
+        apply_settings_import_payload,
+        build_settings_export_payload,
+    )
+
+    controller.settings.set("theme", "Light")
+    controller.settings.set("openrouter_api_key", "sk-secret-test-key")
+    controller.settings.set("capture_window_border_color", "#ff00aa")
+
+    # Export without credentials excludes API keys by default
+    payload_safe = build_settings_export_payload(
+        controller.settings,
+        {"general", "capture", "translation"},
+        include_credentials=False,
+    )
+    assert payload_safe["settings"]["theme"] == "Light"
+    assert payload_safe["settings"]["capture_window_border_color"] == "#ff00aa"
+    assert "openrouter_api_key" not in payload_safe["settings"]
+
+    # Export with credentials includes API keys when explicitly enabled
+    payload_with_creds = build_settings_export_payload(
+        controller.settings,
+        {"translation"},
+        include_credentials=True,
+    )
+    assert payload_with_creds["settings"]["openrouter_api_key"] == "sk-secret-test-key"
+
+    # Selective import restores only chosen categories
+    controller.settings.set("theme", "Dark")
+    controller.settings.set("capture_window_border_color", "#111111")
+    written = apply_settings_import_payload(controller.settings, payload_safe, {"capture"})
+    assert written > 0
+    assert controller.settings.get("capture_window_border_color") == "#ff00aa"
+    assert controller.settings.get("theme") == "Dark"
+
+    # Backup page loads cleanly inside SettingsPage
+    settings_page = SettingsPage(controller)
+    try:
+        settings_page.open_page("Backup & Transfer")
+        app.processEvents()
+        backup_widget = settings_page.findChild(BackupTransferWidget)
+        assert backup_widget is not None
+        assert backup_widget.load_import_payload_from_dict(payload_safe, "test.json") is True
+        assert backup_widget.btn_import.isEnabled()
+    finally:
+        if settings_page._nav_refresh_timer.isActive():
+            settings_page._nav_refresh_timer.stop()
+        settings_page.close()
+        settings_page.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
 def test_capture_window_renders_lens_overlay_in_place_and_keybind_supports_capture_lens(controller, app):
     from unittest.mock import Mock
 

@@ -38,7 +38,6 @@ from screen_translate.core.ocr.catalog import OCR_ENGINES
 from screen_translate.ui.hotkeys import (
     AFTER_CAPTURE_ACTIONS,
     HOTKEY_ACTION_CLI,
-    HOTKEY_ACTIONS,
     SNIP_BUTTON_COLOR_PRESETS,
     SNIP_FG_COLOR_PRESETS,
     SNIP_MENU_ACTIONS,
@@ -49,6 +48,8 @@ from screen_translate.ui.hotkeys import (
     normalize_ipc_name,
     normalize_snip_menu_item,
     normalize_task_settings,
+    populate_grouped_hotkey_action_combo,
+    populate_grouped_snip_action_combo,
     resolve_snip_item_colors,
 )
 from screen_translate.ui.theme.style_sheet import StyleSheet
@@ -192,14 +193,9 @@ class HotkeyTaskDialog(QDialog):
             form.setSpacing(10)
 
             self._cb_action = ComboBox(page)
-            for act_id, label, _cli in HOTKEY_ACTIONS:
-                self._cb_action.addItem(
-                    label,
-                    icon=load_qta_icon(default_icon_for_action(act_id)),
-                    userData=act_id,
-                )
-            idx = self._cb_action.findData(action)
-            self._cb_action.setCurrentIndex(max(0, idx))
+            populate_grouped_hotkey_action_combo(
+                self._cb_action, self.controller.settings, action, with_icons=True
+            )
             self._cb_action.currentIndexChanged.connect(self._on_action_changed)
 
             self._ed_desc = LineEdit(page)
@@ -261,14 +257,9 @@ class HotkeyTaskDialog(QDialog):
             form.setSpacing(10)
 
             self._cb_menu_action = ComboBox(page)
-            for act_id, label in SNIP_MENU_ACTIONS:
-                self._cb_menu_action.addItem(
-                    label,
-                    icon=load_qta_icon(default_icon_for_action(act_id)),
-                    userData=act_id,
-                )
-            m_idx = self._cb_menu_action.findData(menu_action)
-            self._cb_menu_action.setCurrentIndex(max(0, m_idx))
+            populate_grouped_snip_action_combo(
+                self._cb_menu_action, self.controller.settings, menu_action, with_icons=True
+            )
             self._cb_menu_action.currentIndexChanged.connect(self._on_menu_action_changed)
 
             self._ed_menu_label = LineEdit(page)
@@ -877,3 +868,4 @@ class SnipMenuEditorDialog(QDialog):
     def _save_and_accept(self) -> None:
         self.editor.save()
         self.accept()
+

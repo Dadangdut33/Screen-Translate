@@ -30,7 +30,6 @@ from qfluentwidgets import (
 
 from screen_translate.ui.hotkeys import (
     HOTKEY_ACTION_CLI,
-    HOTKEY_ACTIONS,
     binding_action_summary,
     binding_display_title,
     binding_icon,
@@ -41,11 +40,13 @@ from screen_translate.ui.hotkeys import (
     normalize_binding,
     normalize_ipc_name,
     platform_hotkey_status,
+    populate_grouped_hotkey_action_combo,
     save_hotkey_bindings,
 )
 from screen_translate.ui.widgets import InfoBannerCard, load_qta_icon
 
 from .common import confirm_action, confirm_reset_defaults
+from .custom_task_dialog import CustomActionsManagerDialog
 from .hotkey_task_dialog import HotkeyTaskDialog, SnipMenuEditorDialog
 
 _QT_KEY_NAMES: dict[int, str] = {
@@ -336,7 +337,7 @@ class HotkeyBindingsEditor(QWidget):
         self.btn_remove.setIcon(load_qta_icon("mdi6.delete-outline"))
         self.btn_remove.clicked.connect(self.remove_selected_binding)
 
-        self.btn_edit_task = PushButton("Edit task…", self)
+        self.btn_edit_task = PushButton("Edit", self)
         self.btn_edit_task.setObjectName("hotkey_edit_task_button")
         self.btn_edit_task.setIcon(load_qta_icon("mdi6.cog-outline"))
         self.btn_edit_task.clicked.connect(self.edit_selected_task)
@@ -354,15 +355,15 @@ class HotkeyBindingsEditor(QWidget):
         self.btn_move_down.setToolTip("Move down")
         self.btn_move_down.clicked.connect(lambda: self.move_selected_binding(1))
 
-        self.btn_quick_menu = PushButton("Edit Quick Menu", self)
-        self.btn_quick_menu.setObjectName("hotkey_quick_menu_button")
-        self.btn_quick_menu.setIcon(load_qta_icon("mdi6.menu"))
-        self.btn_quick_menu.setToolTip(
-            "Customize buttons and icons shown in the Snip action menu"
+        self.btn_custom_actions = PushButton("Custom Tasks", self)
+        self.btn_custom_actions.setObjectName("hotkey_custom_actions_button")
+        self.btn_custom_actions.setIcon(load_qta_icon("mdi6.star-plus-outline"))
+        self.btn_custom_actions.setToolTip(
+            "Create or edit reusable custom tasks for Hotkeys and Quick Menu"
         )
-        self.btn_quick_menu.clicked.connect(self.open_quick_menu_editor)
+        self.btn_custom_actions.clicked.connect(self.open_custom_actions_manager)
 
-        self.btn_reset = PushButton("Reset…", self)
+        self.btn_reset = PushButton("Reset", self)
         self.btn_reset.setObjectName("hotkey_reset_button")
         self.btn_reset.setIcon(load_qta_icon("mdi6.refresh"))
         self.btn_reset.clicked.connect(self.reset_defaults)
@@ -378,9 +379,9 @@ class HotkeyBindingsEditor(QWidget):
             toolbar.addWidget(widget)
         toolbar.addStretch(1)
         if not compact:
-            toolbar.addWidget(self.btn_quick_menu)
+            toolbar.addWidget(self.btn_custom_actions)
         else:
-            self.btn_quick_menu.hide()
+            self.btn_custom_actions.hide()
         toolbar.addWidget(self.btn_reset)
         layout.addLayout(toolbar)
 
@@ -429,6 +430,19 @@ class HotkeyBindingsEditor(QWidget):
         mgr = getattr(self.controller, "hotkey_manager", None)
         if mgr is not None and hasattr(mgr, "status_changed"):
             mgr.status_changed.connect(self._refresh_banner)
+
+    def _reset_table_scroll(self) -> None:
+        """Reset horizontal scroll to the left edge and force cell widgets to realign."""
+        hbar = self.table.horizontalScrollBar()
+        if hbar is not None:
+            hbar.setValue(0)
+        self.table.updateGeometries()
+        self.table.viewport().update()
+
+    def showEvent(self, event: Any) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        self._reset_table_scroll()
+        QTimer.singleShot(0, self._reset_table_scroll)
 
     def _refresh_banner(self) -> None:
         status = platform_hotkey_status()
@@ -501,10 +515,9 @@ class HotkeyBindingsEditor(QWidget):
             task_wrap.setProperty("actionValue", str(entry.get("action", "snip")))
         else:
             action_combo = ComboBox(task_wrap)
-            for action_id, label, _cli in HOTKEY_ACTIONS:
-                action_combo.addItem(label, userData=action_id)
-            idx = action_combo.findData(str(entry.get("action", "snip")))
-            action_combo.setCurrentIndex(max(0, idx))
+            populate_grouped_hotkey_action_combo(
+                action_combo, self.s, str(entry.get("action", "snip")), with_icons=False
+            )
             action_combo.currentIndexChanged.connect(
                 lambda _i, r=row: self._on_row_action_changed(r)
             )
@@ -521,7 +534,7 @@ class HotkeyBindingsEditor(QWidget):
         self.table.setCellWidget(row, 1, task_wrap)
 
         action_id = str(entry.get("action", "snip"))
-        action_item = QTableWidgetItem(binding_action_summary(entry))
+        action_item = QTableWidgetItem(binding_action_summary(entry, self.s))
         action_item.setFlags(action_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
         action_item.setToolTip(f"Built-in CLI: screen-translate --action {HOTKEY_ACTION_CLI.get(action_id, action_id)}")
         self.table.setItem(row, 2, action_item)
@@ -764,6 +777,11 @@ class HotkeyBindingsEditor(QWidget):
             save_hotkey_bindings(self.s, self._bindings)
             self.reload_from_settings(select_row=row)
             self._reload_manager()
+
+    def open_custom_actions_manager(self) -> None:
+        dlg = CustomActionsManagerDialog(self.controller, self)
+        dlg.exec()
+        self.reload_from_settings(select_row=max(0, self.table.currentRow()))
 
     def open_quick_menu_editor(self) -> None:
         """Open the dedicated Quick Menu settings page, or fall back to modal dialog."""

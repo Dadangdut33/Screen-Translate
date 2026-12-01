@@ -339,6 +339,8 @@ class AppController(QObject):
         self._pending_lens_rect: QRect | None = None
         self._pending_lens_blocks: list[OCRTextBlock] = []
         self._pending_lens_in_capture_window: bool = False
+        self._capture_window_was_visible_before_region: bool = False
+        self._active_custom_runners: list[Any] = []
         self._lens_overlays: list[LensOverlayWindow] = []
         self._libre_server_process: QProcess | None = None
         self._libre_server_port: str = ""
@@ -948,9 +950,31 @@ class AppController(QObject):
         if not self.capture_region_overlays:
             logger.warning("No capture region overlays available")
             return False
+        self._capture_window_was_visible_before_region = bool(
+            self.capture_window is not None and self.capture_window.isVisible()
+        )
+        if self._capture_window_was_visible_before_region and self.capture_window is not None:
+            self.capture_window.hide()
         for overlay in self.capture_region_overlays:
             overlay.start_selection()
         return True
+
+    def finish_capture_region_selection(self) -> None:
+        """Restore CaptureWindow after virtual region selection and sync it to the chosen region."""
+        was_visible = self._capture_window_was_visible_before_region
+        self._capture_window_was_visible_before_region = False
+        if self.capture_window is None:
+            return
+        if (
+            str(self.settings.get("capture_mode", "Floating Window")) == "Virtual Overlay"
+            and self._capture_region_rect is not None
+            and not self._capture_region_rect.isEmpty()
+        ):
+            self.capture_window.setGeometry(self._capture_region_rect)
+        self.capture_window.refresh_appearance()
+        if was_visible:
+            self.capture_window.show()
+            self.capture_window.raise_()
 
     def is_selected_source_ocr_compatible(self, selected_lang: str | None = None, backend_name: str | None = None) -> bool:
         selected = selected_lang or str(self.settings.get("sourceLang", "auto"))
@@ -1198,7 +1222,13 @@ class AppController(QObject):
             blocks.append(TranslatedBlock(blk, translated, bg_rgb, fg_rgb))
 
         if in_capture_window and self.capture_window is not None:
-            self.capture_window.show_lens_result(image, blocks, original_text, translated_text)
+            self.capture_window.show_lens_result(
+                image,
+                blocks,
+                original_text,
+                translated_text,
+                anchor_rect=anchor_rect,
+            )
             return
 
         for existing in list(self._lens_overlays):
@@ -1647,12 +1677,50 @@ class AppController(QObject):
             pyperclip.copy(text)
         return text
 
+    def run_custom_task(
+        self,
+        task_def: dict[str, Any],
+        *,
+        initial_image: Any = None,
+        anchor_rect: QRect | None = None,
+    ) -> bool:
+        """Execute a multi-step Custom Task pipeline asynchronously."""
+        from screen_translate.core.custom_tasks import CustomTaskRunner
+
+        runner = CustomTaskRunner(
+            self,
+            task_def,
+            initial_image=initial_image,
+            anchor_rect=anchor_rect,
+            parent=self,
+        )
+        self._active_custom_runners.append(runner)
+
+        def _cleanup(_ok: bool, _msg: str, r: Any = runner) -> None:
+            if r in self._active_custom_runners:
+                self._active_custom_runners.remove(r)
+            r.deleteLater()
+
+        runner.finished.connect(_cleanup)
+        runner.start()
+        return True
+
     def execute_task_binding(self, binding: dict[str, Any]) -> bool:
         """Execute a hotkey task binding with its custom workflow overrides."""
-        from screen_translate.ui.hotkeys import binding_task_settings
+        from screen_translate.ui.hotkeys import (
+            binding_task_settings,
+            find_custom_action,
+            is_custom_action_id,
+        )
 
         action = str(binding.get("action", "snip")).strip()
         task_settings = binding_task_settings(binding)
+
+        if is_custom_action_id(action):
+            custom = find_custom_action(self.settings, action)
+            if custom is None:
+                return False
+            return self.run_custom_task(custom)
 
         if action == "show_main":
             if self.main_window is not None:
@@ -1821,9 +1889,17 @@ class AppController(QObject):
         task_context: dict[str, Any] | None = None,
     ) -> None:
         """Dispatch a chosen quick-menu action for a captured snip region."""
+        from screen_translate.ui.hotkeys import find_custom_action, is_custom_action_id
+
         ctx = dict(task_context) if task_context is not None else (
             dict(self._active_task_context) if self._active_task_context is not None else None
         )
+        if is_custom_action_id(action):
+            custom = find_custom_action(self.settings, action)
+            if custom is None:
+                return
+            self.run_custom_task(custom, initial_image=pil_image, anchor_rect=anchor_rect)
+            return
         self._active_task_context = ctx
 
         if self._resolve_after_flag("copy_image", False, task_context=ctx) and action != "copy_image":
