@@ -11,6 +11,9 @@ import sys
 import time
 from typing import Any
 
+# Enable CPython's experimental JIT when running on a JIT-enabled build (and propagate to child workers).
+os.environ.setdefault("PYTHON_JIT", "1")
+
 from PyQt6.QtCore import (
     QCoreApplication,
     QEventLoop,
@@ -47,7 +50,6 @@ from screen_translate.ui.pages import (
     LogPage,
     MainWindow,
     OCRImagesPage,
-    SettingsPage,
 )
 from screen_translate.ui.pages.main_window import _APP_NAME
 from screen_translate.ui.theme.utils import load_icon
@@ -221,6 +223,8 @@ def main() -> None:
                 """Build settings when requested, including after a tray-only startup."""
                 if controller.settings_page is not None:
                     return
+                from screen_translate.ui.pages.settings_page import SettingsPage
+
                 settings_page = SettingsPage(controller)
                 controller.settings_page = settings_page
                 main_win.register_settings_page(settings_page)

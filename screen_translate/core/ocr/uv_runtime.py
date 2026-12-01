@@ -6,11 +6,9 @@ import os
 import platform
 import shutil
 import sys
-import tarfile
 import tempfile
 import threading
 import time
-import zipfile
 from collections.abc import Callable
 from pathlib import Path
 
@@ -173,9 +171,13 @@ def _install_uv_from_release_archive(
         extract_dir = staging / "extracted"
         extract_dir.mkdir(parents=True, exist_ok=True)
         if asset_name.endswith(".zip"):
+            import zipfile
+
             with zipfile.ZipFile(archive_path, "r") as zf:
                 zf.extractall(extract_dir)
         else:
+            import tarfile
+
             with tarfile.open(archive_path, "r:gz") as tf:
                 tf.extractall(extract_dir, filter="data")
 

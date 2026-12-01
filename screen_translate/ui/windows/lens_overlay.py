@@ -7,7 +7,6 @@ import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import numpy as np
 from PIL import Image
 from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer
 from PyQt6.QtGui import (
@@ -60,6 +59,8 @@ class TranslatedBlock:
 
 def sample_region_colors(image: Image.Image, block: OCRTextBlock) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
     """Sample dominant border background RGB around *block* and choose contrasting text RGB."""
+    import numpy as np
+
     rgb = image.convert("RGB")
     arr = np.asarray(rgb)
     img_h, img_w = arr.shape[:2]

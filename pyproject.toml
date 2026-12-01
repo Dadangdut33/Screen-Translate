@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=84.0.0", "wheel>=0.48.0"]
+requires = ["setuptools>=84.2.1", "wheel>=0.48.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,26 +8,26 @@ version = "3.0.0"
 description = "A screen OCR and translation desktop application"
 readme = "readme.md"
 license = "MIT"
-requires-python = ">=3.12"
+requires-python = ">=3.14,<3.15"
 dependencies = [
-    "pyqt6>=6.11.0",
+    "pyqt6>=6.12.1",
     "pytesseract>=0.3.13",
-    "Pillow>=12.3.0",
+    "Pillow>=13.0.0",
     "translators>=6.0.4",
     "argostranslate>=1.11.0",
-    "deepl>=1.32.0",
-    "arabic-reshaper>=3.0.1",
+    "deepl>=2.0.0",
+    "arabic-reshaper>=3.1.0",
     "pyperclip>=1.11.0",
     "pynput>=1.8.2",
-    "platformdirs>=4.11.7",
+    "platformdirs>=4.14.9",
     "requests>=2.34.2",
     "pycountry>=26.2.16",
     "pyqt6-fluent-widgets>=1.11.3",
-    "opencv-python>=5.0.0.93",
-    "numpy>=2.5.2",
-    "loguru>=0.7.3",
+    "opencv-python>=5.1.0.95",
+    "numpy>=2.5.5",
+    "loguru>=0.8.0",
     "qtawesome>=1.4.2",
-    "semver>=3.0.4",
+    "semver>=3.2.0",
 ]
 
 [project.scripts]
@@ -46,14 +46,14 @@ screen_translate = ["assets/*", "ui/qss/*/*.qss"]
 
 [tool.ruff]
 line-length = 120
-target-version = "py312"
+target-version = "py314"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "C4", "RUF"]
 ignore = ["E501"]
 
 [tool.mypy]
-python_version = "3.12"
+python_version = "3.14"
 explicit_package_bases = true
 strict = true
 ignore_missing_imports = true
@@ -63,8 +63,8 @@ testpaths = ["tests"]
 
 [dependency-groups]
 dev = [
-    "pytest>=9.1.1",
-    "pyinstaller>=6.22.2",
-    "ruff>=0.16.6",
-    "mypy>=2.3.1",
+    "pytest>=9.2.0",
+    "pyinstaller>=6.22.3",
+    "ruff>=0.17.6",
+    "mypy>=2.4.1",
 ]

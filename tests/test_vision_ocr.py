@@ -250,16 +250,17 @@ def test_uv_bootstrap_precedes_runtime_setup_in_worker(controller, app, monkeypa
     assert bool(finished[0][2]) == fails
 
 
-def test_vision_settings_copy_and_edit_invalidate_readiness(controller, app):
+def test_vision_settings_copy_and_edit_invalidate_readiness(controller, app, monkeypatch):
+    from screen_translate.ui.pages.settings import vision as vision_settings
     from screen_translate.ui.pages.settings.vision import VisionSettings
 
+    monkeypatch.setattr(vision_settings, "confirm_action", lambda *a, **kw: True)
     controller.settings.set("openrouter_base_url", "https://openrouter.ai/api/v1")
-    controller.settings.set("openrouter_model", "provider/image-model")
     controller.settings.set("openrouter_api_key", "test-key")
     page = VisionSettings(SimpleNamespace(controller=controller, s=controller.settings))
     try:
-        page.copy_connection("openrouter")
-        assert page.fields["model"].text() == "provider/image-model"
+        page.apply_openrouter_free_preset()
+        assert page.fields["model"].text() == "openrouter/free"
         assert controller.settings.get("vision_api_key") == "test-key"
         assert page.test_button.isEnabled()
         controller.settings.set("vision_verified_config", controller.ocr.vision_config().fingerprint())

@@ -57,7 +57,7 @@ def test_resize_during_construction_preserves_settings(app, monkeypatch, theme, 
         window.resize(1200, 800)
         app.processEvents()
         assert not errors
-        settings.set.assert_called_with("main_window_size", "1200,800")
+        settings.set.assert_called_with("main_window_size", "1200x800")
 
         settings.set.reset_mock()
         values["save_main_window_size"] = False

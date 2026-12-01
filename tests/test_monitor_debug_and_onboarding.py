@@ -22,14 +22,18 @@ from screen_translate.ui.windows.ocr_onboarding import OCROnboardingWindow
 
 @pytest.fixture
 def controller(app, monkeypatch, tmp_path):
-    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(
+        settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini")
+    )
     monkeypatch.setattr(
         "screen_translate.core.ocr.catalog.version_cache_path",
         lambda: tmp_path / "ocr_versions_cache.json",
     )
     monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
     monkeypatch.setattr(OCRController, "refresh", lambda self, engine: None)
-    monkeypatch.setattr(OCRController, "ensure_versions_loaded", lambda self, engine, force=False: None)
+    monkeypatch.setattr(
+        OCRController, "ensure_versions_loaded", lambda self, engine, force=False: None
+    )
     ctrl = AppController(SettingsManager())
     yield ctrl
     ctrl.ocr._closed = True
@@ -43,7 +47,9 @@ def controller(app, monkeypatch, tmp_path):
     app.processEvents()
 
 
-def test_onboarding_card_click_goes_directly_to_setup_and_keybinds_step(controller, app):
+def test_onboarding_card_click_goes_directly_to_setup_and_keybinds_step(
+    controller, app
+):
     onboarding = OCROnboardingWindow(controller)
     try:
         # Step 1: Welcome
@@ -119,7 +125,9 @@ def test_onboarding_card_click_goes_directly_to_setup_and_keybinds_step(controll
         app.processEvents()
 
 
-def test_redo_onboarding_resets_flag_and_starts_at_step_one(controller, app, monkeypatch):
+def test_redo_onboarding_resets_flag_and_starts_at_step_one(
+    controller, app, monkeypatch
+):
     for method in ("_build_tray", "_connect_signals", "_restore_state"):
         monkeypatch.setattr(MainWindow, method, lambda self: None)
 
@@ -183,7 +191,9 @@ def _make_fake_screen(name: str, rect: QRect, color: QColor):
         def refreshRate(self) -> float:
             return 60.0
 
-        def grabWindow(self, wid: int, x: int = 0, y: int = 0, w: int = -1, h: int = -1) -> QPixmap:
+        def grabWindow(
+            self, wid: int, x: int = 0, y: int = 0, w: int = -1, h: int = -1
+        ) -> QPixmap:
             self.calls.append((wid, x, y, w, h))
             pw = rect.width() if w < 0 else w
             ph = rect.height() if h < 0 else h
@@ -194,10 +204,16 @@ def _make_fake_screen(name: str, rect: QRect, color: QColor):
     return _FakeScreen()
 
 
-def test_capture_rect_image_uses_screen_local_coords_on_negative_secondary_monitor(app, monkeypatch):
+def test_capture_rect_image_uses_screen_local_coords_on_negative_secondary_monitor(
+    app, monkeypatch
+):
     primary = _make_fake_screen("Primary", QRect(0, 0, 1920, 1080), QColor(20, 40, 60))
-    secondary = _make_fake_screen("LeftMon", QRect(-1920, 0, 1920, 1080), QColor(200, 100, 50))
-    monkeypatch.setattr(QGuiApplication, "screens", staticmethod(lambda: [primary, secondary]))
+    secondary = _make_fake_screen(
+        "LeftMon", QRect(-1920, 0, 1920, 1080), QColor(200, 100, 50)
+    )
+    monkeypatch.setattr(
+        QGuiApplication, "screens", staticmethod(lambda: [primary, secondary])
+    )
     monkeypatch.setattr(QGuiApplication, "primaryScreen", staticmethod(lambda: primary))
 
     # Capture rect entirely on the left secondary monitor at (-1820, 100, 300, 200)
@@ -215,8 +231,12 @@ def test_capture_rect_image_uses_screen_local_coords_on_negative_secondary_monit
 
 def test_capture_rect_image_stitches_across_multiple_monitors(app, monkeypatch):
     primary = _make_fake_screen("Primary", QRect(0, 0, 100, 100), QColor(0, 0, 255))
-    secondary = _make_fake_screen("LeftMon", QRect(-100, 0, 100, 100), QColor(255, 0, 0))
-    monkeypatch.setattr(QGuiApplication, "screens", staticmethod(lambda: [primary, secondary]))
+    secondary = _make_fake_screen(
+        "LeftMon", QRect(-100, 0, 100, 100), QColor(255, 0, 0)
+    )
+    monkeypatch.setattr(
+        QGuiApplication, "screens", staticmethod(lambda: [primary, secondary])
+    )
     monkeypatch.setattr(QGuiApplication, "primaryScreen", staticmethod(lambda: primary))
 
     img = screen_capture.capture_rect_image(
@@ -232,7 +252,9 @@ def test_capture_rect_image_stitches_across_multiple_monitors(app, monkeypatch):
     assert img.getpixel((90, 10)) == (0, 0, 255)
 
 
-def test_sync_screen_overlays_adapts_dynamically_to_monitor_changes(controller, app, monkeypatch):
+def test_sync_screen_overlays_adapts_dynamically_to_monitor_changes(
+    controller, app, monkeypatch
+):
     s1 = _make_fake_screen("Disp1", QRect(0, 0, 1920, 1080), QColor(10, 10, 10))
     s2 = _make_fake_screen("Disp2", QRect(1920, 0, 1280, 720), QColor(20, 20, 20))
 
@@ -265,7 +287,10 @@ def test_monitor_debug_page_renders_and_runs_capture_diagnostic(controller, app,
         debug_widget = settings_page.findChild(MonitorDebugWidget)
         assert debug_widget is not None
         assert debug_widget.table.rowCount() == len(QGuiApplication.screens())
-        assert "Screen Translate Monitor & Capture Diagnostics" in debug_widget.build_diagnostic_report()
+        assert (
+            "Screen Translate Monitor & Capture Diagnostics"
+            in debug_widget.build_diagnostic_report()
+        )
 
         # Run capture diagnostic on selected monitor
         debug_widget._test_selected_monitor()
@@ -295,11 +320,14 @@ def test_text_only_skips_ocr_setup_and_os_page_mentions_monitor_debug(controller
         assert onboarding.pages.currentWidget() is onboarding._os_capture_page
         # Verify OS & Capture page informs user about Settings -> Monitor Debug
         os_texts = " ".join(
-            lbl.text() for lbl in onboarding._os_capture_page.findChildren(type(onboarding.status))
+            lbl.text()
+            for lbl in onboarding._os_capture_page.findChildren(type(onboarding.status))
         )
         assert "Monitor Debug" in os_texts or any(
             "Monitor Debug" in getattr(w, "text", lambda: "")()
-            for w in onboarding._os_capture_page.findChildren(QApplication.desktopSettingsAware and object)
+            for w in onboarding._os_capture_page.findChildren(
+                QApplication.desktopSettingsAware and object
+            )
             if callable(getattr(w, "text", None))
         )
 
@@ -349,13 +377,17 @@ def test_onboarding_status_clears_stale_warning_when_any_ocr_is_ready(controller
         app.processEvents()
 
 
-def test_neural_ocr_install_uv_wording_and_missing_uv_link(controller, app, monkeypatch):
+def test_neural_ocr_install_uv_wording_and_missing_uv_link(
+    controller, app, monkeypatch
+):
     from types import SimpleNamespace
 
     from screen_translate.ui.pages.settings import neural_ocr
 
     monkeypatch.setattr(neural_ocr, "find_uv", lambda: None)
-    page = neural_ocr.NeuralOCRSettings(SimpleNamespace(controller=controller, s=controller.settings), "PaddleOCR")
+    page = neural_ocr.NeuralOCRSettings(
+        SimpleNamespace(controller=controller, s=controller.settings), "PaddleOCR"
+    )
     try:
         assert "with uv" in page.install.text().lower()
         assert "install uv" in page.uv_status_label.text().lower()
@@ -397,9 +429,15 @@ def test_capture_window_hover_controls_opacity_border_and_context_menu(controlle
         win.set_idle_opacity(0.12)
         win.set_hover_opacity(0.45)
         assert controller.settings.get("capture_window_border_color") == "#ff6600"
-        assert controller.settings.get("capture_window_border_opacity") == pytest.approx(0.6)
-        assert controller.settings.get("capture_window_idle_opacity") == pytest.approx(0.12)
-        assert controller.settings.get("capture_window_hover_opacity") == pytest.approx(0.45)
+        assert controller.settings.get(
+            "capture_window_border_opacity"
+        ) == pytest.approx(0.6)
+        assert controller.settings.get("capture_window_idle_opacity") == pytest.approx(
+            0.12
+        )
+        assert controller.settings.get("capture_window_hover_opacity") == pytest.approx(
+            0.45
+        )
 
         # Full right-click context menu has all expected controls
         menu = win._build_context_menu()
@@ -453,12 +491,19 @@ def test_capture_window_hover_controls_opacity_border_and_context_menu(controlle
         app.processEvents()
 
 
-def test_hotkey_dialog_has_shortcut_recorder_and_table_checkbox_has_fixed_column(controller, app):
+def test_hotkey_dialog_has_shortcut_recorder_and_table_checkbox_has_fixed_column(
+    controller, app
+):
     from screen_translate.ui.pages.settings.hotkey_task_dialog import HotkeyTaskDialog
-    from screen_translate.ui.pages.settings.hotkeys import HotkeyBindingsEditor, ShortcutRecorderButton
+    from screen_translate.ui.pages.settings.hotkeys import (
+        HotkeyBindingsEditor,
+        ShortcutRecorderButton,
+    )
 
     editor = HotkeyBindingsEditor(controller)
-    dlg = HotkeyTaskDialog(controller, {"action": "snip", "shortcut": "ctrl+alt+t"}, is_new=True)
+    dlg = HotkeyTaskDialog(
+        controller, {"action": "snip", "shortcut": "ctrl+alt+t"}, is_new=True
+    )
     try:
         # Column 0 ("On") is fixed at 48px so checkbox never overlaps Column 1's task icon
         assert editor.table.columnWidth(0) == 48
@@ -480,7 +525,9 @@ def test_hotkey_dialog_has_shortcut_recorder_and_table_checkbox_has_fixed_column
         fake_listener = Mock()
         recorder._recording = True
         recorder._listener = fake_listener
-        recorder.focusOutEvent(QFocusEvent(QFocusEvent.Type.FocusOut, Qt.FocusReason.MouseFocusReason))
+        recorder.focusOutEvent(
+            QFocusEvent(QFocusEvent.Type.FocusOut, Qt.FocusReason.MouseFocusReason)
+        )
         assert recorder._recording is False
         assert recorder._listener is None
         fake_listener.stop.assert_called_once()
@@ -499,7 +546,13 @@ def test_capture_window_specific_hotkey_actions_and_labels(controller, app):
     from screen_translate.ui.hotkeys import HOTKEY_ACTION_LABELS
     from screen_translate.ui.windows.capture_window import CaptureWindow
 
-    for key in ("capture", "capture_lens", "capture_ocr", "capture_grab", "capture_toggle"):
+    for key in (
+        "capture",
+        "capture_lens",
+        "capture_ocr",
+        "capture_grab",
+        "capture_toggle",
+    ):
         assert key in HOTKEY_ACTION_LABELS
         assert HOTKEY_ACTION_LABELS[key].startswith("Capture Window:")
 
@@ -510,16 +563,32 @@ def test_capture_window_specific_hotkey_actions_and_labels(controller, app):
         win.trigger_capture = spy  # type: ignore[method-assign]
         controller.capture_unavailable_reason = lambda *_a, **_kw: ""  # type: ignore[method-assign]
 
-        assert controller.execute_task_binding({"action": "capture_ocr", "enabled": True}) is True
+        assert (
+            controller.execute_task_binding({"action": "capture_ocr", "enabled": True})
+            is True
+        )
         assert spy.call_args.kwargs.get("after_action") == "ocr_only"
 
-        assert controller.execute_task_binding({"action": "capture_grab", "enabled": True}) is True
+        assert (
+            controller.execute_task_binding({"action": "capture_grab", "enabled": True})
+            is True
+        )
         assert spy.call_args.kwargs.get("after_action") == "grab_result"
 
         assert not win.isVisible()
-        assert controller.execute_task_binding({"action": "capture_toggle", "enabled": True}) is True
+        assert (
+            controller.execute_task_binding(
+                {"action": "capture_toggle", "enabled": True}
+            )
+            is True
+        )
         assert win.isVisible()
-        assert controller.execute_task_binding({"action": "capture_toggle", "enabled": True}) is True
+        assert (
+            controller.execute_task_binding(
+                {"action": "capture_toggle", "enabled": True}
+            )
+            is True
+        )
         assert not win.isVisible()
     finally:
         win._hover_leave_timer.stop()
@@ -530,7 +599,9 @@ def test_capture_window_specific_hotkey_actions_and_labels(controller, app):
         app.processEvents()
 
 
-def test_virtual_overlay_region_selection_hides_and_syncs_capture_window(controller, app):
+def test_virtual_overlay_region_selection_hides_and_syncs_capture_window(
+    controller, app
+):
     from screen_translate.ui.windows.capture_window import CaptureWindow
 
     controller.settings.set("capture_mode", "Virtual Overlay")
@@ -580,7 +651,12 @@ def test_grouped_dropdown_and_custom_actions_in_hotkeys_and_quick_menu(controlle
                     {"type": "hide_window", "target": "main"},
                     {"type": "capture", "source": "capture_window"},
                     {"type": "ocr", "engine": "", "source_lang": "ja", "lens": True},
-                    {"type": "translate", "engine": "", "source_lang": "ja", "target_lang": "en"},
+                    {
+                        "type": "translate",
+                        "engine": "",
+                        "source_lang": "ja",
+                        "target_lang": "en",
+                    },
                     {"type": "show_lens"},
                 ],
             }
@@ -608,12 +684,16 @@ def test_grouped_dropdown_and_custom_actions_in_hotkeys_and_quick_menu(controlle
     # Executing a binding with a custom task routes to run_custom_task
     spy = Mock(return_value=True)
     controller.run_custom_task = spy  # type: ignore[method-assign]
-    assert controller.execute_task_binding({"action": custom_id, "enabled": True}) is True
+    assert (
+        controller.execute_task_binding({"action": custom_id, "enabled": True}) is True
+    )
     spy.assert_called_once()
     assert spy.call_args.args[0]["id"] == custom_id
 
 
-def test_custom_task_pipeline_runner_and_builder_ui(controller, app, monkeypatch, tmp_path):
+def test_custom_task_pipeline_runner_and_builder_ui(
+    controller, app, monkeypatch, tmp_path
+):
     from types import SimpleNamespace
 
     from PyQt6.QtCore import QEventLoop
@@ -662,7 +742,9 @@ def test_custom_task_pipeline_runner_and_builder_ui(controller, app, monkeypatch
     )
     controller._backends["mock-trans"] = fake_trans_backend  # type: ignore[assignment]
     copied: list[str] = []
-    monkeypatch.setattr("screen_translate.core.custom_tasks.pyperclip.copy", copied.append)
+    monkeypatch.setattr(
+        "screen_translate.core.custom_tasks.pyperclip.copy", copied.append
+    )
 
     task_def = {
         "id": "custom:test-pipeline",
@@ -674,7 +756,12 @@ def test_custom_task_pipeline_runner_and_builder_ui(controller, app, monkeypatch
             {"type": "save_image", "folder": str(tmp_path)},
             {"type": "copy_image"},
             {"type": "ocr", "engine": "Tesseract", "source_lang": "ja", "lens": False},
-            {"type": "translate", "engine": "mock-trans", "source_lang": "ja", "target_lang": "en"},
+            {
+                "type": "translate",
+                "engine": "mock-trans",
+                "source_lang": "ja",
+                "target_lang": "en",
+            },
             {"type": "copy_text", "which": "translated"},
             {"type": "show_window", "target": "capture"},
         ],
@@ -712,9 +799,11 @@ def test_custom_task_pipeline_runner_and_builder_ui(controller, app, monkeypatch
         app.processEvents()
 
 
-def test_backup_export_import_selective_categories_and_credentials_guard(controller, app):
+def test_backup_export_import_selective_categories_and_credentials_guard(
+    controller, app
+):
     from screen_translate.ui.pages.settings.backup import (
-        BackupTransferWidget,
+        BackupImportWidget,
         apply_settings_import_payload,
         build_settings_export_payload,
     )
@@ -744,7 +833,9 @@ def test_backup_export_import_selective_categories_and_credentials_guard(control
     # Selective import restores only chosen categories
     controller.settings.set("theme", "Dark")
     controller.settings.set("capture_window_border_color", "#111111")
-    written = apply_settings_import_payload(controller.settings, payload_safe, {"capture"})
+    written = apply_settings_import_payload(
+        controller.settings, payload_safe, {"capture"}
+    )
     assert written > 0
     assert controller.settings.get("capture_window_border_color") == "#ff00aa"
     assert controller.settings.get("theme") == "Dark"
@@ -752,11 +843,14 @@ def test_backup_export_import_selective_categories_and_credentials_guard(control
     # Backup page loads cleanly inside SettingsPage
     settings_page = SettingsPage(controller)
     try:
-        settings_page.open_page("Backup & Transfer")
+        settings_page.open_page("Backup & Import")
         app.processEvents()
-        backup_widget = settings_page.findChild(BackupTransferWidget)
+        backup_widget = settings_page.findChild(BackupImportWidget)
         assert backup_widget is not None
-        assert backup_widget.load_import_payload_from_dict(payload_safe, "test.json") is True
+        assert (
+            backup_widget.load_import_payload_from_dict(payload_safe, "test.json")
+            is True
+        )
         assert backup_widget.btn_import.isEnabled()
     finally:
         if settings_page._nav_refresh_timer.isActive():
@@ -767,7 +861,9 @@ def test_backup_export_import_selective_categories_and_credentials_guard(control
         app.processEvents()
 
 
-def test_main_window_saved_size_round_trips_through_qsettings_ini(controller, app, monkeypatch):
+def test_main_window_saved_size_round_trips_through_qsettings_ini(
+    controller, app, monkeypatch
+):
     for method in ("_build_tray", "_connect_signals", "_restore_state"):
         monkeypatch.setattr(MainWindow, method, lambda self: None)
 
@@ -814,7 +910,13 @@ def test_settings_sidebar_and_tabs_adapt_to_narrow_window(controller, app):
     page = SettingsPage(controller)
     host.setWidget(page)
     tabs = ScrollableSegmentedWidget()
-    for key, text in (("a", "Tesseract"), ("b", "PaddleOCR"), ("c", "EasyOCR"), ("d", "Unlimited OCR"), ("e", "LLM vision")):
+    for key, text in (
+        ("a", "Tesseract"),
+        ("b", "PaddleOCR"),
+        ("c", "EasyOCR"),
+        ("d", "Unlimited OCR"),
+        ("e", "LLM vision"),
+    ):
         tabs.addItem(key, text)
     try:
         host.resize(740, 600)
@@ -853,7 +955,9 @@ def test_settings_sidebar_and_tabs_adapt_to_narrow_window(controller, app):
         app.processEvents()
 
 
-def test_capture_window_renders_lens_overlay_in_place_and_keybind_supports_capture_lens(controller, app):
+def test_capture_window_renders_lens_overlay_in_place_and_keybind_supports_capture_lens(
+    controller, app
+):
     from unittest.mock import Mock
 
     from screen_translate.core.ocr.base import OCRTextBlock
@@ -869,7 +973,10 @@ def test_capture_window_renders_lens_overlay_in_place_and_keybind_supports_captu
         spy = Mock()
         win.trigger_capture = spy  # type: ignore[method-assign]
         controller.capture_unavailable_reason = lambda *_a, **_kw: ""  # type: ignore[method-assign]
-        assert controller.execute_task_binding({"action": "capture_lens", "enabled": True}) is True
+        assert (
+            controller.execute_task_binding({"action": "capture_lens", "enabled": True})
+            is True
+        )
         spy.assert_called_once()
         assert spy.call_args.kwargs.get("lens") is True
 
@@ -885,7 +992,9 @@ def test_capture_window_renders_lens_overlay_in_place_and_keybind_supports_captu
         assert win._lens_showing_translated is True
         win.toggle_lens_original()
         assert win._lens_showing_translated is False
-        menu_labels = [act.text() for act in win._build_context_menu().actions() if act.text()]
+        menu_labels = [
+            act.text() for act in win._build_context_menu().actions() if act.text()
+        ]
         assert "Clear Lens Overlay" in menu_labels
         win.clear_lens_result()
         assert win.has_lens_result() is False
@@ -898,7 +1007,9 @@ def test_capture_window_renders_lens_overlay_in_place_and_keybind_supports_captu
         app.processEvents()
 
 
-def test_vision_openrouter_free_preset_confirmation_and_full_window_modal_parent(controller, app, monkeypatch):
+def test_vision_openrouter_free_preset_confirmation_and_full_window_modal_parent(
+    controller, app, monkeypatch
+):
     from types import SimpleNamespace
     from unittest.mock import Mock
 
@@ -921,7 +1032,9 @@ def test_vision_openrouter_free_preset_confirmation_and_full_window_modal_parent
     monkeypatch.setattr(settings_common, "MessageBox", _FakeBox)
 
     top_win = QWidget()
-    vision = VisionSettings(SimpleNamespace(controller=controller, s=controller.settings))
+    vision = VisionSettings(
+        SimpleNamespace(controller=controller, s=controller.settings)
+    )
     vision.setParent(top_win)
     try:
         # "Copy compatible settings" button should no longer exist
@@ -932,7 +1045,9 @@ def test_vision_openrouter_free_preset_confirmation_and_full_window_modal_parent
         # Clicking the OpenRouter Free preset icon button confirms using the top-level window parent
         vision.openrouter_preset_button.click()
         assert captured_parents == [top_win]
-        assert controller.settings.get("vision_base_url") == "https://openrouter.ai/api/v1"
+        assert (
+            controller.settings.get("vision_base_url") == "https://openrouter.ai/api/v1"
+        )
         assert controller.settings.get("vision_model") == "openrouter/free"
     finally:
         top_win.close()

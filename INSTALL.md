@@ -67,7 +67,7 @@ uv run pytest
 ```
 
 `uv` manages `.venv` and uses `.python-version`; manual activation is unnecessary.
-Python 3.12+ is declared supported; the repository currently selects Python 3.13.
+Python 3.14 (`>=3.14,<3.15`) is declared in `pyproject.toml` and `.python-version`.
 Native dependency wheels can restrict which OS, architecture, and Python combinations install successfully.
 
 The `dev` dependency group contains pytest, PyInstaller, Ruff, and mypy. The pip

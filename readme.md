@@ -65,31 +65,31 @@ use the source instructions under [Development](#development) until a 3.x releas
 
 ## pipx from a release
 
-Install [pipx](https://pipx.pypa.io/) and Python 3.13. In a **3.x release's Assets**, copy the link to
+Install [pipx](https://pipx.pypa.io/) and Python 3.14. In a **3.x release's Assets**, copy the link to
 `screen_translate-<VERSION>-py3-none-any.whl`. Replace `RELEASE_WHEEL_URL` below with that complete HTTPS link:
 
 ```bash
-pipx install --python 3.13 "RELEASE_WHEEL_URL"
+pipx install --python 3.14 "RELEASE_WHEEL_URL"
 screen-translate
 ```
 
 The link has the form
 `https://github.com/Dadangdut33/Screen-Translate/releases/download/<TAG>/screen_translate-<VERSION>-py3-none-any.whl`.
 Use the actual tag and asset filename; an executable archive is not a Python wheel.
-To move to another release, run `pipx install --force --python 3.13 "NEW_RELEASE_WHEEL_URL"`.
+To move to another release, run `pipx install --force --python 3.14 "NEW_RELEASE_WHEEL_URL"`.
 
 ## uvx from a release
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then use the same wheel asset link:
 
 ```bash
-uvx --python 3.13 --from "RELEASE_WHEEL_URL" screen-translate
+uvx --python 3.14 --from "RELEASE_WHEEL_URL" screen-translate
 ```
 
 uv can download Python automatically. To install a persistent command instead:
 
 ```bash
-uv tool install --python 3.13 "RELEASE_WHEEL_URL"
+uv tool install --python 3.14 "RELEASE_WHEEL_URL"
 screen-translate
 ```
 

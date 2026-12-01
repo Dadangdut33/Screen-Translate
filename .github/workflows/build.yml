@@ -21,11 +21,11 @@ jobs:
       contains(github.event.head_commit.message, '[ci build]')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
       - name: Build Python wheel and source archive
         run: uv build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: python-package
           path: dist/*
@@ -45,12 +45,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Set up Python 3.13
-        uses: actions/setup-python@v5
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v7
         with:
-          python-version: '3.13'
+          python-version: '3.14'
 
       - name: Install system Tesseract (Linux)
         if: runner.os == 'Linux'
@@ -78,11 +78,13 @@ jobs:
       - name: Run tests
         run: pytest tests/ -v
 
-      - name: Build single-file executable (PyInstaller)
+      - name: Build portable directory bundle (PyInstaller --onedir)
         shell: bash
+        env:
+          PYTHON_JIT: "1"
         run: |
           pyinstaller \
-            --onefile \
+            --onedir \
             --windowed \
             --name screen-translate \
             --add-data "pyproject.toml:." \
@@ -91,7 +93,7 @@ jobs:
             --add-data "screen_translate/core/ocr/runtime_worker.py:screen_translate/core/ocr" \
             screen_translate/__main__.py
 
-      - name: Archive executable with a unique platform name
+      - name: Archive executable bundle with a unique platform name
         shell: python
         run: |
           import os
@@ -99,7 +101,7 @@ jobs:
           from pathlib import Path
           system = os.environ['RUNNER_OS']
           arch = os.environ['RUNNER_ARCH']
-          target = {'Windows': 'screen-translate.exe', 'macOS': 'screen-translate.app', 'Linux': 'screen-translate'}[system]
+          target = {'Windows': 'screen-translate', 'macOS': 'screen-translate.app', 'Linux': 'screen-translate'}[system]
           staging = Path('release-content')
           staging.mkdir()
           source = Path('dist') / target
@@ -111,7 +113,7 @@ jobs:
           shutil.make_archive(f'release/screen-translate-{system}-{arch}', 'zip' if system == 'Windows' else 'gztar', staging)
 
       - name: Upload executable archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: screen-translate-${{ matrix.os }}
           path: release/*
@@ -127,12 +129,12 @@ jobs:
 
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist/
 
       - name: Create Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             dist/screen-translate-*/*

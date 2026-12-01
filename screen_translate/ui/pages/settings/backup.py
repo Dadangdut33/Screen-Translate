@@ -1,4 +1,4 @@
-"""Dedicated Backup & Transfer (selective Export / Import Settings) page."""
+"""Dedicated Backup & Import (selective Export / Import Settings) page."""
 
 from __future__ import annotations
 
@@ -194,7 +194,7 @@ def apply_settings_import_payload(
     return written
 
 
-class BackupTransferWidget(QWidget):
+class BackupImportWidget(QWidget):
     """Dedicated settings page for selective Export and Import of app settings."""
 
     def __init__(self, dialog: Any, parent: QWidget | None = None) -> None:
@@ -488,5 +488,5 @@ class BackupTransferWidget(QWidget):
 
 
 def build_backup_page(dialog: Any) -> QWidget:
-    """Build the Backup & Transfer (Export / Import Settings) page."""
-    return BackupTransferWidget(dialog)
+    """Build the Backup & Import (Export / Import Settings) page."""
+    return BackupImportWidget(dialog)
