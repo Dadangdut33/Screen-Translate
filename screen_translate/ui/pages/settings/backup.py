@@ -33,6 +33,7 @@ EXPORT_SCHEMA_VERSION = 1
 CREDENTIAL_KEYS: frozenset[str] = frozenset(
     {
         "vision_api_key",
+        "unlimited_ocr_api_key",
         "openrouter_api_key",
         "openai_compatible_api_key",
         "libre_api_key",
@@ -88,6 +89,8 @@ def classify_setting_key(key: str) -> str:
         or lowered.startswith("paddleocr_")
         or lowered.startswith("easyocr_")
         or lowered.startswith("vision_")
+        or lowered.startswith("unlimited_ocr_")
+        or lowered.startswith("uv_")
     ):
         return "ocr"
     if (
@@ -97,7 +100,8 @@ def classify_setting_key(key: str) -> str:
         or lowered.startswith("show_query_window")
         or lowered.startswith("show_result_window")
         or lowered.startswith("offset")
-        or key in {"keep_image", "save_cropped_image", "suppress_missing_capture_file_errors"}
+        or key
+        in {"keep_image", "save_cropped_image", "suppress_missing_capture_file_errors"}
     ):
         return "capture"
     if (
@@ -133,7 +137,9 @@ def build_settings_export_payload(
         cat = classify_setting_key(key)
         if cat not in categories:
             continue
-        if not include_credentials and (key in CREDENTIAL_KEYS or "api_key" in key.lower()):
+        if not include_credentials and (
+            key in CREDENTIAL_KEYS or "api_key" in key.lower()
+        ):
             continue
         exported[key] = settings.get(key, DEFAULTS.get(key))
 
@@ -179,7 +185,9 @@ def apply_settings_import_payload(
         cat = classify_setting_key(key)
         if cat not in categories:
             continue
-        if not include_credentials and (key in CREDENTIAL_KEYS or "api_key" in key.lower()):
+        if not include_credentials and (
+            key in CREDENTIAL_KEYS or "api_key" in key.lower()
+        ):
             continue
         settings.set(key, value)
         written += 1
@@ -215,9 +223,13 @@ class BackupTransferWidget(QWidget):
         exp_top = QHBoxLayout()
         exp_top.addWidget(StrongBodyLabel("Export Settings", exp_card), 1)
         btn_exp_all = PushButton("Select All", exp_card)
-        btn_exp_all.clicked.connect(lambda: self._set_all_checks(self._export_checks, True))
+        btn_exp_all.clicked.connect(
+            lambda: self._set_all_checks(self._export_checks, True)
+        )
         btn_exp_none = PushButton("Select None", exp_card)
-        btn_exp_none.clicked.connect(lambda: self._set_all_checks(self._export_checks, False))
+        btn_exp_none.clicked.connect(
+            lambda: self._set_all_checks(self._export_checks, False)
+        )
         exp_top.addWidget(btn_exp_all)
         exp_top.addWidget(btn_exp_none)
         exp_vl.addLayout(exp_top)
@@ -239,7 +251,9 @@ class BackupTransferWidget(QWidget):
             exp_grid.addWidget(chk, idx // 2, idx % 2)
         exp_vl.addLayout(exp_grid)
 
-        self.chk_export_creds = CheckBox("Include API keys & credentials (off by default for safety)", exp_card)
+        self.chk_export_creds = CheckBox(
+            "Include API keys & credentials (off by default for safety)", exp_card
+        )
         self.chk_export_creds.setChecked(False)
         exp_vl.addWidget(self.chk_export_creds)
 
@@ -286,7 +300,9 @@ class BackupTransferWidget(QWidget):
             imp_grid.addWidget(chk, idx // 2, idx % 2)
         imp_vl.addLayout(imp_grid)
 
-        self.chk_import_creds = CheckBox("Also import API keys & credentials (if present in file)", imp_card)
+        self.chk_import_creds = CheckBox(
+            "Also import API keys & credentials (if present in file)", imp_card
+        )
         self.chk_import_creds.setChecked(False)
         self.chk_import_creds.setEnabled(False)
         imp_vl.addWidget(self.chk_import_creds)
@@ -320,7 +336,9 @@ class BackupTransferWidget(QWidget):
                 duration=2500,
             )
             return
-        default_name = f"screen-translate-settings-{datetime.now().strftime('%Y%m%d')}.json"
+        default_name = (
+            f"screen-translate-settings-{datetime.now().strftime('%Y%m%d')}.json"
+        )
         path_str, _ = QFileDialog.getSaveFileName(
             self.window(),
             "Export Screen Translate Settings",
@@ -335,7 +353,9 @@ class BackupTransferWidget(QWidget):
             include_credentials=self.chk_export_creds.isChecked(),
         )
         try:
-            Path(path_str).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            Path(path_str).write_text(
+                json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
             InfoBar.success(
                 "Settings exported",
                 f"Exported {len(payload['settings'])} setting(s) across {len(selected)} category(ies).",
@@ -353,13 +373,17 @@ class BackupTransferWidget(QWidget):
                 duration=4000,
             )
 
-    def load_import_payload_from_dict(self, payload: dict[str, Any], source_label: str = "backup.json") -> bool:
+    def load_import_payload_from_dict(
+        self, payload: dict[str, Any], source_label: str = "backup.json"
+    ) -> bool:
         """Load and inspect a parsed backup payload dict into the Import UI."""
         counts = inspect_import_payload(payload)
         if not counts:
             self._loaded_import_payload = None
             self.btn_import.setEnabled(False)
-            self._import_file_lbl.setText(f"{source_label}: No valid settings found in this file.")
+            self._import_file_lbl.setText(
+                f"{source_label}: No valid settings found in this file."
+            )
             return False
 
         self._loaded_import_payload = payload
@@ -414,7 +438,11 @@ class BackupTransferWidget(QWidget):
     def _apply_import(self) -> None:
         if self._loaded_import_payload is None:
             return
-        selected = {cat for cat, chk in self._import_checks.items() if chk.isEnabled() and chk.isChecked()}
+        selected = {
+            cat
+            for cat, chk in self._import_checks.items()
+            if chk.isEnabled() and chk.isChecked()
+        }
         if not selected:
             InfoBar.warning(
                 "Nothing selected",

@@ -26,11 +26,19 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import BodyLabel, CheckBox, ComboBox, LineEdit, SegmentedWidget, TableWidget
+from qfluentwidgets import BodyLabel, CheckBox, ComboBox, LineEdit, TableWidget
 
-from screen_translate.core.ocr.catalog import NEURAL_ENGINES, OCR_ENGINES, VISION_ENGINE, resolve_neural_language
+from screen_translate.core.ocr.catalog import (
+    NEURAL_ENGINES,
+    OCR_ENGINES,
+    UNLIMITED_OCR_ENGINE,
+    VISION_ENGINE,
+    resolve_neural_language,
+)
 from screen_translate.core.ocr.language_compat import resolve_tesseract_language_code
 from screen_translate.core.translation.base import TranslationBackend
+
+from .common import ScrollableSegmentedWidget
 
 if TYPE_CHECKING:
     from screen_translate.ui.pages.settings_page import SettingsPage
@@ -208,7 +216,7 @@ class _OverrideLoader(QObject):
             return
         self.dirty = False
         engine = dialog._override_ocr_engine
-        if engine == VISION_ENGINE:
+        if engine in {VISION_ENGINE, UNLIMITED_OCR_ENGINE}:
             self.request_id += 1
             self._last_key = (engine,)
             dialog._tbl_ocr_overrides.setRowCount(0)
@@ -325,7 +333,7 @@ def select_override_engine(dialog: SettingsPage, engine: str) -> None:
     dialog._override_ocr_sections.setCurrentItem(engine)
     dialog._tbl_ocr_overrides.setHorizontalHeaderLabels(["Code", "Name", "Resolved", f"{engine} Key Override"])
     for control in (dialog._cb_override_backend, dialog._le_ocr_override_search, dialog._chk_show_incompatible):
-        control.setEnabled(engine != VISION_ENGINE)
+        control.setEnabled(engine not in {VISION_ENGINE, UNLIMITED_OCR_ENGINE})
     refresh_ocr_override_table(dialog, dialog._cb_override_backend.currentText())
 
 
@@ -365,7 +373,7 @@ def build_ocr_overrides_page(dialog: SettingsPage) -> QWidget:
     w = QWidget()
     layout = QVBoxLayout(w)
     dialog._override_ocr_engine = dialog.controller.active_ocr_backend_name()
-    dialog._override_ocr_sections = SegmentedWidget()
+    dialog._override_ocr_sections = ScrollableSegmentedWidget(w)
     for engine in OCR_ENGINES:
         dialog._override_ocr_sections.addItem(
             routeKey=engine,

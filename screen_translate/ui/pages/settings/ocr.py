@@ -22,11 +22,12 @@ from qfluentwidgets import (
     ComboBox,
     HyperlinkLabel,
     IndeterminateProgressBar,
+    InfoBar,
+    InfoBarPosition,
     LineEdit,
     MessageBox,
     PrimaryPushButton,
     PushButton,
-    SegmentedWidget,
 )
 
 from screen_translate.config.settings import DEFAULTS
@@ -39,12 +40,14 @@ from screen_translate.core.ocr.tesseract_setup import (
     move_tessdata_files,
     tesseract_language_label,
 )
+from screen_translate.core.ocr.uv_runtime import find_app_uv, find_system_uv, find_uv, uv_directory
 from screen_translate.ui.pages.settings.translation_sections.shared import (
     confirm_directory_move,
     paths_equivalent,
 )
 from screen_translate.ui.widgets import (
     InfoBannerCard,
+    OCRSetupConsole,
     SettingsCardGroup,
     WidgetSettingCard,
     load_qta_icon,
@@ -55,13 +58,16 @@ from screen_translate.ui.widgets.ocr_setup import tesseract_setup_text
 
 from .common import (
     CurrentPageStackedWidget,
+    ScrollableSegmentedWidget,
     bind_combo_with_callback,
     bind_line_with_callback,
     bind_spin,
+    confirm_action,
     confirm_reset_defaults,
 )
 from .neural_ocr import NeuralOCRSettings
 from .ocr_overrides import refresh_ocr_override_table
+from .unlimited_ocr import UnlimitedOCRSettings
 from .vision import VisionSettings
 
 
@@ -108,8 +114,10 @@ class TesseractSettings(QWidget):
         vl.addWidget(
             InfoBannerCard(
                 "Tesseract",
-                "Install Tesseract directly from this app and download any language packs you need, "
-                "or expand alternative manual setup if you prefer to install or locate Tesseract yourself.",
+                "<b>Best for:</b> Fast, lightweight local CPU recognition of <b>clean printed text, UI labels, "
+                "and documents</b> across <b>100+ languages</b> using its LSTM line-recognition engine "
+                "(works best on high-contrast captures).<br>"
+                "Install Tesseract directly from this app and download language packs, or expand alternative manual setup.",
                 self,
                 icon_name="mdi6.text-recognition",
             )
@@ -291,6 +299,8 @@ class TesseractSettings(QWidget):
         self.message.setWordWrap(True)
         self.message.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         activity_layout.addWidget(self.message)
+        self.console = OCRSetupConsole("Tesseract setup output", activity_group)
+        activity_layout.addWidget(self.console)
         activity_buttons = QHBoxLayout()
         activity_buttons.setContentsMargins(0, 0, 0, 0)
         self.refresh_button = PushButton("Refresh OCR status", activity_group)
@@ -744,6 +754,7 @@ class TesseractSettings(QWidget):
     def on_progress(self, engine: str, message: str) -> None:
         if engine == "Tesseract":
             self.message.setText(message)
+            self.console.append_line(message)
 
     def on_update_checked(self, engine: str, payload: object) -> None:
         if engine != "Tesseract" or not isinstance(payload, dict):
@@ -768,8 +779,11 @@ class TesseractSettings(QWidget):
             if action == "check_update":
                 if error:
                     self.message.setText(error)
+                    self.console.append_line(f"ERROR: {error}")
                 return
-            self.message.setText(error or f"{action.capitalize()} completed.")
+            summary = error or f"{action.capitalize()} completed."
+            self.message.setText(summary)
+            self.console.append_line(f"ERROR: {error}" if error else f"✓ {summary}")
 
 
 def build_tesseract_page(dialog: Any) -> QWidget:
@@ -825,7 +839,210 @@ def build_ocr_page(dialog: Any) -> QWidget:
         )
     )
     vl.addWidget(grp_engine)
-    dialog._ocr_sections = SegmentedWidget()
+
+    # ── Shared App-Managed uv Runtime Card Group ──
+    grp_uv = SettingsCardGroup("Python Runtime Manager (uv)", w)
+
+    uv_mode_combo = ComboBox()
+    uv_mode_combo.setObjectName("ocr_uv_mode")
+    uv_mode_combo.addItem("Auto (App-managed or System)", userData="auto")
+    uv_mode_combo.addItem("App-managed only (isolated)", userData="app_only")
+    uv_mode_combo.addItem("System PATH only", userData="system")
+    saved_uv_mode = str(dialog.s.get("uv_mode", "auto"))
+    uv_mode_combo.setCurrentIndex(max(0, uv_mode_combo.findData(saved_uv_mode)))
+
+    uv_dir_edit = LineEdit()
+    uv_dir_edit.setObjectName("ocr_uv_directory")
+    uv_dir_edit.setMinimumWidth(80)
+    uv_dir_edit.setText(str(dialog.s.get("uv_directory", "")))
+    uv_dir_edit.setPlaceholderText(str(uv_directory("")))
+    btn_uv_browse = PushButton("Browse")
+    btn_uv_open = PushButton("Open")
+
+    uv_dir_row = QWidget(grp_uv)
+    uv_dir_row.setMinimumWidth(0)
+    uv_dir_layout = QHBoxLayout(uv_dir_row)
+    uv_dir_layout.setContentsMargins(0, 0, 0, 0)
+    uv_dir_layout.setSpacing(6)
+    uv_dir_layout.addWidget(uv_dir_edit, 1)
+    uv_dir_layout.addWidget(btn_uv_browse)
+    uv_dir_layout.addWidget(btn_uv_open)
+
+    uv_actions_row = QWidget(grp_uv)
+    uv_actions_layout = QHBoxLayout(uv_actions_row)
+    uv_actions_layout.setContentsMargins(0, 0, 0, 0)
+    uv_actions_layout.setSpacing(6)
+    btn_uv_install = PushButton("Install uv")
+    btn_uv_install.setObjectName("btn_install_app_uv")
+    btn_uv_uninstall = PushButton("Uninstall")
+    btn_uv_uninstall.setObjectName("btn_uninstall_app_uv")
+    btn_uv_cancel = PushButton("Cancel")
+    btn_uv_cancel.setVisible(False)
+    uv_actions_layout.addWidget(btn_uv_install)
+    uv_actions_layout.addWidget(btn_uv_uninstall)
+    uv_actions_layout.addWidget(btn_uv_cancel)
+
+    uv_status_card = WidgetSettingCard(
+        load_qta_icon("mdi6.package-variant-closed"),
+        "App-managed uv",
+        "",
+        uv_actions_row,
+        grp_uv,
+    )
+
+    uv_progress_bar = IndeterminateProgressBar(w)
+    uv_progress_bar.setVisible(False)
+    uv_progress_label = QLabel("", w)
+    uv_progress_label.setWordWrap(True)
+    uv_progress_label.setVisible(False)
+    uv_console = OCRSetupConsole("uv output", w)
+
+    uv_busy_state = {"active": False}
+
+    def _refresh_uv_ui(*_args: object) -> None:
+        dialog.controller.ocr.sync_uv_settings()
+        busy = dialog.controller.ocr.busy
+        app_uv = find_app_uv()
+        sys_uv = find_system_uv()
+        active_uv = find_uv()
+        mode = str(dialog.s.get("uv_mode", "auto"))
+        if app_uv:
+            detail = f"App-managed uv installed at: {app_uv}"
+        elif active_uv and mode != "app_only":
+            detail = f"Using system uv: {sys_uv} (no app-only copy installed)"
+        else:
+            detail = f"App-managed uv not installed yet. Target folder: {uv_directory()}"
+        uv_status_card.setContent(detail)
+        btn_uv_install.setText("Reinstall uv" if app_uv else "Install uv")
+        btn_uv_install.setEnabled(not busy)
+        btn_uv_uninstall.setEnabled(not busy and bool(app_uv))
+        btn_uv_cancel.setVisible(busy and uv_busy_state["active"])
+        uv_progress_bar.setVisible(busy and uv_busy_state["active"])
+        uv_mode_combo.setEnabled(not busy)
+        uv_dir_edit.setEnabled(not busy)
+        btn_uv_browse.setEnabled(not busy)
+
+    def _on_uv_progress(engine: str, message: str) -> None:
+        if engine != "uv":
+            return
+        uv_progress_label.setText(message)
+        uv_progress_label.setVisible(True)
+        uv_status_card.setContent(message)
+        uv_console.append_line(message)
+
+    def _on_uv_finished(engine: str, action: str, error: str) -> None:
+        if engine != "uv":
+            return
+        uv_busy_state["active"] = False
+        uv_progress_bar.setVisible(False)
+        btn_uv_cancel.setVisible(False)
+        if error:
+            uv_progress_label.setText(f"uv {action} failed: {error}")
+            uv_progress_label.setVisible(True)
+            uv_console.append_line(f"ERROR: {error}")
+            InfoBar.error(
+                "uv setup failed",
+                error,
+                parent=w.window(),
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=5000,
+            )
+        else:
+            done_msg = "App-managed uv installed." if action == "install_uv" else "App-managed uv removed."
+            uv_progress_label.setText(done_msg)
+            uv_progress_label.setVisible(True)
+            uv_console.append_line(f"✓ {done_msg}")
+            InfoBar.success(
+                "uv updated",
+                done_msg,
+                parent=w.window(),
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=3000,
+            )
+        _refresh_uv_ui()
+
+    def _start_install_app_uv() -> None:
+        uv_busy_state["active"] = True
+        uv_progress_label.setText("Starting app-managed uv download…")
+        uv_progress_label.setVisible(True)
+        uv_progress_bar.setVisible(True)
+        btn_uv_cancel.setVisible(True)
+        if not dialog.controller.ocr.install_app_uv():
+            uv_busy_state["active"] = False
+            uv_progress_bar.setVisible(False)
+            btn_uv_cancel.setVisible(False)
+            uv_progress_label.setText("Another OCR operation is currently running. Wait or cancel it first.")
+
+    def _on_uv_mode_changed(_idx: int) -> None:
+        dialog.s.set("uv_mode", str(uv_mode_combo.currentData() or "auto"))
+        dialog.controller.ocr.sync_uv_settings()
+        dialog.controller.ocr.changed.emit()
+
+    def _on_uv_dir_changed() -> None:
+        dialog.s.set("uv_directory", uv_dir_edit.text().strip())
+        dialog.controller.ocr.sync_uv_settings()
+        dialog.controller.ocr.changed.emit()
+
+    def _browse_uv_dir() -> None:
+        chosen = QFileDialog.getExistingDirectory(w, "Choose App-Managed uv Directory", str(uv_directory()))
+        if chosen:
+            uv_dir_edit.setText(chosen)
+            _on_uv_dir_changed()
+
+    def _open_uv_dir() -> None:
+        target = uv_directory()
+        target.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+    def _uninstall_app_uv() -> None:
+        if not confirm_action(
+            w,
+            "Uninstall App-Managed uv?",
+            f"Remove the app-only uv binary in:\n{uv_directory()}\n\nSystem-installed uv (if any) will not be touched.",
+            yes_text="Uninstall",
+        ):
+            return
+        uv_busy_state["active"] = True
+        dialog.controller.ocr.uninstall_app_uv()
+
+    uv_mode_combo.currentIndexChanged.connect(_on_uv_mode_changed)
+    uv_dir_edit.editingFinished.connect(_on_uv_dir_changed)
+    btn_uv_browse.clicked.connect(_browse_uv_dir)
+    btn_uv_open.clicked.connect(_open_uv_dir)
+    btn_uv_install.clicked.connect(_start_install_app_uv)
+    btn_uv_uninstall.clicked.connect(_uninstall_app_uv)
+    btn_uv_cancel.clicked.connect(dialog.controller.ocr.cancel)
+    dialog.controller.ocr.changed.connect(_refresh_uv_ui)
+    dialog.controller.ocr.busy_changed.connect(_refresh_uv_ui)
+    dialog.controller.ocr.progress.connect(_on_uv_progress)
+    dialog.controller.ocr.operation_finished.connect(_on_uv_finished)
+
+    grp_uv.addSettingCards(
+        [
+            WidgetSettingCard(
+                load_qta_icon("mdi6.cog-transfer-outline"),
+                "uv source mode",
+                "Choose whether PaddleOCR, EasyOCR, and Unlimited OCR use an isolated app-only uv or system PATH.",
+                uv_mode_combo,
+                grp_uv,
+            ),
+            WidgetSettingCard(
+                load_qta_icon("mdi6.folder-cog-outline"),
+                "App-managed uv location",
+                "Custom directory where Screen Translate stores its private uv binary (never modifies system PATH).",
+                uv_dir_row,
+                grp_uv,
+                stretch=1,
+            ),
+            uv_status_card,
+        ]
+    )
+    _refresh_uv_ui()
+    vl.addWidget(grp_uv)
+    vl.addWidget(uv_progress_bar)
+    vl.addWidget(uv_progress_label)
+    vl.addWidget(uv_console)
+    dialog._ocr_sections = ScrollableSegmentedWidget(w)
     dialog._ocr_stack = CurrentPageStackedWidget()
     if hasattr(dialog, "_sync_scroll_geometry"):
         dialog._ocr_stack.currentChanged.connect(lambda _i: dialog._sync_scroll_geometry())
@@ -833,6 +1050,7 @@ def build_ocr_page(dialog: Any) -> QWidget:
         build_tesseract_page(dialog),
         NeuralOCRSettings(dialog, "PaddleOCR"),
         NeuralOCRSettings(dialog, "EasyOCR"),
+        UnlimitedOCRSettings(dialog),
         VisionSettings(dialog),
     ]
     for index, (engine, page) in enumerate(zip(OCR_ENGINES, pages, strict=True)):

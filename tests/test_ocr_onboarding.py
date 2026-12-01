@@ -135,7 +135,7 @@ def test_only_finishing_with_ready_ocr_completes_setup(controller, app):
         app.processEvents()
 
 
-@pytest.mark.parametrize("engine", ["Tesseract", "PaddleOCR", "EasyOCR", "LLM vision"])
+@pytest.mark.parametrize("engine", ["Tesseract", "PaddleOCR", "EasyOCR", "Unlimited OCR", "LLM vision"])
 def test_setup_controls_stay_in_onboarding_window(controller, app, engine):
     onboarding = OCROnboardingWindow(controller)
     try:
@@ -149,6 +149,10 @@ def test_setup_controls_stay_in_onboarding_window(controller, app, engine):
         if engine == "LLM vision":
             assert setup_page.widget().service is controller.ocr
             assert not setup_page.widget().test_button.isEnabled()
+        elif engine == "Unlimited OCR":
+            assert setup_page.widget().service is controller.ocr
+            assert setup_page.widget().engine == "Unlimited OCR"
+            assert setup_page.widget().test_button.isEnabled()
         elif engine == "Tesseract":
             settings = setup_page.widget()
             assert settings.engine == "Tesseract"
@@ -179,7 +183,7 @@ def test_setup_controls_stay_in_onboarding_window(controller, app, engine):
 def test_guide_uses_engine_cards_and_fluent_links(controller, app):
     window = OCROnboardingWindow(controller)
     try:
-        assert len(window.engine_cards) == 4
+        assert len(window.engine_cards) == 5
         assert isinstance(window.help_link, HyperlinkLabel)
         window.engine_cards["LLM vision"].clicked.emit()
         assert window.engine.currentText() == "LLM vision"

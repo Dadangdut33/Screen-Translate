@@ -7,8 +7,8 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import qtawesome as qta
-from PyQt6.QtCore import QEvent, QSize, QTimer
-from PyQt6.QtGui import QBrush, QColor, QIcon, QPalette
+from PyQt6.QtCore import QEvent, QSize, Qt, QTimer
+from PyQt6.QtGui import QBrush, QColor, QIcon, QPainter, QPalette
 from PyQt6.QtWidgets import (
     QFormLayout,
     QGroupBox,
@@ -16,10 +16,12 @@ from PyQt6.QtWidgets import (
     QLabel,
     QListWidgetItem,
     QSizePolicy,
+    QStyleOptionViewItem,
     QVBoxLayout,
     QWidget,
 )
 from qfluentwidgets import ListWidget
+from qfluentwidgets.components.widgets.list_view import ListItemDelegate
 
 from screen_translate.ui.pages.settings import (
     build_appearance_page,
@@ -44,6 +46,54 @@ if TYPE_CHECKING:
     from screen_translate.ui.pages.settings.ocr_overrides import _OverrideDelegate, _OverrideLoader
 
 logger = logging.getLogger(__name__)
+
+
+class _SettingsNavDelegate(ListItemDelegate):
+    """Centers the icon mathematically inside the item rect when in compact icon-only mode."""
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: object) -> None:
+        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")  # type: ignore[attr-defined]
+        if text:
+            super().paint(painter, option, index)  # type: ignore[arg-type]
+            return
+
+        # Compact icon-only mode: draw Fluent pill + indicator, then center icon dead-center
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setClipping(True)
+        painter.setClipRect(option.rect)
+
+        rect = option.rect.adjusted(0, self.margin, 0, -self.margin)
+        opt_copy = QStyleOptionViewItem(option)
+        opt_copy.rect = rect
+
+        row = index.row()  # type: ignore[attr-defined]
+        is_hover = self.hoverRow == row
+        is_pressed = self.pressedRow == row
+        from qfluentwidgets import isDarkTheme
+
+        c = 255 if isDarkTheme() else 0
+        if row not in self.selectedRows:
+            alpha = (9 if isDarkTheme() else 6) if is_pressed else (12 if is_hover else 0)
+        else:
+            alpha = (15 if isDarkTheme() else 9) if is_pressed else (25 if is_hover else 17)
+        painter.setBrush(QColor(c, c, c, alpha))
+        self._drawBackground(painter, opt_copy, index)  # type: ignore[arg-type]
+
+        if row in self.selectedRows and index.column() == 0:  # type: ignore[attr-defined]
+            self._drawIndicator(painter, opt_copy, index)  # type: ignore[arg-type]
+
+        icon = index.data(Qt.ItemDataRole.DecorationRole)  # type: ignore[attr-defined]
+        if isinstance(icon, QIcon) and not icon.isNull():
+            icon_size = option.decorationSize if option.decorationSize.isValid() else QSize(18, 18)
+            pm = icon.pixmap(icon_size)
+            ix = rect.x() + (rect.width() - icon_size.width()) // 2
+            iy = rect.y() + (rect.height() - icon_size.height()) // 2
+            painter.drawPixmap(ix, iy, pm)
+        painter.restore()
+
+
 _SETTINGS_NAV_ICONS: dict[str, str] = {
     "General": "mdi6.cog-outline",
     "Capture": "mdi6.camera-outline",
@@ -93,6 +143,11 @@ class SettingsPage(QWidget):
         self._nav_refresh_timer = QTimer(self)
         self._nav_refresh_timer.setSingleShot(True)
         self._nav_refresh_timer.timeout.connect(self._refresh_nav_style)
+        self._nav_resize_timer = QTimer(self)
+        self._nav_resize_timer.setSingleShot(True)
+        self._nav_resize_timer.timeout.connect(self._update_responsive_nav)
+        self._watched_window: QWidget | None = None
+        self._nav_compact: bool = False
         self._lazy_page_builders: dict[int, Callable[[], QWidget]] = {}
         self._lazy_page_labels: dict[int, str] = {}
 
@@ -109,7 +164,7 @@ class SettingsPage(QWidget):
             return
         for row in range(self._nav_list.count()):
             item = self._nav_list.item(row)
-            if item is not None and item.text() == label:
+            if item is not None and (item.data(Qt.ItemDataRole.UserRole) == label or item.text() == label):
                 self._nav_list.setCurrentRow(row)
                 break
 
@@ -144,6 +199,9 @@ class SettingsPage(QWidget):
         self._nav_list = ListWidget(self._nav_panel)
         self._nav_list.setIconSize(QSize(18, 18))
         self._nav_list.setSpacing(2)
+        self._nav_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._nav_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._nav_list.setItemDelegate(_SettingsNavDelegate(self._nav_list))
         self._nav_list.setObjectName("SettingsNavList")
         nav_layout.addWidget(self._nav_list, 1)
 
@@ -170,6 +228,8 @@ class SettingsPage(QWidget):
                 page = page_or_builder
                 self._prepare_settings_subpage(page)
             item = QListWidgetItem(self._nav_icon(label), label)
+            item.setToolTip(label)
+            item.setData(Qt.ItemDataRole.UserRole, label)
             item.setSizeHint(QSize(0, 40))
             self._nav_list.addItem(item)
             self._pages.addWidget(page)
@@ -181,6 +241,77 @@ class SettingsPage(QWidget):
         content_row.addWidget(self._nav_panel)
         content_row.addWidget(self._pages, 1)
         layout.addLayout(content_row, 1)
+        self._update_responsive_nav()
+
+    def _attach_window_watcher(self) -> None:
+        win = self.window()
+        if win is not None and win is not self and win is not self._watched_window:
+            if self._watched_window is not None:
+                try:
+                    self._watched_window.removeEventFilter(self)
+                except RuntimeError:
+                    pass
+            self._watched_window = win
+            win.installEventFilter(self)
+
+    def eventFilter(self, watched: object, event: QEvent | None) -> bool:  # type: ignore[override]
+        if watched is self._watched_window and event is not None and event.type() == QEvent.Type.Resize:
+            self._nav_resize_timer.start(0)
+        return super().eventFilter(watched, event)  # type: ignore[arg-type]
+
+    def showEvent(self, event: object) -> None:  # type: ignore[override]
+        super().showEvent(event)  # type: ignore[arg-type]
+        self._attach_window_watcher()
+        self._nav_resize_timer.start(0)
+
+    def _effective_container_width(self) -> int:
+        """Measure the real visible container width (viewport or top-level window)."""
+        win = self.window()
+        win_w = win.width() if win is not None and win.isVisible() else self.width()
+        # Subtract MainWindow's left Fluent navigation rail (~48px) when embedded
+        if win is not None and win is not self:
+            return max(0, win_w - 56)
+        return self.width()
+
+    def _update_responsive_nav(self) -> None:
+        """Shrink the settings sidebar to icon-only on narrow windows so content has more room."""
+        if self._nav_panel is None or self._nav_list is None:
+            return
+        w = self._effective_container_width()
+        if not self.isVisible() or w <= 0:
+            target_w = 200
+            compact = False
+        elif w < 820:
+            target_w = 56
+            compact = True
+        elif w < 960:
+            target_w = 166
+            compact = False
+        else:
+            target_w = 200
+            compact = False
+
+        compact_changed = compact != self._nav_compact
+        self._nav_compact = compact
+        nav_layout = self._nav_panel.layout()
+        if nav_layout is not None:
+            nav_layout.setContentsMargins(6, 8, 6, 8)
+        if self._nav_panel.width() != target_w:
+            self._nav_panel.setFixedWidth(target_w)
+        for row in range(self._nav_list.count()):
+            item = self._nav_list.item(row)
+            if item is None:
+                continue
+            label = str(item.data(Qt.ItemDataRole.UserRole) or item.text())
+            desired = "" if compact else label
+            if item.text() != desired:
+                item.setText(desired)
+        if compact_changed:
+            self._schedule_nav_style_refresh(0)
+
+    def resizeEvent(self, event: object) -> None:  # type: ignore[override]
+        super().resizeEvent(event)  # type: ignore[arg-type]
+        self._nav_resize_timer.start(0)
 
     def changeEvent(self, event: QEvent) -> None:
         """Refresh palette-aware styling when the active theme changes."""
@@ -226,7 +357,8 @@ class SettingsPage(QWidget):
         for row in range(self._nav_list.count()):
             item = self._nav_list.item(row)
             if item is not None:
-                item.setIcon(self._nav_icon(item.text()))
+                label = str(item.data(Qt.ItemDataRole.UserRole) or item.text())
+                item.setIcon(self._nav_icon(label))
 
         nav_palette = self._nav_list.palette()
         nav_palette.setColor(QPalette.ColorRole.Text, text_color)
@@ -253,7 +385,7 @@ class SettingsPage(QWidget):
             QListWidget#SettingsNavList::item {{
                 border: 0;
                 border-radius: 6px;
-                padding: 8px 10px;
+                padding: {"8px 4px" if self._nav_compact else "8px 10px"};
                 margin: 0 0 2px 0;
                 color: {text_color.name(QColor.NameFormat.HexArgb)};
                 background-color: transparent;

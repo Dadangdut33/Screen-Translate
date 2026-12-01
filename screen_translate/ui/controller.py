@@ -24,7 +24,13 @@ from PyQt6.QtWidgets import QApplication, QMessageBox
 from screen_translate.config.settings import SettingsManager
 from screen_translate.core.history import append_history
 from screen_translate.core.ocr.base import OCRTextBlock
-from screen_translate.core.ocr.catalog import NEURAL_ENGINES, OCR_ENGINES, VISION_ENGINE, resolve_neural_language
+from screen_translate.core.ocr.catalog import (
+    NEURAL_ENGINES,
+    OCR_ENGINES,
+    UNLIMITED_OCR_ENGINE,
+    VISION_ENGINE,
+    resolve_neural_language,
+)
 from screen_translate.core.ocr.language_compat import (
     resolve_tesseract_language_code,
 )
@@ -847,8 +853,8 @@ class AppController(QObject):
     def resolve_ocr_language_for_backend(self, backend_name: str, selected: str, ocr_engine: str | None = None) -> str | None:
         """Apply the exact selection override before normalizing translation aliases."""
         engine = ocr_engine or self.active_ocr_backend_name()
-        if engine == VISION_ENGINE:
-            return selected  # Vision models use prompt languages, not installed OCR pack keys.
+        if engine in {VISION_ENGINE, UNLIMITED_OCR_ENGINE}:
+            return selected  # Vision and Unlimited OCR are multilingual and need no OCR pack keys.
         normalized = self.normalize_backend_language_code(backend_name, selected)
         overrides = self.backend_ocr_overrides(backend_name, engine)
         if selected in overrides:

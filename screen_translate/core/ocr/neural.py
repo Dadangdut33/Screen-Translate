@@ -23,14 +23,13 @@ from .base import OCRBackend, OCRError, OCRTextBlock
 from .catalog import (
     RUNTIME_PACKAGES,
     NeuralOCRConfig,
-    default_ocr_directory,
     engine_key,
     language_codes,
     paddle_model_names,
     write_cached_versions,
 )
 from .process import ManagedProcess, run_command
-from .uv_runtime import find_uv
+from .uv_runtime import default_runtime_base_directory, find_uv
 
 Progress = Callable[[str], None]
 _PREFIX = "SCREEN_TRANSLATE_OCR:"
@@ -62,7 +61,11 @@ def _baseline_version(engine: str) -> str:
 
 def runtime_directory(engine: str, custom_directory: str = "") -> Path:
     version = _baseline_version(engine)
-    base = Path(custom_directory).expanduser() if custom_directory.strip() else default_ocr_directory() / "runtimes"
+    base = (
+        Path(custom_directory).expanduser()
+        if custom_directory.strip()
+        else default_runtime_base_directory()
+    )
     return base / f"{engine_key(engine)}-{version}"
 
 

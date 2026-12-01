@@ -32,7 +32,7 @@ from screen_translate.ui.pages.settings.translation_sections.shared import (
     move_directory_contents,
     paths_equivalent,
 )
-from screen_translate.ui.widgets import InfoBannerCard
+from screen_translate.ui.widgets import InfoBannerCard, OCRSetupConsole
 
 from .common import confirm_reset_defaults
 
@@ -60,12 +60,21 @@ class NeuralOCRSettings(QWidget):
         self.service = dialog.controller.ocr
         self.controls: list[QWidget] = []
         layout = QVBoxLayout(self)
+        best_for = (
+            "<b>Best for:</b> High-speed, high-accuracy <b>multilingual scene text and complex layouts</b> "
+            "(Chinese, Japanese, Korean, English, and 80+ languages) with lightweight <b>Mobile</b> or "
+            "higher-accuracy <b>Server</b> models on CPU or GPU."
+            if engine == "PaddleOCR"
+            else "<b>Best for:</b> Ready-to-use <b>PyTorch OCR across 80+ languages &amp; scripts</b> "
+            "(Latin, Chinese, Arabic, Devanagari, Cyrillic, Japanese, Korean, etc.) using <b>CRAFT</b> "
+            "text detection for natural scene text on CPU or CUDA GPU."
+        )
         layout.addWidget(
             InfoBannerCard(
                 engine,
+                f"{best_for}<br>"
                 "Install the runtime once, then download models for the languages you need. "
-                "Capture uses downloaded models only. With source language Auto, OCR uses the language selected below; "
-                "neural OCR does not detect every possible language automatically.",
+                "With source language <b>Auto</b>, OCR uses the language selected below.",
                 self,
                 icon_name="mdi6.text-recognition",
             )
@@ -206,6 +215,8 @@ class NeuralOCRSettings(QWidget):
         self.message.setWordWrap(True)
         self.message.setTextInteractionFlags(self.message.textInteractionFlags())
         activity_layout.addWidget(self.message)
+        self.console = OCRSetupConsole(f"{engine} setup output", activity_group)
+        activity_layout.addWidget(self.console)
         activity_buttons = QHBoxLayout()
         activity_buttons.setContentsMargins(0, 0, 0, 0)
         self.refresh_button = PushButton("Refresh", activity_group)
@@ -604,6 +615,7 @@ class NeuralOCRSettings(QWidget):
     def on_progress(self, engine: str, message: str) -> None:
         if engine == self.engine:
             self.message.setText(message)
+            self.console.append_line(message)
 
     def on_update_checked(self, engine: str, payload: object) -> None:
         if engine != self.engine or not isinstance(payload, dict):
@@ -626,5 +638,8 @@ class NeuralOCRSettings(QWidget):
             if action == "check_update":
                 if error:
                     self.message.setText(error)
+                    self.console.append_line(f"ERROR: {error}")
                 return
-            self.message.setText(error or f"{action.capitalize()} completed.")
+            summary = error or f"{action.capitalize()} completed."
+            self.message.setText(summary)
+            self.console.append_line(f"ERROR: {error}" if error else f"✓ {summary}")

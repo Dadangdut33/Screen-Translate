@@ -38,8 +38,9 @@ class InfoBannerCard(QFrame):
         text_layout.setSpacing(6)
 
         self.titleLabel = QLabel(title, self)
-        self.titleLabel.setStyleSheet("font-weight: 600;")
+        self.titleLabel.setStyleSheet("font-size: 14px; font-weight: 600;")
         self.contentLabel = BodyLabel(content, self)
+        self.contentLabel.setTextFormat(Qt.TextFormat.AutoText)
         self.contentLabel.setWordWrap(True)
         self.contentLabel.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 

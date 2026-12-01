@@ -767,6 +767,92 @@ def test_backup_export_import_selective_categories_and_credentials_guard(control
         app.processEvents()
 
 
+def test_main_window_saved_size_round_trips_through_qsettings_ini(controller, app, monkeypatch):
+    for method in ("_build_tray", "_connect_signals", "_restore_state"):
+        monkeypatch.setattr(MainWindow, method, lambda self: None)
+
+    controller.settings.set("save_main_window_size", True)
+    controller.settings.set("ocr_onboarding_completed", True)
+
+    w1 = MainWindow(controller)
+    try:
+        w1.show()
+        app.processEvents()
+        w1._applying_saved_size = False
+        w1.resize(1180, 740)
+        app.processEvents()
+        assert SettingsManager().get("main_window_size") == "1180x740"
+    finally:
+        w1._is_quitting = True
+        w1.close()
+        w1.deleteLater()
+        app.processEvents()
+
+    # Fresh MainWindow + fresh SettingsManager restores 1180x740 instead of falling back to 950x600
+    ctrl2 = AppController(SettingsManager())
+    w2 = MainWindow(ctrl2)
+    try:
+        assert w2.width() == 1180
+        assert w2.height() == 740
+    finally:
+        w2._is_quitting = True
+        w2.close()
+        w2.deleteLater()
+        ctrl2.ocr._closed = True
+        ctrl2.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
+def test_settings_sidebar_and_tabs_adapt_to_narrow_window(controller, app):
+    from PyQt6.QtWidgets import QScrollArea
+
+    from screen_translate.ui.pages.settings.common import ScrollableSegmentedWidget
+
+    host = QScrollArea()
+    host.setWidgetResizable(True)
+    page = SettingsPage(controller)
+    host.setWidget(page)
+    tabs = ScrollableSegmentedWidget()
+    for key, text in (("a", "Tesseract"), ("b", "PaddleOCR"), ("c", "EasyOCR"), ("d", "Unlimited OCR"), ("e", "LLM vision")):
+        tabs.addItem(key, text)
+    try:
+        host.resize(740, 600)
+        host.show()
+        app.processEvents()
+        page._update_responsive_nav()
+        app.processEvents()
+        assert page._nav_panel.width() == 56
+        assert page._nav_list.item(0).text() == ""
+
+        host.resize(1100, 600)
+        app.processEvents()
+        page._update_responsive_nav()
+        app.processEvents()
+        assert page._nav_panel.width() == 200
+        assert page._nav_list.item(0).text() == "General"
+
+        tabs.resize(260, 40)
+        tabs.show()
+        app.processEvents()
+        assert tabs._combo.isVisible()
+        assert not tabs._inner.isVisible()
+
+        tabs.resize(800, 40)
+        app.processEvents()
+        assert tabs._inner.isVisible()
+        assert not tabs._combo.isVisible()
+    finally:
+        page._nav_refresh_timer.stop()
+        page._nav_resize_timer.stop()
+        tabs.close()
+        tabs.deleteLater()
+        host.close()
+        host.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
 def test_capture_window_renders_lens_overlay_in_place_and_keybind_supports_capture_lens(controller, app):
     from unittest.mock import Mock
 

@@ -21,6 +21,7 @@ from screen_translate.core.ocr.base import OCRError, OCRTextBlock
 from screen_translate.core.ocr.catalog import (
     NEURAL_ENGINES,
     OCR_ENGINES,
+    UNLIMITED_OCR_ENGINE,
     VISION_ENGINE,
     NeuralOCRConfig,
     engine_key,
@@ -57,7 +58,14 @@ from screen_translate.core.ocr.tesseract_setup import (
     installed_tesseract_version,
     uninstall_tesseract,
 )
-from screen_translate.core.ocr.uv_runtime import install_uv
+from screen_translate.core.ocr.unlimited_ocr import (
+    UnlimitedOCRBackend,
+    UnlimitedOCRConfig,
+    install_unlimited_ocr_runtime,
+    uninstall_unlimited_ocr_runtime,
+    unlimited_ocr_runtime_ready,
+)
+from screen_translate.core.ocr.uv_runtime import configure_uv_runtime, install_uv, uninstall_uv
 from screen_translate.core.ocr.vision import (
     DEFAULT_VISION_PROMPT,
     ImageTranslation,
@@ -121,6 +129,37 @@ class OCRController(QObject):
         self.update_info: dict[str, dict[str, Any]] = {}
         self._probe_again: set[str] = set()
         self._closed = False
+        self.sync_uv_settings()
+
+    def sync_uv_settings(self) -> None:
+        """Apply persisted uv_mode and uv_directory settings to uv_runtime."""
+        configure_uv_runtime(
+            mode=str(self.settings.get("uv_mode", "auto")),
+            custom_directory=str(self.settings.get("uv_directory", "")),
+        )
+
+    def install_app_uv(self) -> bool:
+        """Install an isolated app-only uv binary into the configured uv_directory."""
+        self.sync_uv_settings()
+        custom_dir = str(self.settings.get("uv_directory", ""))
+        return self._start(
+            "uv",
+            "install_uv",
+            lambda cancel, progress: install_uv(
+                cancel, progress, custom_directory=custom_dir, force_app_only=True
+            ),
+        )
+
+    def uninstall_app_uv(self) -> bool:
+        """Remove the app-managed uv binary (never touches system uv)."""
+        self.sync_uv_settings()
+        custom_dir = str(self.settings.get("uv_directory", ""))
+
+        def remove(_cancel: threading.Event, progress: Progress) -> None:
+            progress("Removing app-managed uv…")
+            uninstall_uv(custom_directory=custom_dir)
+
+        return self._start("uv", "uninstall_uv", remove)
 
     def config(self, engine: str) -> NeuralOCRConfig:
         key = engine_key(engine)
@@ -166,9 +205,30 @@ class OCRController(QObject):
             no_proxy=translation_no_proxy(self.settings),
         )
 
+    def unlimited_ocr_config(self) -> UnlimitedOCRConfig:
+        enabled = bool(self.settings.get("translation_proxy_enabled", False))
+        http = parse_proxy_list(self.settings.get("translation_proxy_http", "")) if enabled else []
+        https = parse_proxy_list(self.settings.get("translation_proxy_https", "")) if enabled else []
+        return UnlimitedOCRConfig(
+            mode=str(self.settings.get("unlimited_ocr_mode", "server")),
+            base_url=str(self.settings.get("unlimited_ocr_base_url", "http://127.0.0.1:10000")),
+            api_key=str(self.settings.get("unlimited_ocr_api_key", "")),
+            model=str(self.settings.get("unlimited_ocr_model", "baidu/Unlimited-OCR-2")),
+            crop_mode=bool(self.settings.get("unlimited_ocr_crop_mode", True)),
+            max_tokens=int(self.settings.get("unlimited_ocr_max_tokens", 8000)),
+            timeout=int(self.settings.get("unlimited_ocr_timeout", 120)),
+            device=str(self.settings.get("unlimited_ocr_device", "cuda")),
+            runtime_directory=str(self.settings.get("unlimited_ocr_runtime_directory", "")),
+            proxy_enabled=enabled,
+            proxy_http=http[0] if http else "",
+            proxy_https=https[0] if https else "",
+        )
+
     def _config_snapshot(self, engine: str) -> dict[str, Any]:
         if engine == VISION_ENGINE:
             return asdict(self.vision_config())
+        if engine == UNLIMITED_OCR_ENGINE:
+            return asdict(self.unlimited_ocr_config())
         return asdict(self.config(engine)) if engine in NEURAL_ENGINES else self._tesseract_options()
 
     def languages(self, engine: str) -> list[str]:
@@ -186,6 +246,17 @@ class OCRController(QObject):
                 return error
             if self.settings.get("vision_verified_config", "") != config.fingerprint():
                 return "Test the image connection in LLM vision settings before capturing."
+            return ""
+        if engine == UNLIMITED_OCR_ENGINE:
+            uconfig = self.unlimited_ocr_config()
+            if error := uconfig.validation_error():
+                return error
+            if uconfig.mode == "local":
+                if not unlimited_ocr_runtime_ready(uconfig.runtime_directory):
+                    return "Install the Unlimited OCR local runtime with uv in OCR settings."
+                return ""
+            if self.settings.get("unlimited_ocr_verified_config", "") != uconfig.fingerprint():
+                return "Test the Unlimited OCR server connection in OCR settings before capturing."
             return ""
         state = self.status.get(engine)
         if state is None:
@@ -262,7 +333,12 @@ class OCRController(QObject):
             self.update_info[engine] = result
             self.update_checked.emit(engine, result)
         if action == "test" and not error:
-            if result == self.vision_config().fingerprint():
+            if engine == UNLIMITED_OCR_ENGINE:
+                if result == self.unlimited_ocr_config().fingerprint():
+                    self.settings.set("unlimited_ocr_verified_config", result)
+                else:
+                    error = "Settings changed during the test. Test the current Unlimited OCR configuration again."
+            elif result == self.vision_config().fingerprint():
                 self.settings.set("vision_verified_config", result)
             else:
                 error = "Settings changed during the image test. Test the current configuration again."
@@ -291,13 +367,16 @@ class OCRController(QObject):
                 self.recognized.emit(str(result))
         else:
             self.operation_finished.emit(engine, action, error)
-            self.refresh(engine)
+            if engine == "uv":
+                self.changed.emit()
+            else:
+                self.refresh(engine)
 
     def refresh(self, engine: str) -> None:
         """Probe filesystem/runtime status without importing ML packages in the app."""
         if self._closed:
             return
-        if engine == VISION_ENGINE:
+        if engine in {VISION_ENGINE, UNLIMITED_OCR_ENGINE}:
             # Configuration/digest checks need no network probe or worker at startup.
             self.changed.emit()
             return
@@ -457,6 +536,16 @@ class OCRController(QObject):
 
             return self._start(engine, "install", install_tess)
 
+        if engine == UNLIMITED_OCR_ENGINE:
+            uocr_runtime_dir = str(self.settings.get("unlimited_ocr_runtime_directory", ""))
+            return self._start(
+                engine,
+                "install",
+                lambda cancel, progress: install_unlimited_ocr_runtime(
+                    cancel, progress, custom_directory=uocr_runtime_dir
+                ),
+            )
+
         runtime_dir = self.config(engine).runtime_directory
         selected_version = (
             version
@@ -488,6 +577,15 @@ class OCRController(QObject):
 
             return self._start(engine, "uninstall", uninstall_tess)
 
+        if engine == UNLIMITED_OCR_ENGINE:
+            uocr_runtime_dir = str(self.settings.get("unlimited_ocr_runtime_directory", ""))
+
+            def remove_uocr(_cancel: threading.Event, progress: Progress) -> None:
+                progress("Removing Unlimited OCR runtime…")
+                uninstall_unlimited_ocr_runtime(custom_directory=uocr_runtime_dir)
+
+            return self._start(engine, "uninstall", remove_uocr)
+
         runtime_dir = self.config(engine).runtime_directory
 
         def remove(_cancel: threading.Event, progress: Progress) -> None:
@@ -496,6 +594,18 @@ class OCRController(QObject):
             uninstall_runtime(engine, custom_directory=runtime_dir)
 
         return self._start(engine, "uninstall", remove)
+
+    def test_unlimited_ocr(self) -> bool:
+        if self.busy or self._closed:
+            return False
+        config = self.unlimited_ocr_config()
+        self.settings.set("unlimited_ocr_verified_config", "")
+
+        def test(cancel: threading.Event, progress: Progress) -> str:
+            progress("Testing Unlimited OCR connection…")
+            return UnlimitedOCRBackend(config).test_connection(cancel)
+
+        return self._start(UNLIMITED_OCR_ENGINE, "test", test)
 
     def test_vision(self) -> bool:
         if self.busy or self._closed:
@@ -596,6 +706,9 @@ class OCRController(QObject):
                 from screen_translate.ui.screen_capture import save_cropped_image
 
                 save_cropped_image(image, prefix="ocr_input", run_id=run_id, tag="ocr_input", source="ocr")
+            if engine == UNLIMITED_OCR_ENGINE:
+                progress("Recognizing text with Baidu Unlimited OCR…")
+                return UnlimitedOCRBackend(self.unlimited_ocr_config()).recognize(image, cancel)
             if config is not None:
                 language = resolve_neural_language(engine, selected, config.language, overrides)
                 if language is None:
@@ -639,6 +752,10 @@ class OCRController(QObject):
                 from screen_translate.ui.screen_capture import save_cropped_image
 
                 save_cropped_image(image, prefix="ocr_input", run_id=run_id, tag="ocr_input", source="ocr-lens")
+            if engine == UNLIMITED_OCR_ENGINE:
+                progress("Recognizing regions with Baidu Unlimited OCR…")
+                _text, blocks = UnlimitedOCRBackend(self.unlimited_ocr_config()).recognize_with_blocks(image, cancel)
+                return blocks
             if config is not None:
                 language = resolve_neural_language(engine, selected, config.language, overrides)
                 if language is None:
@@ -673,6 +790,8 @@ class OCRController(QObject):
         """Run OCR synchronously (intended to be called from a background QRunnable)."""
         engine = ocr_engine or str(self.settings.get("ocr_backend", "Tesseract"))
         cancel = threading.Event()
+        if engine == UNLIMITED_OCR_ENGINE:
+            return UnlimitedOCRBackend(self.unlimited_ocr_config()).recognize_with_blocks(image, cancel)
         if engine == VISION_ENGINE:
             target = str(self.settings.get("targetLang", "en"))
             config = self.vision_config()

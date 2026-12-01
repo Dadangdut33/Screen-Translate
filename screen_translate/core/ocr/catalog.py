@@ -16,8 +16,9 @@ from pathlib import Path
 from platformdirs import user_data_path
 
 LOCAL_OCR_ENGINES = ("Tesseract", "PaddleOCR", "EasyOCR")
+UNLIMITED_OCR_ENGINE = "Unlimited OCR"
 VISION_ENGINE = "LLM vision"
-OCR_ENGINES = (*LOCAL_OCR_ENGINES, VISION_ENGINE)
+OCR_ENGINES = (*LOCAL_OCR_ENGINES, UNLIMITED_OCR_ENGINE, VISION_ENGINE)
 NEURAL_ENGINES = ("PaddleOCR", "EasyOCR")
 RUNTIME_PACKAGES = {
     "PaddleOCR": ("paddleocr==3.7.0", "paddlepaddle==3.3.1"),

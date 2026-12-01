@@ -7,9 +7,8 @@ from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import QObject, QRunnable, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import QVBoxLayout, QWidget
-from qfluentwidgets import SegmentedWidget
 
-from .common import CurrentPageStackedWidget
+from .common import CurrentPageStackedWidget, ScrollableSegmentedWidget
 from .translation_sections.argos import (
     apply_argos_info,
     apply_argos_package_index,
@@ -151,7 +150,7 @@ def build_translation_page(dialog: SettingsPage) -> QWidget:
     w = QWidget()
     vl = QVBoxLayout(w)
     vl.setAlignment(Qt.AlignmentFlag.AlignTop)
-    dialog._translation_sections = SegmentedWidget()
+    dialog._translation_sections = ScrollableSegmentedWidget(w)
     dialog._translation_stack = CurrentPageStackedWidget()
     dialog._translation_section_loaded = set()
     dialog._translation_section_loading = set()

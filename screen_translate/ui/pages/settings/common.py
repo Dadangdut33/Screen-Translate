@@ -5,9 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Protocol
 
-from PyQt6.QtCore import QSize, pyqtSignal
-from PyQt6.QtWidgets import QFormLayout, QSizePolicy, QStackedLayout, QWidget
-from qfluentwidgets import CheckBox, ComboBox, LineEdit, MessageBox, SpinBox
+from PyQt6.QtCore import QEvent, QSize, pyqtSignal
+from PyQt6.QtWidgets import QFormLayout, QHBoxLayout, QSizePolicy, QStackedLayout, QWidget
+from qfluentwidgets import CheckBox, ComboBox, LineEdit, MessageBox, SegmentedWidget, SpinBox
 
 
 class SettingsLike(Protocol):
@@ -263,3 +263,124 @@ class CurrentPageStackedWidget(QWidget):
 
     def heightForWidth(self, width: int) -> int:
         return self._stack.heightForWidth(width)
+
+
+class ScrollableSegmentedWidget(QWidget):
+    """Responsive Fluent tab bar: native SegmentedWidget when wide, native ComboBox when narrow."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._callbacks: dict[str, Callable[..., object]] = {}
+        self._current_key: str = ""
+        self._watched_window: QWidget | None = None
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self._inner = SegmentedWidget(self)
+        self._combo = ComboBox(self)
+        self._combo.hide()
+        self._combo.currentIndexChanged.connect(self._on_combo_changed)
+
+        layout.addWidget(self._inner, 1)
+        layout.addWidget(self._combo, 1)
+
+    def sizeHint(self) -> QSize:
+        h = max(self._inner.sizeHint().height(), self._combo.sizeHint().height(), 34)
+        return QSize(120, h)
+
+    def minimumSizeHint(self) -> QSize:
+        h = max(self._inner.sizeHint().height(), self._combo.sizeHint().height(), 34)
+        return QSize(0, h)
+
+    def _attach_window_watcher(self) -> None:
+        win = self.window()
+        if win is not None and win is not self and win is not self._watched_window:
+            if self._watched_window is not None:
+                try:
+                    self._watched_window.removeEventFilter(self)
+                except RuntimeError:
+                    pass
+            self._watched_window = win
+            win.installEventFilter(self)
+
+    def eventFilter(self, watched: object, event: QEvent | None) -> bool:  # type: ignore[override]
+        if watched is self._watched_window and event is not None and event.type() == QEvent.Type.Resize:
+            self._update_mode()
+        return super().eventFilter(watched, event)  # type: ignore[arg-type]
+
+    def showEvent(self, event: object) -> None:  # type: ignore[override]
+        super().showEvent(event)  # type: ignore[arg-type]
+        self._attach_window_watcher()
+        self._update_mode()
+
+    @property
+    def items(self) -> dict[str, object]:
+        return self._inner.items
+
+    def addItem(
+        self,
+        routeKey: str,
+        text: str,
+        onClick: Callable[..., object] | None = None,
+        icon: object = None,
+    ) -> None:
+        if onClick is not None:
+            self._callbacks[routeKey] = onClick
+
+        def _wrapped(_checked: bool = False, key: str = routeKey, cb: Callable[..., object] | None = onClick) -> None:
+            self._current_key = key
+            self._sync_combo_selection(key)
+            if cb is not None:
+                cb()
+
+        self._inner.addItem(routeKey=routeKey, text=text, onClick=_wrapped, icon=icon)
+        self._combo.blockSignals(True)
+        self._combo.addItem(text, userData=routeKey)
+        self._combo.blockSignals(False)
+        self._update_mode()
+
+    def setCurrentItem(self, routeKey: str) -> None:
+        self._current_key = routeKey
+        self._inner.setCurrentItem(routeKey)
+        self._sync_combo_selection(routeKey)
+
+    def currentItem(self) -> object:
+        return self._inner.currentItem()
+
+    def _sync_combo_selection(self, routeKey: str) -> None:
+        idx = self._combo.findData(routeKey)
+        if idx >= 0 and self._combo.currentIndex() != idx:
+            self._combo.blockSignals(True)
+            self._combo.setCurrentIndex(idx)
+            self._combo.blockSignals(False)
+
+    def _on_combo_changed(self, index: int) -> None:
+        key = self._combo.itemData(index)
+        if not isinstance(key, str) or not key or key == self._current_key:
+            return
+        self._current_key = key
+        self._inner.setCurrentItem(key)
+        cb = self._callbacks.get(key)
+        if cb is not None:
+            cb()
+
+    def _update_mode(self) -> None:
+        needed_w = self._inner.sizeHint().width()
+        avail_w = self.width()
+        # Account for outer scroll area inflating self.width() beyond the actual visible window
+        win = self.window()
+        if win is not None and win is not self and win.isVisible():
+            # MainWindow nav rail + Settings sidebar + margins
+            win_avail = max(120, win.width() - (130 if win.width() < 880 else 280))
+            avail_w = min(avail_w, win_avail) if avail_w > 0 else win_avail
+        use_combo = avail_w > 0 and needed_w > 0 and avail_w < needed_w
+        self._inner.setVisible(not use_combo)
+        self._combo.setVisible(use_combo)
+
+    def resizeEvent(self, event: object) -> None:  # type: ignore[override]
+        super().resizeEvent(event)  # type: ignore[arg-type]
+        self._update_mode()

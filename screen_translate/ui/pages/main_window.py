@@ -154,7 +154,13 @@ class _LanguageLoadWorker(QRunnable):
 class _PageScrollArea(SmoothScrollArea):
     """Simple scroll wrapper used for long stacked pages."""
 
-    def __init__(self, widget: QWidget, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        widget: QWidget,
+        parent: QWidget | None = None,
+        *,
+        horizontal_scroll: bool = False,
+    ) -> None:
         super().__init__(parent)
         widget.show()
         container = QWidget(self)
@@ -165,7 +171,11 @@ class _PageScrollArea(SmoothScrollArea):
         container_layout.addWidget(widget)
 
         self.setWidgetResizable(True)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+            if horizontal_scroll
+            else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
         self.enableTransparentBackground()
         self.setFrameShape(self.Shape.NoFrame)
         self.viewport().setObjectName("ContentScrollViewport")
@@ -224,14 +234,20 @@ class MainWindow(FluentWindow):
         settings = self.controller.settings
         width = max(700, int(settings.get("main_window_initial_width", 950)))
         height = max(300, int(settings.get("main_window_initial_height", 600)))
-        saved = str(settings.get("main_window_size", "")).strip()
-        if bool(settings.get("save_main_window_size", True)) and saved:
+        raw_saved = settings.get("main_window_size", "")
+        if bool(settings.get("save_main_window_size", True)) and raw_saved:
             try:
-                width_text, height_text = saved.split(",", 1)
-                width = max(700, int(width_text))
-                height = max(300, int(height_text))
-            except ValueError:
-                logger.warning("Invalid main_window_size setting: %r", saved)
+                if isinstance(raw_saved, (list, tuple)) and len(raw_saved) >= 2:
+                    width = max(700, int(str(raw_saved[0]).strip()))
+                    height = max(300, int(str(raw_saved[1]).strip()))
+                else:
+                    saved = str(raw_saved).strip()
+                    sep = "x" if "x" in saved.lower() else ","
+                    width_text, height_text = saved.lower().split(sep, 1)
+                    width = max(700, int(width_text.strip()))
+                    height = max(300, int(height_text.strip()))
+            except (ValueError, TypeError):
+                logger.warning("Invalid main_window_size setting: %r", raw_saved)
         was_applying_saved_size = self._applying_saved_size
         self._applying_saved_size = True
         try:
@@ -249,8 +265,9 @@ class MainWindow(FluentWindow):
         if not bool(self.controller.settings.get("save_main_window_size", True)):
             return
         size = self.size()
+        # Use 'x' separator instead of ',' so QSettings INI format never parses it as a list.
         self.controller.settings.set(
-            "main_window_size", f"{size.width()},{size.height()}"
+            "main_window_size", f"{size.width()}x{size.height()}"
         )
 
     # ------------------------------------------------------------------
@@ -521,6 +538,7 @@ class MainWindow(FluentWindow):
             FIF.SETTING,
             "Settings",
             NavigationItemPosition.BOTTOM,
+            horizontal_scroll=True,
         )
 
     def _ensure_settings_placeholder(self) -> None:
@@ -551,11 +569,13 @@ class MainWindow(FluentWindow):
         icon: object,
         text: str,
         position: NavigationItemPosition,
+        *,
+        horizontal_scroll: bool = False,
     ) -> QWidget:
         """Turn an auxiliary widget into a Fluent stacked page."""
         widget.setParent(None)
         widget.setWindowFlags(Qt.WindowType.Widget)
-        scroll_page = self._wrap_scroll_page(widget)
+        scroll_page = self._wrap_scroll_page(widget, horizontal_scroll=horizontal_scroll)
         scroll_page.setObjectName(route_key)
         self._add_sub_interface(scroll_page, icon, text, position=position)
         return scroll_page
@@ -602,9 +622,14 @@ class MainWindow(FluentWindow):
         self._updateStackedBackground()
         return interface
 
-    def _wrap_scroll_page(self, widget: QWidget) -> _PageScrollArea:
+    def _wrap_scroll_page(
+        self,
+        widget: QWidget,
+        *,
+        horizontal_scroll: bool = False,
+    ) -> _PageScrollArea:
         """Wrap a page widget in a Fluent scroll area."""
-        return _PageScrollArea(widget, self.stackedWidget)
+        return _PageScrollArea(widget, self.stackedWidget, horizontal_scroll=horizontal_scroll)
 
     def _show_stack_page(self, page: QWidget, route_key: str) -> None:
         """Show a stacked page and sync the Fluent navigation indicator."""
@@ -1441,6 +1466,7 @@ class MainWindow(FluentWindow):
     def closeEvent(self, event: QCloseEvent) -> None:  # type: ignore[override]
         """Hide to tray instead of closing."""
         if self._is_quitting:
+            self._persist_window_size()
             event.accept()
             return
         event.ignore()

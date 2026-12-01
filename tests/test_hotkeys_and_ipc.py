@@ -449,6 +449,7 @@ def test_settings_page_includes_quick_menu_tab(app, monkeypatch, tmp_path):
 
     monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
     monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
+    monkeypatch.setattr(OCRController, "refresh", lambda self, _eng: None)
     monkeypatch.setattr(OCRController, "ensure_versions_loaded", lambda self, _eng: None)
     ctrl = AppController(SettingsManager())
     page = SettingsPage(ctrl)

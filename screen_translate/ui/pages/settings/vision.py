@@ -22,7 +22,7 @@ from screen_translate.config.settings import DEFAULTS
 from screen_translate.core.ocr.catalog import VISION_ENGINE
 from screen_translate.core.ocr.vision import DEFAULT_VISION_PROMPT
 from screen_translate.ui.pages.settings.common import confirm_action
-from screen_translate.ui.widgets import InfoBannerCard
+from screen_translate.ui.widgets import InfoBannerCard, OCRSetupConsole
 from screen_translate.ui.widgets.icons import load_qta_icon
 
 
@@ -32,11 +32,12 @@ class VisionSettings(QWidget):
         self.dialog, self.service, self.engine = dialog, dialog.controller.ocr, VISION_ENGINE
         layout = QVBoxLayout(self)
         layout.addWidget(InfoBannerCard(
-            "Translate screenshots directly",
-            "Use a model that accepts images through OpenRouter or an OpenAI-compatible connector. "
-            "Captures are sent to the endpoint below and translated into the target language in the main window. "
-            "The text translation provider is used only for typed text while LLM vision is selected. "
-            "No OCR runtime, language packs or key overrides are needed.", self,
+            "Translate screenshots directly (LLM vision)",
+            "<b>Best for:</b> Direct <b>screenshot-to-translation</b> of stylized art, comics/manga, "
+            "handwritten or heavily stylized text, and context-dependent layouts where a vision-language model "
+            "reads and translates in one step.<br>"
+            "Captures go to the endpoint below (<b>OpenRouter</b> or a local OpenAI-compatible VLM). "
+            "No OCR runtime or language packs needed.", self,
         ))
         group = QGroupBox("Vision connection", self)
         form = QFormLayout(group)
@@ -122,6 +123,8 @@ class VisionSettings(QWidget):
         self.message.setWordWrap(True)
         layout.addWidget(self.status)
         layout.addWidget(self.message)
+        self.console = OCRSetupConsole("Vision test output", self)
+        layout.addWidget(self.console)
         layout.addStretch()
         self.service.changed.connect(self.refresh)
         self.service.busy_changed.connect(self.refresh)
@@ -184,7 +187,10 @@ class VisionSettings(QWidget):
     def on_progress(self, engine: str, message: str) -> None:
         if engine == VISION_ENGINE:
             self.message.setText(message)
+            self.console.append_line(message)
 
     def on_finished(self, engine: str, _action: str, error: str) -> None:
         if engine == VISION_ENGINE:
-            self.message.setText(error or "Image test passed. Select LLM vision to translate screenshots directly.")
+            summary = error or "Image test passed. Select LLM vision to translate screenshots directly."
+            self.message.setText(summary)
+            self.console.append_line(f"ERROR: {error}" if error else f"✓ {summary}")

@@ -39,7 +39,7 @@ from qfluentwidgets import (
     themeColor,
 )
 
-from screen_translate.core.ocr.catalog import OCR_ENGINES, VISION_ENGINE
+from screen_translate.core.ocr.catalog import OCR_ENGINES, UNLIMITED_OCR_ENGINE, VISION_ENGINE
 from screen_translate.ui.hotkeys import load_hotkey_bindings, platform_hotkey_status
 from screen_translate.ui.screen_capture import detect_display_environment
 from screen_translate.ui.theme.style_sheet import StyleSheet
@@ -431,6 +431,12 @@ class OCROnboardingWindow(QDialog):
                 "mdi6.eye-outline",
             ),
             (
+                UNLIMITED_OCR_ENGINE,
+                "Baidu OCR-3.0 · Server or Local",
+                "Baidu's Unlimited OCR Works (Unlimited-OCR-2) for high-accuracy multilingual parsing via SGLang/vLLM server or local uv runtime.",
+                "mdi6.text-box-search-outline",
+            ),
+            (
                 VISION_ENGINE,
                 "Cloud or Local AI · Image → Translation",
                 "Sends screenshots directly to an image-capable LLM via OpenRouter or a custom endpoint.",
@@ -519,7 +525,7 @@ class OCROnboardingWindow(QDialog):
         self.setup_button = PushButton("Open setup", self)
         self.setup_button.clicked.connect(self._open_setup)
 
-        self.next_capture_button = PrimaryPushButton("Next: OS & Capture →", self)
+        self.next_capture_button = PrimaryPushButton("Next: OS && Capture →", self)
         self.next_capture_button.clicked.connect(self._open_os_capture_page)
 
         self.next_keybinds_button = PrimaryPushButton("Next: Keybinds →", self)
@@ -668,6 +674,13 @@ class OCROnboardingWindow(QDialog):
             )
             link = "https://tesseract-ocr.github.io/tessdoc/Installation.html"
             title = "Tesseract docs"
+        elif engine == UNLIMITED_OCR_ENGINE:
+            text = (
+                "Connect to a Baidu Unlimited-OCR-2 server (SGLang / vLLM / Baidu Cloud) and test the connection, "
+                "or switch to Local Transformers mode to install the uv runtime."
+            )
+            link = "https://github.com/baidu/Unlimited-OCR"
+            title = "Baidu Unlimited OCR docs"
         elif engine == VISION_ENGINE:
             text = (
                 "Enter your endpoint, API key (if required), and an image-capable model, then test the connection. "
@@ -696,6 +709,10 @@ class OCROnboardingWindow(QDialog):
                 from screen_translate.ui.pages.settings.ocr import build_tesseract_page
 
                 content = build_tesseract_page(self)
+            elif engine == UNLIMITED_OCR_ENGINE:
+                from screen_translate.ui.pages.settings.unlimited_ocr import UnlimitedOCRSettings
+
+                content = UnlimitedOCRSettings(self)
             elif engine == VISION_ENGINE:
                 from screen_translate.ui.pages.settings.vision import VisionSettings
 
