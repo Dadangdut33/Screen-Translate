@@ -18,6 +18,11 @@ _WIN_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _WIN_RUN_VALUE = "ScreenTranslate"
 
 
+def is_cli_install() -> bool:
+    """Return True when running from a CLI/Python install (pipx, uv tool, pip, source), not a frozen installer."""
+    return not bool(getattr(sys, "frozen", False))
+
+
 def resolve_launch_command(*, silent: bool = False) -> tuple[str, list[str]]:
     """Return ``(executable, args)`` to launch Screen Translate for the current install."""
     extra = ["-s"] if silent else []
@@ -73,6 +78,21 @@ def desktop_entry_path() -> Path:
 def is_desktop_entry_installed() -> bool:
     """Return True if the user-level application shortcut / desktop entry exists."""
     return desktop_entry_path().exists()
+
+
+def desktop_shortcut_path() -> Path | None:
+    """Return the user's Desktop icon path on Windows/Linux, or None on macOS."""
+    if sys.platform == "win32":
+        return Path.home() / "Desktop" / f"{_APP_NAME}.lnk"
+    if sys.platform.startswith("linux"):
+        return Path.home() / "Desktop" / f"{_APP_ID}.desktop"
+    return None
+
+
+def is_desktop_shortcut_installed() -> bool:
+    """Return True if a Desktop shortcut icon exists for Screen Translate."""
+    p = desktop_shortcut_path()
+    return p is not None and p.is_file()
 
 
 def _create_windows_lnk(lnk_path: Path, target: str, args: list[str], icon_path: Path | None) -> None:
@@ -165,6 +185,11 @@ def install_desktop_entry(*, also_create_desktop_icon: bool = False) -> Path:
     )
     entry_path.write_text(desktop_text, encoding="utf-8")
     entry_path.chmod(0o755)
+    if also_create_desktop_icon:
+        desktop_file = desktop_shortcut_path()
+        if desktop_file is not None and desktop_file.parent.is_dir():
+            desktop_file.write_text(desktop_text, encoding="utf-8")
+            desktop_file.chmod(0o755)
     if updater := shutil.which("update-desktop-database"):
         subprocess.run([updater, str(entry_path.parent)], check=False, capture_output=True)
     return entry_path
@@ -177,10 +202,9 @@ def remove_desktop_entry() -> None:
         shutil.rmtree(entry_path, ignore_errors=True)
     elif entry_path.is_file():
         entry_path.unlink(missing_ok=True)
-    if sys.platform == "win32":
-        desktop_lnk = Path.home() / "Desktop" / f"{_APP_NAME}.lnk"
-        if desktop_lnk.is_file():
-            desktop_lnk.unlink(missing_ok=True)
+    desktop_file = desktop_shortcut_path()
+    if desktop_file is not None and desktop_file.is_file():
+        desktop_file.unlink(missing_ok=True)
 
 
 # ------------------------------------------------------------------

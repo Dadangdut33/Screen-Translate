@@ -188,3 +188,37 @@ def test_hide_to_tray_respects_notify_on_minimize_setting(app, monkeypatch, tmp_
         ctrl.deleteLater()
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         app.processEvents()
+
+
+def test_desktop_integration_toggle_only_shown_for_cli_installs(app, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from PyQt6.QtWidgets import QWidget
+
+    from screen_translate.config import settings as settings_module
+    from screen_translate.config.settings import SettingsManager
+    from screen_translate.ui.pages.settings import general as general_settings
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    settings = SettingsManager()
+    dialog = SimpleNamespace(
+        s=settings,
+        controller=SimpleNamespace(settings=settings, main_window=None),
+    )
+
+    # CLI install (pipx / uv tool / pip / source) -> shows desktop integration toggle
+    monkeypatch.setattr(general_settings, "is_cli_install", lambda: True)
+    cli_page = general_settings.build_general_page(dialog)
+    try:
+        assert cli_page.findChild(QWidget, "card_desktop_integration") is not None
+    finally:
+        cli_page.deleteLater()
+
+    # Frozen / native installer build -> hides desktop integration toggle
+    monkeypatch.setattr(general_settings, "is_cli_install", lambda: False)
+    frozen_page = general_settings.build_general_page(dialog)
+    try:
+        assert frozen_page.findChild(QWidget, "card_desktop_integration") is None
+    finally:
+        frozen_page.deleteLater()
+        app.processEvents()

@@ -4,13 +4,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from PyQt6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QVBoxLayout, QWidget
 from qfluentwidgets import InfoBar, InfoBarPosition, PushButton
 
 from screen_translate.core.os_integration import (
     desktop_entry_path,
+    desktop_shortcut_path,
     install_desktop_entry,
+    is_cli_install,
     is_desktop_entry_installed,
+    is_desktop_shortcut_installed,
     is_run_at_startup_enabled,
     remove_desktop_entry,
     set_run_at_startup,
@@ -192,79 +195,95 @@ def build_general_page(dialog: Any) -> QWidget:
         )
     )
 
-    shortcut_row = QWidget(grp_sys)
-    sc_hl = QHBoxLayout(shortcut_row)
-    sc_hl.setContentsMargins(0, 0, 0, 0)
-    sc_hl.setSpacing(6)
-    btn_add_entry = PushButton("Add App Shortcut", shortcut_row)
-    btn_add_entry.setObjectName("btn_install_desktop_entry")
-    btn_remove_entry = PushButton("Remove", shortcut_row)
-    btn_remove_entry.setObjectName("btn_remove_desktop_entry")
-    sc_hl.addWidget(btn_add_entry)
-    sc_hl.addWidget(btn_remove_entry)
+    if is_cli_install():
+        entry_installed = is_desktop_entry_installed()
+        desktop_icon_card = None
 
-    entry_card = WidgetSettingCard(
-        load_qta_icon("mdi6.application-export"),
-        "Application menu / desktop entry",
-        "",
-        shortcut_row,
-        grp_sys,
-    )
+        def _entry_description(installed: bool) -> str:
+            if installed:
+                return f"Enabled — app launcher installed at: {desktop_entry_path()}"
+            return (
+                "Add Screen Translate to your OS Start Menu / Applications launcher "
+                "(available for CLI installs such as pipx, uv tool, or pip)."
+            )
 
-    def _refresh_entry_ui() -> None:
-        installed = is_desktop_entry_installed()
-        entry_card.setContent(
-            f"Installed at: {desktop_entry_path()}"
-            if installed
-            else "Create a Start Menu / Applications desktop entry (useful for pipx, uv tool, or portable installs)."
+        def _on_desktop_integration_toggled(enabled: bool) -> None:
+            try:
+                if enabled:
+                    want_icon = desktop_icon_card is not None and desktop_icon_card.isChecked()
+                    path = install_desktop_entry(also_create_desktop_icon=want_icon)
+                    desktop_entry_card.setContent(_entry_description(True))
+                    if desktop_icon_card is not None:
+                        desktop_icon_card.setEnabled(True)
+                    InfoBar.success(
+                        "Desktop integration enabled",
+                        f"Created app launcher at:\n{path}",
+                        parent=w.window(),
+                        position=InfoBarPosition.TOP_RIGHT,
+                        duration=3000,
+                    )
+                else:
+                    remove_desktop_entry()
+                    desktop_entry_card.setContent(_entry_description(False))
+                    if desktop_icon_card is not None:
+                        desktop_icon_card.setChecked(False)
+                        desktop_icon_card.setEnabled(False)
+                    InfoBar.success(
+                        "Desktop integration disabled",
+                        "Removed the user-level application launcher.",
+                        parent=w.window(),
+                        position=InfoBarPosition.TOP_RIGHT,
+                        duration=2500,
+                    )
+            except Exception as exc:
+                InfoBar.error(
+                    "Desktop integration failed",
+                    str(exc),
+                    parent=w.window(),
+                    position=InfoBarPosition.TOP_RIGHT,
+                    duration=4000,
+                )
+
+        desktop_entry_card = make_switch_setting_card(
+            icon=load_qta_icon("mdi6.application-export"),
+            title="Enable desktop integration",
+            content=_entry_description(entry_installed),
+            checked=entry_installed,
+            on_changed=_on_desktop_integration_toggled,
+            parent=grp_sys,
         )
-        btn_add_entry.setText("Update Shortcut" if installed else "Add App Shortcut")
-        btn_remove_entry.setEnabled(installed)
+        desktop_entry_card.setObjectName("card_desktop_integration")
+        grp_sys.addSettingCard(desktop_entry_card)
 
-    def _install_entry() -> None:
-        try:
-            path = install_desktop_entry()
-            _refresh_entry_ui()
-            InfoBar.success(
-                "App shortcut created",
-                f"Created desktop entry at:\n{path}",
-                parent=w.window(),
-                position=InfoBarPosition.TOP_RIGHT,
-                duration=3000,
-            )
-        except Exception as exc:
-            InfoBar.error(
-                "Could not create app shortcut",
-                str(exc),
-                parent=w.window(),
-                position=InfoBarPosition.TOP_RIGHT,
-                duration=4000,
-            )
+        if desktop_shortcut_path() is not None:
+            def _on_desktop_icon_toggled(enabled: bool) -> None:
+                try:
+                    if enabled:
+                        install_desktop_entry(also_create_desktop_icon=True)
+                    else:
+                        shortcut = desktop_shortcut_path()
+                        if shortcut is not None and shortcut.is_file():
+                            shortcut.unlink(missing_ok=True)
+                except Exception as exc:
+                    InfoBar.error(
+                        "Desktop shortcut failed",
+                        str(exc),
+                        parent=w.window(),
+                        position=InfoBarPosition.TOP_RIGHT,
+                        duration=4000,
+                    )
 
-    def _remove_entry() -> None:
-        try:
-            remove_desktop_entry()
-            _refresh_entry_ui()
-            InfoBar.success(
-                "App shortcut removed",
-                "Removed the user-level application shortcut.",
-                parent=w.window(),
-                position=InfoBarPosition.TOP_RIGHT,
-                duration=2500,
+            desktop_icon_card = make_switch_setting_card(
+                icon=load_qta_icon("mdi6.monitor-star"),
+                title="Create Desktop shortcut icon",
+                content="Also place a Screen Translate shortcut on your Desktop.",
+                checked=is_desktop_shortcut_installed(),
+                on_changed=_on_desktop_icon_toggled,
+                parent=grp_sys,
             )
-        except Exception as exc:
-            InfoBar.error(
-                "Could not remove app shortcut",
-                str(exc),
-                parent=w.window(),
-                position=InfoBarPosition.TOP_RIGHT,
-                duration=4000,
-            )
+            desktop_icon_card.setEnabled(entry_installed)
+            grp_sys.addSettingCard(desktop_icon_card)
 
-    btn_add_entry.clicked.connect(_install_entry)
-    btn_remove_entry.clicked.connect(_remove_entry)
-    _refresh_entry_ui()
-    grp_sys.addSettingCard(entry_card)
     vl.addWidget(grp_sys)
 
     grp_clipboard = SettingsCardGroup("Clipboard and History", w)
