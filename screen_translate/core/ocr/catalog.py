@@ -189,13 +189,17 @@ class NeuralOCRConfig:
 
     @property
     def runtime_root(self) -> Path:
+        from screen_translate.core.ocr.uv_runtime import default_runtime_base_directory
+
         version = RUNTIME_PACKAGES[self.engine][0].split("==")[1]
-        base = Path(self.runtime_directory).expanduser() if self.runtime_directory else default_ocr_directory() / "runtimes"
+        base = Path(self.runtime_directory).expanduser() if self.runtime_directory else default_runtime_base_directory()
         return base / f"{engine_key(self.engine)}-{version}"
 
     @property
     def model_root(self) -> Path:
-        base = Path(self.model_directory).expanduser() if self.model_directory else default_ocr_directory() / "models"
+        from screen_translate.core.ocr.uv_runtime import default_model_base_directory
+
+        base = Path(self.model_directory).expanduser() if self.model_directory else default_model_base_directory()
         return base / engine_key(self.engine)
 
     def model_id(self, language: str) -> str:

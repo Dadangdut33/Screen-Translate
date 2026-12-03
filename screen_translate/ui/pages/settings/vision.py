@@ -22,7 +22,12 @@ from screen_translate.config.settings import DEFAULTS
 from screen_translate.core.ocr.catalog import VISION_ENGINE
 from screen_translate.core.ocr.vision import DEFAULT_VISION_PROMPT
 from screen_translate.ui.pages.settings.common import confirm_action
-from screen_translate.ui.widgets import InfoBannerCard, OCRSetupConsole
+from screen_translate.ui.widgets import (
+    InfoBannerCard,
+    OCRSetupConsole,
+    OCRSetupFlowBanner,
+    OCRSystemRequirementsCard,
+)
 from screen_translate.ui.widgets.icons import load_qta_icon
 
 
@@ -31,6 +36,8 @@ class VisionSettings(QWidget):
         super().__init__()
         self.dialog, self.service, self.engine = dialog, dialog.controller.ocr, VISION_ENGINE
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
         layout.addWidget(InfoBannerCard(
             "Translate screenshots directly (LLM vision)",
             "<b>Best for:</b> Direct <b>screenshot-to-translation</b> of stylized art, comics/manga, "
@@ -39,6 +46,37 @@ class VisionSettings(QWidget):
             "Captures go to the endpoint below (<b>OpenRouter</b> or a local OpenAI-compatible VLM). "
             "No OCR runtime or language packs needed.", self,
         ))
+        self.flow_banner = OCRSetupFlowBanner(self)
+        layout.addWidget(self.flow_banner)
+        self.requirements_card = OCRSystemRequirementsCard(
+            "Minimal local load · Cloud API or local VLM server · 0 MB local OCR models",
+            parent=self,
+            sections=[
+                (
+                    "Cloud API (e.g. OpenRouter)",
+                    [
+                        ("OS", "Windows / macOS / Linux", "Windows / macOS / Linux"),
+                        ("Local CPU / GPU", "Any (all processing runs in the cloud)", "Any"),
+                        ("Local RAM & Storage", "Minimal RAM · 0 MB local models", "Minimal RAM · 0 MB local models"),
+                        ("Network", "Internet connection + provider API key", "Low-latency internet connection"),
+                    ],
+                ),
+                (
+                    "Local VLM Server (LM Studio / Ollama / vLLM)",
+                    [
+                        ("OS", "Windows / macOS / Linux (64-bit)", "Windows / macOS / Linux (64-bit)"),
+                        ("GPU / VRAM", "Depends on chosen vision model (typically 6-8+ GB VRAM)", "12+ GB VRAM or Apple Silicon unified memory"),
+                        ("RAM", "16 GB system RAM", "16-32 GB system RAM"),
+                        ("Storage", "Depends on chosen VLM weights", "SSD recommended for fast model loading"),
+                    ],
+                ),
+            ],
+            sources=[
+                ("OpenRouter Image Inputs Docs", "https://openrouter.ai/docs/guides/overview/multimodal/image-understanding"),
+                ("OpenRouter Image Models", "https://openrouter.ai/models?fmt=cards&input_modalities=image"),
+            ],
+        )
+        layout.addWidget(self.requirements_card)
         group = QGroupBox("Vision connection", self)
         form = QFormLayout(group)
         self.controls: list[QWidget] = []
@@ -181,6 +219,32 @@ class VisionSettings(QWidget):
         self.test_button.setEnabled(not busy and not self.service.vision_config().validation_error())
         self.cancel_button.setEnabled(busy)
         self.progress.setVisible(busy)
+        cfg = self.service.vision_config()
+        valid = not bool(cfg.validation_error())
+        is_ready_all = self.service.is_ready(VISION_ENGINE)
+        model_short = cfg.model.strip() or "No model"
+        self.flow_banner.set_steps([
+            (
+                "Step 1 · Connection",
+                f"Configured ({model_short})" if valid else "Enter URL & model ID",
+                "done" if valid else "active",
+            ),
+            (
+                "Step 2 · Verify Vision",
+                "Verified" if is_ready_all else ("Click Test image input" if valid else "Waiting for Step 1"),
+                "done" if is_ready_all else ("warning" if valid else "pending"),
+            ),
+            (
+                "Ready",
+                "Ready to translate" if is_ready_all else "Complete Step 1 & 2",
+                "done" if is_ready_all else "pending",
+            ),
+        ])
+        other_notice = self.service.busy_notice_for(VISION_ENGINE)
+        if other_notice:
+            self.message.setText(other_notice)
+        elif not busy and self.message.text().startswith("Currently setting up "):
+            self.message.setText("")
         for control in self.controls:
             control.setEnabled(not busy)
 

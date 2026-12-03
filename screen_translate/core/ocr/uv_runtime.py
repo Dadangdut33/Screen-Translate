@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import shutil
 import sys
 import tempfile
@@ -44,6 +45,139 @@ def default_runtime_base_directory() -> Path:
     if _UV_CUSTOM_DIR:
         return Path(_UV_CUSTOM_DIR).expanduser() / "runtimes"
     return default_ocr_directory() / "runtimes"
+
+
+def default_model_base_directory() -> Path:
+    """Return default parent folder for OCR models, following custom app-managed uv_directory when set."""
+    if _UV_CUSTOM_DIR:
+        return Path(_UV_CUSTOM_DIR).expanduser() / "models"
+    return default_ocr_directory() / "models"
+
+
+_PY_SPEC_RE = re.compile(r"^\s*(==|!=|<=|>=|<|>|~=)\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\.\*)?\s*$")
+_CP_TAG_RE = re.compile(r"cp3(\d{1,2})")
+
+
+def _parse_minor(version_str: str) -> tuple[int, int]:
+    parts = version_str.split(".")
+    return (int(parts[0]), int(parts[1]))
+
+
+def _satisfies_requires_python(candidate: str, requires_python: str) -> bool:
+    """Evaluate a PEP 440 requires_python expression against a candidate '3.X' minor."""
+    expr = str(requires_python or "").strip()
+    if not expr:
+        return True
+    cand_maj, cand_min = _parse_minor(candidate)
+    cand = (cand_maj, cand_min, 0)
+    for clause in expr.split(","):
+        clause = clause.strip()
+        if not clause:
+            continue
+        m = _PY_SPEC_RE.match(clause)
+        if not m:
+            continue
+        op, maj_s, min_s, pat_s = m.groups()
+        maj = int(maj_s)
+        minor = int(min_s) if min_s is not None else 0
+        patch = int(pat_s) if pat_s is not None else 0
+        target = (maj, minor, patch)
+        if op == ">=" and not (cand >= (maj, minor, 0)):
+            return False
+        if op == ">" and not (cand > (maj, minor, 99)):
+            return False
+        if op == "<=" and not (cand <= (maj, minor, 99)):
+            return False
+        if op == "<":
+            # e.g. <3.14 excludes 3.14; <3.14.0 excludes 3.14
+            if (cand_maj, cand_min) >= (maj, minor):
+                return False
+        if op == "==" and (cand_maj, cand_min) != (maj, minor):
+            return False
+        if op == "!=" and (cand_maj, cand_min) == (maj, minor) and patch == 0:
+            return False
+        if op == "~=":
+            if cand_maj != maj or cand_min < minor:
+                return False
+        _ = target
+    return True
+
+
+def _platform_wheel_tokens(platform_name: str | None = None) -> tuple[str, ...]:
+    plat = platform_name or sys.platform
+    if plat == "win32":
+        return ("win_amd64", "win_arm64", "win32")
+    if plat == "darwin":
+        return ("macosx",)
+    return ("manylinux", "musllinux", "linux_")
+
+
+def resolve_compatible_python_version(
+    package_specs: list[tuple[str, str | None]],
+    *,
+    candidates: tuple[str, ...] = ("3.14", "3.13", "3.12", "3.11", "3.10"),
+    fallback: str = "3.12",
+    platform_name: str | None = None,
+    timeout: float = 8.0,
+) -> tuple[str, str]:
+    """Query PyPI metadata for *package_specs* and pick the highest compatible Python minor.
+
+    Checks both ``requires_python`` and published platform binary wheel ``cp3X`` tags so
+    selected package versions never get paired with an unsupported Python runtime.
+    Returns ``(python_minor, human_reason)``.
+    """
+    allowed = list(candidates)
+    plat_tokens = _platform_wheel_tokens(platform_name)
+    checked: list[str] = []
+
+    for pkg_name, pkg_version in package_specs:
+        url = (
+            f"https://pypi.org/pypi/{pkg_name}/{pkg_version}/json"
+            if pkg_version
+            else f"https://pypi.org/pypi/{pkg_name}/json"
+        )
+        try:
+            resp = requests.get(url, timeout=timeout)
+            if not resp.ok:
+                continue
+            payload = resp.json()
+        except (requests.RequestException, ValueError):
+            continue
+
+        info = payload.get("info") if isinstance(payload, dict) else None
+        urls = payload.get("urls") if isinstance(payload, dict) else None
+        if not isinstance(info, dict):
+            continue
+
+        checked.append(f"{pkg_name}=={pkg_version}" if pkg_version else pkg_name)
+        req_py = str(info.get("requires_python") or "").strip()
+        if req_py:
+            allowed = [c for c in allowed if _satisfies_requires_python(c, req_py)]
+
+        if isinstance(urls, list) and urls:
+            has_universal_wheel = False
+            cp_minors_for_os: set[str] = set()
+            has_os_binary_wheel = False
+            for entry in urls:
+                if not isinstance(entry, dict) or entry.get("packagetype") != "bdist_wheel":
+                    continue
+                filename = str(entry.get("filename") or "").lower()
+                if "none-any.whl" in filename or "-abi3-" in filename:
+                    has_universal_wheel = True
+                    continue
+                if any(tok in filename for tok in plat_tokens):
+                    has_os_binary_wheel = True
+                    for m in _CP_TAG_RE.finditer(filename):
+                        cp_minors_for_os.add(f"3.{int(m.group(1))}")
+            if not has_universal_wheel and has_os_binary_wheel and cp_minors_for_os:
+                allowed = [c for c in allowed if c in cp_minors_for_os]
+
+    if allowed:
+        chosen = allowed[0]
+        if checked:
+            return chosen, f"Python {chosen} (matched {', '.join(checked)} on PyPI)"
+        return chosen, f"Python {chosen} (default)"
+    return fallback, f"Python {fallback} (fallback — no common PyPI wheel overlap found)"
 
 
 def _uv_executable_name() -> str:

@@ -24,6 +24,8 @@ HOTKEY_ACTIONS: tuple[tuple[str, str, str], ...] = (
     ("snip_translate", "Snip & Translate (Direct)", "snip-translate"),
     ("snip_lens", "Area Translate Overlay (Lens)", "snip-lens"),
     ("snip_ocr", "Snip OCR Only (Copy Text)", "snip-ocr"),
+    ("quick_translate", "Translate Selected Text (Popup)", "quick-translate"),
+    ("send_selection_to_main", "Send Selected Text to Main Window", "send-selection"),
     ("capture", "Capture Window: Capture and Translate", "capture"),
     ("capture_lens", "Capture Window: Lens Overlay", "capture-lens"),
     ("capture_ocr", "Capture Window: OCR Only (Copy Text)", "capture-ocr"),
@@ -38,6 +40,7 @@ HOTKEY_ACTIONS: tuple[tuple[str, str, str], ...] = (
 )
 HOTKEY_ACTION_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Snip & Region", ("snip", "snip_translate", "snip_lens", "snip_ocr")),
+    ("Selected Text (QTranslate)", ("quick_translate", "send_selection_to_main")),
     (
         "Capture Window",
         ("capture", "capture_lens", "capture_ocr", "capture_grab", "capture_toggle"),
@@ -277,6 +280,8 @@ DEFAULT_ACTION_ICONS: dict[str, str] = {
     "snip_translate": "mdi6.translate",
     "snip_lens": "mdi6.google-lens",
     "snip_ocr": "mdi6.text-recognition",
+    "quick_translate": "mdi6.tooltip-text-outline",
+    "send_selection_to_main": "mdi6.text-box-plus-outline",
     "capture": "mdi6.camera-outline",
     "capture_lens": "mdi6.google-lens",
     "capture_ocr": "mdi6.text-recognition",
@@ -847,7 +852,7 @@ def save_hotkey_bindings(
         (
             b
             for b in cleaned
-            if b["action"] in {"snip", "snip_translate"} and b["enabled"]
+            if b["action"] in {"snip", "snip_translate", "snip_lens"} and b["enabled"]
         ),
         None,
     )
@@ -1015,6 +1020,8 @@ def dispatch_hotkey_action(
     elif action == "capture_grab":
         controller.start_capture_window_ocr(lens=False, after_action="grab_result")
     elif action in {
+        "quick_translate",
+        "send_selection_to_main",
         "capture_toggle",
         "capture_screen",
         "capture_monitor",

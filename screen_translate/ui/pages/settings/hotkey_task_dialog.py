@@ -566,6 +566,8 @@ class HotkeyTaskDialog(QDialog):
         self._add_page("Window Visibility", "mdi6.eye-outline", page)
 
     def _build_language_page(self) -> None:
+        from screen_translate.ui.windows.quick_translate_popup import _friendly_engine_name
+
         page = QWidget(self)
         vl = QVBoxLayout(page)
         vl.setContentsMargins(6, 4, 6, 4)
@@ -573,7 +575,7 @@ class HotkeyTaskDialog(QDialog):
         vl.addWidget(SubtitleLabel("OCR & Translation Overrides", page))
 
         hint = BodyLabel(
-            "Optionally override the OCR engine, translation provider, or source/target language for this workflow only.",
+            "Optionally override the OCR engine, translation engine, or source/target language for this task only.",
             page,
         )
         hint.setWordWrap(True)
@@ -591,16 +593,23 @@ class HotkeyTaskDialog(QDialog):
         form.setContentsMargins(16, 4, 0, 4)
         form.setSpacing(8)
 
+        ocr_ctrl = getattr(self.controller, "ocr", None)
         self._cb_ocr_engine = ComboBox(self._lang_box)
+        self._cb_ocr_engine.setMaxVisibleItems(10)
         self._cb_ocr_engine.addItem("Default (current OCR engine)", userData="")
         for eng in OCR_ENGINES:
-            self._cb_ocr_engine.addItem(eng, userData=eng)
+            if ocr_ctrl is not None and hasattr(ocr_ctrl, "is_ready") and not ocr_ctrl.is_ready(eng):
+                label = f"{eng}  ⚠ (Not ready)"
+            else:
+                label = eng
+            self._cb_ocr_engine.addItem(label, userData=eng)
         ocr_idx = self._cb_ocr_engine.findData(
             str(self._task_settings.get("ocr_engine", ""))
         )
         self._cb_ocr_engine.setCurrentIndex(max(0, ocr_idx))
 
         self._cb_trans_engine = ComboBox(self._lang_box)
+        self._cb_trans_engine.setMaxVisibleItems(10)
         self._cb_trans_engine.addItem(
             "Default (current translation engine)", userData=""
         )
@@ -610,32 +619,115 @@ class HotkeyTaskDialog(QDialog):
             else ["None"]
         )
         for name in names:
-            self._cb_trans_engine.addItem(name, userData=name)
-        trans_idx = self._cb_trans_engine.findData(
-            str(self._task_settings.get("translation_engine", ""))
-        )
+            if name == "None":
+                continue
+            self._cb_trans_engine.addItem(_friendly_engine_name(name), userData=name)
+        self._cb_trans_engine.addItem("OCR Only (No Translation)", userData="None")
+        saved_trans = str(self._task_settings.get("translation_engine", ""))
+        trans_idx = self._cb_trans_engine.findData(saved_trans)
+        if trans_idx < 0 and saved_trans:
+            self._cb_trans_engine.addItem(_friendly_engine_name(saved_trans), userData=saved_trans)
+            trans_idx = self._cb_trans_engine.count() - 1
         self._cb_trans_engine.setCurrentIndex(max(0, trans_idx))
+        self._cb_trans_engine.currentIndexChanged.connect(self._on_override_trans_engine_changed)
 
-        self._ed_source = LineEdit(self._lang_box)
-        self._ed_source.setPlaceholderText(
-            "Leave empty for current app source language (e.g. auto, ja, en)"
-        )
-        self._ed_source.setText(str(self._task_settings.get("source_lang", "")))
+        self._cb_source = ComboBox(self._lang_box)
+        self._cb_source.setMaxVisibleItems(10)
 
-        self._ed_target = LineEdit(self._lang_box)
-        self._ed_target.setPlaceholderText(
-            "Leave empty for current app target language (e.g. en, id, ja)"
+        self._cb_target = ComboBox(self._lang_box)
+        self._cb_target.setMaxVisibleItems(10)
+
+        self._populate_language_override_combos(
+            selected_source=str(self._task_settings.get("source_lang", "")),
+            selected_target=str(self._task_settings.get("target_lang", "")),
         )
-        self._ed_target.setText(str(self._task_settings.get("target_lang", "")))
 
         form.addRow("OCR engine:", self._cb_ocr_engine)
         form.addRow("Translation engine:", self._cb_trans_engine)
-        form.addRow("Source language code:", self._ed_source)
-        form.addRow("Target language code:", self._ed_target)
+        form.addRow("Source language:", self._cb_source)
+        form.addRow("Target language:", self._cb_target)
 
         vl.addWidget(self._lang_box)
         vl.addStretch(1)
         self._add_page("OCR & Translation", "mdi6.translate", page)
+
+    def _populate_language_override_combos(
+        self,
+        *,
+        selected_source: str | None = None,
+        selected_target: str | None = None,
+    ) -> None:
+        from screen_translate.ui.pages.main_window import _cached_pycountry_language_name
+
+        cur_src = selected_source if selected_source is not None else str(self._cb_source.currentData() or "")
+        cur_tgt = selected_target if selected_target is not None else str(self._cb_target.currentData() or "")
+
+        chosen_eng = str(self._cb_trans_engine.currentData() or "").strip()
+        if not chosen_eng or chosen_eng == "None":
+            chosen_eng = (
+                self.controller.active_backend_name()
+                if hasattr(self.controller, "active_backend_name")
+                else ""
+            )
+            if chosen_eng == "None" and hasattr(self.controller, "settings"):
+                chosen_eng = str(self.controller.settings.get("last_translation_engine", ""))
+
+        backends = getattr(self.controller, "_backends", {})
+        backend = backends.get(chosen_eng) if isinstance(backends, dict) else None
+        langs: list[str] = []
+        if backend is not None and hasattr(backend, "available_languages"):
+            try:
+                langs = list(backend.available_languages())
+            except Exception:
+                langs = []
+        if not langs:
+            langs = ["auto", "en", "es", "fr", "de", "ja", "ko", "zh-CN", "zh-TW", "id", "ru", "ar", "pt", "it"]
+
+        def _lang_label(code: str) -> str:
+            if code.lower() == "auto":
+                return "Auto Detect (auto)"
+            name = ""
+            fn = getattr(backend, "language_display_name", None)
+            if callable(fn):
+                try:
+                    name = str(fn(code)).strip()
+                except Exception:
+                    name = ""
+            if not name:
+                name = _cached_pycountry_language_name(code)
+            return f"{name} ({code})" if name and name.lower() != code.lower() else code
+
+        auto_items = [c for c in langs if c.lower() == "auto"]
+        other_items = sorted(
+            (c for c in langs if c.lower() != "auto"),
+            key=lambda c: _lang_label(c).casefold(),
+        )
+        sorted_src = [*auto_items, *other_items]
+        sorted_tgt = list(other_items) or list(sorted_src)
+
+        self._cb_source.clear()
+        self._cb_source.addItem("Default (current app language)", userData="")
+        for code in sorted_src:
+            self._cb_source.addItem(_lang_label(code), userData=code)
+        src_idx = self._cb_source.findData(cur_src)
+        if src_idx < 0 and cur_src:
+            self._cb_source.addItem(_lang_label(cur_src), userData=cur_src)
+            src_idx = self._cb_source.count() - 1
+        self._cb_source.setCurrentIndex(max(0, src_idx))
+
+        self._cb_target.clear()
+        self._cb_target.addItem("Default (current app language)", userData="")
+        for code in sorted_tgt:
+            self._cb_target.addItem(_lang_label(code), userData=code)
+        tgt_idx = self._cb_target.findData(cur_tgt)
+        if tgt_idx < 0 and cur_tgt:
+            self._cb_target.addItem(_lang_label(cur_tgt), userData=cur_tgt)
+            tgt_idx = self._cb_target.count() - 1
+        self._cb_target.setCurrentIndex(max(0, tgt_idx))
+
+    def _on_override_trans_engine_changed(self, _index: int) -> None:
+        self._populate_language_override_combos()
+        self._sync_override_states()
 
     def _copy_ipc_command(self) -> None:
         action = str(self._cb_action.currentData() or "snip") if self._cb_action is not None else "snip"
@@ -671,7 +763,10 @@ class HotkeyTaskDialog(QDialog):
         self._chk_override_vis.setEnabled(supports_workflow)
         self._vis_box.setEnabled(supports_workflow and self._chk_override_vis.isChecked())
         self._chk_override_lang.setEnabled(supports_workflow)
-        self._lang_box.setEnabled(supports_workflow and self._chk_override_lang.isChecked())
+        lang_on = supports_workflow and self._chk_override_lang.isChecked()
+        self._lang_box.setEnabled(lang_on)
+        no_trans_override = str(self._cb_trans_engine.currentData() or "") == "None"
+        self._cb_target.setEnabled(lang_on and not no_trans_override)
 
     def _reset_task_defaults(self) -> None:
         if not confirm_reset_defaults(
@@ -712,8 +807,8 @@ class HotkeyTaskDialog(QDialog):
         self._chk_override_lang.setChecked(False)
         self._cb_ocr_engine.setCurrentIndex(0)
         self._cb_trans_engine.setCurrentIndex(0)
-        self._ed_source.clear()
-        self._ed_target.clear()
+        self._cb_source.setCurrentIndex(0)
+        self._cb_target.setCurrentIndex(0)
         if not self._for_menu_item and self._ed_desc is not None and self._btn_icon is not None:
             self._ed_desc.clear()
             if self._ed_ipc is not None:
@@ -776,8 +871,8 @@ class HotkeyTaskDialog(QDialog):
                 "override_languages": self._chk_override_lang.isChecked(),
                 "ocr_engine": str(self._cb_ocr_engine.currentData() or ""),
                 "translation_engine": str(self._cb_trans_engine.currentData() or ""),
-                "source_lang": self._ed_source.text().strip(),
-                "target_lang": self._ed_target.text().strip(),
+                "source_lang": str(self._cb_source.currentData() or "").strip(),
+                "target_lang": str(self._cb_target.currentData() or "").strip(),
             },
             action,
         )

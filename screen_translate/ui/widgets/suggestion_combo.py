@@ -18,6 +18,7 @@ class SuggestionComboBox(EditableComboBox):
         self._last_valid_index = -1
         self._last_committed_index = -1
         self._editing = False
+        self.setMaxVisibleItems(10)
         self.activated.connect(self._on_item_activated)
         self.editingFinished.connect(self._on_editing_finished)
 

@@ -12,7 +12,13 @@
     <a href="https://github.com/Dadangdut33/Screen-Translate/actions/workflows/build.yml"><img alt="Build Status" src="https://github.com/Dadangdut33/Screen-Translate/actions/workflows/build.yml/badge.svg"></a>
 </p>
 
-Screen Translate turns screen captures into translated text using **Tesseract, PaddleOCR, or EasyOCR** and a variety of translation providers. The desktop app uses **PyQt6** and Fluent Widgets, with OCR setup and recognition running in the background.
+Screen Translate turns screen captures into translated text using **Tesseract, PaddleOCR, EasyOCR, or Unlimited OCR** and a variety of translation providers. The desktop app uses **PyQt6** and Fluent Widgets, with OCR setup and recognition running in the background.
+
+Also available to download at [sourceforge](https://sourceforge.net/projects/screen-translate/).
+
+<p align="center">
+    <a href="https://sourceforge.net/projects/screen-translate/"><img width="125px"alt="GitHub forks" src="https://sourceforge.net/cdn/syndication/badge_img/3437888/oss-rising-star-white?achievement=oss-rising-star"></a>
+</p>
 
 <h1>Jump to</h1>
 
@@ -23,11 +29,13 @@ Screen Translate turns screen captures into translated text using **Tesseract, P
   - [pipx from a release](#pipx-from-a-release)
   - [uvx from a release](#uvx-from-a-release)
   - [Choose and set up OCR](#choose-and-set-up-ocr)
+  - [OpenAI-compatible translation](#openai-compatible-translation)
   - [Capture Backends](#capture-backends)
   - [Network Notes](#network-notes)
   - [Wayland](#wayland)
   - [Tiling / Scrolling Compositors](#tiling--scrolling-compositors)
 - [Development](#development)
+- [Contributing](#contributing)
 - [Attribution](#attribution)
 
 ---
@@ -38,16 +46,17 @@ Screen Translate turns screen captures into translated text using **Tesseract, P
 - **OpenAI-compatible translation**: Connect local LLM servers and hosted provider connectors using your own base URL, model ID, and optional API key.
 - **Three OCR engines**: Tesseract, PaddleOCR and EasyOCR, with a workspace chooser, readiness checks, model management, and separate language overrides for each engine.
 - **Multi-Monitor**: Multi monitor should now be supported.
-- **Quick Snip Action Menu**: Selecting an area shows a customizable quick toolbar with icons to choose **OCR and Translate**, **Overlay (Lens)**, **Grab Result**, **OCR Only**, **Copy Image**, or **Save Image…** (with customizable buttons, labels, icons, and workflow overrides).
-- **Area Translate Overlay (Google Lens mode)**: Dedicated button and shortcut (`ctrl+alt+l`) that translates detected text blocks and overlays them directly over the captured image.
-- **Customizable Task Workflows & IPC CLI**: Duplicate and edit hotkey tasks with custom icons, after-capture steps, window visibility flags, and language/engine overrides powered by `pynput` (Windows, macOS Accessibility, Linux X11), plus `screen-translate --action ...` (`snip`, `snip-lens`, `grab-result`, `capture-screen`, `capture-monitor`, `capture-region`, etc.) for Wayland compositors and scripts.
+- **Quick Snip Action Menu**: Selecting an area (`ctrl+alt+s`) shows a customizable quick toolbar with icons to choose **OCR and Translate**, **Overlay (Lens)**, **Grab Result**, **OCR Only**, **Copy Image**, or **Save Image…** (with customizable buttons, labels, icons, and workflow overrides).
+- **Area Translate Overlay (Google Lens mode)**: Dedicated button and default shortcut (`ctrl+alt+t`) that translates detected text blocks and overlays them directly over the captured image. Also ships with a 1-click toggleable **VN Mode** (`space`, 500 ms delay) for Capture Window Lens overlay.
+- **Quick Translate Selected Text**: Highlight text in any application and press `ctrl+alt+q` to open a sleek floating translation popup near your cursor (with engine switching, language swap, pin, copy, and open-in-main-window).
+- **Customizable Task Workflows & IPC CLI**: Duplicate and edit hotkey tasks with custom icons, after-capture steps, window visibility flags, and language/engine overrides powered by `pynput` (Windows, macOS Accessibility, Linux X11), plus `screen-translate --action ...` (`snip-lens`, `snip`, `quick-translate`, `send-selection`, `capture-toggle`, `capture-lens`, `grab-result`, etc.) for Wayland compositors and scripts.
 - **Continuous Capture**: Frameless overlay window designed to read continuously updating text zones.
 - **Detached Result Windows**: Floating, frameless, opacity-adjustable query and result windows.
 - **Linux support**: Wayland support with multiple capture backends (Qt, Spectacle, GNOME Shell, grim).
 
 # Requirements
 
-- **Python 3.12+** for source, pipx, or uvx installation; **Python 3.13 is recommended** for native dependency wheels. Packaged executables include Python.
+- **Python 3.12+** for source, pipx, or uvx installation; **Python 3.14 is recommended** for native dependency wheels. Packaged executables include Python.
 - A desktop running Windows, macOS, or Linux with Qt support. Native dependency availability varies by CPU architecture.
 - **One ready OCR engine** for capture. Tesseract is optional if you use PaddleOCR or EasyOCR. Typing or pasting text for translation requires no OCR.
 - For managed neural OCR setup, install [uv](https://docs.astral.sh/uv/getting-started/installation/) and restart the app. Python 3.12 / 3.13 source or pipx installs can use a venv/pip fallback; packaged executables need uv.
@@ -360,6 +369,12 @@ Adjust the following values for your own system:
 See [INSTALL.md](INSTALL.md) for installation details and development commands.
 Project guidance for coding agents lives in [AGENTS.md](AGENTS.md), with imports
 for Claude Code and Gemini CLI.
+
+# Contributing 
+
+If you encounter any bugs with the program, please report them by opening an issue on the github repository. You can also request a feature by opening an issue or posting in discussion.
+
+Also feel free to contribute to the project by submitting a pull request. A PR is always welcome, whether it is a bug fix, a new feature, or an improvement to the documentation.
 
 # Attribution
 

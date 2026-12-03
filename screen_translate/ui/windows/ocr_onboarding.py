@@ -24,7 +24,6 @@ from qfluentwidgets import (
     CaptionLabel,
     CardWidget,
     ComboBox,
-    HyperlinkLabel,
     PrimaryPushButton,
     PushButton,
     SegmentedWidget,
@@ -318,8 +317,6 @@ class OCROnboardingWindow(QDialog):
                 onClick=lambda _c=False, value=eng: self._select_and_open_setup(value),
             )
         sw_top.addWidget(self.setup_engine_tabs, 1)
-        self.help_link = HyperlinkLabel("Installation guide", self._setup_switcher_bar)
-        sw_top.addWidget(self.help_link)
         sw_layout.addLayout(sw_top)
         self.instructions = CaptionLabel(self._setup_switcher_bar)
         self.instructions.setWordWrap(True)
@@ -672,32 +669,22 @@ class OCROnboardingWindow(QDialog):
                 "Install Tesseract directly from this app (or expand alternative manual setup), "
                 "then download any language packs you need."
             )
-            link = "https://tesseract-ocr.github.io/tessdoc/Installation.html"
-            title = "Tesseract docs"
         elif engine == UNLIMITED_OCR_ENGINE:
             text = (
                 "Connect to a Baidu Unlimited-OCR-2 server (SGLang / vLLM / Baidu Cloud) and test the connection, "
                 "or switch to Local Transformers mode to install the uv runtime."
             )
-            link = "https://github.com/baidu/Unlimited-OCR"
-            title = "Baidu Unlimited OCR docs"
         elif engine == VISION_ENGINE:
             text = (
                 "Enter your endpoint, API key (if required), and an image-capable model, then test the connection. "
                 "Captures go directly to this model for translation."
             )
-            link = "https://openrouter.ai/models?fmt=cards&input_modalities=image"
-            title = "OpenRouter image models"
         else:
             text = (
                 "Install the runtime, choose your language, then download and validate its models. "
                 "Start with CPU for the smoothest first setup."
             )
-            link = "https://docs.astral.sh/uv/getting-started/installation/"
-            title = "About uv"
         self.instructions.setText(text)
-        self.help_link.setText(title)
-        self.help_link.setUrl(link)
         self.refresh_status()
 
     def _open_setup(self) -> None:

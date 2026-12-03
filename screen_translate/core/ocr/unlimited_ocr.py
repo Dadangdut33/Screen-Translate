@@ -29,11 +29,13 @@ import requests
 from PIL import Image
 
 from screen_translate.core.ocr.base import OCRError, OCRTextBlock
+from screen_translate.core.ocr.catalog import UNLIMITED_OCR_ENGINE, write_cached_versions
 from screen_translate.core.ocr.process import run_command
 from screen_translate.core.ocr.uv_runtime import (
     default_runtime_base_directory,
     find_uv,
     install_uv,
+    resolve_compatible_python_version,
     uv_directory,
 )
 
@@ -46,11 +48,16 @@ UNLIMITED_OCR_MODELS: tuple[str, ...] = (
     "Unlimited-OCR",
 )
 
-UNLIMITED_OCR_PACKAGES: tuple[str, ...] = (
+UNLIMITED_OCR_TORCH_PACKAGES: tuple[str, ...] = (
     "torch",
     "torchvision",
+)
+UNLIMITED_OCR_CUDA_INDEX_URL = "https://download.pytorch.org/whl/cu126"
+UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS = "4.52.1"
+
+UNLIMITED_OCR_PACKAGES: tuple[str, ...] = (
     "pillow",
-    "transformers==4.52.1",
+    f"transformers=={UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS}",
     "huggingface-hub==0.36.0",
     "tokenizers==0.21.4",
     "addict==2.4.0",
@@ -58,11 +65,110 @@ UNLIMITED_OCR_PACKAGES: tuple[str, ...] = (
     "easydict==1.13",
 )
 
+
+def triton_package_for_platform(platform: str | None = None) -> str | None:
+    """Return the platform-appropriate Triton package name required by Unlimited-OCR-2."""
+    plat = platform or sys.platform
+    if plat == "win32":
+        return "triton-windows"
+    if plat.startswith("linux"):
+        return "triton"
+    return None
+
+
+def unlimited_ocr_packages_for_platform(
+    platform: str | None = None,
+    *,
+    transformers_version: str | None = None,
+) -> list[str]:
+    """Return non-torch Python packages to install for local Unlimited OCR on *platform*."""
+    ver = (transformers_version or UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS).strip()
+    if ver == UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS:
+        pkgs = list(UNLIMITED_OCR_PACKAGES)
+    else:
+        pkgs = [
+            "pillow",
+            f"transformers=={ver}",
+            "huggingface-hub>=0.30.0",
+            "tokenizers>=0.21.0",
+            "addict>=2.4.0",
+            "einops>=0.8.0",
+            "easydict>=1.13",
+        ]
+    triton_pkg = triton_package_for_platform(platform)
+    if triton_pkg:
+        pkgs.append(triton_pkg)
+    return pkgs
+
+
+def _stable_version_key(ver: str) -> tuple[int, ...] | None:
+    if not re.fullmatch(r"\d+(?:\.\d+){1,3}", ver.strip()):
+        return None
+    return tuple(int(p) for p in ver.strip().split("."))
+
+
+def fetch_available_unlimited_ocr_versions(cancel: threading.Event | None = None) -> list[str]:
+    """Fetch recent stable ``transformers`` versions from PyPI for Unlimited OCR runtime."""
+    if cancel is not None and cancel.is_set():
+        raise OCRError("OCR operation cancelled.")
+    try:
+        resp = requests.get("https://pypi.org/pypi/transformers/json", timeout=10)
+        resp.raise_for_status()
+        payload = resp.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise OCRError(f"Could not check Unlimited OCR runtime versions on PyPI: {exc}") from None
+
+    releases = payload.get("releases", {}) if isinstance(payload, dict) else {}
+    versions: list[str] = []
+    if isinstance(releases, dict):
+        for ver, files_list in releases.items():
+            if not isinstance(ver, str):
+                continue
+            parsed = _stable_version_key(ver)
+            if parsed is None or parsed < (4, 45, 0):
+                continue
+            if isinstance(files_list, list) and files_list and all(
+                isinstance(entry, dict) and entry.get("yanked", False) for entry in files_list
+            ):
+                continue
+            versions.append(ver)
+
+    versions.sort(key=lambda v: _stable_version_key(v) or (0,), reverse=True)
+    result = versions[:25]
+    if UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS not in result:
+        result.append(UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS)
+    if result:
+        write_cached_versions(UNLIMITED_OCR_ENGINE, result, latest=result[0])
+    return result
+
+
+def read_unlimited_ocr_runtime_info(custom_directory: str = "") -> dict[str, str]:
+    """Read installed transformers/python version metadata from the Unlimited OCR marker."""
+    marker = unlimited_ocr_runtime_directory(custom_directory) / ".uocr_ready"
+    if not marker.is_file():
+        return {}
+    try:
+        raw = marker.read_text(encoding="utf-8").strip()
+        if raw.startswith("{"):
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items()}
+    except Exception:
+        pass
+    return {}
+
 _GROUNDING_RE = re.compile(
     r"<\|ref\|>(.*?)<\|/ref\|>\s*<\|det\|>\s*(\[\[.*?\]\])\s*<\|/det\|>",
     re.DOTALL,
 )
-_CONTROL_TAG_RE = re.compile(r"<\|/?(?:ref|det|grounding)\|>", re.IGNORECASE)
+_BLOCK_GROUNDING_RE = re.compile(
+    r"<BLOCK>[^<\n]*?<LEVEL\d+>\s*\[([^\]]+)\]\s*<FORK>(.*?)(?=<BLOCK>|\Z)",
+    re.DOTALL | re.IGNORECASE,
+)
+_CONTROL_TAG_RE = re.compile(
+    r"<\|/?(?:ref|det|grounding)\|>|</?(?:BLOCK|FORK|PAGE|LEVEL\d+)>",
+    re.IGNORECASE,
+)
 _PAGE_TAG_RE = re.compile(r"<PAGE>", re.IGNORECASE)
 
 
@@ -143,40 +249,160 @@ def install_unlimited_ocr_runtime(
     progress: Progress,
     *,
     custom_directory: str = "",
+    device: str = "cuda",
+    version: str = UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS,
 ) -> Path:
     """Create an isolated uv virtualenv and install Unlimited OCR Transformers dependencies."""
+    close_unlimited_ocr_worker()
     uv = find_uv() or install_uv(cancel, progress)
     if cancel.is_set():
         raise OCRError("Installation cancelled.")
     root = unlimited_ocr_runtime_directory(custom_directory)
     root.parent.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "UV_CACHE_DIR": str(uv_directory() / "cache")}
-    kwargs: dict[str, Any] = {"env": env, "capture_output": True, "text": True}
-    if sys.platform == "win32":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-    progress("Creating isolated Python environment for Unlimited OCR…")
+    requested = str(version or "").strip() or UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS
+    if requested == "latest":
+        progress("Resolving latest transformers version from PyPI…")
+        try:
+            avail = fetch_available_unlimited_ocr_versions(cancel)
+            resolved_version = avail[0] if avail else UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS
+        except OCRError:
+            if cancel.is_set():
+                raise
+            resolved_version = UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS
+    else:
+        resolved_version = requested
+
+    specs: list[tuple[str, str | None]] = [
+        ("transformers", resolved_version),
+        ("torch", None),
+    ]
+    if triton_pkg := triton_package_for_platform():
+        specs.append((triton_pkg, None))
+
+    progress(f"Checking compatible Python version for Unlimited OCR (transformers {resolved_version})…")
+    target_py, py_reason = resolve_compatible_python_version(specs, fallback="3.12")
+    progress(f"Creating isolated environment with {py_reason}…")
     try:
-        run_command([uv, "venv", "--python", "3.10", str(root)], cancel, progress, env=env)
+        run_command([uv, "venv", "--python", target_py, str(root)], cancel, progress, env=env)
     except OCRError:
         if cancel.is_set():
             raise
-        progress("Python 3.10 unavailable; falling back to default Python for venv…")
+        progress(f"Python {target_py} unavailable; falling back to default Python for venv…")
         run_command([uv, "venv", str(root)], cancel, progress, env=env)
 
     if cancel.is_set():
         raise OCRError("Installation cancelled.")
 
     py = _venv_python(root)
-    progress("Installing PyTorch & Transformers dependencies with uv (this may take several minutes)…")
-    run_command([uv, "pip", "install", "--python", str(py), *UNLIMITED_OCR_PACKAGES], cancel, progress, env=env)
-    (root / ".uocr_ready").write_text("ready\n", encoding="utf-8")
+    use_cuda_wheel = device == "cuda" and sys.platform in {"win32", "linux"}
+    if use_cuda_wheel:
+        progress("Installing CUDA PyTorch (cu126) with uv (this may take several minutes)…")
+        try:
+            run_command(
+                [
+                    uv,
+                    "pip",
+                    "install",
+                    "--python",
+                    str(py),
+                    "--index-url",
+                    UNLIMITED_OCR_CUDA_INDEX_URL,
+                    *UNLIMITED_OCR_TORCH_PACKAGES,
+                ],
+                cancel,
+                progress,
+                env=env,
+            )
+        except OCRError:
+            if cancel.is_set():
+                raise
+            progress("CUDA PyTorch index failed; falling back to default PyPI PyTorch…")
+            run_command(
+                [uv, "pip", "install", "--python", str(py), *UNLIMITED_OCR_TORCH_PACKAGES],
+                cancel,
+                progress,
+                env=env,
+            )
+    else:
+        progress("Installing PyTorch with uv…")
+        run_command(
+            [uv, "pip", "install", "--python", str(py), *UNLIMITED_OCR_TORCH_PACKAGES],
+            cancel,
+            progress,
+            env=env,
+        )
+
+    if cancel.is_set():
+        raise OCRError("Installation cancelled.")
+
+    packages = unlimited_ocr_packages_for_platform(transformers_version=resolved_version)
+    progress(f"Installing Triton & transformers=={resolved_version} with uv…")
+    run_command([uv, "pip", "install", "--python", str(py), *packages], cancel, progress, env=env)
+    (root / ".uocr_ready").write_text(
+        json.dumps({"version": resolved_version, "python": target_py, "device": device}),
+        encoding="utf-8",
+    )
+
+    # Report active PyTorch / CUDA status in setup console
+    try:
+        probe = subprocess.run(
+            [
+                str(py),
+                "-c",
+                "import torch; print(f'PyTorch {torch.__version__} | CUDA available: {torch.cuda.is_available()}"
+                " | GPU: ' + (torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU only'))",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            **(
+                {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+                if sys.platform == "win32"
+                else {}
+            ),
+        )
+        if probe.stdout.strip():
+            progress(probe.stdout.strip())
+    except Exception:
+        pass
+
     progress("Unlimited OCR local runtime installed.")
     return root
 
 
+def download_unlimited_ocr_model(
+    model_id: str,
+    cancel: threading.Event,
+    progress: Progress,
+    *,
+    custom_directory: str = "",
+) -> None:
+    """Pre-download the Hugging Face model into the Unlimited OCR runtime cache."""
+    if not unlimited_ocr_runtime_ready(custom_directory):
+        raise OCRError("Install the Unlimited OCR local runtime with uv first.")
+    cleaned_model = str(model_id or "").strip() or "baidu/Unlimited-OCR-2"
+    root = unlimited_ocr_runtime_directory(custom_directory)
+    py = _venv_python(root)
+    hf_cache = root / "hf_cache"
+    hf_cache.mkdir(parents=True, exist_ok=True)
+    env = {**os.environ, "HF_HOME": str(hf_cache), "PYTHONUNBUFFERED": "1"}
+    progress(f"Downloading Hugging Face model '{cleaned_model}' into {hf_cache}…")
+    script = (
+        "import sys\n"
+        "from huggingface_hub import snapshot_download\n"
+        "path = snapshot_download(repo_id=sys.argv[1])\n"
+        "print(f'Model cached at: {path}', flush=True)\n"
+    )
+    run_command([str(py), "-c", script, cleaned_model], cancel, progress, env=env)
+    progress(f"Model '{cleaned_model}' downloaded and ready.")
+
+
 def uninstall_unlimited_ocr_runtime(custom_directory: str = "") -> None:
     """Remove the isolated Unlimited OCR virtualenv."""
+    close_unlimited_ocr_worker()
     root = unlimited_ocr_runtime_directory(custom_directory)
     if root.exists():
         shutil.rmtree(root, ignore_errors=True)
@@ -193,6 +419,46 @@ def parse_unlimited_ocr_output(
         return "", []
 
     blocks: list[OCRTextBlock] = []
+
+    # 1. Unlimited-OCR-2 native format:
+    #    <BLOCK>title<LEVEL1>[x1, y1, x2, y2]<FORK>Actual text
+    block_matches = list(_BLOCK_GROUNDING_RE.finditer(cleaned_raw))
+    if block_matches:
+        plain_parts: list[str] = []
+        for match in block_matches:
+            coords_raw = match.group(1)
+            body = _CONTROL_TAG_RE.sub("", match.group(2)).strip()
+            if not body:
+                continue
+            plain_parts.append(body)
+            parts = [p.strip() for p in coords_raw.split(",") if p.strip()]
+            if len(parts) == 4:
+                try:
+                    x1, y1, x2, y2 = [float(v) for v in parts]
+                    px = max(0, round(x1 * image_width / 999.0))
+                    py = max(0, round(y1 * image_height / 999.0))
+                    pw = max(1, round((x2 - x1) * image_width / 999.0))
+                    ph = max(1, round((y2 - y1) * image_height / 999.0))
+                    blocks.append(
+                        OCRTextBlock(x=px, y=py, width=pw, height=ph, text=body, confidence=1.0)
+                    )
+                except (TypeError, ValueError):
+                    pass
+        plain = "\n".join(plain_parts).strip()
+        if not blocks and plain:
+            blocks = [
+                OCRTextBlock(
+                    x=4,
+                    y=4,
+                    width=max(1, image_width - 8),
+                    height=max(1, image_height - 8),
+                    text=plain,
+                    confidence=1.0,
+                )
+            ]
+        return plain, blocks
+
+    # 2. Legacy <|ref|>...<|/ref|><|det|>[[x1, y1, x2, y2]]<|/det|> format
     for match in _GROUNDING_RE.finditer(cleaned_raw):
         ref_text = _CONTROL_TAG_RE.sub("", match.group(1)).strip()
         if not ref_text:
@@ -285,6 +551,347 @@ class UnlimitedOCRConfig:
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
+_LOCAL_WORKER_SCRIPT = r"""
+import contextlib
+import json
+import sys
+import traceback
+import torch
+from transformers import AutoModel, AutoTokenizer
+
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+model_name, requested_device = sys.argv[1:3]
+cuda_available = bool(torch.cuda.is_available())
+use_cuda = requested_device == "cuda" and cuda_available
+dtype = torch.bfloat16 if use_cuda else torch.float32
+torch.set_grad_enabled(False)
+
+def _load_local_first(loader, *args, **kwargs):
+    try:
+        return loader(*args, local_files_only=True, **kwargs)
+    except OSError:
+        return loader(*args, **kwargs)
+
+try:
+    tok = _load_local_first(AutoTokenizer.from_pretrained, model_name, trust_remote_code=True)
+    model = _load_local_first(
+        AutoModel.from_pretrained,
+        model_name,
+        trust_remote_code=True,
+        use_safetensors=True,
+        torch_dtype=dtype,
+        low_cpu_mem_usage=True,
+    ).eval()
+    # Disable Unlimited-OCR-2's custom Triton SR-SWA kernel on Windows where
+    # triton-windows 3.x fails to compile tl.make_block_ptr inside conditional loops
+    # (falls back cleanly to Unlimited-OCR-2's native PyTorch CUDA _forward_dense).
+    if sys.platform == "win32":
+        sp = getattr(getattr(model, "config", None), "sparse_attention_config", None)
+        if isinstance(sp, dict):
+            sp["dash_use_triton"] = False
+        for mod in model.modules():
+            if hasattr(mod, "use_triton"):
+                mod.use_triton = False
+    if use_cuda:
+        model = model.cuda()
+    print(
+        json.dumps(
+            {
+                "ready": True,
+                "cuda_available": cuda_available,
+                "using_cuda": use_cuda,
+                "torch_version": str(torch.__version__),
+            }
+        ),
+        flush=True,
+    )
+except Exception as exc:
+    print(
+        json.dumps({"ready": False, "error": f"{exc}\n{traceback.format_exc()}"}),
+        flush=True,
+    )
+    sys.exit(1)
+
+for raw_line in sys.stdin:
+    line = raw_line.strip()
+    if not line:
+        continue
+    try:
+        req = json.loads(line)
+        if req.get("cmd") == "quit":
+            break
+        if req.get("cmd") == "ping":
+            print(json.dumps({"ok": True, "text": ""}), flush=True)
+            continue
+        with torch.inference_mode(), contextlib.redirect_stdout(sys.stderr):
+            try:
+                text = model.infer(
+                    tok,
+                    image_file=req["image_path"],
+                    output_path=req["output_dir"],
+                    save_results=False,
+                )
+            except Exception as infer_exc:
+                # If Triton kernel compilation fails on any platform, disable Triton and retry once.
+                if "triton" in str(infer_exc).lower() or "make_block_ptr" in str(infer_exc):
+                    for mod in model.modules():
+                        if hasattr(mod, "use_triton"):
+                            mod.use_triton = False
+                    text = model.infer(
+                        tok,
+                        image_file=req["image_path"],
+                        output_path=req["output_dir"],
+                        save_results=False,
+                    )
+                else:
+                    raise
+        print(json.dumps({"ok": True, "text": str(text or "")}, ensure_ascii=False), flush=True)
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}), flush=True)
+"""
+
+
+class _UnlimitedLocalWorker:
+    """Persistent local subprocess that keeps Unlimited-OCR-2 warm in VRAM."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._key: tuple[str, str, str] | None = None
+        self._using_cuda: bool = False
+        self._cuda_available: bool = False
+
+    def close(self) -> None:
+        with self._lock:
+            self._terminate_locked()
+
+    def _terminate_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self._key = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                proc.stdin.flush()
+                proc.wait(timeout=2)
+        except Exception:
+            pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _readline_with_timeout(
+        proc: subprocess.Popen[str],
+        timeout_s: float,
+        cancel: threading.Event,
+    ) -> str | None:
+        """Read one JSON line from proc.stdout while honoring timeout and cancel."""
+        result: list[str] = []
+
+        def _reader() -> None:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                stripped = line.strip()
+                if stripped.startswith("{") and stripped.endswith("}"):
+                    result.append(stripped)
+                    return
+
+        t = threading.Thread(target=_reader, daemon=True)
+        t.start()
+        deadline = threading.Event()
+        elapsed = 0.0
+        step = 0.2
+        while t.is_alive() and elapsed < timeout_s:
+            if cancel.is_set():
+                return None
+            if proc.poll() is not None and not t.is_alive():
+                break
+            t.join(timeout=step)
+            elapsed += step
+        deadline.set()
+        if result:
+            return result[0]
+        return None
+
+    def _ensure_started_locked(
+        self,
+        config: UnlimitedOCRConfig,
+        cancel: threading.Event,
+    ) -> subprocess.Popen[str]:
+        root = unlimited_ocr_runtime_directory(config.runtime_directory)
+        py = _venv_python(root)
+        key = (str(py), config.model.strip(), config.device)
+        if self._proc is not None and self._proc.poll() is None and self._key == key:
+            return self._proc
+
+        self._terminate_locked()
+        hf_cache = root / "hf_cache"
+        hf_cache.mkdir(parents=True, exist_ok=True)
+        env = {
+            **os.environ,
+            "HF_HOME": str(hf_cache),
+            "PYTHONUNBUFFERED": "1",
+            "PYTHONUTF8": "1",
+            "PYTHONIOENCODING": "utf-8",
+        }
+        kwargs: dict[str, Any] = {
+            "env": env,
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "bufsize": 1,
+        }
+        if sys.platform == "win32":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+        proc = subprocess.Popen(
+            [str(py), "-c", _LOCAL_WORKER_SCRIPT, config.model.strip(), config.device],
+            **kwargs,
+        )
+        # Allow generous time for initial model load (especially first load from disk/cache).
+        startup_timeout = max(180.0, float(config.timeout))
+        line = self._readline_with_timeout(proc, startup_timeout, cancel)
+        if cancel.is_set():
+            self._proc = proc
+            self._terminate_locked()
+            raise OCRError("OCR cancelled.")
+
+        if not line:
+            stderr_tail = ""
+            if proc.poll() is not None and proc.stderr is not None:
+                try:
+                    stderr_tail = proc.stderr.read().strip()
+                except Exception:
+                    stderr_tail = ""
+            self._proc = proc
+            self._terminate_locked()
+            if "No module named 'triton'" in stderr_tail:
+                raise OCRError(
+                    "Missing 'triton' module in the Unlimited OCR runtime. "
+                    "In Settings → OCR → Unlimited OCR, click 'Uninstall runtime' and then "
+                    "'Install runtime with uv' to install Python 3.12 + CUDA PyTorch + Triton."
+                )
+            if stderr_tail:
+                raise OCRError(f"Unlimited OCR worker failed to start:\n{stderr_tail[-1200:]}")
+            raise OCRError(
+                f"Unlimited OCR model load timed out after {int(startup_timeout)}s. "
+                "If this is your first run, click 'Download model' in Settings → OCR → Unlimited OCR "
+                "so the weights are downloaded before capturing."
+            )
+
+        try:
+            ready_msg = json.loads(line)
+        except ValueError as exc:
+            self._proc = proc
+            self._terminate_locked()
+            raise OCRError(f"Unlimited OCR worker returned invalid startup response: {exc}") from exc
+
+        if not ready_msg.get("ready"):
+            err = str(ready_msg.get("error", "Unknown model load error"))
+            self._proc = proc
+            self._terminate_locked()
+            if "No module named 'triton'" in err:
+                raise OCRError(
+                    "Missing 'triton' module in the Unlimited OCR runtime. "
+                    "Click 'Uninstall runtime' and 'Install runtime with uv' in Settings → OCR → Unlimited OCR."
+                )
+            raise OCRError(f"Unlimited OCR model failed to load: {err[-1200:]}")
+
+        self._proc = proc
+        self._key = key
+        self._cuda_available = bool(ready_msg.get("cuda_available"))
+        self._using_cuda = bool(ready_msg.get("using_cuda"))
+        return proc
+
+    def infer(
+        self,
+        config: UnlimitedOCRConfig,
+        image: Image.Image,
+        cancel: threading.Event,
+    ) -> str:
+        with self._lock:
+            proc = self._ensure_started_locked(config, cancel)
+            if config.device == "cuda" and not self._cuda_available:
+                # Fail fast with a clear remediation instead of hanging for minutes on CPU float32!
+                self._terminate_locked()
+                raise OCRError(
+                    "PyTorch in the Unlimited OCR runtime has no CUDA GPU support (CPU-only wheel installed), "
+                    "which makes Unlimited-OCR-2 extremely slow and time out.\n\n"
+                    "Fix: Open Settings → OCR → Unlimited OCR, click 'Uninstall runtime', then click "
+                    "'Install runtime with uv' to install CUDA PyTorch (cu126) + Triton — or switch Device to 'cpu' "
+                    "if you do not have an NVIDIA GPU."
+                )
+
+            with tempfile.TemporaryDirectory(prefix="uocr_") as tmp:
+                img_path = Path(tmp) / "input.png"
+                out_dir = Path(tmp) / "out"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                image.convert("RGB").save(img_path, format="PNG")
+
+                assert proc.stdin is not None
+                proc.stdin.write(
+                    json.dumps({"image_path": str(img_path), "output_dir": str(out_dir)}) + "\n"
+                )
+                proc.stdin.flush()
+
+                timeout_s = max(30.0, float(config.timeout))
+                line = self._readline_with_timeout(proc, timeout_s, cancel)
+                if cancel.is_set():
+                    self._terminate_locked()
+                    raise OCRError("OCR cancelled.")
+                if not line:
+                    self._terminate_locked()
+                    raise OCRError(
+                        f"Unlimited OCR inference timed out after {int(timeout_s)}s. "
+                        "Try increasing the Timeout in Settings → OCR → Unlimited OCR, or use an SGLang/vLLM API server."
+                    )
+                try:
+                    resp = json.loads(line)
+                except ValueError as exc:
+                    self._terminate_locked()
+                    raise OCRError(f"Unlimited OCR returned invalid JSON: {exc}") from exc
+                if not resp.get("ok"):
+                    raise OCRError(f"Unlimited OCR local inference failed: {resp.get('error', 'Unknown error')}")
+                return str(resp.get("text", ""))
+
+
+_LOCAL_WORKER = _UnlimitedLocalWorker()
+
+
+def close_unlimited_ocr_worker() -> None:
+    """Stop the persistent Unlimited OCR local worker if running."""
+    _LOCAL_WORKER.close()
+
+
+def warmup_unlimited_ocr_worker(config: UnlimitedOCRConfig, cancel: threading.Event) -> None:
+    """Pre-load the local Unlimited OCR model into VRAM only when already cached on disk."""
+    if config.mode != "local" or not unlimited_ocr_runtime_ready(config.runtime_directory):
+        return
+    hf_cache = unlimited_ocr_runtime_directory(config.runtime_directory) / "hf_cache"
+    if not hf_cache.is_dir() or not any(hf_cache.iterdir()):
+        return
+    with _LOCAL_WORKER._lock:
+        _LOCAL_WORKER._ensure_started_locked(config, cancel)
+
+
 class UnlimitedOCRBackend:
     """Run Baidu Unlimited OCR via SGLang/vLLM API server or local uv Transformers runtime."""
 
@@ -361,53 +968,7 @@ class UnlimitedOCRBackend:
             raise OCRError("Install the Unlimited OCR local runtime with uv in OCR settings first.")
         if cancel.is_set():
             raise OCRError("OCR cancelled.")
-
-        root = unlimited_ocr_runtime_directory(self.config.runtime_directory)
-        py = _venv_python(root)
-        with tempfile.TemporaryDirectory(prefix="uocr_") as tmp:
-            img_path = Path(tmp) / "input.png"
-            out_dir = Path(tmp) / "out"
-            out_dir.mkdir(parents=True, exist_ok=True)
-            image.convert("RGB").save(img_path, format="PNG")
-
-            script = (
-                "import json, sys, torch\n"
-                "from transformers import AutoModel, AutoTokenizer\n"
-                "model_name, img_file, out_dir, device = sys.argv[1:5]\n"
-                "tok = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)\n"
-                "dtype = torch.bfloat16 if (device == 'cuda' and torch.cuda.is_available()) else torch.float32\n"
-                "model = AutoModel.from_pretrained(model_name, trust_remote_code=True, use_safetensors=True, torch_dtype=dtype).eval()\n"
-                "if device == 'cuda' and torch.cuda.is_available():\n"
-                "    model = model.cuda()\n"
-                "text = model.infer(tok, image_file=img_file, output_path=out_dir, save_results=False)\n"
-                "print(json.dumps({'text': str(text or '')}))\n"
-            )
-            hf_cache = root / "hf_cache"
-            hf_cache.mkdir(parents=True, exist_ok=True)
-            env = {**os.environ, "HF_HOME": str(hf_cache)}
-            kwargs: dict[str, Any] = {
-                "env": env,
-                "capture_output": True,
-                "text": True,
-                "timeout": max(30, int(self.config.timeout)),
-            }
-            if sys.platform == "win32":
-                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            res = subprocess.run(
-                [str(py), "-c", script, self.config.model.strip(), str(img_path), str(out_dir), self.config.device],
-                check=False,
-                **kwargs,
-            )
-            if res.returncode != 0:
-                raise OCRError(f"Unlimited OCR local inference failed: {res.stderr.strip() or res.stdout.strip()}")
-            lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
-            if not lines:
-                return ""
-            try:
-                parsed = json.loads(lines[-1])
-                return str(parsed.get("text", ""))
-            except ValueError:
-                return lines[-1]
+        return _LOCAL_WORKER.infer(self.config, image, cancel)
 
     def recognize_with_blocks(
         self,

@@ -22,15 +22,23 @@ from qfluentwidgets import (
     SpinBox,
 )
 
-from screen_translate.core.ocr.catalog import UNLIMITED_OCR_ENGINE
+from screen_translate.core.ocr.catalog import UNLIMITED_OCR_ENGINE, read_cached_versions
 from screen_translate.core.ocr.unlimited_ocr import (
     UNLIMITED_OCR_MODELS,
+    UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS,
     fetch_unlimited_ocr_models,
+    read_unlimited_ocr_runtime_info,
     unlimited_ocr_runtime_directory,
     unlimited_ocr_runtime_ready,
 )
 from screen_translate.core.ocr.uv_runtime import find_uv, uv_directory
-from screen_translate.ui.widgets import InfoBannerCard, OCRSetupConsole, load_qta_icon
+from screen_translate.ui.widgets import (
+    InfoBannerCard,
+    OCRSetupConsole,
+    OCRSetupFlowBanner,
+    OCRSystemRequirementsCard,
+    load_qta_icon,
+)
 
 from .common import confirm_action
 
@@ -65,6 +73,8 @@ class UnlimitedOCRSettings(QWidget):
         self.controls: list[QWidget] = []
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
         layout.addWidget(
             InfoBannerCard(
                 "Baidu Unlimited OCR Works (Unlimited-OCR-2)",
@@ -77,6 +87,40 @@ class UnlimitedOCRSettings(QWidget):
                 icon_name="mdi6.text-box-search-outline",
             )
         )
+        self.flow_banner = OCRSetupFlowBanner(self)
+        layout.addWidget(self.flow_banner)
+        self.requirements_card = OCRSystemRequirementsCard(
+            "Heavy VLM · 3.34B params (6.23 GB BF16 weights) · API Server or CUDA GPU",
+            parent=self,
+            sections=[
+                (
+                    "API Server Mode (SGLang / vLLM / Baidu Cloud — Recommended)",
+                    [
+                        ("OS", "Windows / macOS / Linux", "Windows / macOS / Linux"),
+                        ("Local CPU / GPU", "Minimal locally (compute runs on server)", "Minimal locally"),
+                        ("Local RAM", "Minimal locally", "Minimal locally"),
+                        ("Local Storage", "0 MB local models", "0 MB local models"),
+                        ("Network", "Local LAN or internet to SGLang / vLLM server", "Low-latency connection to GPU server"),
+                    ],
+                ),
+                (
+                    "Local Mode (Transformers on this PC — Heavy)",
+                    [
+                        ("OS", "Windows / Linux (64-bit)", "Linux / Windows (64-bit)"),
+                        ("CPU", "4-core 64-bit CPU", "6+ core CPU"),
+                        ("RAM", "16 GB system RAM", "16-32 GB system RAM"),
+                        ("GPU / VRAM", "NVIDIA CUDA GPU, 8+ GB VRAM (6.23 GB BF16 weights)", "NVIDIA CUDA 12-24+ GB VRAM (tested by Baidu on A800-80GB)"),
+                        ("Storage", "~11 GB (CUDA PyTorch runtime + 6.23 GB weights)", "12+ GB SSD for faster model loading"),
+                    ],
+                ),
+            ],
+            sources=[
+                ("Hugging Face Model Card", "https://huggingface.co/baidu/Unlimited-OCR-2"),
+                ("Unlimited-OCR GitHub", "https://github.com/baidu/Unlimited-OCR"),
+                ("About uv", "https://docs.astral.sh/uv/getting-started/installation/"),
+            ],
+        )
+        layout.addWidget(self.requirements_card)
 
         # Execution Mode & Model group
         conn_group = QGroupBox("Connection && Model", self)
@@ -178,6 +222,24 @@ class UnlimitedOCRSettings(QWidget):
         lform.addRow("Device:", self.device_combo)
         self.controls.append(self.device_combo)
 
+        self.version_combo = ComboBox(self.local_group)
+        self.version_combo.setObjectName("unlimited_ocr_runtime_version")
+        cached_versions, cached_latest, _ = read_cached_versions(UNLIMITED_OCR_ENGINE)
+        self._populate_versions(
+            cached_versions or [UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS],
+            latest_version=cached_latest,
+        )
+        saved_ver = str(
+            dialog.s.get("unlimited_ocr_runtime_version", UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS)
+            or UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS
+        )
+        if self.version_combo.findData(saved_ver) < 0:
+            self.version_combo.addItem(saved_ver, userData=saved_ver)
+        self.version_combo.setCurrentIndex(max(0, self.version_combo.findData(saved_ver)))
+        self.version_combo.currentIndexChanged.connect(self._on_version_changed)
+        lform.addRow("Runtime version (transformers):", self.version_combo)
+        self.controls.append(self.version_combo)
+
         self.runtime_dir = LineEdit(self.local_group)
         self.runtime_dir.setText(str(dialog.s.get("unlimited_ocr_runtime_directory", "")))
         self.runtime_dir.setPlaceholderText("Follows app-managed uv location (or default app data)")
@@ -219,12 +281,22 @@ class UnlimitedOCRSettings(QWidget):
         rt_btns = QHBoxLayout()
         self.install_button = PushButton("Install runtime with uv", self.local_group)
         self.install_button.clicked.connect(self.install_runtime)
+        self.check_updates_button = PushButton("Check for updates", self.local_group)
+        self.check_updates_button.clicked.connect(lambda: self.service.check_updates(UNLIMITED_OCR_ENGINE))
+        self.download_model_button = PushButton("Download model", self.local_group)
+        self.download_model_button.setToolTip(
+            "Pre-download the selected Hugging Face model into the local cache before capturing"
+        )
+        self.download_model_button.clicked.connect(self.download_model)
         self.uninstall_button = PushButton("Uninstall runtime", self.local_group)
         self.uninstall_button.clicked.connect(self.uninstall_runtime)
         rt_btns.addWidget(self.install_button)
+        rt_btns.addWidget(self.check_updates_button)
+        rt_btns.addWidget(self.download_model_button)
         rt_btns.addWidget(self.uninstall_button)
         rt_btns.addStretch(1)
         lform.addRow(rt_btns)
+        self.controls.append(self.check_updates_button)
         layout.addWidget(self.local_group)
 
         # Setup status & console group (matching Tesseract and PaddleOCR/EasyOCR)
@@ -257,8 +329,57 @@ class UnlimitedOCRSettings(QWidget):
         self.service.busy_changed.connect(self.refresh)
         self.service.progress.connect(self.on_progress)
         self.service.operation_finished.connect(self.on_finished)
+        if hasattr(self.service, "update_checked"):
+            self.service.update_checked.connect(self.on_update_checked)
         self._fetch_workers: list[_ModelFetchWorker] = []
         self.refresh()
+
+    def _populate_versions(self, versions: list[str], *, latest_version: str = "") -> None:
+        selected = str(
+            self.version_combo.currentData()
+            or self.dialog.s.get("unlimited_ocr_runtime_version", UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS)
+            or UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS
+        )
+        self.version_combo.blockSignals(True)
+        self.version_combo.clear()
+        self.version_combo.addItem(
+            f"Recommended ({UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS})",
+            userData=UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS,
+        )
+        latest_label = f"Latest ({latest_version})" if latest_version else "Latest"
+        self.version_combo.addItem(latest_label, userData="latest")
+        seen = {UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS, "latest"}
+        for ver in versions:
+            if ver and ver not in seen:
+                seen.add(ver)
+                self.version_combo.addItem(ver, userData=ver)
+        idx = self.version_combo.findData(selected)
+        if idx < 0:
+            self.version_combo.addItem(selected, userData=selected)
+            idx = self.version_combo.findData(selected)
+        self.version_combo.setCurrentIndex(max(0, idx))
+        self.version_combo.blockSignals(False)
+
+    def _on_version_changed(self, _index: int) -> None:
+        val = str(self.version_combo.currentData() or UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS)
+        self.save("runtime_version", val)
+
+    def on_update_checked(self, engine: str, payload: object) -> None:
+        if engine != UNLIMITED_OCR_ENGINE or not isinstance(payload, dict):
+            return
+        versions = [str(v) for v in payload.get("available_versions", []) if isinstance(v, str)]
+        latest = str(payload.get("latest_version", "")).strip()
+        if versions:
+            self._populate_versions(versions, latest_version=latest)
+        installed = str(payload.get("installed_version", "")).strip()
+        if installed and latest and installed != latest:
+            msg = f"Update available: transformers {installed} → {latest} (recommended: {UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS})."
+        elif latest:
+            msg = f"Fetched {len(versions)} versions (latest: {latest}, recommended: {UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS})."
+        else:
+            msg = "Checked for updates."
+        self.message.setText(msg)
+        self.console.append_line(msg)
 
     def fetch_models(self) -> None:
         """Fetch available Unlimited OCR model IDs off the GUI thread."""
@@ -330,6 +451,10 @@ class UnlimitedOCRSettings(QWidget):
                 return
         self.service.install(UNLIMITED_OCR_ENGINE)
 
+    def download_model(self) -> None:
+        self.save("model", self.model_combo.text().strip())
+        self.service.download_unlimited_ocr_model()
+
     def uninstall_runtime(self) -> None:
         path = unlimited_ocr_runtime_directory(self.runtime_dir.text().strip())
         if not confirm_action(
@@ -364,9 +489,19 @@ class UnlimitedOCRSettings(QWidget):
         custom_rt_dir = str(self.dialog.s.get("unlimited_ocr_runtime_directory", ""))
         resolved_rt = unlimited_ocr_runtime_directory(custom_rt_dir)
         rt_ready = unlimited_ocr_runtime_ready(custom_rt_dir)
+        rt_info = read_unlimited_ocr_runtime_info(custom_rt_dir) if rt_ready else {}
         self.runtime_path_label.setText(str(resolved_rt))
         self.cache_path_label.setText(str(resolved_rt / "hf_cache"))
-        self.runtime_status.setText("Installed" if rt_ready else "Not installed")
+        if rt_ready:
+            details = []
+            if rt_info.get("version"):
+                details.append(f"transformers {rt_info['version']}")
+            if rt_info.get("python"):
+                details.append(f"Python {rt_info['python']}")
+            suffix = f" ({' · '.join(details)})" if details else ""
+            self.runtime_status.setText(f"Installed{suffix}")
+        else:
+            self.runtime_status.setText("Not installed")
         uv_exe = find_uv()
         if uv_exe:
             self.uv_status_label.setText(f"Installed ({uv_exe})")
@@ -379,14 +514,67 @@ class UnlimitedOCRSettings(QWidget):
 
         self.install_button.setText("Reinstall runtime with uv" if rt_ready else "Install runtime with uv")
         self.install_button.setEnabled(not busy)
+        self.download_model_button.setEnabled(not busy and rt_ready)
         self.uninstall_button.setEnabled(not busy and rt_ready)
         self.test_button.setText("Test server connection" if is_server else "Verify local runtime")
         self.test_button.setEnabled(not busy and not self.service.unlimited_ocr_config().validation_error())
         self.cancel_button.setEnabled(busy)
         self.progress.setVisible(busy)
+        other_notice = self.service.busy_notice_for(UNLIMITED_OCR_ENGINE)
+        if other_notice:
+            self.message.setText(other_notice)
+        elif not busy and self.message.text().startswith("Currently setting up "):
+            self.message.setText("")
         self.status.setText(
             self.service.readiness_reason(UNLIMITED_OCR_ENGINE) or "Ready for Unlimited OCR."
         )
+        cfg = self.service.unlimited_ocr_config()
+        is_ready_all = self.service.is_ready(UNLIMITED_OCR_ENGINE)
+        if is_server:
+            valid = not bool(cfg.validation_error())
+            model_short = cfg.model.strip() or "No model"
+            step1 = (
+                "Step 1 · Server & Model",
+                f"Configured ({model_short})" if valid else "Enter URL & model ID",
+                "done" if valid else "active",
+            )
+            step2 = (
+                "Step 2 · Verify Connection",
+                "Verified" if is_ready_all else ("Click Test server connection" if valid else "Waiting for Step 1"),
+                "done" if is_ready_all else ("warning" if valid else "pending"),
+            )
+            step3 = (
+                "Ready",
+                "Ready to capture" if is_ready_all else "Complete Step 1 & 2",
+                "done" if is_ready_all else "pending",
+            )
+        else:
+            ver_bits = []
+            if rt_info.get("version"):
+                ver_bits.append(f"v{rt_info['version']}")
+            if rt_info.get("python"):
+                ver_bits.append(f"Py {rt_info['python']}")
+            ver_suffix = f" · {' / '.join(ver_bits)}" if ver_bits else ""
+            step1 = (
+                "Step 1 · uv Runtime",
+                f"Installed{ver_suffix}" if rt_ready else "Not installed",
+                "done" if rt_ready else "active",
+            )
+            hf_cache = resolved_rt / "hf_cache"
+            has_cached_model = hf_cache.is_dir() and any(hf_cache.iterdir())
+            step2 = (
+                "Step 2 · Model Weights",
+                f"Cached ({cfg.model.strip() or 'model'})"
+                if has_cached_model
+                else ("Click Download model" if rt_ready else "Waiting for Step 1"),
+                "done" if has_cached_model else ("warning" if rt_ready else "pending"),
+            )
+            step3 = (
+                "Ready",
+                "Ready to capture" if is_ready_all else "Install runtime first",
+                "done" if is_ready_all else "pending",
+            )
+        self.flow_banner.set_steps([step1, step2, step3])
         for control in self.controls:
             control.setEnabled(not busy)
 

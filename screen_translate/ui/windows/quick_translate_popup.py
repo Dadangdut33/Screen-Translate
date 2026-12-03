@@ -1,0 +1,846 @@
+"""QTranslate-style floating popup window for instant selected-text translation."""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING
+
+import pyperclip
+from PyQt6.QtCore import (
+    QEvent,
+    QObject,
+    QPoint,
+    QRunnable,
+    QSize,
+    Qt,
+    QThreadPool,
+    QTimer,
+    pyqtSignal,
+    pyqtSlot,
+)
+from PyQt6.QtGui import QCursor, QKeyEvent, QMouseEvent
+from PyQt6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QScrollArea,
+    QSizeGrip,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
+from qfluentwidgets import (
+    ComboBox,
+    TransparentPushButton,
+    TransparentToolButton,
+    isDarkTheme,
+    qconfig,
+)
+
+from screen_translate.core.history import append_history
+from screen_translate.core.translation.base import TranslationBackend
+from screen_translate.ui.widgets.icons import load_qta_icon
+
+if TYPE_CHECKING:
+    from screen_translate.ui.controller import AppController
+
+logger = logging.getLogger(__name__)
+
+
+def _friendly_engine_name(backend_name: str) -> str:
+    """Return a clean display name for a translation backend key."""
+    if backend_name == "None":
+        return "None (No Translation)"
+    if backend_name.startswith("translators-"):
+        provider = backend_name.removeprefix("translators-").replace("_", " ").strip()
+        special = {
+            "google": "Google Translate",
+            "bing": "Bing Translator",
+            "deepl": "DeepL",
+            "yandex": "Yandex Translate",
+            "baidu": "Baidu Translate",
+            "papago": "Papago",
+            "alibaba": "Alibaba Translate",
+            "caiyun": "Caiyun",
+            "sogou": "Sogou",
+            "tencent": "Tencent",
+            "youdao": "Youdao",
+            "iciba": "iCIBA",
+            "reverso": "Reverso",
+            "lingvanex": "LingvaNex",
+            "argos": "Argos",
+            "mymemory": "MyMemory",
+            "modernmt": "ModernMT",
+        }
+        return special.get(provider.lower(), provider.title())
+    return backend_name
+
+
+class _QuickTranslateSignals(QObject):
+    finished = pyqtSignal(int, str)
+    error = pyqtSignal(int, str)
+
+
+class _QuickTranslateWorker(QRunnable):
+    """Translate text off the GUI thread for the Quick Translate popup."""
+
+    def __init__(
+        self,
+        request_id: int,
+        backend: TranslationBackend,
+        text: str,
+        source_lang: str,
+        target_lang: str,
+    ) -> None:
+        super().__init__()
+        self.request_id = request_id
+        self.backend = backend
+        self.text = text
+        self.source_lang = source_lang
+        self.target_lang = target_lang
+        self.signals = _QuickTranslateSignals()
+        self.setAutoDelete(True)
+
+    @pyqtSlot()
+    def run(self) -> None:
+        try:
+            result = self.backend.translate(
+                self.text,
+                self.source_lang,
+                self.target_lang,
+            )
+            self.signals.finished.emit(self.request_id, str(result))
+        except Exception as exc:
+            self.signals.error.emit(self.request_id, str(exc))
+
+
+class QuickTranslatePopup(QWidget):
+    """Compact, frameless QTranslate-style popup for translating selected text.
+
+    Features:
+    - Top bar with source/target language dropdowns, swap, pin, send-to-main,
+      copy, and close controls.
+    - Draggable header bar and bottom-right resize grip.
+    - Engine selector dropdown inside the result card for instant re-translation.
+    - Auto-dismisses when clicking outside unless pinned.
+    """
+
+    def __init__(
+        self,
+        controller: AppController,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(
+            parent,
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint,
+        )
+        self.controller = controller
+        self._drag_pos: QPoint | None = None
+        self._pinned = False
+        self._source_text = ""
+        self._translated_text = ""
+        self._request_id = 0
+        self._syncing_combos = False
+        self._show_original = False
+
+        self.setObjectName("QuickTranslatePopup")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setMinimumSize(380, 155)
+        self.resize(520, 210)
+
+        self._build_ui()
+        self._apply_theme_styles()
+        qconfig.themeChanged.connect(self._apply_theme_styles)
+        if hasattr(self.controller, "translation_backends_reloaded"):
+            self.controller.translation_backends_reloaded.connect(
+                self._refresh_engines_and_languages
+            )
+
+    # ------------------------------------------------------------------
+    # UI Construction
+    # ------------------------------------------------------------------
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 6, 6, 6)
+        outer.setSpacing(0)
+
+        self._card = QFrame(self)
+        self._card.setObjectName("QuickTranslateCard")
+        outer.addWidget(self._card)
+
+        card_layout = QVBoxLayout(self._card)
+        card_layout.setContentsMargins(0, 0, 0, 0)
+        card_layout.setSpacing(0)
+
+        # --- Top Header Bar (draggable) ---
+        self._header = QWidget(self._card)
+        self._header.setObjectName("QuickTranslateHeader")
+        header_layout = QHBoxLayout(self._header)
+        header_layout.setContentsMargins(10, 8, 8, 8)
+        header_layout.setSpacing(6)
+
+        self.cb_source = ComboBox(self._header)
+        self.cb_source.setMinimumWidth(94)
+        self.cb_source.setMaximumWidth(148)
+        self.cb_source.setFixedHeight(30)
+        self.cb_source.setMaxVisibleItems(10)
+        self.cb_source.setToolTip("Source language")
+        self.cb_source.currentIndexChanged.connect(self._on_language_changed)
+
+        self.btn_swap = TransparentToolButton(self._header)
+        self.btn_swap.setFixedSize(28, 28)
+        self.btn_swap.setIconSize(QSize(15, 15))
+        self.btn_swap.setToolTip("Swap source and target languages")
+        self.btn_swap.clicked.connect(self._swap_languages)
+
+        self.cb_target = ComboBox(self._header)
+        self.cb_target.setMinimumWidth(94)
+        self.cb_target.setMaximumWidth(148)
+        self.cb_target.setFixedHeight(30)
+        self.cb_target.setMaxVisibleItems(10)
+        self.cb_target.setToolTip("Target language")
+        self.cb_target.currentIndexChanged.connect(self._on_language_changed)
+
+        self.btn_pin = TransparentToolButton(self._header)
+        self.btn_pin.setCheckable(True)
+        self.btn_pin.setFixedSize(28, 28)
+        self.btn_pin.setIconSize(QSize(15, 15))
+        self.btn_pin.setToolTip("Pin popup (keep open when clicking outside)")
+        self.btn_pin.toggled.connect(self._on_pin_toggled)
+
+        self.btn_send_main = TransparentToolButton(self._header)
+        self.btn_send_main.setFixedSize(28, 28)
+        self.btn_send_main.setIconSize(QSize(15, 15))
+        self.btn_send_main.setToolTip("Open in Main Window")
+        self.btn_send_main.clicked.connect(self._send_to_main_window)
+
+        self.btn_copy = TransparentToolButton(self._header)
+        self.btn_copy.setFixedSize(28, 28)
+        self.btn_copy.setIconSize(QSize(15, 15))
+        self.btn_copy.setToolTip("Copy translation")
+        self.btn_copy.clicked.connect(self._copy_translation)
+
+        self._vsep = QFrame(self._header)
+        self._vsep.setObjectName("QuickTranslateVSep")
+        self._vsep.setFixedSize(1, 18)
+
+        self.btn_close = TransparentToolButton(self._header)
+        self.btn_close.setFixedSize(28, 28)
+        self.btn_close.setIconSize(QSize(15, 15))
+        self.btn_close.setToolTip("Close (Esc)")
+        self.btn_close.clicked.connect(self.hide)
+
+        header_layout.addWidget(self.cb_source)
+        header_layout.addWidget(self.btn_swap)
+        header_layout.addWidget(self.cb_target)
+        header_layout.addStretch(1)
+        header_layout.addWidget(self.btn_pin)
+        header_layout.addWidget(self.btn_send_main)
+        header_layout.addWidget(self.btn_copy)
+        header_layout.addWidget(self._vsep)
+        header_layout.addWidget(self.btn_close)
+
+        card_layout.addWidget(self._header)
+
+        # --- Horizontal Divider ---
+        self._hsep = QFrame(self._card)
+        self._hsep.setObjectName("QuickTranslateHSep")
+        self._hsep.setFixedHeight(1)
+        card_layout.addWidget(self._hsep)
+
+        # --- Scrollable Body ---
+        self._scroll = QScrollArea(self._card)
+        self._scroll.setObjectName("QuickTranslateScroll")
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        body_container = QWidget(self._scroll)
+        body_container.setObjectName("QuickTranslateBody")
+        body_outer = QHBoxLayout(body_container)
+        body_outer.setContentsMargins(12, 12, 12, 12)
+        body_outer.setSpacing(12)
+
+        # Left accent vertical bar (QTranslate style)
+        self._accent_bar = QFrame(body_container)
+        self._accent_bar.setObjectName("QuickTranslateAccentBar")
+        self._accent_bar.setFixedWidth(3)
+        self._accent_bar.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding
+        )
+        body_outer.addWidget(self._accent_bar)
+
+        content_col = QVBoxLayout()
+        content_col.setContentsMargins(0, 0, 0, 0)
+        content_col.setSpacing(8)
+
+        # Engine selector row
+        engine_row = QHBoxLayout()
+        engine_row.setContentsMargins(0, 0, 0, 0)
+        engine_row.setSpacing(8)
+
+        self._lbl_engine = QLabel("Engine", body_container)
+        self._lbl_engine.setObjectName("QuickTranslateFieldLabel")
+
+        self.cb_engine = ComboBox(body_container)
+        self.cb_engine.setMinimumWidth(160)
+        self.cb_engine.setMaximumWidth(260)
+        self.cb_engine.setFixedHeight(28)
+        self.cb_engine.setMaxVisibleItems(10)
+        self.cb_engine.setToolTip("Switch translation engine and re-translate")
+        self.cb_engine.currentIndexChanged.connect(self._on_engine_changed)
+
+        self.lbl_status = QLabel("", body_container)
+        self.lbl_status.setObjectName("QuickTranslateBadge")
+        self.lbl_status.hide()
+
+        self.btn_toggle_original = TransparentPushButton("Show Original", body_container)
+        self.btn_toggle_original.setFixedHeight(26)
+        self.btn_toggle_original.setIconSize(QSize(14, 14))
+        self.btn_toggle_original.setToolTip("Show original selected text")
+        self.btn_toggle_original.clicked.connect(self._toggle_original_preview)
+
+        engine_row.addWidget(self._lbl_engine)
+        engine_row.addWidget(self.cb_engine)
+        engine_row.addWidget(self.lbl_status)
+        engine_row.addStretch(1)
+        engine_row.addWidget(self.btn_toggle_original)
+        content_col.addLayout(engine_row)
+
+        # Translated text output
+        self.lbl_result = QLabel(body_container)
+        self.lbl_result.setObjectName("QuickTranslateResult")
+        self.lbl_result.setWordWrap(True)
+        self.lbl_result.setAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+        )
+        self.lbl_result.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.lbl_result.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        content_col.addWidget(self.lbl_result)
+
+        # Optional collapsible original text preview
+        self.lbl_original = QLabel(body_container)
+        self.lbl_original.setObjectName("QuickTranslateOriginal")
+        self.lbl_original.setWordWrap(True)
+        self.lbl_original.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.lbl_original.hide()
+        content_col.addWidget(self.lbl_original)
+        content_col.addStretch(1)
+
+        body_outer.addLayout(content_col, 1)
+        self._scroll.setWidget(body_container)
+        card_layout.addWidget(self._scroll, 1)
+
+        # Bottom-right resize grip
+        grip_row = QHBoxLayout()
+        grip_row.setContentsMargins(0, 0, 2, 2)
+        grip_row.addStretch(1)
+        self._size_grip = QSizeGrip(self._card)
+        self._size_grip.setFixedSize(14, 14)
+        grip_row.addWidget(self._size_grip)
+        card_layout.addLayout(grip_row)
+
+        self._refresh_icons()
+
+    def _refresh_icons(self) -> None:
+        self.btn_swap.setIcon(load_qta_icon("mdi6.swap-horizontal"))
+        self.btn_pin.setIcon(
+            load_qta_icon("mdi6.pin" if self._pinned else "mdi6.pin-outline")
+        )
+        self.btn_send_main.setIcon(load_qta_icon("mdi6.open-in-new"))
+        self.btn_copy.setIcon(load_qta_icon("mdi6.content-copy"))
+        self.btn_close.setIcon(load_qta_icon("mdi6.close"))
+        self.btn_toggle_original.setText(
+            "Hide Original" if self._show_original else "Show Original"
+        )
+        self.btn_toggle_original.setToolTip(
+            "Hide original selected text"
+            if self._show_original
+            else "Show original selected text"
+        )
+        self.btn_toggle_original.setIcon(
+            load_qta_icon("mdi6.chevron-up" if self._show_original else "mdi6.chevron-down")
+        )
+
+    def _apply_theme_styles(self) -> None:
+        dark = isDarkTheme()
+        if dark:
+            card_bg = "#141414"
+            card_border = "#2e2e2e"
+            sep_color = "#262626"
+            accent_bar = "#c9a24b"
+            result_fg = "#e8e4dc"
+            muted_fg = "#8f8a82"
+            scroll_handle = "#444444"
+        else:
+            card_bg = "#fbfbfb"
+            card_border = "#d6d6d6"
+            sep_color = "#e4e4e4"
+            accent_bar = "#b5892b"
+            result_fg = "#1c1c1c"
+            muted_fg = "#6b6b6b"
+            scroll_handle = "#c4c4c4"
+
+        self.setStyleSheet(
+            f"""
+            QFrame#QuickTranslateCard {{
+                background-color: {card_bg};
+                border: 1px solid {card_border};
+                border-radius: 10px;
+            }}
+            QFrame#QuickTranslateHSep, QFrame#QuickTranslateVSep {{
+                background-color: {sep_color};
+                border: none;
+            }}
+            QFrame#QuickTranslateAccentBar {{
+                background-color: {accent_bar};
+                border-radius: 1px;
+            }}
+            QScrollArea#QuickTranslateScroll, QWidget#QuickTranslateBody {{
+                background: transparent;
+                border: none;
+            }}
+            QLabel#QuickTranslateResult {{
+                color: {result_fg};
+                font-size: 14px;
+                background: transparent;
+            }}
+            QLabel#QuickTranslateBadge, QLabel#QuickTranslateFieldLabel {{
+                color: {muted_fg};
+                font-size: 12px;
+                background: transparent;
+            }}
+            QLabel#QuickTranslateOriginal {{
+                color: {muted_fg};
+                font-size: 12px;
+                padding-top: 6px;
+                border-top: 1px solid {sep_color};
+                background: transparent;
+            }}
+            QScrollBar:vertical {{
+                background: transparent;
+                width: 6px;
+                margin: 4px 2px 4px 0;
+            }}
+            QScrollBar::handle:vertical {{
+                background: {scroll_handle};
+                border-radius: 3px;
+                min-height: 24px;
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+                height: 0px;
+            }}
+            """
+        )
+        self._refresh_icons()
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def show_for_text(
+        self,
+        text: str,
+        *,
+        anchor_pos: QPoint | None = None,
+        source_lang: str | None = None,
+        target_lang: str | None = None,
+        engine: str | None = None,
+    ) -> None:
+        """Display the popup near *anchor_pos* and translate *text* asynchronously."""
+        self._source_text = text.strip()
+        self._translated_text = ""
+        self._refresh_engines_and_languages(
+            preferred_engine=engine,
+            preferred_source=source_lang,
+            preferred_target=target_lang,
+        )
+        self._update_original_label()
+        self._position_near(anchor_pos or QCursor.pos())
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+        if not self._source_text:
+            self._set_status("No Selection")
+            self.lbl_result.setText(
+                "No selected text was captured. Highlight text in any application and press the shortcut again."
+            )
+            return
+
+        self._trigger_translation()
+
+    def show_empty_hint(self, message: str, *, anchor_pos: QPoint | None = None) -> None:
+        """Show the popup with a short informational message."""
+        self._source_text = ""
+        self._translated_text = ""
+        self._refresh_engines_and_languages()
+        self._update_original_label()
+        self._set_status("Info")
+        self.lbl_result.setText(message)
+        self._position_near(anchor_pos or QCursor.pos())
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _set_status(self, text: str) -> None:
+        cleaned = text.strip()
+        self.lbl_status.setText(cleaned)
+        self.lbl_status.setVisible(bool(cleaned))
+
+    # ------------------------------------------------------------------
+    # Engine & Language Population
+    # ------------------------------------------------------------------
+
+    def _refresh_engines_and_languages(
+        self,
+        *,
+        preferred_engine: str | None = None,
+        preferred_source: str | None = None,
+        preferred_target: str | None = None,
+    ) -> None:
+        self._syncing_combos = True
+        try:
+            active_engine = preferred_engine or self.controller.active_backend_name()
+            backend_names = [
+                name
+                for name in self.controller.available_backend_names()
+                if name != "None"
+            ]
+            if not backend_names and active_engine != "None":
+                backend_names = [active_engine]
+
+            self.cb_engine.clear()
+            for name in backend_names:
+                self.cb_engine.addItem(
+                    _friendly_engine_name(name),
+                    icon=load_qta_icon("mdi6.translate"),
+                    userData=name,
+                )
+            eng_idx = self.cb_engine.findData(active_engine)
+            if eng_idx < 0 and self.cb_engine.count() > 0:
+                eng_idx = 0
+            if eng_idx >= 0:
+                self.cb_engine.setCurrentIndex(eng_idx)
+
+            self._populate_languages_for_current_engine(
+                preferred_source=preferred_source,
+                preferred_target=preferred_target,
+            )
+        finally:
+            self._syncing_combos = False
+
+    def _populate_languages_for_current_engine(
+        self,
+        *,
+        preferred_source: str | None = None,
+        preferred_target: str | None = None,
+    ) -> None:
+        engine_name = str(self.cb_engine.currentData() or self.controller.active_backend_name())
+        backend = self.controller._backends.get(engine_name)
+        src_code = (
+            preferred_source
+            or str(self.cb_source.currentData() or "")
+            or str(self.controller.settings.get("sourceLang", "auto"))
+        )
+        tgt_code = (
+            preferred_target
+            or str(self.cb_target.currentData() or "")
+            or str(self.controller.settings.get("targetLang", "en"))
+        )
+
+        langs: list[str] = []
+        if backend is not None and hasattr(backend, "available_languages"):
+            try:
+                langs = list(backend.available_languages())
+            except Exception:
+                langs = []
+        if not langs:
+            langs = ["auto", "en", "es", "fr", "de", "ja", "ko", "zh-CN", "id"]
+
+        targets = [code for code in langs if code.lower() != "auto"] or list(langs)
+
+        self.cb_source.clear()
+        for code in langs:
+            label = "AUTO" if code.lower() == "auto" else code.upper()
+            self.cb_source.addItem(label, userData=code)
+        src_idx = self._find_lang_index(self.cb_source, src_code)
+        if src_idx < 0 and self.cb_source.count() > 0:
+            src_idx = 0
+        if src_idx >= 0:
+            self.cb_source.setCurrentIndex(src_idx)
+
+        self.cb_target.clear()
+        for code in targets:
+            self.cb_target.addItem(code.upper(), userData=code)
+        tgt_idx = self._find_lang_index(self.cb_target, tgt_code)
+        if tgt_idx < 0 and self.cb_target.count() > 0:
+            tgt_idx = 0
+        if tgt_idx >= 0:
+            self.cb_target.setCurrentIndex(tgt_idx)
+
+    @staticmethod
+    def _find_lang_index(combo: ComboBox, code: str) -> int:
+        idx = combo.findData(code)
+        if idx >= 0:
+            return idx
+        lowered = code.strip().lower()
+        for i in range(combo.count()):
+            data = str(combo.itemData(i) or "").strip().lower()
+            if data == lowered:
+                return i
+        return -1
+
+    # ------------------------------------------------------------------
+    # Translation Execution
+    # ------------------------------------------------------------------
+
+    def _trigger_translation(self) -> None:
+        if not self._source_text:
+            return
+        engine_name = str(self.cb_engine.currentData() or self.controller.active_backend_name())
+        backend = self.controller._backends.get(engine_name)
+        if backend is None:
+            self._set_status("Unavailable")
+            self.lbl_result.setText(
+                f"Translation engine '{_friendly_engine_name(engine_name)}' is not ready yet."
+            )
+            return
+
+        src_raw = str(self.cb_source.currentData() or "auto")
+        tgt_raw = str(self.cb_target.currentData() or "en")
+        src = self.controller.normalize_backend_language_code(engine_name, src_raw)
+        tgt = self.controller.normalize_backend_language_code(engine_name, tgt_raw)
+
+        self._request_id += 1
+        req_id = self._request_id
+        self._set_status("Translating…")
+        self.lbl_result.setText("Translating selected text…")
+
+        worker = _QuickTranslateWorker(req_id, backend, self._source_text, src, tgt)
+        worker.signals.finished.connect(self._on_translation_finished)
+        worker.signals.error.connect(self._on_translation_error)
+        QThreadPool.globalInstance().start(worker)
+
+    @pyqtSlot(int, str)
+    def _on_translation_finished(self, request_id: int, translated: str) -> None:
+        if request_id != self._request_id:
+            return
+        self._translated_text = translated.strip()
+        self._set_status("")
+        self.lbl_result.setText(self._translated_text or "(Empty translation)")
+
+        if self._translated_text:
+            self.controller._last_translated_text = self._translated_text
+            if bool(self.controller.settings.get("auto_copy_translated", False)):
+                try:
+                    pyperclip.copy(self._translated_text)
+                except Exception:
+                    pass
+            if bool(self.controller.settings.get("save_history", True)):
+                try:
+                    append_history(
+                        {
+                            "from": str(self.cb_source.currentData() or "auto"),
+                            "to": str(self.cb_target.currentData() or "en"),
+                            "query": self._source_text,
+                            "result": self._translated_text,
+                            "engine": str(self.cb_engine.currentData() or ""),
+                        }
+                    )
+                    if self.controller.history_window is not None:
+                        self.controller.history_window._load()
+                except Exception:
+                    logger.debug("Could not append quick translate history", exc_info=True)
+
+    @pyqtSlot(int, str)
+    def _on_translation_error(self, request_id: int, error: str) -> None:
+        if request_id != self._request_id:
+            return
+        self._set_status("Error")
+        self.lbl_result.setText(f"Translation failed: {error}")
+
+    # ------------------------------------------------------------------
+    # Actions & Signals
+    # ------------------------------------------------------------------
+
+    def _on_language_changed(self, _index: int) -> None:
+        if self._syncing_combos:
+            return
+        self.activateWindow()
+        if self._source_text:
+            self._trigger_translation()
+
+    def _on_engine_changed(self, _index: int) -> None:
+        if self._syncing_combos:
+            return
+        self.activateWindow()
+        self._syncing_combos = True
+        try:
+            self._populate_languages_for_current_engine()
+        finally:
+            self._syncing_combos = False
+        if self._source_text:
+            self._trigger_translation()
+
+    def _swap_languages(self) -> None:
+        src = str(self.cb_source.currentData() or "")
+        tgt = str(self.cb_target.currentData() or "")
+        if not tgt:
+            return
+        self._syncing_combos = True
+        try:
+            new_src_idx = self._find_lang_index(self.cb_source, tgt)
+            if new_src_idx >= 0:
+                self.cb_source.setCurrentIndex(new_src_idx)
+            if src and src.lower() != "auto":
+                new_tgt_idx = self._find_lang_index(self.cb_target, src)
+                if new_tgt_idx >= 0:
+                    self.cb_target.setCurrentIndex(new_tgt_idx)
+        finally:
+            self._syncing_combos = False
+        if self._source_text:
+            self._trigger_translation()
+
+    def _on_pin_toggled(self, checked: bool) -> None:
+        self._pinned = bool(checked)
+        self._refresh_icons()
+
+    def _copy_translation(self) -> None:
+        text = self._translated_text or self._source_text
+        if not text:
+            return
+        try:
+            pyperclip.copy(text)
+        except Exception:
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setText(text)
+        self.btn_copy.setIcon(load_qta_icon("mdi6.check"))
+        QTimer.singleShot(
+            1200,
+            lambda: self.btn_copy.setIcon(load_qta_icon("mdi6.content-copy")),
+        )
+
+    def _send_to_main_window(self) -> None:
+        source_text = self._source_text
+        translated_text = self._translated_text
+        src_lang = str(self.cb_source.currentData() or "").strip() or None
+        tgt_lang = str(self.cb_target.currentData() or "").strip() or None
+        engine = str(self.cb_engine.currentData() or "").strip() or None
+        self.hide()
+        if hasattr(self.controller, "open_translation_in_main_window"):
+            self.controller.open_translation_in_main_window(
+                source_text,
+                translated_text,
+                source_lang=src_lang,
+                target_lang=tgt_lang,
+                engine=engine,
+            )
+            return
+        if self.controller.main_window is not None:
+            if hasattr(self.controller.main_window, "show_translate_page"):
+                self.controller.main_window.show_translate_page()
+            else:
+                self.controller.main_window.show_and_raise()
+
+    def _toggle_original_preview(self) -> None:
+        self._show_original = not self._show_original
+        self._refresh_icons()
+        self._update_original_label()
+
+    def _update_original_label(self) -> None:
+        if self._show_original and self._source_text:
+            self.lbl_original.setText(f"Original: {self._source_text}")
+            self.lbl_original.show()
+        else:
+            self.lbl_original.hide()
+
+    # ------------------------------------------------------------------
+    # Positioning, Dragging, & Auto-Dismiss
+    # ------------------------------------------------------------------
+
+    def _position_near(self, pos: QPoint) -> None:
+        screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
+        target_x = pos.x() + 14
+        target_y = pos.y() + 18
+        if screen is not None:
+            avail = screen.availableGeometry()
+            w = self.width()
+            h = self.height()
+            if target_x + w > avail.right() - 8:
+                target_x = max(avail.left() + 8, pos.x() - w - 14)
+            if target_y + h > avail.bottom() - 8:
+                target_y = max(avail.top() + 8, pos.y() - h - 18)
+            target_x = max(avail.left() + 8, min(target_x, avail.right() - w - 8))
+            target_y = max(avail.top() + 8, min(target_y, avail.bottom() - h - 8))
+        self.move(target_x, target_y)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton:
+            # Allow dragging from the header bar area.
+            if self._header.geometry().contains(
+                self._card.mapFrom(self, event.position().toPoint())
+            ):
+                self._drag_pos = (
+                    event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+                )
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if self._drag_pos is not None and (
+            event.buttons() & Qt.MouseButton.LeftButton
+        ):
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        self._drag_pos = None
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # type: ignore[override]
+        if event.key() == Qt.Key.Key_Escape:
+            self.hide()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _has_open_combo_menu(self) -> bool:
+        for cb in (self.cb_source, self.cb_target, self.cb_engine):
+            menu = getattr(cb, "dropMenu", None)
+            if menu is not None and menu.isVisible():
+                return True
+        return False
+
+    def changeEvent(self, event: QEvent) -> None:  # type: ignore[override]
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow():
+            if not self._pinned and self.isVisible():
+                # Do not auto-hide while one of our own ComboBox dropdown menus is open.
+                QTimer.singleShot(140, self._maybe_auto_hide)
+
+    def _maybe_auto_hide(self) -> None:
+        if self._pinned or not self.isVisible() or self.isActiveWindow():
+            return
+        if QApplication.activePopupWidget() is not None or self._has_open_combo_menu():
+            return
+        active_win = QApplication.activeWindow()
+        if active_win is not None and (
+            active_win is self or self.isAncestorOf(active_win)
+        ):
+            return
+        self.hide()

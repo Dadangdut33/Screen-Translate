@@ -32,7 +32,12 @@ from screen_translate.ui.pages.settings.translation_sections.shared import (
     move_directory_contents,
     paths_equivalent,
 )
-from screen_translate.ui.widgets import InfoBannerCard, OCRSetupConsole
+from screen_translate.ui.widgets import (
+    InfoBannerCard,
+    OCRSetupConsole,
+    OCRSetupFlowBanner,
+    OCRSystemRequirementsCard,
+)
 
 from .common import confirm_reset_defaults
 
@@ -60,6 +65,8 @@ class NeuralOCRSettings(QWidget):
         self.service = dialog.controller.ocr
         self.controls: list[QWidget] = []
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
         best_for = (
             "<b>Best for:</b> High-speed, high-accuracy <b>multilingual scene text and complex layouts</b> "
             "(Chinese, Japanese, Korean, English, and 80+ languages) with lightweight <b>Mobile</b> or "
@@ -79,7 +86,59 @@ class NeuralOCRSettings(QWidget):
                 icon_name="mdi6.text-recognition",
             )
         )
-        runtime_group = QGroupBox("Runtime", self)
+        self.flow_banner = OCRSetupFlowBanner(self)
+        layout.addWidget(self.flow_banner)
+        if engine == "PaddleOCR":
+            self.requirements_card = OCRSystemRequirementsCard(
+                "Lightweight-Moderate · Mobile (4.7 MB text detection) or Server (84.3 MB text detection)",
+                parent=self,
+                sections=[
+                    (
+                        "Mobile Variant (Fast & CPU-Friendly — Default)",
+                        [
+                            ("OS", "Windows / macOS / Linux (64-bit)", "Windows / Linux / macOS (64-bit)"),
+                            ("CPU", "2-core 64-bit CPU", "4+ core CPU (~58 ms per image on CPU)"),
+                            ("RAM", "2 GB free", "4 GB+ free"),
+                            ("GPU / VRAM", "Not required (runs fast on CPU)", "Optional NVIDIA CUDA GPU (~11 ms per image)"),
+                            ("Storage", "~1.5-2 GB (uv runtime + 4.7 MB detection model)", "~2.5 GB (multiple language packs)"),
+                        ],
+                    ),
+                    (
+                        "Server Variant (Higher Accuracy)",
+                        [
+                            ("OS", "Windows / macOS / Linux (64-bit)", "Windows / Linux (64-bit)"),
+                            ("CPU", "4-core CPU (~383 ms per image on CPU)", "6+ core CPU"),
+                            ("RAM", "4 GB free", "8 GB+ free"),
+                            ("GPU / VRAM", "Optional (slower on CPU)", "NVIDIA CUDA GPU with 4+ GB VRAM (~90 ms per image)"),
+                            ("Storage", "~2-2.5 GB (uv runtime + 84.3 MB detection model)", "~3 GB (multiple language packs)"),
+                        ],
+                    ),
+                ],
+                sources=[
+                    ("PaddleOCR OCR Docs", "https://www.paddleocr.ai/main/en/version3.x/pipeline_usage/OCR.html"),
+                    ("Installation Docs", "https://www.paddleocr.ai/main/en/version3.x/installation.html"),
+                    ("About uv", "https://docs.astral.sh/uv/getting-started/installation/"),
+                ],
+            )
+        else:
+            self.requirements_card = OCRSystemRequirementsCard(
+                "Moderate · PyTorch (CRAFT + CRNN) · GPU recommended, CPU supported",
+                [
+                    ("OS", "Windows / macOS / Linux (64-bit)", "Windows / Linux / macOS (64-bit)"),
+                    ("CPU", "4-core CPU (CPU mode, slower)", "Modern multi-core CPU"),
+                    ("RAM", "4 GB free", "8 GB+ free"),
+                    ("GPU / VRAM", "None (CPU fallback works)", "NVIDIA CUDA GPU (4+ GB VRAM) or Apple Silicon MPS"),
+                    ("Storage", "~2.5-3.5 GB (PyTorch uv runtime + models)", "~4 GB+ (CUDA PyTorch + multiple languages)"),
+                ],
+                self,
+                sources=[
+                    ("EasyOCR GitHub", "https://github.com/JaidedAI/EasyOCR"),
+                    ("Model Hub", "https://www.jaided.ai/easyocr/modelhub"),
+                    ("About uv", "https://docs.astral.sh/uv/getting-started/installation/"),
+                ],
+            )
+        layout.addWidget(self.requirements_card)
+        runtime_group = QGroupBox("Step 1: Runtime", self)
         runtime_form = QFormLayout(runtime_group)
         self.runtime_status = QLabel("Checking runtime…", runtime_group)
         self.runtime_status.setWordWrap(True)
@@ -88,7 +147,7 @@ class NeuralOCRSettings(QWidget):
         self.runtime_dir = LineEdit(runtime_group)
         self.runtime_dir.setObjectName(f"{self.key}_runtime_directory")
         self.runtime_dir.setText(str(dialog.s.get(f"{self.key}_runtime_directory", "")))
-        self.runtime_dir.setPlaceholderText("Default application data directory")
+        self.runtime_dir.setPlaceholderText("Follows app-managed uv location (or default app data)")
         self.runtime_dir.editingFinished.connect(lambda: self.apply_runtime_directory_change(self.runtime_dir.text()))
         self.browse_runtime = PushButton("Browse…", runtime_group)
         self.browse_runtime.clicked.connect(self.browse_runtime_folder)
@@ -148,8 +207,13 @@ class NeuralOCRSettings(QWidget):
         runtime_form.addRow("uv:", uv_row)
         layout.addWidget(runtime_group)
 
-        models_group = QGroupBox("Languages and models", self)
+        models_group = QGroupBox("Step 2: Languages && Models", self)
         form = QFormLayout(models_group)
+        self.models_step_hint = QLabel("", models_group)
+        self.models_step_hint.setWordWrap(True)
+        self.models_step_hint.setStyleSheet("color: #f59e0b; font-weight: 600;")
+        self.models_step_hint.hide()
+        form.addRow(self.models_step_hint)
         self.models_status = QLabel("Checking downloaded models…", models_group)
         self.models_status.setWordWrap(True)
         form.addRow("Downloaded:", self.models_status)
@@ -172,7 +236,7 @@ class NeuralOCRSettings(QWidget):
         self.directory = LineEdit(models_group)
         self.directory.setObjectName(f"{self.key}_model_directory")
         self.directory.setText(str(dialog.s.get(f"{self.key}_model_directory", "")))
-        self.directory.setPlaceholderText("Default application data directory")
+        self.directory.setPlaceholderText("Follows app-managed uv location (or default app data)")
         self.directory.editingFinished.connect(lambda: self.apply_model_directory_change(self.directory.text()))
         browse = PushButton("Browse…", models_group)
         browse.clicked.connect(self.browse)
@@ -497,9 +561,9 @@ class NeuralOCRSettings(QWidget):
         old_root = self.service.config(self.engine).model_root
         base = Path(cleaned).expanduser() if cleaned else self.service.config(self.engine).model_root.parent
         if not cleaned:
-            from screen_translate.core.ocr.catalog import default_ocr_directory
+            from screen_translate.core.ocr.uv_runtime import default_model_base_directory
 
-            base = default_ocr_directory() / "models"
+            base = default_model_base_directory()
         new_root = base / engine_key(self.engine)
 
         if paths_equivalent(old_root, new_root):
@@ -554,7 +618,8 @@ class NeuralOCRSettings(QWidget):
 
     def refresh(self, *_args: object) -> None:
         busy = self.service.busy
-        state = self.service.status.get(self.engine, {})
+        raw_state = self.service.status.get(self.engine)
+        state = raw_state if isinstance(raw_state, dict) else {}
         ready = bool(state.get("runtime_ready", False))
         runtime_exists = bool(state.get("runtime_exists", False))
         downloaded = state.get("downloaded", [])
@@ -563,7 +628,10 @@ class NeuralOCRSettings(QWidget):
         latest_ver = str(update_info.get("latest_version", "")).strip()
         selected_ver = str(self.version.currentData() or "latest")
 
-        if ready:
+        if raw_state is None:
+            self.runtime_status.setText("Checking runtime…")
+            self.models_status.setText("Checking downloaded models…")
+        elif ready:
             ver_part = f" ({installed_ver})" if installed_ver else ""
             if update_info.get("update_available") and latest_ver:
                 self.runtime_status.setText(f"Installed{ver_part} — update available ({latest_ver})")
@@ -574,7 +642,8 @@ class NeuralOCRSettings(QWidget):
                 f"Not installed (latest: {latest_ver})" if latest_ver else "Not installed"
             )
 
-        self.models_status.setText(", ".join(downloaded) or "None")
+        if raw_state is not None:
+            self.models_status.setText(", ".join(downloaded) or "None")
         self.status.setText(
             f"Runtime: {'installed' if ready else 'not installed'}. "
             f"Downloaded languages: {', '.join(downloaded) or 'none'}. " + str(state.get("error", ""))
@@ -604,10 +673,52 @@ class NeuralOCRSettings(QWidget):
         self.install.setEnabled(not busy)
         self.uninstall.setEnabled(not busy and (ready or runtime_exists))
         self.download.setEnabled(not busy and ready)
+        if ready and not downloaded:
+            self.models_step_hint.setText(
+                f"⚠ Next step: Download at least one language model below to activate {self.engine}."
+            )
+            self.models_step_hint.show()
+        else:
+            self.models_step_hint.hide()
+
+        if raw_state is None:
+            self.flow_banner.set_steps([
+                ("Step 1 · Runtime", "Checking…", "pending"),
+                ("Step 2 · Models", "Checking…", "pending"),
+                ("Ready", "Checking…", "pending"),
+            ])
+        else:
+            ver_part = f" · v{installed_ver}" if installed_ver else ""
+            step1 = (
+                "Step 1 · Runtime",
+                f"Installed{ver_part}" if ready else "Not installed",
+                "done" if ready else "active",
+            )
+            if downloaded:
+                preview = ", ".join(downloaded[:4]) + (f" +{len(downloaded) - 4}" if len(downloaded) > 4 else "")
+                step2 = ("Step 2 · Models", f"{len(downloaded)} downloaded ({preview})", "done")
+            else:
+                step2 = (
+                    "Step 2 · Models",
+                    "Download at least 1 model" if ready else "Waiting for Step 1",
+                    "warning" if ready else "pending",
+                )
+            is_ready_all = ready and bool(downloaded)
+            step3 = (
+                "Ready",
+                "Ready to capture" if is_ready_all else "Complete Step 1 & 2",
+                "done" if is_ready_all else "pending",
+            )
+            self.flow_banner.set_steps([step1, step2, step3])
         self.delete.setEnabled(not busy and bool(state.get("model_cache_exists", False)))
         self.refresh_button.setEnabled(not busy)
         self.cancel.setEnabled(busy)
         self.progress_bar.setVisible(busy)
+        other_notice = self.service.busy_notice_for(self.engine)
+        if other_notice:
+            self.message.setText(other_notice)
+        elif not busy and self.message.text().startswith("Currently setting up "):
+            self.message.setText("")
         for control in self.controls:
             control.setEnabled(not busy)
         self.language.setEnabled(not busy and not self.download_all.isChecked())

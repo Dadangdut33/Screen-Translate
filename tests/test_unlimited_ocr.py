@@ -50,6 +50,20 @@ def test_parse_unlimited_ocr_output_grounding_boxes_and_plain_fallback():
     assert blocks[0].x == 100 and blocks[0].y == 200
     assert blocks[0].width == 400 and blocks[0].height == 100
 
+    # Unlimited-OCR-2 native <BLOCK>...<LEVEL1>[x1, y1, x2, y2]<FORK>text format
+    block_raw = (
+        "<BLOCK>title<LEVEL1>[112, 396, 852, 593]<FORK>Compose commits with AI\n"
+        "<BLOCK>text<LEVEL2>[100, 620, 900, 720]<FORK>Second line → arrow"
+    )
+    b_text, b_blocks = parse_unlimited_ocr_output(block_raw, 1000, 1000)
+    assert b_text == "Compose commits with AI\nSecond line → arrow"
+    assert "<BLOCK>" not in b_text
+    assert "<FORK>" not in b_text
+    assert len(b_blocks) == 2
+    assert b_blocks[0].text == "Compose commits with AI"
+    assert b_blocks[0].x == 112 and b_blocks[0].y == 396
+    assert b_blocks[1].text == "Second line → arrow"
+
     # Plain markdown output without grounding boxes falls back to a single full-image block
     plain_text, plain_blocks = parse_unlimited_ocr_output("<PAGE>Simple paragraph text", 400, 200)
     assert plain_text == "Simple paragraph text"
@@ -114,10 +128,12 @@ def test_unlimited_ocr_controller_readiness_and_settings_ui(app, monkeypatch, tm
         ctrl.settings.set("unlimited_ocr_verified_config", fp)
         assert ctrl.ocr.is_ready(UNLIMITED_OCR_ENGINE)
 
-        # Switching to local mode shows local uv runtime group
+        # Switching to local mode shows local uv runtime group and version selector
         page.mode_combo.setCurrentIndex(page.mode_combo.findData("local"))
         app.processEvents()
         assert ctrl.settings.get("unlimited_ocr_mode") == "local"
+        assert page.version_combo.findData("4.52.1") >= 0
+        assert page.version_combo.findData("latest") >= 0
         assert not page.local_group.isHidden()
         assert page.base_url.isHidden()
     finally:

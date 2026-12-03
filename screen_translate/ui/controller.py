@@ -97,6 +97,7 @@ if TYPE_CHECKING:
     from screen_translate.ui.windows.floating_text_window import FloatingTextWindow
     from screen_translate.ui.windows.lens_overlay import LensOverlayWindow
     from screen_translate.ui.windows.mask_window import MaskWindow
+    from screen_translate.ui.windows.quick_translate_popup import QuickTranslatePopup
 
 logger = logging.getLogger(__name__)
 
@@ -317,6 +318,8 @@ class AppController(QObject):
         self.query_window: FloatingTextWindow | None = None
         self.result_window: FloatingTextWindow | None = None
         self.mask_window: MaskWindow | None = None
+        self.quick_translate_popup: QuickTranslatePopup | None = None
+        self._selection_grabber: Any = None
         self.history_window: HistoryPage | None = None
         self.log_window: LogPage | None = None
         self.ocr_images_page: OCRImagesPage | None = None
@@ -730,7 +733,29 @@ class AppController(QObject):
         """
         self._active_backend_name = name
         self.settings.set("engine", name)
+        if name and name != "None":
+            self.settings.set("last_translation_engine", name)
         logger.debug("Active backend → %s", name)
+
+    def is_translation_disabled(self) -> bool:
+        """Return True when translation is disabled (OCR-only mode)."""
+        return self._active_backend_name == "None"
+
+    def set_translation_disabled(self, disabled: bool) -> None:
+        """Toggle OCR-only (no translation) mode while remembering the last engine."""
+        if disabled:
+            if self._active_backend_name and self._active_backend_name != "None":
+                self.settings.set("last_translation_engine", self._active_backend_name)
+            self.set_active_backend("None")
+            return
+        remembered = str(self.settings.get("last_translation_engine", "")).strip()
+        if remembered and remembered != "None" and remembered in self._backends:
+            self.set_active_backend(remembered)
+            return
+        if self._backends:
+            self.set_active_backend(next(iter(self._backends)))
+            return
+        self.set_active_backend(remembered or "translators-google")
 
     def available_ocr_backend_names(self) -> list[str]:
         return list(OCR_ENGINES)
@@ -741,10 +766,16 @@ class AppController(QObject):
     def set_active_ocr_backend(self, name: str) -> None:
         if name not in OCR_ENGINES:
             raise ValueError(f"Unknown OCR engine: {name}")
-        if not self.ocr.is_ready(name):
+        has_partial = (
+            hasattr(self.ocr, "has_runtime_without_models")
+            and self.ocr.has_runtime_without_models(name)
+        )
+        if not self.ocr.is_ready(name) and not has_partial:
             return
         self.settings.set("ocr_backend", name)
         self.ocr.changed.emit()
+        if hasattr(self.ocr, "warmup_active_engine"):
+            self.ocr.warmup_active_engine()
 
     def installed_ocr_languages(self, ocr_engine: str | None = None) -> list[str]:
         """Cached Tesseract languages or supported neural model keys; never probes on the GUI thread."""
@@ -1098,10 +1129,10 @@ class AppController(QObject):
 
         backend_name = self._task_translation_engine(self._active_task_context)
         if backend_name == "None":
-            self._last_translated_text = original_text
+            self._last_translated_text = ""
             self._show_lens_overlay(image, [(blk, blk.text) for blk in blocks], original_text, original_text)
-            self.lens_completed.emit(original_text, original_text)
-            self._finalize_post_task_visibility(kind="lens", original_text=original_text, translated_text=original_text)
+            self.lens_completed.emit(original_text, "")
+            self._finalize_post_task_visibility(kind="lens", original_text=original_text, translated_text="")
             self.status_idle.emit()
             return
 
@@ -1683,6 +1714,147 @@ class AppController(QObject):
             pyperclip.copy(text)
         return text
 
+    def _ensure_quick_translate_popup(self) -> QuickTranslatePopup:
+        """Lazily create the QTranslate-style floating popup window."""
+        if self.quick_translate_popup is None:
+            from screen_translate.ui.windows.quick_translate_popup import (
+                QuickTranslatePopup,
+            )
+
+            self.quick_translate_popup = QuickTranslatePopup(self)
+        return self.quick_translate_popup
+
+    def _grab_selected_text_async(self, callback: Any) -> None:
+        """Capture currently selected text from the active app and invoke *callback(text)*."""
+        from screen_translate.core.selection_grab import SelectionGrabber
+
+        grabber = SelectionGrabber(self)
+        self._selection_grabber = grabber
+
+        def _on_captured(captured_text: str) -> None:
+            if self._selection_grabber is grabber:
+                self._selection_grabber = None
+            grabber.deleteLater()
+            callback(captured_text)
+
+        grabber.captured.connect(_on_captured)
+        grabber.grab()
+
+    def quick_translate_selection(
+        self,
+        *,
+        text: str | None = None,
+        anchor_pos: Any = None,
+        task_context: dict[str, Any] | None = None,
+    ) -> bool:
+        """Grab selected text (or use *text*) and translate it in the floating QTranslate popup."""
+        from PyQt6.QtGui import QCursor
+
+        pos = anchor_pos if anchor_pos is not None else QCursor.pos()
+        src_override = (
+            str(task_context.get("source_lang", "")).strip() or None
+            if task_context and task_context.get("override_languages")
+            else None
+        )
+        tgt_override = (
+            str(task_context.get("target_lang", "")).strip() or None
+            if task_context and task_context.get("override_languages")
+            else None
+        )
+        eng_override = (
+            str(task_context.get("translation_engine", "")).strip() or None
+            if task_context and task_context.get("override_languages")
+            else None
+        )
+
+        def _show(captured: str) -> None:
+            popup = self._ensure_quick_translate_popup()
+            popup.show_for_text(
+                captured,
+                anchor_pos=pos,
+                source_lang=src_override,
+                target_lang=tgt_override,
+                engine=eng_override,
+            )
+
+        if text is not None:
+            _show(text)
+            return True
+
+        self._grab_selected_text_async(_show)
+        return True
+
+    def send_selection_to_main_window(
+        self,
+        *,
+        text: str | None = None,
+        task_context: dict[str, Any] | None = None,
+    ) -> bool:
+        """Grab selected text (or use *text*), populate the Main Window, and translate it."""
+        def _deliver(captured: str) -> None:
+            cleaned = captured.strip()
+            if self.main_window is not None:
+                if hasattr(self.main_window, "show_translate_page"):
+                    self.main_window.show_translate_page()
+                else:
+                    self.main_window.show_and_raise()
+                if cleaned:
+                    self.main_window.tb_query.setPlainText(cleaned)
+            if cleaned:
+                if task_context and task_context.get("override_languages"):
+                    self._active_task_context = dict(task_context)
+                self.translate_text(cleaned)
+
+        if text is not None:
+            _deliver(text)
+            return True
+
+        self._grab_selected_text_async(_deliver)
+        return True
+
+    def open_translation_in_main_window(
+        self,
+        source_text: str,
+        translated_text: str,
+        *,
+        source_lang: str | None = None,
+        target_lang: str | None = None,
+        engine: str | None = None,
+    ) -> None:
+        """Transfer an already-translated pair into Main Window's Translate page without re-querying."""
+        src_clean = source_text.strip()
+        res_clean = translated_text.strip()
+
+        state_changed = False
+        if source_lang:
+            self.settings.set("sourceLang", source_lang)
+            state_changed = True
+        if target_lang:
+            self.settings.set("targetLang", target_lang)
+            state_changed = True
+        if engine and (engine == "None" or engine in self._backends):
+            self.set_active_backend(engine)
+            state_changed = True
+
+        mw = self.main_window
+        if mw is not None:
+            if state_changed and hasattr(mw, "_restore_state"):
+                mw._restore_state()
+            if hasattr(mw, "show_translate_page"):
+                mw.show_translate_page()
+            else:
+                mw.show_and_raise()
+            if src_clean:
+                mw.tb_query.setPlainText(src_clean)
+            if res_clean:
+                mw.tb_result.setPlainText(res_clean)
+
+        if res_clean:
+            self._last_translated_text = res_clean
+        elif src_clean:
+            # Only trigger a translation if we don't already have a result.
+            self.translate_text(src_clean)
+
     def run_custom_task(
         self,
         task_def: dict[str, Any],
@@ -1760,6 +1932,12 @@ class AppController(QObject):
                 self._active_task_context = task_settings
                 self._finalize_post_task_visibility(kind="grab_result", original_text="", translated_text=copied)
             return bool(copied)
+
+        if action == "quick_translate":
+            return self.quick_translate_selection(task_context=task_settings)
+
+        if action == "send_selection_to_main":
+            return self.send_selection_to_main_window(task_context=task_settings)
 
         if task_settings.get("override_after_capture"):
             direct_mode = "menu" if task_settings.get("show_quick_menu", False) else str(
@@ -2173,6 +2351,8 @@ class AppController(QObject):
         """Release managed runtime processes owned by the controller."""
         for overlay in list(self._lens_overlays):
             overlay.close()
+        if self.quick_translate_popup is not None:
+            self.quick_translate_popup.close()
         hotkey_mgr = getattr(self, "hotkey_manager", None)
         if hotkey_mgr is not None and hasattr(hotkey_mgr, "stop"):
             hotkey_mgr.stop()

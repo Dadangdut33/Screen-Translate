@@ -7,6 +7,7 @@ independent background jobs. A warm neural worker is reused between captures.
 
 from __future__ import annotations
 
+import logging
 import sys
 import threading
 from collections.abc import Callable
@@ -59,11 +60,17 @@ from screen_translate.core.ocr.tesseract_setup import (
     uninstall_tesseract,
 )
 from screen_translate.core.ocr.unlimited_ocr import (
+    UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS,
     UnlimitedOCRBackend,
     UnlimitedOCRConfig,
+    close_unlimited_ocr_worker,
+    download_unlimited_ocr_model,
+    fetch_available_unlimited_ocr_versions,
     install_unlimited_ocr_runtime,
+    read_unlimited_ocr_runtime_info,
     uninstall_unlimited_ocr_runtime,
     unlimited_ocr_runtime_ready,
+    warmup_unlimited_ocr_worker,
 )
 from screen_translate.core.ocr.uv_runtime import configure_uv_runtime, install_uv, uninstall_uv
 from screen_translate.core.ocr.vision import (
@@ -77,6 +84,7 @@ from screen_translate.core.translation.proxy import parse_proxy_list, translatio
 
 Progress = Callable[[str], None]
 JobFunction = Callable[[threading.Event, Progress], Any]
+logger = logging.getLogger(__name__)
 
 
 class _Signals(QObject):
@@ -122,6 +130,8 @@ class OCRController(QObject):
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(1)
         self.busy = False
+        self.active_engine = ""
+        self.active_action = ""
         self.cancel_event = threading.Event()
         self._backend: NeuralOCRBackend | None = None
         self._jobs: dict[tuple[str, str], _Job] = {}
@@ -129,6 +139,8 @@ class OCRController(QObject):
         self.update_info: dict[str, dict[str, Any]] = {}
         self._probe_again: set[str] = set()
         self._closed = False
+        self._warmup_cancel = threading.Event()
+        self._warmup_key: tuple[str, str] | None = None
         self.sync_uv_settings()
 
     def sync_uv_settings(self) -> None:
@@ -280,6 +292,29 @@ class OCRController(QObject):
     def is_ready(self, engine: str, language: str | None = None) -> bool:
         return not self.readiness_reason(engine, language)
 
+    def has_runtime_without_models(self, engine: str) -> bool:
+        """Return True when *engine*'s runtime is installed but no language models are downloaded yet."""
+        if engine in {VISION_ENGINE, UNLIMITED_OCR_ENGINE}:
+            return False
+        state = self.status.get(engine, {})
+        if not state:
+            return False
+        if engine == "Tesseract":
+            return bool(state.get("runtime_ready", False)) and not bool(state.get("languages"))
+        if engine in NEURAL_ENGINES:
+            return bool(state.get("runtime_ready", False)) and not bool(state.get("downloaded"))
+        return False
+
+    def selectable_engines(self) -> list[tuple[str, str]]:
+        """Return ``(engine_name, warning_or_empty)`` for ready engines and runtime-only engines."""
+        items: list[tuple[str, str]] = []
+        for engine in OCR_ENGINES:
+            if self.is_ready(engine):
+                items.append((engine, ""))
+            elif self.has_runtime_without_models(engine):
+                items.append((engine, "No models"))
+        return items
+
     def ready_engines(self) -> list[str]:
         return [engine for engine in OCR_ENGINES if self.is_ready(engine)]
 
@@ -291,10 +326,31 @@ class OCRController(QObject):
             self._backend = NeuralOCRBackend(config)
         return self._backend
 
+    def busy_notice_for(self, engine: str) -> str:
+        """Return a human-readable notice when another OCR engine is currently busy."""
+        if not self.busy or not self.active_engine or self.active_engine == engine:
+            return ""
+        action_labels = {
+            "install": "installing runtime",
+            "uninstall": "uninstalling runtime",
+            "download": "downloading model",
+            "download_all": "downloading all models",
+            "delete": "deleting models",
+            "test": "testing connection",
+            "recognize": "running OCR",
+            "recognize_blocks": "running Lens OCR",
+            "translate_image": "translating image",
+            "translate_image_blocks": "running Lens translation",
+        }
+        action_text = action_labels.get(self.active_action, self.active_action or "running setup")
+        return f"Currently setting up {self.active_engine} ({action_text})… Controls are paused until this finishes."
+
     def _start(self, engine: str, action: str, fn: JobFunction) -> bool:
         if self.busy or self._closed:
             return False
         self.busy = True
+        self.active_engine = engine
+        self.active_action = action
         self.cancel_event = threading.Event()
         job = _Job(engine, action, fn, self.cancel_event)
         job.signals.finished.connect(self._finished)
@@ -326,6 +382,8 @@ class OCRController(QObject):
                 "config": self._config_snapshot(engine),
             }
             self.changed.emit()
+            if engine == str(self.settings.get("ocr_backend", "Tesseract")):
+                self.warmup_active_engine()
             return
         if self.cancel_event.is_set() and not error:
             error = "OCR operation cancelled."
@@ -349,6 +407,8 @@ class OCRController(QObject):
         if action == "translate_image" and error and not self.cancel_event.is_set():
             self.settings.set("vision_verified_config", "")
         self.busy = False
+        self.active_engine = ""
+        self.active_action = ""
         self.busy_changed.emit(False)
         if action in {"recognize", "recognize_blocks", "translate_image", "translate_image_blocks"}:
             if error:
@@ -481,9 +541,59 @@ class OCRController(QObject):
 
     def close_worker(self) -> None:
         """Stop any warm neural OCR worker before moving or removing files."""
+        self._warmup_cancel.set()
+        self._warmup_key = None
         if self._backend is not None:
             self._backend.close()
             self._backend = None
+
+    def warmup_active_engine(self) -> None:
+        """Silently pre-load the active ready uv-based OCR worker in a background thread."""
+        if self._closed or self.busy:
+            return
+        engine = str(self.settings.get("ocr_backend", "Tesseract"))
+        if not self.is_ready(engine):
+            return
+
+        if engine in NEURAL_ENGINES:
+            cfg = self.config(engine)
+            lang = cfg.language
+            key = (engine, f"{cfg.runtime_root}:{cfg.model_root}:{cfg.device}:{lang}")
+            if self._warmup_key == key:
+                return
+            self._warmup_cancel.set()
+            cancel = threading.Event()
+            self._warmup_cancel = cancel
+            self._warmup_key = key
+
+            def _warm_neural() -> None:
+                try:
+                    self._neural(cfg).warmup(lang, cancel)
+                except Exception:
+                    logger.debug("Background OCR warmup skipped for %s", engine, exc_info=True)
+
+            threading.Thread(target=_warm_neural, daemon=True, name=f"ocr-warmup-{engine}").start()
+            return
+
+        if engine == UNLIMITED_OCR_ENGINE:
+            u_cfg = self.unlimited_ocr_config()
+            if u_cfg.mode != "local":
+                return
+            key = (engine, u_cfg.fingerprint())
+            if self._warmup_key == key:
+                return
+            self._warmup_cancel.set()
+            cancel = threading.Event()
+            self._warmup_cancel = cancel
+            self._warmup_key = key
+
+            def _warm_unlimited() -> None:
+                try:
+                    warmup_unlimited_ocr_worker(u_cfg, cancel)
+                except Exception:
+                    logger.debug("Background OCR warmup skipped for %s", engine, exc_info=True)
+
+            threading.Thread(target=_warm_unlimited, daemon=True, name="ocr-warmup-unlimited").start()
 
     def check_updates(self, engine: str) -> bool:
         if engine == "Tesseract":
@@ -501,6 +611,24 @@ class OCRController(QObject):
                     target_version=target_version,
                 ),
             )
+        if engine == UNLIMITED_OCR_ENGINE:
+            uocr_runtime_dir = str(self.settings.get("unlimited_ocr_runtime_directory", ""))
+
+            def check_uocr(cancel: threading.Event, progress: Progress) -> dict[str, Any]:
+                progress("Checking transformers versions on PyPI…")
+                versions = fetch_available_unlimited_ocr_versions(cancel)
+                info = read_unlimited_ocr_runtime_info(uocr_runtime_dir)
+                installed = info.get("version", "")
+                latest = versions[0] if versions else UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS
+                return {
+                    "engine": UNLIMITED_OCR_ENGINE,
+                    "installed_version": installed,
+                    "latest_version": latest,
+                    "available_versions": versions,
+                    "update_available": bool(installed and installed != latest),
+                }
+
+            return self._start(engine, "check_update", check_uocr)
         if engine in NEURAL_ENGINES:
             key = engine_key(engine)
             runtime_dir = self.config(engine).runtime_directory
@@ -538,11 +666,26 @@ class OCRController(QObject):
 
         if engine == UNLIMITED_OCR_ENGINE:
             uocr_runtime_dir = str(self.settings.get("unlimited_ocr_runtime_directory", ""))
+            uocr_device = str(self.settings.get("unlimited_ocr_device", "cuda"))
+            uocr_version = (
+                version
+                if version is not None
+                else str(
+                    self.settings.get(
+                        "unlimited_ocr_runtime_version",
+                        UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS,
+                    )
+                )
+            ) or UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS
             return self._start(
                 engine,
                 "install",
                 lambda cancel, progress: install_unlimited_ocr_runtime(
-                    cancel, progress, custom_directory=uocr_runtime_dir
+                    cancel,
+                    progress,
+                    custom_directory=uocr_runtime_dir,
+                    device=uocr_device,
+                    version=uocr_version,
                 ),
             )
 
@@ -594,6 +737,21 @@ class OCRController(QObject):
             uninstall_runtime(engine, custom_directory=runtime_dir)
 
         return self._start(engine, "uninstall", remove)
+
+    def download_unlimited_ocr_model(self) -> bool:
+        """Pre-download the configured Unlimited OCR model into the local runtime cache."""
+        uocr_runtime_dir = str(self.settings.get("unlimited_ocr_runtime_directory", ""))
+        model_id = str(self.settings.get("unlimited_ocr_model", "baidu/Unlimited-OCR-2")).strip()
+        return self._start(
+            UNLIMITED_OCR_ENGINE,
+            "download",
+            lambda cancel, progress: download_unlimited_ocr_model(
+                model_id,
+                cancel,
+                progress,
+                custom_directory=uocr_runtime_dir,
+            ),
+        )
 
     def test_unlimited_ocr(self) -> bool:
         if self.busy or self._closed:
@@ -835,6 +993,7 @@ class OCRController(QObject):
 
     def shutdown(self) -> None:
         self._closed = True
+        self._warmup_cancel.set()
         self.cancel()
 
         # Do not wait for subprocess teardown on the GUI thread.
@@ -842,5 +1001,6 @@ class OCRController(QObject):
             self.pool.waitForDone()
             if self._backend is not None:
                 self._backend.close()
+            close_unlimited_ocr_worker()
 
         threading.Thread(target=release, daemon=True).start()

@@ -3,7 +3,12 @@
 from .icon_picker import IconPickerButton, IconPickerDialog, IconPickerToolButton
 from .icons import load_colored_qta_icon, load_qta_icon
 from .info_banner_card import InfoBannerCard
-from .ocr_setup import OCRSetupConsole
+from .ocr_setup import (
+    OCRRecommendationDialog,
+    OCRSetupConsole,
+    OCRSetupFlowBanner,
+    OCRSystemRequirementsCard,
+)
 from .setting_cards import (
     SettingsCardGroup,
     WidgetSettingCard,
@@ -17,7 +22,10 @@ __all__ = [
     "IconPickerDialog",
     "IconPickerToolButton",
     "InfoBannerCard",
+    "OCRRecommendationDialog",
     "OCRSetupConsole",
+    "OCRSetupFlowBanner",
+    "OCRSystemRequirementsCard",
     "SettingsCardGroup",
     "SuggestionComboBox",
     "WidgetSettingCard",

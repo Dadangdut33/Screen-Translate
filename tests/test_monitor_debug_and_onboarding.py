@@ -446,7 +446,7 @@ def test_capture_window_hover_controls_opacity_border_and_context_menu(controlle
         assert "Area Translate Overlay (Lens)" in labels
         assert "Show Controls on Hover" in labels
         assert "Pinned (Frameless)" in labels
-        assert "Always on Top" in labels
+        assert "Always on Top" not in labels
         assert any(lbl.startswith("Idle Fill Opacity") for lbl in labels)
         assert any(lbl.startswith("Hover Fill Opacity") for lbl in labels)
         assert any(lbl.startswith("Border Opacity") for lbl in labels)
@@ -481,8 +481,8 @@ def test_capture_window_hover_controls_opacity_border_and_context_menu(controlle
         app.processEvents()
         assert win._btn_capture.isVisible()
         assert not win._btn_capture_icon.isVisible()
-        assert win._btn_capture.text() == "Capture and Translate"
-        assert win._btn_capture_lens.text() == "Overlay (Lens)"
+        assert win._btn_capture.text() == "Capture"
+        assert win._btn_capture_lens.text() == "Lens"
     finally:
         win._hover_leave_timer.stop()
         win.close()

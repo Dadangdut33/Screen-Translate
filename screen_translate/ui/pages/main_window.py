@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 from qfluentwidgets import (
+    CheckBox,
     ComboBox,
     FluentWindow,
     IndeterminateProgressBar,
@@ -375,28 +376,38 @@ class MainWindow(FluentWindow):
         self.btn_snip_lens.setIconSize(QSize(18, 18))
         controls_layout.addWidget(self.btn_snip_lens)
 
-        controls_layout.addWidget(QLabel("OCR:"))
-        self.cb_ocr = ComboBox(controls)
-        self.cb_ocr.setObjectName("main_ocr_engine")
-        self.cb_ocr.setPlaceholderText("Not ready")
-        self.cb_ocr.setFixedWidth(118)
-        controls_layout.addWidget(self.cb_ocr)
+        self.btn_clear = ToolButton(load_qta_icon("mdi6.broom"), controls)
+        self.btn_clear.setObjectName("WorkspaceActionButton")
+        self.btn_clear.setToolTip("Clear both text areas")
+        self.btn_clear.setFixedSize(36, 36)
+        self.btn_clear.setIconSize(QSize(18, 18))
+        controls_layout.addWidget(self.btn_clear)
+
         self.btn_ocr_setup = ToolButton(load_qta_icon("mdi6.cog-outline"), controls)
         self.btn_ocr_setup.setAccessibleName("Set up OCR")
         self.btn_ocr_setup.setToolTip("Set up OCR")
-        self.btn_ocr_refresh = ToolButton(load_qta_icon("mdi6.refresh"), controls)
-        self.btn_ocr_refresh.setAccessibleName("Refresh OCR status")
-        self.btn_ocr_refresh.setToolTip("Refresh OCR runtimes and downloaded models")
-        for button in (self.btn_ocr_setup, self.btn_ocr_refresh):
-            button.setFixedSize(32, 32)
-            controls_layout.addWidget(button)
+        self.btn_ocr_setup.setFixedSize(32, 32)
+        controls_layout.addWidget(self.btn_ocr_setup)
+
+        self.cb_ocr = ComboBox(controls)
+        self.cb_ocr.setObjectName("main_ocr_engine")
+        self.cb_ocr.setPlaceholderText("Not ready")
+        self.cb_ocr.setMinimumWidth(135)
+        self.cb_ocr.setMaximumWidth(240)
+        controls_layout.addWidget(self.cb_ocr, 1)
 
         self.cb_engine = SuggestionComboBox()
-        self.cb_engine.setMinimumWidth(120)
+        self.cb_engine.setMinimumWidth(110)
         self.cb_engine.setMaximumHeight(_COMBOBOX_HEIGHT)
         self.cb_engine.setPlaceholderText("Translation provider")
         self.cb_engine.setToolTip("Translation provider")
-        controls_layout.addWidget(self.cb_engine, 1)
+        controls_layout.addWidget(self.cb_engine, 2)
+
+        self.btn_ocr_refresh = ToolButton(load_qta_icon("mdi6.refresh"), controls)
+        self.btn_ocr_refresh.setAccessibleName("Refresh OCR status")
+        self.btn_ocr_refresh.setToolTip("Refresh OCR runtimes and downloaded models")
+        self.btn_ocr_refresh.setFixedSize(32, 32)
+        controls_layout.addWidget(self.btn_ocr_refresh)
 
         languages = QWidget(page)
         languages_layout = QHBoxLayout(languages)
@@ -404,7 +415,7 @@ class MainWindow(FluentWindow):
         languages_layout.setSpacing(8)
         languages_layout.addWidget(QLabel("From:"))
         self.cb_source = SuggestionComboBox()
-        self.cb_source.setMinimumWidth(140)
+        self.cb_source.setMinimumWidth(105)
         self.cb_source.setMaximumHeight(_COMBOBOX_HEIGHT)
         self.cb_source.setPlaceholderText("Source language")
         self.cb_source.setSizePolicy(
@@ -414,7 +425,7 @@ class MainWindow(FluentWindow):
 
         languages_layout.addWidget(QLabel("To:"))
         self.cb_target = SuggestionComboBox()
-        self.cb_target.setMinimumWidth(140)
+        self.cb_target.setMinimumWidth(105)
         self.cb_target.setMaximumHeight(_COMBOBOX_HEIGHT)
         self.cb_target.setPlaceholderText("Target language")
         self.cb_target.setSizePolicy(
@@ -429,13 +440,6 @@ class MainWindow(FluentWindow):
         self.btn_swap.setIconSize(QSize(18, 18))
         languages_layout.addWidget(self.btn_swap)
 
-        self.btn_clear = ToolButton(load_qta_icon("mdi6.broom"), controls)
-        self.btn_clear.setObjectName("WorkspaceActionButton")
-        self.btn_clear.setToolTip("Clear both text areas")
-        self.btn_clear.setFixedSize(38, 38)
-        self.btn_clear.setIconSize(QSize(18, 18))
-        controls_layout.addWidget(self.btn_clear)
-
         self.btn_language_help = ToolButton(
             load_qta_icon("mdi6.help-circle-outline"), controls
         )
@@ -444,6 +448,12 @@ class MainWindow(FluentWindow):
         self.btn_language_help.setFixedSize(38, 38)
         self.btn_language_help.setIconSize(QSize(18, 18))
         languages_layout.addWidget(self.btn_language_help)
+
+        self.chk_no_translation = CheckBox("OCR Only", languages)
+        self.chk_no_translation.setToolTip(
+            "Skip translation and extract text only (OCR-only mode)"
+        )
+        languages_layout.addWidget(self.chk_no_translation)
         layout.addWidget(controls)
         layout.addWidget(languages)
 
@@ -645,8 +655,12 @@ class MainWindow(FluentWindow):
         tray_menu = QMenu()
         tray_menu.addAction(f"{_APP_NAME} {__version__}").setEnabled(False)
         tray_menu.addSeparator()
-        self._tray_snip_action = tray_menu.addAction("Snip & Translate", self._trigger_snip)
         self._tray_snip_lens_action = tray_menu.addAction("Area Translate Overlay (Lens)", self._trigger_snip_lens)
+        self._tray_snip_action = tray_menu.addAction("Snip & Translate", self._trigger_snip)
+        self._tray_quick_translate_action = tray_menu.addAction(
+            "Translate Selected Text (Popup)",
+            self.controller.quick_translate_selection,
+        )
         self._tray_capture_action = tray_menu.addAction("Open Capture Window", self._open_capture_window)
         tray_menu.addSeparator()
         view_sub = tray_menu.addMenu("View")
@@ -671,6 +685,7 @@ class MainWindow(FluentWindow):
         self.btn_clear.clicked.connect(self._clear_text)
         self.btn_language_help.clicked.connect(self._show_language_help)
         self.cb_engine.committed.connect(self._on_engine_changed)
+        self.chk_no_translation.toggled.connect(self._on_no_translation_toggled)
         self.cb_source.committed.connect(self._on_source_changed)
         self.cb_target.committed.connect(self._on_target_changed)
         self.cb_ocr.currentTextChanged.connect(self._on_ocr_engine_changed)
@@ -692,17 +707,30 @@ class MainWindow(FluentWindow):
         s = self.controller.settings
         self.refresh_ocr_engines()
 
-        # Engine list
+        # Engine list (real translation engines only; OCR-only mode uses chk_no_translation)
+        saved_engine = str(s.get("engine", "translators-google"))
+        no_translation = saved_engine == "None"
+        display_engine = (
+            str(s.get("last_translation_engine", "translators-google"))
+            if no_translation
+            else saved_engine
+        )
+
+        self.chk_no_translation.blockSignals(True)
+        self.chk_no_translation.setChecked(no_translation)
+        self.chk_no_translation.blockSignals(False)
+
         self.cb_engine.blockSignals(True)
         self.cb_engine.clear()
         for name in self.controller.available_backend_names():
-            self.cb_engine.addItem(name)
+            if name != "None":
+                self.cb_engine.addItem(name)
         self.cb_engine.refresh_completer()
-        saved_engine = s.get("engine", "translators-google")
-        idx = self.cb_engine.findText(saved_engine)
+        idx = self.cb_engine.findText(display_engine)
         if idx < 0:
             idx = 0
-        self.cb_engine.setCurrentIndex(max(0, idx))
+        if self.cb_engine.count() > 0:
+            self.cb_engine.setCurrentIndex(max(0, idx))
         self.cb_engine.blockSignals(False)
         self._on_backends_loading_changed(
             not self.controller.translation_backends_ready()
@@ -937,14 +965,29 @@ class MainWindow(FluentWindow):
         if (previous != active and VISION_ENGINE in {previous, active}
                 and self.controller._backends.get(self.cb_engine.currentText()) is None):
             self._refresh_lang_combos()
-        ready = self.controller.ocr.ready_engines()
+        selectable_fn = getattr(self.controller.ocr, "selectable_engines", None)
+        selectable_raw = selectable_fn() if callable(selectable_fn) else None
+        if isinstance(selectable_raw, list) and all(
+            isinstance(item, tuple) and len(item) == 2 for item in selectable_raw
+        ):
+            entries: list[tuple[str, str]] = selectable_raw
+        else:
+            entries = [(eng, "") for eng in self.controller.ocr.ready_engines()]
+
         self.cb_ocr.blockSignals(True)
         self.cb_ocr.clear()
-        self.cb_ocr.addItems(ready)
-        self.cb_ocr.setCurrentIndex(self.cb_ocr.findText(self.controller.active_ocr_backend_name()))
-        self.cb_ocr.setPlaceholderText("Choose OCR" if ready else "Not ready")
+        self.cb_ocr.setPlaceholderText("Choose OCR" if entries else "Not ready")
+        for eng, warn in entries:
+            label = f"{eng}{_OCR_INCOMPATIBLE_SUFFIX} ({warn})" if warn else eng
+            self.cb_ocr.addItem(label, userData=eng)
+        # Call setCurrentIndex AFTER setPlaceholderText: qfluentwidgets' setPlaceholderText
+        # overwrites button text whenever currentIndex() <= 0 (e.g. Tesseract at index 0).
+        idx = self.cb_ocr.findData(active)
+        if idx < 0:
+            idx = self.cb_ocr.findText(active)
+        self.cb_ocr.setCurrentIndex(idx)
         self.cb_ocr.blockSignals(False)
-        self.cb_ocr.setEnabled(bool(ready) and not self.controller.ocr.busy)
+        self.cb_ocr.setEnabled(bool(entries) and not self.controller.ocr.busy)
         # Update cached labels without requesting provider languages again for OCR-only changes.
         if self.cb_source.count() > 0:
             changed = False
@@ -970,8 +1013,9 @@ class MainWindow(FluentWindow):
                 self.cb_source.blockSignals(False)
 
     def _on_ocr_engine_changed(self, name: str) -> None:
-        if name:
-            self.controller.set_active_ocr_backend(name)
+        engine = str(self.cb_ocr.currentData() or name or "").strip()
+        if engine:
+            self.controller.set_active_ocr_backend(engine)
 
     def open_onboarding(self, *, reset_to_start: bool = False) -> None:
         """Open or raise the standalone setup & onboarding wizard without blocking translation."""
@@ -1063,10 +1107,30 @@ class MainWindow(FluentWindow):
     def _on_engine_changed(self, _: int) -> None:
         """React to engine combobox change."""
         name = self.cb_engine.currentText().strip()
-        if not name:
+        if not name or self.chk_no_translation.isChecked():
             return
         self.controller.set_active_backend(name)
         self._refresh_lang_combos()
+        if self.controller.capture_window is not None:
+            self.controller.capture_window.refresh_appearance()
+
+    @pyqtSlot(bool)
+    def _on_no_translation_toggled(self, checked: bool) -> None:
+        """Toggle OCR-only (no translation) mode from the workspace checkbox."""
+        if checked:
+            self.controller.set_translation_disabled(True)
+        else:
+            selected = self.cb_engine.currentText().strip()
+            if selected and selected != "None":
+                self.controller.set_active_backend(selected)
+            else:
+                self.controller.set_translation_disabled(False)
+        self._on_backends_loading_changed(
+            not self.controller.translation_backends_ready()
+        )
+        self._refresh_lang_combos()
+        if self.controller.capture_window is not None:
+            self.controller.capture_window.refresh_appearance()
 
     @pyqtSlot(int)
     def _on_source_changed(self, _: int) -> None:
@@ -1132,15 +1196,20 @@ class MainWindow(FluentWindow):
     @pyqtSlot(bool)
     def _on_backends_loading_changed(self, loading: bool) -> None:
         """Reflect backend-loading state in the main translation controls."""
-        self.cb_engine.setEnabled(not loading)
+        no_trans = self.chk_no_translation.isChecked()
+        self.cb_engine.setEnabled(not loading and not no_trans)
         languages_blocked = loading and self.controller.active_ocr_backend_name() != VISION_ENGINE
         self.cb_source.setEnabled(
             not languages_blocked and not self._lang_loading and self.cb_source.count() > 0
         )
         self.cb_target.setEnabled(
-            not languages_blocked and not self._lang_loading and self.cb_target.count() > 0
+            not languages_blocked
+            and not self._lang_loading
+            and not no_trans
+            and self.cb_target.count() > 0
         )
-        self.btn_translate.setEnabled(not loading)
+        self.btn_swap.setEnabled(not no_trans)
+        self.btn_translate.setEnabled(not loading and not self._lang_loading and not no_trans)
         if loading:
             self._progress_label.setText("Loading backends…")
             self._progress_label.setVisible(True)
@@ -1155,15 +1224,20 @@ class MainWindow(FluentWindow):
     def _set_languages_loading(self, loading: bool) -> None:
         """Reflect active language-list loading in the main controls."""
         self._lang_loading = loading
+        no_trans = self.chk_no_translation.isChecked()
         backends_loading = not self.controller.translation_backends_ready()
         languages_blocked = backends_loading and self.controller.active_ocr_backend_name() != VISION_ENGINE
         self.cb_source.setEnabled(
             not loading and not languages_blocked and self.cb_source.count() > 0
         )
         self.cb_target.setEnabled(
-            not loading and not languages_blocked and self.cb_target.count() > 0
+            not loading
+            and not languages_blocked
+            and not no_trans
+            and self.cb_target.count() > 0
         )
-        self.btn_translate.setEnabled(not loading and not backends_loading)
+        self.btn_swap.setEnabled(not no_trans)
+        self.btn_translate.setEnabled(not loading and not backends_loading and not no_trans)
         if loading:
             self._progress_label.setText("Loading languages…")
             self._progress_label.setVisible(True)
@@ -1297,6 +1371,8 @@ class MainWindow(FluentWindow):
                 self.tb_query.setPlainText(original_text)
             if translated_text:
                 self.tb_result.setPlainText(translated_text)
+            else:
+                self.tb_result.clear()
 
     # ------------------------------------------------------------------
     # Navigation helpers
@@ -1410,6 +1486,12 @@ class MainWindow(FluentWindow):
         self.showNormal()
         self.raise_()
         self.activateWindow()
+
+    def show_translate_page(self) -> None:
+        """Show the main window and switch directly to the Translate page."""
+        self.switchTo(self._workspace_page)
+        self.navigationInterface.setCurrentItem("translate")
+        self.show_and_raise()
 
     def _hide_to_tray(self) -> None:
         """Minimise to tray (optionally show notification once)."""

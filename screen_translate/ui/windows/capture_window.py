@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
-from PyQt6.QtCore import QEvent, QPoint, QRect, QRectF, Qt, QTimer, pyqtSlot
+from PyQt6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, pyqtSlot
 from PyQt6.QtGui import (
     QColor,
     QContextMenuEvent,
@@ -18,6 +18,7 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import (
     QApplication,
     QColorDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMenu,
@@ -26,13 +27,25 @@ from PyQt6.QtWidgets import (
     QWidget,
     QWidgetAction,
 )
-from qfluentwidgets import PrimaryPushButton, PrimaryToolButton, PushButton, Slider, ToolButton
+from qfluentwidgets import (
+    CheckBox,
+    ComboBox,
+    PrimaryPushButton,
+    PrimaryToolButton,
+    PushButton,
+    Slider,
+    ToolButton,
+    TransparentToolButton,
+    isDarkTheme,
+    qconfig,
+)
 
 from screen_translate.core.ocr_images import new_ocr_run_id
 from screen_translate.ui.screen_capture import capture_rect_image, save_cropped_image
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
 from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
+from screen_translate.ui.windows.quick_translate_popup import _friendly_engine_name
 
 if TYPE_CHECKING:
     from screen_translate.ui.controller import AppController
@@ -67,13 +80,14 @@ class CaptureWindow(QWidget):
         self._menu_open = False
         self._pinned = True
         self._always_on_top = True
+        self._syncing_combos = False
         self._lens_translated_pixmap: QPixmap | None = None
         self._lens_original_pixmap: QPixmap | None = None
         self._lens_translated_text: str = ""
         self._lens_showing_translated: bool = True
         self._hover_leave_timer = QTimer(self)
         self._hover_leave_timer.setSingleShot(True)
-        self._hover_leave_timer.setInterval(150)
+        self._hover_leave_timer.setInterval(180)
         self._hover_leave_timer.timeout.connect(self._on_hover_leave_timeout)
         StyleSheet.FLOATING_WINDOW.apply(self)
 
@@ -81,8 +95,8 @@ class CaptureWindow(QWidget):
         if not icon.isNull():
             self.setWindowIcon(icon)
 
-        self.setMinimumSize(200, 80)
-        self.resize(600, 150)
+        self.setMinimumSize(260, 110)
+        self.resize(620, 180)
         self.setMouseTracking(True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setWindowFlags(
@@ -92,6 +106,14 @@ class CaptureWindow(QWidget):
         )
 
         self._build_ui()
+        qconfig.themeChanged.connect(self._on_theme_changed)
+        if hasattr(self.controller, "translation_backends_reloaded"):
+            self.controller.translation_backends_reloaded.connect(
+                self._refresh_engine_and_languages
+            )
+        ocr_ctrl = getattr(self.controller, "ocr", None)
+        if ocr_ctrl is not None and hasattr(ocr_ctrl, "changed"):
+            ocr_ctrl.changed.connect(self._refresh_engine_and_languages)
         self.refresh_appearance()
         self.refresh_ocr_readiness()
 
@@ -114,89 +136,186 @@ class CaptureWindow(QWidget):
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(4)
 
-        self._controls_bar = QWidget(self)
+        self._controls_bar = QFrame(self)
         self._controls_bar.setObjectName("CaptureControlsBar")
-        top_row = QHBoxLayout(self._controls_bar)
-        top_row.setContentsMargins(6, 4, 6, 4)
-        top_row.setSpacing(6)
+        controls_outer = QVBoxLayout(self._controls_bar)
+        controls_outer.setContentsMargins(8, 6, 8, 6)
+        controls_outer.setSpacing(6)
 
-        self._btn_drag = ToolButton(load_qta_icon("mdi6.drag"), self._controls_bar)
+        # --- Row 1: Primary capture actions + QTranslate-style utility buttons ---
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(5)
+
+        self._btn_drag = TransparentToolButton(load_qta_icon("mdi6.drag"), self._controls_bar)
         self._btn_drag.setObjectName("capture_drag_button")
-        self._btn_drag.setFixedSize(32, 32)
+        self._btn_drag.setFixedSize(28, 28)
+        self._btn_drag.setIconSize(QSize(15, 15))
         self._btn_drag.setToolTip("Drag to move the capture window")
         self._btn_drag.setCursor(Qt.CursorShape.OpenHandCursor)
         top_row.addWidget(self._btn_drag)
 
-        # Full text + icon buttons (wide mode) and pixel-centered ToolButton twins (compact mode)
-        self._btn_capture = PrimaryPushButton("Capture and Translate", self._controls_bar)
-        self._btn_capture.setIcon(load_primary_qta_icon("mdi6.camera-outline"))
+        # Lens is prioritized first as the primary action; Capture is secondary
+        self._btn_capture_lens = PrimaryPushButton("Lens", self._controls_bar)
+        self._btn_capture_lens.setFixedHeight(28)
+        self._btn_capture_lens.setIcon(load_primary_qta_icon("mdi6.google-lens"))
+        self._btn_capture_lens.setToolTip("Translate and overlay text directly inside this capture window (Space)")
+        self._btn_capture_lens.clicked.connect(lambda: self.trigger_capture(lens=True))
+        top_row.addWidget(self._btn_capture_lens)
+
+        self._btn_capture_lens_icon = PrimaryToolButton(load_primary_qta_icon("mdi6.google-lens"), self._controls_bar)
+        self._btn_capture_lens_icon.setFixedSize(28, 28)
+        self._btn_capture_lens_icon.setIconSize(QSize(15, 15))
+        self._btn_capture_lens_icon.setToolTip("Translate and overlay text directly inside this capture window (Space)")
+        self._btn_capture_lens_icon.clicked.connect(lambda: self.trigger_capture(lens=True))
+        self._btn_capture_lens_icon.hide()
+        top_row.addWidget(self._btn_capture_lens_icon)
+
+        self._btn_capture = PushButton("Capture", self._controls_bar)
+        self._btn_capture.setFixedHeight(28)
+        self._btn_capture.setIcon(load_qta_icon("mdi6.camera-outline"))
         self._btn_capture.setToolTip("Capture and Translate")
         self._btn_capture.clicked.connect(lambda: self.trigger_capture(lens=False))
         top_row.addWidget(self._btn_capture)
 
-        self._btn_capture_icon = PrimaryToolButton(load_primary_qta_icon("mdi6.camera-outline"), self._controls_bar)
-        self._btn_capture_icon.setFixedSize(32, 32)
+        self._btn_capture_icon = ToolButton(load_qta_icon("mdi6.camera-outline"), self._controls_bar)
+        self._btn_capture_icon.setFixedSize(28, 28)
+        self._btn_capture_icon.setIconSize(QSize(15, 15))
         self._btn_capture_icon.setToolTip("Capture and Translate")
         self._btn_capture_icon.clicked.connect(lambda: self.trigger_capture(lens=False))
         self._btn_capture_icon.hide()
         top_row.addWidget(self._btn_capture_icon)
 
-        self._btn_capture_lens = PushButton("Overlay (Lens)", self._controls_bar)
-        self._btn_capture_lens.setIcon(load_qta_icon("mdi6.google-lens"))
-        self._btn_capture_lens.setToolTip("Translate and overlay text directly inside this capture window")
-        self._btn_capture_lens.clicked.connect(lambda: self.trigger_capture(lens=True))
-        top_row.addWidget(self._btn_capture_lens)
-
-        self._btn_capture_lens_icon = ToolButton(load_qta_icon("mdi6.google-lens"), self._controls_bar)
-        self._btn_capture_lens_icon.setFixedSize(32, 32)
-        self._btn_capture_lens_icon.setToolTip("Translate and overlay text directly inside this capture window")
-        self._btn_capture_lens_icon.clicked.connect(lambda: self.trigger_capture(lens=True))
-        self._btn_capture_lens_icon.hide()
-        top_row.addWidget(self._btn_capture_lens_icon)
-
         self._btn_set_region = PushButton("Set Region", self._controls_bar)
+        self._btn_set_region.setFixedHeight(28)
         self._btn_set_region.setIcon(load_qta_icon("mdi6.selection-drag"))
         self._btn_set_region.setToolTip("Select persistent virtual capture region")
         self._btn_set_region.clicked.connect(self._open_virtual_region_selector)
         top_row.addWidget(self._btn_set_region)
 
         self._btn_set_region_icon = ToolButton(load_qta_icon("mdi6.selection-drag"), self._controls_bar)
-        self._btn_set_region_icon.setFixedSize(32, 32)
+        self._btn_set_region_icon.setFixedSize(28, 28)
+        self._btn_set_region_icon.setIconSize(QSize(15, 15))
         self._btn_set_region_icon.setToolTip("Select persistent virtual capture region")
         self._btn_set_region_icon.clicked.connect(self._open_virtual_region_selector)
         self._btn_set_region_icon.hide()
         top_row.addWidget(self._btn_set_region_icon)
 
         # Embedded Lens result controls (visible only when a Lens result is displayed inside CaptureWindow)
-        self._btn_lens_toggle = PushButton("Original", self._controls_bar)
-        self._btn_lens_toggle.setIcon(load_qta_icon("mdi6.eye-outline"))
-        self._btn_lens_toggle.setToolTip("Toggle between translated overlay and original screenshot")
+        self._btn_lens_toggle = PushButton("Show Original", self._controls_bar)
+        self._btn_lens_toggle.setFixedHeight(28)
+        self._btn_lens_toggle.setIcon(load_qta_icon("mdi6.image-outline"))
+        self._btn_lens_toggle.setToolTip("Show original captured screenshot")
         self._btn_lens_toggle.clicked.connect(self.toggle_lens_original)
         self._btn_lens_toggle.hide()
         top_row.addWidget(self._btn_lens_toggle)
 
-        self._btn_lens_toggle_icon = ToolButton(load_qta_icon("mdi6.eye-outline"), self._controls_bar)
-        self._btn_lens_toggle_icon.setFixedSize(32, 32)
-        self._btn_lens_toggle_icon.setToolTip("Toggle between translated overlay and original screenshot")
+        self._btn_lens_toggle_icon = ToolButton(load_qta_icon("mdi6.image-outline"), self._controls_bar)
+        self._btn_lens_toggle_icon.setFixedSize(28, 28)
+        self._btn_lens_toggle_icon.setIconSize(QSize(15, 15))
+        self._btn_lens_toggle_icon.setToolTip("Show original captured screenshot")
         self._btn_lens_toggle_icon.clicked.connect(self.toggle_lens_original)
         self._btn_lens_toggle_icon.hide()
         top_row.addWidget(self._btn_lens_toggle_icon)
 
-        self._btn_lens_copy = ToolButton(load_qta_icon("mdi6.content-copy"), self._controls_bar)
-        self._btn_lens_copy.setFixedSize(32, 32)
-        self._btn_lens_copy.setToolTip("Copy translated overlay text")
-        self._btn_lens_copy.clicked.connect(self.copy_lens_text)
-        self._btn_lens_copy.hide()
-        top_row.addWidget(self._btn_lens_copy)
-
-        self._btn_lens_clear = ToolButton(load_qta_icon("mdi6.close"), self._controls_bar)
-        self._btn_lens_clear.setFixedSize(32, 32)
+        self._btn_lens_clear = TransparentToolButton(load_qta_icon("mdi6.eraser"), self._controls_bar)
+        self._btn_lens_clear.setFixedSize(28, 28)
+        self._btn_lens_clear.setIconSize(QSize(15, 15))
         self._btn_lens_clear.setToolTip("Clear Lens overlay and return to transparent capture box (Esc)")
         self._btn_lens_clear.clicked.connect(self.clear_lens_result)
         self._btn_lens_clear.hide()
         top_row.addWidget(self._btn_lens_clear)
 
-        top_row.addStretch()
+        top_row.addStretch(1)
+
+        # QTranslate-style utility buttons on the right
+        self._btn_open_main = TransparentToolButton(self._controls_bar)
+        self._btn_open_main.setFixedSize(28, 28)
+        self._btn_open_main.setIconSize(QSize(15, 15))
+        self._btn_open_main.setToolTip("Open Main Window")
+        self._btn_open_main.clicked.connect(self._open_main_window)
+        top_row.addWidget(self._btn_open_main)
+
+        self._btn_lens_copy = TransparentToolButton(self._controls_bar)
+        self._btn_lens_copy.setFixedSize(28, 28)
+        self._btn_lens_copy.setIconSize(QSize(15, 15))
+        self._btn_lens_copy.setToolTip("Copy translated text")
+        self._btn_lens_copy.clicked.connect(self.copy_lens_text)
+        top_row.addWidget(self._btn_lens_copy)
+
+        self._vsep = QFrame(self._controls_bar)
+        self._vsep.setObjectName("CaptureVSep")
+        self._vsep.setFixedSize(1, 18)
+        top_row.addWidget(self._vsep)
+
+        self._btn_close = TransparentToolButton(self._controls_bar)
+        self._btn_close.setFixedSize(28, 28)
+        self._btn_close.setIconSize(QSize(15, 15))
+        self._btn_close.setToolTip("Hide Capture Window")
+        self._btn_close.clicked.connect(self.hide)
+        top_row.addWidget(self._btn_close)
+
+        controls_outer.addLayout(top_row)
+
+        # --- Hairline Divider ---
+        self._hsep = QFrame(self._controls_bar)
+        self._hsep.setObjectName("CaptureHSep")
+        self._hsep.setFixedHeight(1)
+        controls_outer.addWidget(self._hsep)
+
+        # --- Row 2: Compact Language & Engine Selector Bar ---
+        lang_row = QHBoxLayout()
+        lang_row.setContentsMargins(0, 0, 0, 0)
+        lang_row.setSpacing(5)
+
+        self.cb_source = ComboBox(self._controls_bar)
+        self.cb_source.setMinimumWidth(90)
+        self.cb_source.setMaximumWidth(155)
+        self.cb_source.setFixedHeight(26)
+        self.cb_source.setMaxVisibleItems(10)
+        self.cb_source.setToolTip("Source language")
+        self.cb_source.currentIndexChanged.connect(self._on_source_lang_changed)
+
+        self._btn_swap = TransparentToolButton(self._controls_bar)
+        self._btn_swap.setFixedSize(26, 26)
+        self._btn_swap.setIconSize(QSize(14, 14))
+        self._btn_swap.setToolTip("Swap source and target languages")
+        self._btn_swap.clicked.connect(self._swap_languages)
+
+        self.cb_target = ComboBox(self._controls_bar)
+        self.cb_target.setMinimumWidth(90)
+        self.cb_target.setMaximumWidth(155)
+        self.cb_target.setFixedHeight(26)
+        self.cb_target.setMaxVisibleItems(10)
+        self.cb_target.setToolTip("Target language")
+        self.cb_target.currentIndexChanged.connect(self._on_target_lang_changed)
+
+        self._vsep_lang = QFrame(self._controls_bar)
+        self._vsep_lang.setObjectName("CaptureVSep")
+        self._vsep_lang.setFixedSize(1, 16)
+
+        self.cb_engine = ComboBox(self._controls_bar)
+        self.cb_engine.setMinimumWidth(112)
+        self.cb_engine.setMaximumWidth(220)
+        self.cb_engine.setFixedHeight(26)
+        self.cb_engine.setMaxVisibleItems(10)
+        self.cb_engine.setToolTip("Translation engine")
+        self.cb_engine.currentIndexChanged.connect(self._on_engine_changed)
+
+        self.chk_no_translation = CheckBox("OCR Only", self._controls_bar)
+        self.chk_no_translation.setToolTip(
+            "Capture and extract text only without translating"
+        )
+        self.chk_no_translation.toggled.connect(self._on_no_translation_toggled)
+
+        lang_row.addWidget(self.cb_source)
+        lang_row.addWidget(self._btn_swap)
+        lang_row.addWidget(self.cb_target)
+        lang_row.addWidget(self._vsep_lang)
+        lang_row.addWidget(self.cb_engine, 1)
+        lang_row.addWidget(self.chk_no_translation)
+        lang_row.addStretch(1)
+        controls_outer.addLayout(lang_row)
 
         layout.addWidget(self._controls_bar)
         layout.addStretch()
@@ -213,6 +332,9 @@ class CaptureWindow(QWidget):
         self._btn_drag.mousePressEvent = self._drag_press  # type: ignore[method-assign]
         self._btn_drag.mouseMoveEvent = self._drag_move  # type: ignore[method-assign]
         self._btn_drag.mouseReleaseEvent = self._drag_release  # type: ignore[method-assign]
+
+        self._refresh_button_icons()
+        self._refresh_engine_and_languages()
 
     def has_lens_result(self) -> bool:
         """Return True when a Lens translated overlay is currently displayed inside CaptureWindow."""
@@ -254,12 +376,274 @@ class CaptureWindow(QWidget):
         self.update()
 
     def copy_lens_text(self) -> None:
-        """Copy the current embedded Lens translated text to clipboard."""
-        if not self._lens_translated_text:
+        """Copy the current embedded Lens translated text (or latest result) to clipboard."""
+        text = self._lens_translated_text.strip()
+        if not text and hasattr(self.controller, "grab_latest_result_to_clipboard"):
+            text = self.controller.grab_latest_result_to_clipboard()
+        elif text:
+            clipboard = QApplication.clipboard()
+            if clipboard is not None:
+                clipboard.setText(text)
+        if text:
+            self._btn_lens_copy.setIcon(load_qta_icon("mdi6.check"))
+            QTimer.singleShot(
+                1200,
+                lambda: self._btn_lens_copy.setIcon(load_qta_icon("mdi6.content-copy")),
+            )
+
+    def _open_main_window(self) -> None:
+        mw = getattr(self.controller, "main_window", None)
+        if mw is None:
             return
-        clipboard = QApplication.clipboard()
-        if clipboard is not None:
-            clipboard.setText(self._lens_translated_text)
+        if hasattr(mw, "show_translate_page"):
+            mw.show_translate_page()
+        else:
+            mw.show_and_raise()
+
+    @staticmethod
+    def _find_lang_index(combo: ComboBox, code: str) -> int:
+        idx = combo.findData(code)
+        if idx >= 0:
+            return idx
+        lowered = code.strip().lower()
+        for i in range(combo.count()):
+            if str(combo.itemData(i) or "").strip().lower() == lowered:
+                return i
+        return -1
+
+    def _refresh_engine_and_languages(self) -> None:
+        """Populate the Capture Window's engine and language combos from controller state."""
+        self._syncing_combos = True
+        try:
+            active_engine = self.controller.active_backend_name()
+            no_translation = active_engine == "None"
+            display_engine = (
+                str(self.controller.settings.get("last_translation_engine", "translators-google"))
+                if no_translation
+                else active_engine
+            )
+            backend_names = [
+                name for name in self.controller.available_backend_names() if name != "None"
+            ]
+            if not backend_names and display_engine != "None":
+                backend_names = [display_engine]
+
+            self.chk_no_translation.blockSignals(True)
+            self.chk_no_translation.setChecked(no_translation)
+            self.chk_no_translation.blockSignals(False)
+
+            self.cb_engine.clear()
+            for name in backend_names:
+                self.cb_engine.addItem(
+                    _friendly_engine_name(name),
+                    icon=load_qta_icon("mdi6.translate"),
+                    userData=name,
+                )
+            eng_idx = self.cb_engine.findData(display_engine)
+            if eng_idx < 0 and self.cb_engine.count() > 0:
+                eng_idx = 0
+            if eng_idx >= 0:
+                self.cb_engine.setCurrentIndex(eng_idx)
+
+            self._populate_languages_for_current_engine()
+            self._apply_translation_mode_state(no_translation)
+        finally:
+            self._syncing_combos = False
+
+    def _apply_translation_mode_state(self, no_translation: bool) -> None:
+        """Disable target language, swap, and engine selection when in OCR-only mode."""
+        self.cb_engine.setEnabled(not no_translation)
+        self.cb_target.setEnabled(not no_translation)
+        self._btn_swap.setEnabled(not no_translation)
+
+    def _on_no_translation_toggled(self, checked: bool) -> None:
+        if self._syncing_combos:
+            return
+        if hasattr(self.controller, "set_translation_disabled"):
+            if checked:
+                self.controller.set_translation_disabled(True)
+            else:
+                selected = str(self.cb_engine.currentData() or "").strip()
+                if selected and selected != "None" and hasattr(self.controller, "set_active_backend"):
+                    self.controller.set_active_backend(selected)
+                else:
+                    self.controller.set_translation_disabled(False)
+        elif hasattr(self.controller, "set_active_backend"):
+            if checked:
+                self.controller.set_active_backend("None")
+            else:
+                selected = str(self.cb_engine.currentData() or "translators-google").strip()
+                self.controller.set_active_backend(selected or "translators-google")
+        self._apply_translation_mode_state(bool(checked))
+        self._sync_main_window_state()
+
+    def _format_language_label(
+        self,
+        code: str,
+        *,
+        backend: Any,
+        backend_name: str,
+        mark_ocr_compat: bool = False,
+    ) -> str:
+        from screen_translate.ui.pages.main_window import (
+            _OCR_INCOMPATIBLE_SUFFIX,
+            _cached_pycountry_language_name,
+        )
+
+        label = ""
+        backend_label = getattr(backend, "language_display_name", None)
+        if callable(backend_label):
+            try:
+                label = str(backend_label(code)).strip()
+            except Exception:
+                label = ""
+        if not label:
+            label = _cached_pycountry_language_name(code)
+        if bool(self.controller.settings.get("show_source_language_codes", False)) and mark_ocr_compat:
+            label = f"[{code.upper()}] {label}"
+        if mark_ocr_compat and hasattr(self.controller, "resolve_ocr_language_for_backend"):
+            try:
+                if self.controller.resolve_ocr_language_for_backend(backend_name, code) is None:
+                    label += _OCR_INCOMPATIBLE_SUFFIX
+            except Exception:
+                pass
+        return label
+
+    def _update_source_language_tooltip(self, backend_name: str) -> None:
+        code = str(self.cb_source.currentData() or "").strip()
+        if (
+            code
+            and hasattr(self.controller, "resolve_ocr_language_for_backend")
+            and self.controller.resolve_ocr_language_for_backend(backend_name, code) is None
+        ):
+            ocr_name = (
+                self.controller.active_ocr_backend_name()
+                if hasattr(self.controller, "active_ocr_backend_name")
+                else "OCR"
+            )
+            self.cb_source.setToolTip(
+                f"Source language '{code}' is not compatible with {ocr_name}. "
+                "Install the language pack or add an OCR language override in Settings."
+            )
+        else:
+            self.cb_source.setToolTip("Source language")
+
+    def _populate_languages_for_current_engine(self) -> None:
+        engine_name = str(self.cb_engine.currentData() or self.controller.active_backend_name())
+        backends = getattr(self.controller, "_backends", {})
+        backend = backends.get(engine_name) if isinstance(backends, dict) else None
+        src_code = str(self.controller.settings.get("sourceLang", "auto"))
+        tgt_code = str(self.controller.settings.get("targetLang", "en"))
+
+        langs: list[str] = []
+        if backend is not None and hasattr(backend, "available_languages"):
+            try:
+                langs = list(backend.available_languages())
+            except Exception:
+                langs = []
+        if not langs:
+            langs = ["auto", "en", "es", "fr", "de", "ja", "ko", "zh-CN", "id"]
+
+        if backend is not None and hasattr(backend, "available_target_languages"):
+            try:
+                targets = list(backend.available_target_languages(src_code or "auto"))
+            except Exception:
+                targets = [code for code in langs if code.lower() != "auto"] or list(langs)
+        else:
+            targets = [code for code in langs if code.lower() != "auto"] or list(langs)
+
+        def _sort_codes(codes: list[str], *, keep_auto_first: bool) -> list[str]:
+            auto_items = [c for c in codes if c.lower() == "auto"] if keep_auto_first else []
+            other_items = [c for c in codes if not (keep_auto_first and c.lower() == "auto")]
+            other_items.sort(
+                key=lambda c: self._format_language_label(
+                    c, backend=backend, backend_name=engine_name, mark_ocr_compat=False
+                ).casefold()
+            )
+            return [*auto_items, *other_items]
+
+        self.cb_source.clear()
+        for code in _sort_codes(langs, keep_auto_first=True):
+            label = self._format_language_label(
+                code, backend=backend, backend_name=engine_name, mark_ocr_compat=True
+            )
+            self.cb_source.addItem(label, userData=code)
+        src_idx = self._find_lang_index(self.cb_source, src_code)
+        if src_idx < 0 and self.cb_source.count() > 0:
+            src_idx = 0
+        if src_idx >= 0:
+            self.cb_source.setCurrentIndex(src_idx)
+        self._update_source_language_tooltip(engine_name)
+
+        self.cb_target.clear()
+        for code in _sort_codes(targets, keep_auto_first=False):
+            label = self._format_language_label(
+                code, backend=backend, backend_name=engine_name, mark_ocr_compat=False
+            )
+            self.cb_target.addItem(label, userData=code)
+        tgt_idx = self._find_lang_index(self.cb_target, tgt_code)
+        if tgt_idx < 0 and self.cb_target.count() > 0:
+            tgt_idx = 0
+        if tgt_idx >= 0:
+            self.cb_target.setCurrentIndex(tgt_idx)
+
+    def _sync_main_window_state(self) -> None:
+        mw = getattr(self.controller, "main_window", None)
+        if mw is not None and hasattr(mw, "_restore_state"):
+            mw._restore_state()
+
+    def _on_source_lang_changed(self, _index: int) -> None:
+        if self._syncing_combos:
+            return
+        code = str(self.cb_source.currentData() or "").strip()
+        if code:
+            self.controller.settings.set("sourceLang", code)
+            engine_name = str(self.cb_engine.currentData() or self.controller.active_backend_name())
+            self._update_source_language_tooltip(engine_name)
+            self._sync_main_window_state()
+
+    def _on_target_lang_changed(self, _index: int) -> None:
+        if self._syncing_combos:
+            return
+        code = str(self.cb_target.currentData() or "").strip()
+        if code:
+            self.controller.settings.set("targetLang", code)
+            self._sync_main_window_state()
+
+    def _on_engine_changed(self, _index: int) -> None:
+        if self._syncing_combos:
+            return
+        engine_name = str(self.cb_engine.currentData() or "").strip()
+        if not engine_name:
+            return
+        if hasattr(self.controller, "set_active_backend"):
+            self.controller.set_active_backend(engine_name)
+        self._syncing_combos = True
+        try:
+            self._populate_languages_for_current_engine()
+        finally:
+            self._syncing_combos = False
+        self._sync_main_window_state()
+
+    def _swap_languages(self) -> None:
+        src = str(self.cb_source.currentData() or "")
+        tgt = str(self.cb_target.currentData() or "")
+        if not tgt:
+            return
+        self._syncing_combos = True
+        try:
+            new_src_idx = self._find_lang_index(self.cb_source, tgt)
+            if new_src_idx >= 0:
+                self.cb_source.setCurrentIndex(new_src_idx)
+                self.controller.settings.set("sourceLang", str(self.cb_source.currentData() or tgt))
+            if src and src.lower() != "auto":
+                new_tgt_idx = self._find_lang_index(self.cb_target, src)
+                if new_tgt_idx >= 0:
+                    self.cb_target.setCurrentIndex(new_tgt_idx)
+                    self.controller.settings.set("targetLang", str(self.cb_target.currentData() or src))
+        finally:
+            self._syncing_combos = False
+        self._sync_main_window_state()
 
     def clear_lens_result(self) -> None:
         """Clear the embedded Lens overlay and return to transparent capture mode."""
@@ -272,28 +656,45 @@ class CaptureWindow(QWidget):
 
     def _refresh_button_icons(self) -> None:
         """Keep primary and standard toolbar icons high-contrast for the active theme."""
-        cam_primary = load_primary_qta_icon("mdi6.camera-outline")
-        self._btn_capture.setIcon(cam_primary)
-        self._btn_capture_icon.setIcon(cam_primary)
+        lens_primary = load_primary_qta_icon("mdi6.google-lens")
+        self._btn_capture_lens.setIcon(lens_primary)
+        self._btn_capture_lens_icon.setIcon(lens_primary)
+        cam_ico = load_qta_icon("mdi6.camera-outline")
+        self._btn_capture.setIcon(cam_ico)
+        self._btn_capture_icon.setIcon(cam_ico)
         self._btn_drag.setIcon(load_qta_icon("mdi6.drag"))
-        lens_ico = load_qta_icon("mdi6.google-lens")
-        self._btn_capture_lens.setIcon(lens_ico)
-        self._btn_capture_lens_icon.setIcon(lens_ico)
         reg_ico = load_qta_icon("mdi6.selection-drag")
         self._btn_set_region.setIcon(reg_ico)
         self._btn_set_region_icon.setIcon(reg_ico)
-        eye_ico = load_qta_icon("mdi6.eye-outline")
-        self._btn_lens_toggle.setIcon(eye_ico)
-        self._btn_lens_toggle_icon.setIcon(eye_ico)
+        toggle_ico = load_qta_icon(
+            "mdi6.image-outline" if self._lens_showing_translated else "mdi6.translate"
+        )
+        self._btn_lens_toggle.setIcon(toggle_ico)
+        self._btn_lens_toggle_icon.setIcon(toggle_ico)
+        self._btn_lens_clear.setIcon(load_qta_icon("mdi6.eraser"))
+        self._btn_open_main.setIcon(load_qta_icon("mdi6.open-in-new"))
         self._btn_lens_copy.setIcon(load_qta_icon("mdi6.content-copy"))
-        self._btn_lens_clear.setIcon(load_qta_icon("mdi6.close"))
+        self._btn_close.setIcon(load_qta_icon("mdi6.close"))
+        self._btn_swap.setIcon(load_qta_icon("mdi6.swap-horizontal"))
+
+    def _on_theme_changed(self) -> None:
+        self._refresh_button_icons()
+        self._update_controls_visibility()
 
     def _update_compact_buttons(self) -> None:
         """Swap between full text+icon buttons and centered icon ToolButtons based on width."""
-        compact = self.width() < 430
+        compact = self.width() < 460
         is_virtual = str(self.controller.settings.get("capture_mode", "Floating Window")) == "Virtual Overlay"
         has_lens = self.has_lens_result()
-        lens_label = "Original" if self._lens_showing_translated else "Translated"
+        lens_label = "Show Original" if self._lens_showing_translated else "Show Translation"
+        lens_tip = (
+            "Show original captured screenshot"
+            if self._lens_showing_translated
+            else "Show translated Lens overlay"
+        )
+        toggle_ico = load_qta_icon(
+            "mdi6.image-outline" if self._lens_showing_translated else "mdi6.translate"
+        )
 
         self._btn_capture.setVisible(not compact)
         self._btn_capture_icon.setVisible(compact)
@@ -305,22 +706,40 @@ class CaptureWindow(QWidget):
         self._btn_set_region_icon.setVisible(is_virtual and compact)
 
         self._btn_lens_toggle.setText(lens_label)
+        self._btn_lens_toggle.setIcon(toggle_ico)
+        self._btn_lens_toggle.setToolTip(lens_tip)
         self._btn_lens_toggle.setVisible(has_lens and not compact)
+        self._btn_lens_toggle_icon.setIcon(toggle_ico)
         self._btn_lens_toggle_icon.setVisible(has_lens and compact)
-        self._btn_lens_toggle_icon.setToolTip(
-            "Show original screenshot" if self._lens_showing_translated else "Show translated overlay"
-        )
+        self._btn_lens_toggle_icon.setToolTip(lens_tip)
 
     def _update_controls_visibility(self) -> None:
         show_controls = self._hovered and self.show_controls_on_hover()
         self._controls_bar.setVisible(show_controls)
         self._size_grip.setVisible(show_controls)
         has_lens = self.has_lens_result()
-        self._btn_lens_copy.setVisible(has_lens and bool(self._lens_translated_text))
         self._btn_lens_clear.setVisible(has_lens)
         self._update_compact_buttons()
+        if isDarkTheme():
+            bar_bg = "rgba(20, 20, 22, 238)"
+            bar_border = "rgba(72, 74, 82, 210)"
+            sep_color = "rgba(62, 64, 72, 180)"
+        else:
+            bar_bg = "rgba(251, 251, 252, 242)"
+            bar_border = "rgba(204, 208, 216, 220)"
+            sep_color = "rgba(218, 222, 228, 200)"
         self._controls_bar.setStyleSheet(
-            "QWidget#CaptureControlsBar { background-color: rgba(20, 22, 28, 210); border-radius: 6px; }"
+            f"""
+            QFrame#CaptureControlsBar {{
+                background-color: {bar_bg};
+                border: 1px solid {bar_border};
+                border-radius: 9px;
+            }}
+            QFrame#CaptureHSep, QFrame#CaptureVSep {{
+                background-color: {sep_color};
+                border: none;
+            }}
+            """
         )
 
     def changeEvent(self, event: QEvent) -> None:  # type: ignore[override]
@@ -334,10 +753,18 @@ class CaptureWindow(QWidget):
         self._update_compact_buttons()
 
     def refresh_appearance(self) -> None:
-        """Sync controls visibility, mode labels, and repaint from current settings."""
+        """Sync controls visibility, mode labels, engine/languages, and repaint from current settings."""
         self._sync_mode_ui()
+        self._refresh_engine_and_languages()
         self._update_controls_visibility()
         self.update()
+
+    def _has_open_combo_menu(self) -> bool:
+        for cb in (self.cb_source, self.cb_target, self.cb_engine):
+            menu = getattr(cb, "dropMenu", None)
+            if menu is not None and menu.isVisible():
+                return True
+        return False
 
     # ------------------------------------------------------------------
     # Hover & drag events
@@ -347,6 +774,7 @@ class CaptureWindow(QWidget):
         self._hover_leave_timer.stop()
         if not self._hovered:
             self._hovered = True
+            self._refresh_engine_and_languages()
             self._update_controls_visibility()
             self.update()
         super().enterEvent(event)  # type: ignore[arg-type]
@@ -358,6 +786,9 @@ class CaptureWindow(QWidget):
 
     def _on_hover_leave_timeout(self) -> None:
         if self._menu_open or self._drag_pos is not None:
+            return
+        if QApplication.activePopupWidget() is not None or self._has_open_combo_menu():
+            self._hover_leave_timer.start()
             return
         if self.rect().contains(self.mapFromGlobal(self.cursor().pos())):
             return
@@ -380,6 +811,10 @@ class CaptureWindow(QWidget):
     def keyPressEvent(self, event: QKeyEvent) -> None:  # type: ignore[override]
         if event.key() == Qt.Key.Key_Escape and self.has_lens_result():
             self.clear_lens_result()
+            return
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            self.trigger_capture(lens=True)
+            event.accept()
             return
         super().keyPressEvent(event)
 
@@ -465,11 +900,6 @@ class CaptureWindow(QWidget):
             act_pin.setCheckable(True)
             act_pin.setChecked(self.is_pinned())
             act_pin.triggered.connect(self.set_pinned)
-
-        if (act_top := menu.addAction("Always on Top")) is not None:
-            act_top.setCheckable(True)
-            act_top.setChecked(self.is_always_on_top())
-            act_top.triggered.connect(self.set_always_on_top)
 
         menu.addSeparator()
         self._add_opacity_submenu(

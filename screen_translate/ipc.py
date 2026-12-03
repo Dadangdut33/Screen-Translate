@@ -32,6 +32,8 @@ IPC_ACTIONS: tuple[str, ...] = (
     "snip-translate",
     "snip-lens",
     "snip-ocr",
+    "quick-translate",
+    "send-selection",
     "capture",
     "capture-lens",
     "capture-ocr",
@@ -54,6 +56,8 @@ _ACTION_TO_HOTKEY: dict[str, str] = {
     "snip-translate": "snip_translate",
     "snip-lens": "snip_lens",
     "snip-ocr": "snip_ocr",
+    "quick-translate": "quick_translate",
+    "send-selection": "send_selection_to_main",
     "capture": "capture",
     "capture-lens": "capture_lens",
     "capture-ocr": "capture_ocr",
@@ -184,7 +188,15 @@ def handle_ipc_request(controller: AppController, request: dict[str, Any]) -> di
         ts = custom_binding.get("task_settings")
         ocr_override = ts.get("ocr_engine") if isinstance(ts, dict) and ts.get("override_languages") else ""
         if (
-            task_action not in {"grab_result", "show_main", "toggle_main"}
+            task_action
+            not in {
+                "quick_translate",
+                "send_selection_to_main",
+                "grab_result",
+                "show_main",
+                "toggle_main",
+                "capture_toggle",
+            }
             and not ocr_override
             and (reason := controller.capture_unavailable_reason())
         ):
@@ -252,6 +264,22 @@ def handle_ipc_request(controller: AppController, request: dict[str, Any]) -> di
             return {"ok": False, "error": "--text is required for --action translate."}
         controller.translate_text(text)
         return {"ok": True, "message": "Translation started."}
+
+    if action == "quick-translate":
+        text = str(request.get("text", "")).strip() or None
+        QTimer.singleShot(
+            0,
+            lambda t=text: controller.quick_translate_selection(text=t),
+        )
+        return {"ok": True, "message": "Triggered quick translate popup."}
+
+    if action == "send-selection":
+        text = str(request.get("text", "")).strip() or None
+        QTimer.singleShot(
+            0,
+            lambda t=text: controller.send_selection_to_main_window(text=t),
+        )
+        return {"ok": True, "message": "Triggered send selection to main window."}
 
     if action == "grab-result":
         if hasattr(controller, "grab_latest_result_to_clipboard"):

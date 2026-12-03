@@ -184,11 +184,12 @@ def test_guide_uses_engine_cards_and_fluent_links(controller, app):
     window = OCROnboardingWindow(controller)
     try:
         assert len(window.engine_cards) == 5
-        assert isinstance(window.help_link, HyperlinkLabel)
+        assert not hasattr(window, "help_link")
         window.engine_cards["LLM vision"].clicked.emit()
         assert window.engine.currentText() == "LLM vision"
         assert "directly" in window.instructions.text()
-        assert window.help_link.getUrl().scheme() == "https"
+        links = window.pages.currentWidget().findChildren(HyperlinkLabel)
+        assert any(link.getUrl().scheme() == "https" for link in links)
     finally:
         window.deleteLater()
         app.processEvents()
@@ -347,7 +348,7 @@ def test_ocr_performance_reset_to_defaults_and_clean_titles(controller, app, mon
     )
     try:
         titles = [g.title() for g in neural_page.findChildren(QGroupBox)]
-        assert titles == ["Runtime", "Languages and models", "Setup status", "Performance and recognition"]
+        assert titles == ["Step 1: Runtime", "Step 2: Languages && Models", "Setup status", "Performance and recognition"]
 
         # Declining confirmation preserves customized values
         neural_page.reset_performance.click()
@@ -377,7 +378,7 @@ def test_ocr_performance_reset_to_defaults_and_clean_titles(controller, app, mon
     tess_page = ocr_settings.TesseractSettings(SimpleNamespace(controller=controller, s=controller.settings))
     try:
         titles = [g.title() for g in tess_page.findChildren(QGroupBox)]
-        assert titles == ["Runtime", "Language packs", "Setup status"]
+        assert titles == ["Step 1: Runtime", "Step 2: Language Packs", "Setup status"]
         accepted[0] = False
         tess_page.reset_recognition.click()
         assert controller.settings.get("tesseract_config") == "--psm 6"

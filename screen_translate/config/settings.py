@@ -54,6 +54,7 @@ DEFAULTS: dict[str, Any] = {
     "offSetH": 0,
     # Runtime option
     "engine": "translators-google",
+    "last_translation_engine": "translators-google",
     "sourceLang": "auto",
     "targetLang": "en",
     "translators_region": "EN",
@@ -148,6 +149,7 @@ DEFAULTS: dict[str, Any] = {
     "unlimited_ocr_timeout": 120,
     "unlimited_ocr_device": "cuda",
     "unlimited_ocr_runtime_directory": "",
+    "unlimited_ocr_runtime_version": "4.52.1",
     "unlimited_ocr_verified_config": "",
     "paddleocr_runtime_directory": "",
     "paddleocr_runtime_version": "latest",
@@ -248,8 +250,43 @@ DEFAULTS: dict[str, Any] = {
     "hk_snip_cap_delay": 0,
     "custom_actions": [],
     "hotkey_bindings": [
-        {"action": "snip", "shortcut": "ctrl+alt+t", "delay_ms": 0, "enabled": True},
-        {"action": "snip_lens", "shortcut": "ctrl+alt+l", "delay_ms": 0, "enabled": True},
+        {
+            "action": "snip_lens",
+            "shortcut": "ctrl+alt+t",
+            "delay_ms": 0,
+            "enabled": True,
+        },
+        {
+            "action": "snip",
+            "shortcut": "ctrl+alt+s",
+            "delay_ms": 0,
+            "enabled": True,
+        },
+        {
+            "action": "quick_translate",
+            "shortcut": "ctrl+alt+q",
+            "delay_ms": 0,
+            "enabled": True,
+        },
+        {
+            "action": "send_selection_to_main",
+            "shortcut": "ctrl+alt+w",
+            "delay_ms": 0,
+            "enabled": False,
+        },
+        {
+            "action": "capture_toggle",
+            "shortcut": "ctrl+alt+c",
+            "delay_ms": 0,
+            "enabled": True,
+        },
+        {
+            "action": "capture_lens",
+            "title": "VN Mode: Capture Window Lens",
+            "shortcut": "space",
+            "delay_ms": 500,
+            "enabled": False,
+        },
     ],
     # Detached / floating window appearance
     "tb_mw_q_font": "",
@@ -311,12 +348,12 @@ class SettingsManager:
         if isinstance(fallback, int):
             try:
                 return int(raw)  # type: ignore[arg-type]
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 return fallback
         if isinstance(fallback, float):
             try:
                 return float(raw)  # type: ignore[arg-type]
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 return fallback
         if isinstance(fallback, dict):
             if isinstance(raw, str):

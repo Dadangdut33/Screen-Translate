@@ -47,7 +47,10 @@ from screen_translate.ui.pages.settings.translation_sections.shared import (
 )
 from screen_translate.ui.widgets import (
     InfoBannerCard,
+    OCRRecommendationDialog,
     OCRSetupConsole,
+    OCRSetupFlowBanner,
+    OCRSystemRequirementsCard,
     SettingsCardGroup,
     WidgetSettingCard,
     load_qta_icon,
@@ -122,8 +125,26 @@ class TesseractSettings(QWidget):
                 icon_name="mdi6.text-recognition",
             )
         )
+        self.flow_banner = OCRSetupFlowBanner(self)
+        vl.addWidget(self.flow_banner)
+        self.requirements_card = OCRSystemRequirementsCard(
+            "Lightweight · CPU only · 130+ languages via .traineddata packs",
+            [
+                ("OS", "Windows / macOS / Linux", "Windows / macOS / Linux (64-bit)"),
+                ("CPU", "Any 64-bit CPU", "Modern multi-core CPU"),
+                ("RAM", "512 MB free", "1 GB+ free"),
+                ("GPU / VRAM", "Not required (CPU only)", "Not required (CPU only)"),
+                ("Storage", "~100 MB (engine + 1 language pack)", "~200 MB+ (multiple .traineddata packs)"),
+            ],
+            self,
+            sources=[
+                ("Tesseract Docs", "https://tesseract-ocr.github.io/tessdoc/Installation.html"),
+                ("GitHub", "https://github.com/tesseract-ocr/tesseract"),
+            ],
+        )
+        vl.addWidget(self.requirements_card)
 
-        runtime_group = QGroupBox("Runtime", self)
+        runtime_group = QGroupBox("Step 1: Runtime", self)
         runtime_form = QFormLayout(runtime_group)
         self.runtime_status = QLabel("Checking Tesseract…", runtime_group)
         self.runtime_status.setWordWrap(True)
@@ -227,8 +248,13 @@ class TesseractSettings(QWidget):
         runtime_form.addRow(self.manual_panel)
         vl.addWidget(runtime_group)
 
-        packs_group = QGroupBox("Language packs", self)
+        packs_group = QGroupBox("Step 2: Language Packs", self)
         form = QFormLayout(packs_group)
+        self.models_step_hint = QLabel("", packs_group)
+        self.models_step_hint.setWordWrap(True)
+        self.models_step_hint.setStyleSheet("color: #f59e0b; font-weight: 600;")
+        self.models_step_hint.hide()
+        form.addRow(self.models_step_hint)
         self.packs_status = QLabel("Checking installed languages…", packs_group)
         self.packs_status.setWordWrap(True)
         form.addRow("Installed:", self.packs_status)
@@ -738,10 +764,52 @@ class TesseractSettings(QWidget):
         self.install.setEnabled(not busy)
         self.uninstall.setEnabled(not busy and ready)
         self.download.setEnabled(not busy)
+        if ready and not languages:
+            self.models_step_hint.setText(
+                "⚠ Next step: Download at least one language pack below to activate Tesseract."
+            )
+            self.models_step_hint.show()
+        else:
+            self.models_step_hint.hide()
+
+        if state is None:
+            self.flow_banner.set_steps([
+                ("Step 1 · Runtime", "Checking…", "pending"),
+                ("Step 2 · Language Packs", "Checking…", "pending"),
+                ("Ready", "Checking…", "pending"),
+            ])
+        else:
+            ver_part = f" · v{installed_ver}" if installed_ver else ""
+            step1 = (
+                "Step 1 · Runtime",
+                f"Installed{ver_part}" if ready else "Not installed",
+                "done" if ready else "active",
+            )
+            if languages:
+                preview = ", ".join(languages[:4]) + (f" +{len(languages) - 4}" if len(languages) > 4 else "")
+                step2 = ("Step 2 · Language Packs", f"{len(languages)} installed ({preview})", "done")
+            else:
+                step2 = (
+                    "Step 2 · Language Packs",
+                    "Download at least 1 pack" if ready else "Waiting for Step 1",
+                    "warning" if ready else "pending",
+                )
+            is_ready_all = ready and bool(languages)
+            step3 = (
+                "Ready",
+                "Ready to capture" if is_ready_all else "Complete Step 1 & 2",
+                "done" if is_ready_all else "pending",
+            )
+            self.flow_banner.set_steps([step1, step2, step3])
         self.delete.setEnabled(not busy and bool(state and state.get("tessdata_exists", False)))
         self.refresh_button.setEnabled(not busy)
         self.cancel.setEnabled(busy)
         self.progress_bar.setVisible(busy)
+        other_notice = self.service.busy_notice_for("Tesseract")
+        if other_notice:
+            self.message.setText(other_notice)
+        elif not busy and self.message.text().startswith("Currently setting up "):
+            self.message.setText("")
         current_loc = str(self.dialog.s.get("tesseract_loc", ""))
         if hasattr(self.dialog, "_tes_path") and self.dialog._tes_path.text() != current_loc:
             self.dialog._tes_path.blockSignals(True)
@@ -802,9 +870,9 @@ def build_ocr_page(dialog: Any) -> QWidget:
         ready = dialog.controller.ocr.ready_engines()
         combo.blockSignals(True)
         combo.clear()
+        combo.setPlaceholderText("Choose a ready OCR" if ready else "Set up an OCR below")
         combo.addItems(ready)
         combo.setCurrentIndex(combo.findText(dialog.controller.active_ocr_backend_name()))
-        combo.setPlaceholderText("Choose a ready OCR" if ready else "Set up an OCR below")
         combo.blockSignals(False)
         combo.setEnabled(bool(ready) and not dialog.controller.ocr.busy)
 
@@ -812,12 +880,27 @@ def build_ocr_page(dialog: Any) -> QWidget:
     dialog.controller.ocr.changed.connect(update_choices)
     dialog.controller.ocr.busy_changed.connect(update_choices)
     dialog._cb_ocr_backend.currentTextChanged.connect(lambda name: on_ocr_backend_changed(dialog, name))
+
+    def _open_ocr_guide() -> None:
+        def _jump_to(engine_name: str) -> None:
+            if hasattr(dialog, "_ocr_sections") and engine_name in OCR_ENGINES:
+                dialog._ocr_sections.setCurrentItem(engine_name)
+                dialog._ocr_stack.setCurrentIndex(OCR_ENGINES.index(engine_name))
+
+        guide = OCRRecommendationDialog(dialog.window(), on_select_engine=_jump_to)
+        guide.exec()
+
+    btn_recommend = PushButton("Which OCR should I use?", grp_engine)
+    btn_recommend.setIcon(load_qta_icon("mdi6.star-outline"))
+    btn_recommend.setToolTip("Compare all OCR engines and see app recommendations")
+    btn_recommend.clicked.connect(_open_ocr_guide)
+
     grp_engine.addSettingCard(
         WidgetSettingCard(
             load_qta_icon("mdi6.text-recognition"),
             "OCR backend",
             "Only ready engines can be selected. Use the tabs below to set up another engine.",
-            dialog._cb_ocr_backend,
+            make_row_widget(dialog._cb_ocr_backend, btn_recommend),
             grp_engine,
         )
     )

@@ -267,8 +267,20 @@ def main() -> None:
     sys.exit(app.exec())
 
 
+def _apply_default_combobox_max_visible_items(limit: int = 10) -> None:
+    """Cap unbounded qfluentwidgets ComboBox dropdown menus to a scrollable height."""
+    from qfluentwidgets.components.widgets.combo_box import ComboBoxBase
+
+    def _capped_max_visible_items(self: object) -> int:
+        val = int(getattr(self, "_maxVisibleItems", -1))
+        return limit if val <= 0 else val
+
+    ComboBoxBase.maxVisibleItems = _capped_max_visible_items  # type: ignore[method-assign]
+
+
 def _apply_theme(app: QApplication, settings: SettingsManager) -> None:
     """Apply the configured Fluent light/dark theme."""
+    _apply_default_combobox_max_visible_items(10)
     theme_name = str(settings.get("theme", _DEFAULT_THEME)).title()
     use_fusion_base_style = bool(settings.get("use_fusion_base_style", False))
     if theme_name not in {"Dark", "Light"}:

@@ -57,6 +57,11 @@ class EngineSession:
         elif config["engine"] == "PaddleOCR":
             os.environ["PADDLE_PDX_CACHE_HOME"] = str(root / "paddlex")
             os.environ["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"] = "True"
+            # Disable PaddlePaddle 3.x PIR + OneDNN pass that crashes on Windows/CPU fallback
+            # with ConvertPirAttribute2RuntimeAttribute not support [pir::ArrayAttribute<pir::DoubleAttribute>].
+            os.environ["FLAGS_use_mkldnn"] = "0"
+            os.environ["FLAGS_enable_pir_api"] = "0"
+            os.environ["PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT"] = "False"
             # BOS supports anonymous direct downloads and needs no account/token.
             os.environ["PADDLE_PDX_MODEL_SOURCE"] = "BOS"
             from paddleocr import PaddleOCR
@@ -88,6 +93,8 @@ class EngineSession:
         config = request["config"]
         reader = self.load(request)
         root = Path(config["model_root"])
+        if request["operation"] == "warmup":
+            return {"warmed": True}
         if request["operation"] == "prepare":
             if config["engine"] == "EasyOCR":
                 paths = list((root / "weights").glob("*.pth"))

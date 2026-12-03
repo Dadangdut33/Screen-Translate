@@ -29,7 +29,11 @@ from .catalog import (
     write_cached_versions,
 )
 from .process import ManagedProcess, run_command
-from .uv_runtime import default_runtime_base_directory, find_uv
+from .uv_runtime import (
+    default_runtime_base_directory,
+    find_uv,
+    resolve_compatible_python_version,
+)
 
 Progress = Callable[[str], None]
 _PREFIX = "SCREEN_TRANSLATE_OCR:"
@@ -205,23 +209,12 @@ def install_runtime(
     *,
     version: str = "latest",
 ) -> None:
-    """Install optional frameworks into an isolated Python 3.13 environment."""
+    """Install optional frameworks into an isolated Python environment matched to the selected version."""
     directory = runtime_directory(engine, custom_directory)
     directory.parent.mkdir(parents=True, exist_ok=True)
     marker = directory / "screen-translate-runtime.json"
     marker.unlink(missing_ok=True)
     uv = find_uv()
-    repair = runtime_python(engine, custom_directory).is_file()
-    if not repair:
-        progress("Creating the isolated Python environment…")
-        if uv:
-            run_command([uv, "venv", "--python", "3.13", "--seed", str(directory)], cancel, progress)
-        elif not getattr(sys, "frozen", False) and (3, 12) <= sys.version_info[:2] <= (3, 13):
-            run_command([sys.executable, "-m", "venv", str(directory)], cancel, progress)
-        else:
-            raise OCRError(
-                "Use Install / repair runtime in OCR setup and accept the app-local uv installation."
-            )
 
     requested = version.strip() or "latest"
     if requested == "latest":
@@ -235,6 +228,26 @@ def install_runtime(
             resolved_version = _baseline_version(engine)
     else:
         resolved_version = requested
+
+    repair = runtime_python(engine, custom_directory).is_file()
+    if not repair:
+        if uv:
+            specs: list[tuple[str, str | None]] = (
+                [("paddleocr", resolved_version), ("paddlepaddle", None)]
+                if engine == "PaddleOCR"
+                else [("easyocr", resolved_version), ("torch", None)]
+            )
+            progress(f"Checking compatible Python version for {engine} {resolved_version}…")
+            target_py, py_reason = resolve_compatible_python_version(specs, fallback="3.13")
+            progress(f"Creating isolated environment with {py_reason}…")
+            run_command([uv, "venv", "--python", target_py, "--seed", str(directory)], cancel, progress)
+        elif not getattr(sys, "frozen", False) and (3, 12) <= sys.version_info[:2] <= (3, 13):
+            progress("Creating the isolated Python environment…")
+            run_command([sys.executable, "-m", "venv", str(directory)], cancel, progress)
+        else:
+            raise OCRError(
+                "Use Install / repair runtime in OCR setup and accept the app-local uv installation."
+            )
 
     progress(f"Installing {engine} {resolved_version}. The first installation may take several minutes…")
     python = str(runtime_python(engine, custom_directory))
@@ -434,6 +447,13 @@ class NeuralOCRBackend(OCRBackend):
 
     def extract_text(self, image: Image) -> str:
         return self.recognize(image, self.config.language, threading.Event())
+
+    def warmup(self, language: str, cancel: threading.Event) -> None:
+        """Pre-start the worker and load *language* into memory when already downloaded."""
+        if not model_ready(self.config, language):
+            return
+        with self._lock:
+            self._request("warmup", language, cancel, lambda _message: None)
 
     def recognize(self, image: Image, language: str, cancel: threading.Event) -> str:
         with self._lock:
