@@ -222,3 +222,101 @@ def test_desktop_integration_toggle_only_shown_for_cli_installs(app, monkeypatch
     finally:
         frozen_page.deleteLater()
         app.processEvents()
+
+
+def test_about_page_contributors_and_commits_dialog(app, monkeypatch):
+    from PyQt6.QtCore import QThreadPool
+    from PyQt6.QtTest import QTest
+
+    from screen_translate.ui.pages import about_page
+
+    def fake_get(url: str, **_kwargs):
+        resp = Mock()
+        resp.raise_for_status = Mock()
+        if url.endswith("/contributors"):
+            resp.json.return_value = [
+                {
+                    "login": "Dadangdut33",
+                    "contributions": 420,
+                    "html_url": "https://github.com/Dadangdut33",
+                }
+            ]
+        else:
+            resp.json.return_value = [
+                {
+                    "sha": "abcdef1234567890",
+                    "html_url": "https://github.com/Dadangdut33/Screen-Translate/commit/abcdef1234567890",
+                    "commit": {
+                        "message": "feat: add dictionary lookup\n\ndetails",
+                        "author": {"name": "Dadangdut33", "date": "2026-12-03T10:00:00Z"},
+                    },
+                    "author": {"login": "Dadangdut33"},
+                }
+            ]
+        return resp
+
+    monkeypatch.setattr("requests.get", fake_get)
+
+    contribs, commits = about_page.fetch_repo_contributors_and_commits()
+    assert len(contribs) == 1 and contribs[0].login == "Dadangdut33" and contribs[0].contributions == 420
+    assert len(commits) == 1 and commits[0].sha == "abcdef1" and commits[0].message == "feat: add dictionary lookup"
+
+    page = about_page.AboutPage()
+    dlg = about_page.RepoActivityDialog(page)
+    try:
+        assert page._btn_repo_activity is not None
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        QTest.qWait(20)
+        app.processEvents()
+
+        assert dlg.contrib_table.rowCount() == 1
+        assert dlg.contrib_table.item(0, 0).text() == "Dadangdut33"
+        assert dlg.commits_table.rowCount() == 1
+        assert dlg.commits_table.item(0, 1).text() == "feat: add dictionary lookup"
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        page.deleteLater()
+        app.processEvents()
+
+
+def test_relocate_settings_directory_and_saved_images_follow_default(monkeypatch, tmp_path):
+    from screen_translate.config import settings as settings_module
+    from screen_translate.ui.screen_capture import captured_dir
+
+    default_dir = tmp_path / "default_cfg"
+    pointer_file = default_dir / "settings_location.json"
+    monkeypatch.setattr(settings_module, "DEFAULT_SETTINGS_DIR", default_dir)
+    monkeypatch.setattr(settings_module, "_DEFAULT_SETTINGS_PATH", str(default_dir / "settings.ini"))
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(default_dir / "settings.ini"))
+    monkeypatch.setattr(settings_module, "SETTINGS_LOCATION_FILE", pointer_file)
+    settings_module.set_saved_images_directory_override("")
+
+    sm = settings_module.SettingsManager()
+    sm.set("theme", "Light")
+    assert settings_module.resolve_settings_directory() == default_dir
+    assert captured_dir() == default_dir / "captured"
+
+    # Relocate settings directory -> settings.ini moves & saved images follow automatically
+    custom_dir = tmp_path / "custom_cfg"
+    sm.relocate_settings_directory(custom_dir)
+    assert settings_module.resolve_settings_directory() == custom_dir
+    assert (custom_dir / "settings.ini").is_file()
+    assert sm.get("theme") == "Light"
+    assert captured_dir() == custom_dir / "captured"
+
+    # Explicit saved_images_directory overrides default following
+    custom_imgs = tmp_path / "my_images"
+    sm.set("saved_images_directory", str(custom_imgs))
+    assert captured_dir() == custom_imgs
+
+    # Clearing saved_images_directory reverts to following settings directory
+    sm.set("saved_images_directory", "")
+    assert captured_dir() == custom_dir / "captured"
+
+    # Resetting settings directory back to default removes pointer
+    sm.relocate_settings_directory(None)
+    assert not pointer_file.exists()
+    assert settings_module.resolve_settings_directory() == default_dir
+    assert captured_dir() == default_dir / "captured"

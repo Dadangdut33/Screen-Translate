@@ -12,23 +12,26 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
-from PyQt6.QtCore import Qt, QThreadPool, QUrl, pyqtSlot
+from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, QUrl, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QAction, QDesktopServices
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QMessageBox,
+    QStackedWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 from qfluentwidgets import (
     BodyLabel,
+    CaptionLabel,
     Dialog,
     HyperlinkLabel,
     IndeterminateProgressBar,
@@ -38,12 +41,14 @@ from qfluentwidgets import (
     PrimaryPushButton,
     PushButton,
     RoundMenu,
+    SegmentedWidget,
+    SubtitleLabel,
     TableWidget,
     TitleLabel,
 )
 
 from screen_translate import __version__
-from screen_translate.config.settings import SETTINGS_PATH
+from screen_translate.config.settings import resolve_settings_directory
 from screen_translate.ui.pages.settings.common import confirm_action
 from screen_translate.ui.screen_capture import captured_dir
 from screen_translate.ui.theme.style_sheet import StyleSheet
@@ -64,6 +69,9 @@ from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_ic
 
 _SOURCE_FUNDING_FILE = Path(__file__).resolve().parents[3] / ".github" / "FUNDING.yml"
 _SOURCE_PYPROJECT_FILE = Path(__file__).resolve().parents[3] / "pyproject.toml"
+_REPO_SLUG = "Dadangdut33/Screen-Translate"
+_REPO_WEB_URL = f"https://github.com/{_REPO_SLUG}"
+_GITHUB_API_BASE = f"https://api.github.com/repos/{_REPO_SLUG}"
 
 _IMPORT_MODULE_MAP: dict[str, str] = {
     "pyqt6": "PyQt6.QtCore",
@@ -262,7 +270,7 @@ def _human_bytes(size: int) -> str:
 
 def _settings_directory() -> Path:
     """Return the parent directory that stores settings.ini."""
-    return Path(SETTINGS_PATH).parent
+    return resolve_settings_directory()
 
 
 def _directory_size(path: Path) -> tuple[int, int]:
@@ -375,6 +383,287 @@ def _load_funding_links() -> list[tuple[str, str, str]]:
     return links
 
 
+@dataclass(frozen=True, slots=True)
+class RepoContributor:
+    """One GitHub repository contributor."""
+
+    login: str
+    contributions: int
+    html_url: str
+
+
+@dataclass(frozen=True, slots=True)
+class RepoCommit:
+    """One GitHub repository commit."""
+
+    sha: str
+    message: str
+    author: str
+    date: str
+    html_url: str
+
+
+def fetch_repo_contributors_and_commits(
+    *,
+    repo_slug: str = _REPO_SLUG,
+    timeout: float = 12.0,
+) -> tuple[list[RepoContributor], list[RepoCommit]]:
+    """Dynamically fetch contributors and recent commits from GitHub's REST API."""
+    import requests
+
+    api_base = f"https://api.github.com/repos/{repo_slug}"
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"ScreenTranslate/{__version__}",
+    }
+
+    contrib_resp = requests.get(
+        f"{api_base}/contributors",
+        params={"per_page": 50},
+        headers=headers,
+        timeout=timeout,
+    )
+    contrib_resp.raise_for_status()
+    raw_contribs = contrib_resp.json()
+
+    commits_resp = requests.get(
+        f"{api_base}/commits",
+        params={"per_page": 30},
+        headers=headers,
+        timeout=timeout,
+    )
+    commits_resp.raise_for_status()
+    raw_commits = commits_resp.json()
+
+    contributors: list[RepoContributor] = []
+    if isinstance(raw_contribs, list):
+        for item in raw_contribs:
+            if not isinstance(item, dict):
+                continue
+            login = str(item.get("login") or "").strip()
+            if not login:
+                continue
+            contributors.append(
+                RepoContributor(
+                    login=login,
+                    contributions=int(item.get("contributions") or 0),
+                    html_url=str(item.get("html_url") or f"https://github.com/{login}"),
+                )
+            )
+
+    commits: list[RepoCommit] = []
+    if isinstance(raw_commits, list):
+        for item in raw_commits:
+            if not isinstance(item, dict):
+                continue
+            sha = str(item.get("sha") or "").strip()
+            commit_obj = item.get("commit") if isinstance(item.get("commit"), dict) else {}
+            msg_full = str(commit_obj.get("message") or "").strip()
+            subject = msg_full.splitlines()[0].strip() if msg_full else "(no message)"
+            author_obj = commit_obj.get("author") if isinstance(commit_obj.get("author"), dict) else {}
+            gh_author = item.get("author") if isinstance(item.get("author"), dict) else {}
+            author_name = str(
+                gh_author.get("login") or author_obj.get("name") or "Unknown"
+            ).strip()
+            date_iso = str(author_obj.get("date") or "").strip()
+            date_short = date_iso[:10] if len(date_iso) >= 10 else date_iso
+            commits.append(
+                RepoCommit(
+                    sha=sha[:7] if sha else "",
+                    message=subject,
+                    author=author_name,
+                    date=date_short,
+                    html_url=str(item.get("html_url") or f"https://github.com/{repo_slug}/commit/{sha}"),
+                )
+            )
+
+    return contributors, commits
+
+
+class _RepoActivitySignals(QObject):
+    finished = pyqtSignal(object, object)
+    error = pyqtSignal(str)
+
+
+class _RepoActivityWorker(QRunnable):
+    """Fetch GitHub contributors and recent commits off the GUI thread."""
+
+    def __init__(self, repo_slug: str = _REPO_SLUG) -> None:
+        super().__init__()
+        self.repo_slug = repo_slug
+        self.signals = _RepoActivitySignals()
+        self.setAutoDelete(True)
+
+    @pyqtSlot()
+    def run(self) -> None:
+        try:
+            contributors, commits = fetch_repo_contributors_and_commits(repo_slug=self.repo_slug)
+            self.signals.finished.emit(contributors, commits)
+        except Exception as exc:
+            self.signals.error.emit(str(exc))
+
+
+class RepoActivityDialog(QDialog):
+    """Modal dialog displaying live GitHub contributors and recent commits."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Contributors & Commits")
+        self.resize(840, 540)
+        self.setMinimumSize(620, 400)
+        StyleSheet.AUXILIARY_WINDOW.apply(self)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
+
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.addWidget(SubtitleLabel(f"Repository Activity — {_REPO_SLUG}", self))
+        header_row.addStretch(1)
+        self._btn_refresh = PushButton("Refresh", self)
+        self._btn_refresh.setIcon(load_qta_icon("mdi6.refresh"))
+        self._btn_refresh.clicked.connect(self.fetch)
+        header_row.addWidget(self._btn_refresh)
+        layout.addLayout(header_row)
+
+        self._tabs = SegmentedWidget(self)
+        self._stack = QStackedWidget(self)
+
+        # Tab 0: Contributors
+        self.contrib_table = TableWidget(self)
+        self.contrib_table.setColumnCount(3)
+        self.contrib_table.setHorizontalHeaderLabels(["Contributor", "Commits", "Profile"])
+        self.contrib_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.contrib_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.contrib_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.contrib_table.setBorderVisible(True)
+        self.contrib_table.setBorderRadius(8)
+        self.contrib_table.verticalHeader().setVisible(False)
+        ch = self.contrib_table.horizontalHeader()
+        ch.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        ch.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        ch.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+
+        # Tab 1: Recent Commits
+        self.commits_table = TableWidget(self)
+        self.commits_table.setColumnCount(4)
+        self.commits_table.setHorizontalHeaderLabels(["Commit", "Message", "Author", "Date"])
+        self.commits_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.commits_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.commits_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.commits_table.setWordWrap(True)
+        self.commits_table.setBorderVisible(True)
+        self.commits_table.setBorderRadius(8)
+        self.commits_table.verticalHeader().setVisible(False)
+        mh = self.commits_table.horizontalHeader()
+        mh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        mh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        mh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        mh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+
+        self._stack.addWidget(self.contrib_table)
+        self._stack.addWidget(self.commits_table)
+        self._tabs.addItem(
+            routeKey="contributors",
+            text="Contributors",
+            onClick=lambda: self._stack.setCurrentIndex(0),
+        )
+        self._tabs.addItem(
+            routeKey="commits",
+            text="Recent Commits",
+            onClick=lambda: self._stack.setCurrentIndex(1),
+        )
+        self._tabs.setCurrentItem("contributors")
+
+        layout.addWidget(self._tabs)
+
+        self._progress = IndeterminateProgressBar(self)
+        layout.addWidget(self._progress)
+
+        self._status_label = CaptionLabel("Fetching latest data from GitHub…", self)
+        self._status_label.setWordWrap(True)
+        layout.addWidget(self._status_label)
+
+        layout.addWidget(self._stack, 1)
+
+        footer = QHBoxLayout()
+        btn_github = PushButton("Open on GitHub", self)
+        btn_github.setIcon(load_qta_icon("mdi6.github"))
+        btn_github.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(_REPO_WEB_URL)))
+        footer.addWidget(btn_github)
+        footer.addStretch(1)
+        btn_close = PushButton("Close", self)
+        btn_close.clicked.connect(self.accept)
+        footer.addWidget(btn_close)
+        layout.addLayout(footer)
+
+        self._pool = QThreadPool.globalInstance()
+        self.fetch()
+
+    def fetch(self) -> None:
+        self._btn_refresh.setEnabled(False)
+        self._progress.show()
+        self._progress.start()
+        self._status_label.setText("Fetching contributors and recent commits from GitHub…")
+        worker = _RepoActivityWorker(_REPO_SLUG)
+        worker.signals.finished.connect(self._on_loaded)
+        worker.signals.error.connect(self._on_error)
+        if self._pool is not None:
+            self._pool.start(worker)
+
+    @pyqtSlot(object, object)
+    def _on_loaded(self, contributors_obj: object, commits_obj: object) -> None:
+        self._progress.stop()
+        self._progress.hide()
+        self._btn_refresh.setEnabled(True)
+
+        contributors: list[RepoContributor] = (
+            [c for c in contributors_obj if isinstance(c, RepoContributor)]
+            if isinstance(contributors_obj, list)
+            else []
+        )
+        commits: list[RepoCommit] = (
+            [c for c in commits_obj if isinstance(c, RepoCommit)]
+            if isinstance(commits_obj, list)
+            else []
+        )
+
+        self.contrib_table.setRowCount(len(contributors))
+        for idx, c in enumerate(contributors):
+            name_item = QTableWidgetItem(c.login)
+            f = name_item.font()
+            f.setBold(True)
+            name_item.setFont(f)
+            self.contrib_table.setItem(idx, 0, name_item)
+            self.contrib_table.setItem(idx, 1, QTableWidgetItem(str(c.contributions)))
+            link = HyperlinkLabel(f"@{c.login}", self.contrib_table)
+            link.setUrl(c.html_url)
+            self.contrib_table.setCellWidget(idx, 2, link)
+        self.contrib_table.resizeRowsToContents()
+
+        self.commits_table.setRowCount(len(commits))
+        for idx, cm in enumerate(commits):
+            sha_link = HyperlinkLabel(cm.sha or "view", self.commits_table)
+            sha_link.setUrl(cm.html_url)
+            self.commits_table.setCellWidget(idx, 0, sha_link)
+            self.commits_table.setItem(idx, 1, QTableWidgetItem(cm.message))
+            self.commits_table.setItem(idx, 2, QTableWidgetItem(cm.author))
+            self.commits_table.setItem(idx, 3, QTableWidgetItem(cm.date))
+        self.commits_table.resizeRowsToContents()
+
+        self._status_label.setText(
+            f"Loaded {len(contributors)} contributor(s) and {len(commits)} recent commit(s) from GitHub."
+        )
+
+    @pyqtSlot(str)
+    def _on_error(self, error: str) -> None:
+        self._progress.stop()
+        self._progress.hide()
+        self._btn_refresh.setEnabled(True)
+        self._status_label.setText(f"Could not fetch GitHub repository data: {error}")
+
+
 class AboutPage(QWidget):
     """Embedded About page showing app metadata, update status, and paths."""
 
@@ -446,6 +735,13 @@ class AboutPage(QWidget):
         self._btn_funding.clicked.connect(self._open_funding)
         self._btn_funding.setEnabled(bool(self._funding_links))
         update_row.addWidget(self._btn_funding)
+
+        self._btn_repo_activity = PushButton("Contributors && Commits", hero)
+        self._btn_repo_activity.setObjectName("btn_repo_activity")
+        self._btn_repo_activity.setIcon(load_qta_icon("mdi6.source-commit"))
+        self._btn_repo_activity.setToolTip("View GitHub contributors and recent commits")
+        self._btn_repo_activity.clicked.connect(self._open_repo_activity)
+        update_row.addWidget(self._btn_repo_activity)
 
         self._update_status = BodyLabel("Update status: not checked yet", hero)
         self._update_status.setObjectName("AboutUpdateStatus")
@@ -841,6 +1137,10 @@ class AboutPage(QWidget):
     def _open_release_page(self) -> None:
         """Open the releases page for the detected update."""
         QDesktopServices.openUrl(QUrl(self._latest_release_url))
+
+    def _open_repo_activity(self) -> None:
+        dlg = RepoActivityDialog(self.window())
+        dlg.exec()
 
     def _open_funding(self) -> None:
         """Open a funding link or present a funding menu when multiple are available."""

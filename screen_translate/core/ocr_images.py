@@ -221,9 +221,9 @@ def delete_ocr_image_records(
 
 def clear_all_captured_images(captured_directory: Path | None = None) -> tuple[int, int]:
     """Delete all captured PNG files and clear the OCR image manifest."""
-    directory = captured_directory or (
-        Path(user_data_dir("screen-translate", "Dadangdut33")) / "captured"
-    )
+    from screen_translate.config.settings import resolve_saved_images_directory
+
+    directory = captured_directory or resolve_saved_images_directory()
     removed_files = 0
     if directory.exists():
         for path in directory.glob("*.png"):

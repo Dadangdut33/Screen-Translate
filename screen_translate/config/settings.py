@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -10,11 +11,79 @@ from platformdirs import user_config_dir
 from PyQt6.QtCore import QSettings
 
 # ---------------------------------------------------------------------------
-# Single canonical location for the settings file
+# Single canonical location for the settings file (with optional custom dir)
 # ---------------------------------------------------------------------------
-SETTINGS_PATH: str = str(
-    Path(user_config_dir("screen-translate", "Dadangdut33")) / "settings.ini"
-)
+DEFAULT_SETTINGS_DIR: Path = Path(user_config_dir("screen-translate", "Dadangdut33"))
+_DEFAULT_SETTINGS_PATH: str = str(DEFAULT_SETTINGS_DIR / "settings.ini")
+SETTINGS_LOCATION_FILE: Path = DEFAULT_SETTINGS_DIR / "settings_location.json"
+
+SETTINGS_PATH: str = _DEFAULT_SETTINGS_PATH
+_SAVED_IMAGES_CUSTOM_DIR: str = ""
+
+
+def _read_custom_settings_dir() -> Path | None:
+    """Return user-configured custom settings directory from bootstrap pointer, if any."""
+    try:
+        if not SETTINGS_LOCATION_FILE.is_file():
+            return None
+        data = json.loads(SETTINGS_LOCATION_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            raw = str(data.get("settings_dir", "") or "").strip()
+            if raw:
+                return Path(raw).expanduser()
+    except Exception:
+        pass
+    return None
+
+
+def _write_custom_settings_dir(directory: Path | None) -> None:
+    """Persist or clear the custom settings directory bootstrap pointer."""
+    if directory is None:
+        SETTINGS_LOCATION_FILE.unlink(missing_ok=True)
+        return
+    try:
+        if directory.resolve() == DEFAULT_SETTINGS_DIR.resolve():
+            SETTINGS_LOCATION_FILE.unlink(missing_ok=True)
+            return
+    except OSError:
+        pass
+    DEFAULT_SETTINGS_DIR.mkdir(parents=True, exist_ok=True)
+    SETTINGS_LOCATION_FILE.write_text(
+        json.dumps({"settings_dir": str(directory)}, indent=2),
+        encoding="utf-8",
+    )
+
+
+def resolve_settings_directory() -> Path:
+    """Return the active directory containing ``settings.ini``."""
+    # Respect test monkeypatches of SETTINGS_PATH.
+    if SETTINGS_PATH != _DEFAULT_SETTINGS_PATH:
+        return Path(SETTINGS_PATH).parent
+    custom = _read_custom_settings_dir()
+    if custom is not None:
+        return custom
+    return DEFAULT_SETTINGS_DIR
+
+
+def active_settings_path() -> Path:
+    """Return the active ``settings.ini`` file path."""
+    if SETTINGS_PATH != _DEFAULT_SETTINGS_PATH:
+        return Path(SETTINGS_PATH)
+    return resolve_settings_directory() / "settings.ini"
+
+
+def set_saved_images_directory_override(directory: str) -> None:
+    """Update the in-process cached custom saved-images directory."""
+    global _SAVED_IMAGES_CUSTOM_DIR
+    _SAVED_IMAGES_CUSTOM_DIR = str(directory or "").strip()
+
+
+def resolve_saved_images_directory(custom_directory: str | None = None) -> Path:
+    """Return the directory for saved captured images (defaults to ``<settings_dir>/captured``)."""
+    raw = _SAVED_IMAGES_CUSTOM_DIR if custom_directory is None else str(custom_directory).strip()
+    if raw:
+        return Path(raw).expanduser()
+    return resolve_settings_directory() / "captured"
 
 # ---------------------------------------------------------------------------
 DEFAULTS: dict[str, Any] = {
@@ -39,6 +108,7 @@ DEFAULTS: dict[str, Any] = {
     "ocr_onboarding_completed": False,
     "uv_mode": "auto",
     "uv_directory": "",
+    "saved_images_directory": "",
     "use_fusion_base_style": False,
     # Logging
     "keep_log": True,
@@ -320,9 +390,58 @@ class SettingsManager:
 
     def __init__(self) -> None:
         """Create or open the persistent settings store."""
-        # Ensure the parent directory exists
-        Path(SETTINGS_PATH).parent.mkdir(parents=True, exist_ok=True)
-        self._qs = QSettings(SETTINGS_PATH, QSettings.Format.IniFormat)
+        self._path: Path = active_settings_path()
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._qs = QSettings(str(self._path), QSettings.Format.IniFormat)
+        set_saved_images_directory_override(str(self.get("saved_images_directory", "")))
+
+    @property
+    def settings_file_path(self) -> Path:
+        """Return the currently active settings.ini path."""
+        return self._path
+
+    @property
+    def settings_directory(self) -> Path:
+        """Return the currently active settings directory."""
+        return self._path.parent
+
+    def relocate_settings_directory(
+        self,
+        new_directory: str | Path | None,
+        *,
+        move_existing: bool = True,
+    ) -> Path:
+        """Move or switch the active settings directory and persist the pointer."""
+        global SETTINGS_PATH
+        cleaned = str(new_directory or "").strip()
+        target_dir = Path(cleaned).expanduser() if cleaned else DEFAULT_SETTINGS_DIR
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target_ini = target_dir / "settings.ini"
+
+        old_ini = self._path
+        self._qs.sync()
+
+        try:
+            same_file = old_ini.resolve() == target_ini.resolve()
+        except OSError:
+            same_file = str(old_ini) == str(target_ini)
+
+        if not same_file:
+            if move_existing and old_ini.is_file():
+                shutil.copy2(old_ini, target_ini)
+                try:
+                    old_ini.unlink()
+                except OSError:
+                    pass
+            elif not target_ini.is_file() and old_ini.is_file():
+                shutil.copy2(old_ini, target_ini)
+
+        _write_custom_settings_dir(target_dir if cleaned else None)
+        self._path = target_ini
+        SETTINGS_PATH = str(target_ini) if cleaned else _DEFAULT_SETTINGS_PATH
+        self._qs = QSettings(str(self._path), QSettings.Format.IniFormat)
+        set_saved_images_directory_override(str(self.get("saved_images_directory", "")))
+        return target_dir
 
     # ------------------------------------------------------------------
     # Public API
@@ -392,6 +511,8 @@ class SettingsManager:
         else:
             self._qs.setValue(key, value)
         self._qs.sync()
+        if key == "saved_images_directory":
+            set_saved_images_directory_override(str(value or ""))
 
     def restore_defaults(self) -> None:
         """Wipe all stored settings and rewrite defaults."""

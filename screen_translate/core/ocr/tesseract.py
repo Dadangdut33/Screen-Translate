@@ -15,7 +15,6 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageFilter, ImageOps
-from platformdirs import user_data_dir
 
 from screen_translate.core.ocr_images import append_ocr_image_record
 
@@ -203,9 +202,9 @@ def _save_cv2_debug_image(image: np.ndarray, run_id: str | None = None) -> None:
     try:
         import cv2
 
-        captured_dir = (
-            Path(user_data_dir("screen-translate", "Dadangdut33")) / "captured"
-        )
+        from screen_translate.config.settings import resolve_saved_images_directory
+
+        captured_dir = resolve_saved_images_directory()
         captured_dir.mkdir(parents=True, exist_ok=True)
         path = (
             captured_dir

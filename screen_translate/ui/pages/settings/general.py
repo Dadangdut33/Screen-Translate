@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
-from PyQt6.QtWidgets import QVBoxLayout, QWidget
-from qfluentwidgets import InfoBar, InfoBarPosition, PushButton
+from PyQt6.QtCore import QUrl
+from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtWidgets import QFileDialog, QVBoxLayout, QWidget
+from qfluentwidgets import InfoBar, InfoBarPosition, LineEdit, PushButton
 
+from screen_translate.config.settings import (
+    DEFAULT_SETTINGS_DIR,
+    resolve_saved_images_directory,
+    resolve_settings_directory,
+)
 from screen_translate.core.os_integration import (
     desktop_entry_path,
     desktop_shortcut_path,
@@ -17,6 +25,12 @@ from screen_translate.core.os_integration import (
     is_run_at_startup_enabled,
     remove_desktop_entry,
     set_run_at_startup,
+)
+from screen_translate.ui.pages.settings.translation_sections.shared import (
+    confirm_directory_move,
+    directory_has_content,
+    move_directory_contents,
+    paths_equivalent,
 )
 from screen_translate.ui.widgets import (
     SettingsCardGroup,
@@ -285,6 +299,187 @@ def build_general_page(dialog: Any) -> QWidget:
             grp_sys.addSettingCard(desktop_icon_card)
 
     vl.addWidget(grp_sys)
+
+    # ── Storage Locations (Settings Directory & Saved Images Directory) ──
+    grp_storage = SettingsCardGroup("Storage Locations", w)
+
+    ed_settings_dir = LineEdit(grp_storage)
+    ed_settings_dir.setObjectName("settings_directory_edit")
+    ed_settings_dir.setMinimumWidth(220)
+    ed_settings_dir.setPlaceholderText(f"Default ({DEFAULT_SETTINGS_DIR})")
+    btn_browse_settings = PushButton("Browse…", grp_storage)
+    btn_open_settings = PushButton("Open", grp_storage)
+    btn_reset_settings = PushButton("Reset", grp_storage)
+
+    ed_images_dir = LineEdit(grp_storage)
+    ed_images_dir.setObjectName("saved_images_directory_edit")
+    ed_images_dir.setMinimumWidth(220)
+    btn_browse_images = PushButton("Browse…", grp_storage)
+    btn_open_images = PushButton("Open", grp_storage)
+    btn_reset_images = PushButton("Reset", grp_storage)
+
+    settings_dir_card = WidgetSettingCard(
+        load_qta_icon("mdi6.folder-cog-outline"),
+        "Settings directory",
+        "",
+        make_row_widget(ed_settings_dir, btn_browse_settings, btn_open_settings, btn_reset_settings),
+        grp_storage,
+    )
+    images_dir_card = WidgetSettingCard(
+        load_qta_icon("mdi6.folder-image"),
+        "Saved images directory",
+        "",
+        make_row_widget(ed_images_dir, btn_browse_images, btn_open_images, btn_reset_images),
+        grp_storage,
+    )
+
+    def _refresh_storage_ui() -> None:
+        cur_settings_dir = resolve_settings_directory()
+        is_default_settings = paths_equivalent(cur_settings_dir, DEFAULT_SETTINGS_DIR)
+        ed_settings_dir.blockSignals(True)
+        ed_settings_dir.setText("" if is_default_settings else str(cur_settings_dir))
+        ed_settings_dir.blockSignals(False)
+        settings_dir_card.setContent(f"Current: {cur_settings_dir}")
+        btn_reset_settings.setEnabled(not is_default_settings)
+
+        custom_img_dir = str(dialog.s.get("saved_images_directory", "") or "").strip()
+        resolved_img_dir = resolve_saved_images_directory(custom_img_dir)
+        ed_images_dir.blockSignals(True)
+        ed_images_dir.setText(custom_img_dir)
+        ed_images_dir.setPlaceholderText(f"Follows settings directory ({cur_settings_dir / 'captured'})")
+        ed_images_dir.blockSignals(False)
+        images_dir_card.setContent(
+            f"Current: {resolved_img_dir}"
+            + ("" if custom_img_dir else " (follows settings directory)")
+        )
+        btn_reset_images.setEnabled(bool(custom_img_dir))
+
+        about = getattr(dialog.controller, "about_page", None)
+        if about is not None and hasattr(about, "refresh_info"):
+            about.refresh_info()
+        gallery = getattr(dialog.controller, "ocr_images_page", None)
+        if gallery is not None and hasattr(gallery, "refresh_gallery"):
+            gallery.refresh_gallery()
+
+    def _apply_settings_dir_change(raw_value: str) -> None:
+        cleaned = raw_value.strip()
+        old_dir = resolve_settings_directory()
+        new_dir = Path(cleaned).expanduser() if cleaned else DEFAULT_SETTINGS_DIR
+        if paths_equivalent(old_dir, new_dir):
+            _refresh_storage_ui()
+            return
+
+        custom_img_dir = str(dialog.s.get("saved_images_directory", "") or "").strip()
+        old_captured = old_dir / "captured"
+        new_captured = new_dir / "captured"
+        move_existing = True
+        if (old_dir / "settings.ini").is_file():
+            if not confirm_directory_move(
+                w,
+                title="Change Settings Directory",
+                subject="Screen Translate settings (settings.ini)",
+                source=old_dir,
+                destination=new_dir,
+            ):
+                _refresh_storage_ui()
+                return
+
+        try:
+            dialog.s.relocate_settings_directory(cleaned or None, move_existing=move_existing)
+            if not custom_img_dir and directory_has_content(old_captured):
+                move_directory_contents(old_captured, new_captured)
+            _refresh_storage_ui()
+            InfoBar.success(
+                "Settings directory updated",
+                f"Settings are now stored in:\n{resolve_settings_directory()}",
+                parent=w.window(),
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=3500,
+            )
+        except Exception as exc:
+            _refresh_storage_ui()
+            InfoBar.error(
+                "Could not change settings directory",
+                str(exc),
+                parent=w.window(),
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=4000,
+            )
+
+    def _apply_images_dir_change(raw_value: str) -> None:
+        cleaned = raw_value.strip()
+        old_dir = resolve_saved_images_directory()
+        new_dir = Path(cleaned).expanduser() if cleaned else (resolve_settings_directory() / "captured")
+        if paths_equivalent(old_dir, new_dir):
+            dialog.s.set("saved_images_directory", cleaned)
+            _refresh_storage_ui()
+            return
+
+        if directory_has_content(old_dir):
+            if not confirm_directory_move(
+                w,
+                title="Move Saved Images",
+                subject="Saved captured images",
+                source=old_dir,
+                destination=new_dir,
+            ):
+                _refresh_storage_ui()
+                return
+            try:
+                move_directory_contents(old_dir, new_dir)
+            except Exception as exc:
+                _refresh_storage_ui()
+                InfoBar.error(
+                    "Could not move saved images",
+                    str(exc),
+                    parent=w.window(),
+                    position=InfoBarPosition.TOP_RIGHT,
+                    duration=4000,
+                )
+                return
+
+        dialog.s.set("saved_images_directory", cleaned)
+        _refresh_storage_ui()
+        InfoBar.success(
+            "Saved images directory updated",
+            f"Captured images are now stored in:\n{resolve_saved_images_directory()}",
+            parent=w.window(),
+            position=InfoBarPosition.TOP_RIGHT,
+            duration=3000,
+        )
+
+    def _browse_settings_dir() -> None:
+        chosen = QFileDialog.getExistingDirectory(
+            w, "Choose Settings Directory", str(resolve_settings_directory())
+        )
+        if chosen:
+            _apply_settings_dir_change(chosen)
+
+    def _browse_images_dir() -> None:
+        chosen = QFileDialog.getExistingDirectory(
+            w, "Choose Saved Images Directory", str(resolve_saved_images_directory())
+        )
+        if chosen:
+            _apply_images_dir_change(chosen)
+
+    def _open_folder(path: Path) -> None:
+        path.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    ed_settings_dir.editingFinished.connect(lambda: _apply_settings_dir_change(ed_settings_dir.text()))
+    btn_browse_settings.clicked.connect(_browse_settings_dir)
+    btn_open_settings.clicked.connect(lambda: _open_folder(resolve_settings_directory()))
+    btn_reset_settings.clicked.connect(lambda: _apply_settings_dir_change(""))
+
+    ed_images_dir.editingFinished.connect(lambda: _apply_images_dir_change(ed_images_dir.text()))
+    btn_browse_images.clicked.connect(_browse_images_dir)
+    btn_open_images.clicked.connect(lambda: _open_folder(resolve_saved_images_directory()))
+    btn_reset_images.clicked.connect(lambda: _apply_images_dir_change(""))
+
+    grp_storage.addSettingCard(settings_dir_card)
+    grp_storage.addSettingCard(images_dir_card)
+    _refresh_storage_ui()
+    vl.addWidget(grp_storage)
 
     grp_clipboard = SettingsCardGroup("Clipboard and History", w)
     grp_clipboard.addSettingCards(

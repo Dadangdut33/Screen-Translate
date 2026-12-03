@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image
-from platformdirs import user_data_dir
 from PyQt6.QtCore import QRect
 from PyQt6.QtGui import QGuiApplication, QImage, QPixmap
 
@@ -152,8 +151,10 @@ def pixmap_to_pil(pixmap: QPixmap) -> object | None:
 
 
 def captured_dir() -> Path:
-    """Return the application's captured-images directory."""
-    return Path(user_data_dir("screen-translate", "Dadangdut33")) / "captured"
+    """Return the application's captured-images directory (defaults to ``<settings_dir>/captured``)."""
+    from screen_translate.config.settings import resolve_saved_images_directory
+
+    return resolve_saved_images_directory()
 
 
 def capture_filename(prefix: str = "capture") -> str:
