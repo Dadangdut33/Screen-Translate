@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from PIL import Image
-from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer
+from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer
 from PyQt6.QtGui import (
     QCloseEvent,
     QColor,
@@ -38,6 +38,7 @@ from PyQt6.QtWidgets import (
 )
 from qfluentwidgets import PushButton, ToolButton, isDarkTheme
 
+from screen_translate.core.dictionary import clean_lookup_word, split_text_tokens
 from screen_translate.core.ocr.base import OCRTextBlock
 from screen_translate.ui.widgets.icons import load_qta_icon
 
@@ -175,20 +176,139 @@ def render_lens_pixmap(
     return pixmap
 
 
+@dataclass(slots=True)
+class LensWordHit:
+    """Clickable word hit-box stored in normalized ``0..1`` image coordinates."""
+
+    word: str
+    norm_rect: QRectF
+
+
+def compute_lens_word_hits(
+    image_width: int,
+    image_height: int,
+    blocks: list[TranslatedBlock],
+    *,
+    original: bool = False,
+    font_family: str = "",
+) -> list[LensWordHit]:
+    """Compute normalized ``0..1`` word hit-boxes for Lens overlay text without altering rendering."""
+    if image_width <= 0 or image_height <= 0 or not blocks:
+        return []
+
+    family = font_family or QFont().family()
+    flags = int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    hits: list[LensWordHit] = []
+
+    for item in blocks:
+        blk = item.block
+        text = (blk.text if original else item.translated_text).strip()
+        if not text:
+            continue
+
+        rect = QRect(
+            max(0, blk.x - 2),
+            max(0, blk.y - 2),
+            min(image_width - max(0, blk.x - 2), blk.width + 4),
+            min(image_height - max(0, blk.y - 2), blk.height + 4),
+        )
+        inner = rect.adjusted(3, 2, -3, -2)
+        if inner.width() <= 2 or inner.height() <= 2:
+            continue
+
+        font = _fit_font_size(text, inner, family)
+        metrics = QFontMetrics(font)
+        needed = metrics.boundingRect(QRect(0, 0, max(20, rect.width() - 6), 2000), flags, text)
+        draw_rect = QRect(rect)
+        if not original and needed.height() + 4 > draw_rect.height():
+            draw_rect.setHeight(min(image_height - draw_rect.y(), needed.height() + 6))
+        text_rect = draw_rect.adjusted(3, 2, -3, -2)
+
+        # Lay out wrapped lines identically to drawText(AlignLeft | AlignVCenter)
+        tokens = split_text_tokens(text)
+        lines: list[list[tuple[str, int]]] = []
+        current_line: list[tuple[str, int]] = []
+        cur_w = 0
+        max_w = max(20, text_rect.width())
+
+        for tok in tokens:
+            if "\n" in tok:
+                if current_line:
+                    lines.append(current_line)
+                    current_line = []
+                    cur_w = 0
+                continue
+            tok_w = max(1, metrics.horizontalAdvance(tok))
+            if current_line and cur_w + tok_w > max_w and not tok.isspace():
+                lines.append(current_line)
+                current_line = []
+                cur_w = 0
+            if not current_line and tok.isspace():
+                continue
+            current_line.append((tok, tok_w))
+            cur_w += tok_w
+        if current_line:
+            lines.append(current_line)
+
+        if not lines:
+            continue
+
+        line_h = max(10, metrics.lineSpacing())
+        total_h = line_h * len(lines)
+        start_y = text_rect.y() + max(0.0, (text_rect.height() - total_h) / 2.0)
+
+        for row_idx, line_tokens in enumerate(lines):
+            x_cursor = float(text_rect.x())
+            y_top = start_y + row_idx * line_h
+            for tok, tok_w in line_tokens:
+                cleaned = clean_lookup_word(tok)
+                if cleaned:
+                    nr = QRectF(
+                        x_cursor / image_width,
+                        y_top / image_height,
+                        min(float(tok_w), float(text_rect.right() - x_cursor + 2)) / image_width,
+                        float(line_h) / image_height,
+                    )
+                    if nr.width() > 0 and nr.height() > 0:
+                        hits.append(LensWordHit(word=cleaned, norm_rect=nr))
+                x_cursor += tok_w
+    return hits
+
+
 class _LensImageLabel(QLabel):
-    """Image canvas that remains borderless at rest and paints a crisp frame on hover."""
+    """Image canvas that remains borderless at rest and paints a crisp frame & word underline on hover."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._hovered = False
+        self._word_underline: QRectF | None = None
 
     def set_hovered(self, hovered: bool) -> None:
         if self._hovered != hovered:
             self._hovered = hovered
+            if not hovered:
+                self._word_underline = None
+            self.update()
+
+    def set_word_underline(self, rect: QRectF | None) -> None:
+        if self._word_underline != rect:
+            self._word_underline = rect
             self.update()
 
     def paintEvent(self, event: object) -> None:
         super().paintEvent(event)  # type: ignore[arg-type]
+        if self._word_underline is not None:
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            y = min(float(self.height() - 2), self._word_underline.bottom())
+            painter.setPen(QPen(QColor(56, 189, 248, 235), 2))
+            painter.drawLine(
+                int(self._word_underline.left()),
+                int(y),
+                int(self._word_underline.right()),
+                int(y),
+            )
+            painter.end()
         if self._hovered and self.width() > 2 and self.height() > 2:
             painter = QPainter(self)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
@@ -229,6 +349,14 @@ class LensOverlayWindow(QWidget):
 
         self._original_pixmap = pil_to_qpixmap(self._source_image)
         self._translated_pixmap = render_lens_pixmap(self._source_image, self._blocks)
+        self._word_hits_translated = compute_lens_word_hits(
+            self._source_image.width, self._source_image.height, self._blocks, original=False
+        )
+        self._word_hits_original = compute_lens_word_hits(
+            self._source_image.width, self._source_image.height, self._blocks, original=True
+        )
+        self._press_global_pos: QPoint | None = None
+        self._press_word_hit: LensWordHit | None = None
         self._display_size = self._resolve_display_size()
 
         self._leave_timer = QTimer(self)
@@ -440,16 +568,61 @@ class LensOverlayWindow(QWidget):
 
     def contextMenuEvent(self, event: QContextMenuEvent) -> None:  # type: ignore[override]
         menu = QMenu(self)
+        hit = self._hit_word_at(event.pos())
+        if hit is not None:
+            gpos = event.globalPos()
+            menu.addAction(
+                f"Look up '{hit.word}' in Dictionary",
+                lambda _c=False, w=hit.word, p=gpos: self._lookup_word(w, p),
+            )
+            menu.addSeparator()
         menu.addAction(
             "Show translated" if self._show_original else "Show original",
             self._btn_toggle.toggle,
         )
+        if (act_dict := menu.addAction("Dictionary Hover Mode")) is not None:
+            act_dict.setCheckable(True)
+            act_dict.setChecked(self._dictionary_hover_enabled())
+            act_dict.triggered.connect(self._set_dictionary_hover_enabled)
         menu.addAction("Copy text", self._copy_all_text)
         menu.addAction("Save image…", self._save_image)
         menu.addAction("Main window", self._send_to_main_window)
         menu.addSeparator()
         menu.addAction("Close", self.close)
         menu.exec(event.globalPos())
+
+    def _dictionary_hover_enabled(self) -> bool:
+        if hasattr(self.controller, "dictionary_hover_mode"):
+            return bool(self.controller.dictionary_hover_mode())
+        return bool(self.controller.settings.get("dictionary_hover_mode", True))
+
+    def _set_dictionary_hover_enabled(self, enabled: bool) -> None:
+        if hasattr(self.controller, "set_dictionary_hover_mode"):
+            self.controller.set_dictionary_hover_mode(enabled)
+        else:
+            self.controller.settings.set("dictionary_hover_mode", bool(enabled))
+        if not enabled:
+            self._image_label.set_word_underline(None)
+
+    def _hit_word_at(self, local_pos: QPoint) -> LensWordHit | None:
+        w = max(1, self._image_label.width())
+        h = max(1, self._image_label.height())
+        nx = local_pos.x() / w
+        ny = local_pos.y() / h
+        hits = self._word_hits_original if self._show_original else self._word_hits_translated
+        for item in hits:
+            if item.norm_rect.contains(nx, ny):
+                return item
+        return None
+
+    def _lookup_word(self, word: str, global_pos: QPoint) -> None:
+        lang = (
+            str(self.controller.settings.get("sourceLang", "auto"))
+            if self._show_original
+            else str(self.controller.settings.get("targetLang", "en"))
+        )
+        if hasattr(self.controller, "lookup_dictionary_word"):
+            self.controller.lookup_dictionary_word(word, language=lang, anchor_pos=global_pos)
 
     def _on_toggle_original(self, checked: bool) -> None:
         self._show_original = checked
@@ -497,14 +670,60 @@ class LensOverlayWindow(QWidget):
 
     def _drag_press(self, event: QMouseEvent | None) -> None:
         if event is not None and event.button() == Qt.MouseButton.LeftButton:
-            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._press_global_pos = event.globalPosition().toPoint()
+            dict_active = self._dictionary_hover_enabled() or bool(
+                event.modifiers() & Qt.KeyboardModifier.ControlModifier
+            )
+            self._press_word_hit = (
+                self._hit_word_at(event.position().toPoint()) if dict_active else None
+            )
+            self._drag_pos = self._press_global_pos - self.frameGeometry().topLeft()
             self._image_label.setCursor(Qt.CursorShape.ClosedHandCursor)
 
     def _drag_move(self, event: QMouseEvent | None) -> None:
-        if event is not None and self._drag_pos and event.buttons() == Qt.MouseButton.LeftButton:
-            self.move(event.globalPosition().toPoint() - self._drag_pos)
+        if event is None:
+            return
+        if self._drag_pos and event.buttons() == Qt.MouseButton.LeftButton:
+            gpos = event.globalPosition().toPoint()
+            if self._press_global_pos is None or (gpos - self._press_global_pos).manhattanLength() > 4:
+                self._press_word_hit = None
+                self._image_label.set_word_underline(None)
+                self.move(gpos - self._drag_pos)
+            return
+
+        dict_active = self._dictionary_hover_enabled() or bool(
+            event.modifiers() & Qt.KeyboardModifier.ControlModifier
+        )
+        hit = self._hit_word_at(event.position().toPoint()) if dict_active else None
+        if hit is not None:
+            w = self._image_label.width()
+            h = self._image_label.height()
+            px_rect = QRectF(
+                hit.norm_rect.x() * w,
+                hit.norm_rect.y() * h,
+                hit.norm_rect.width() * w,
+                hit.norm_rect.height() * h,
+            )
+            self._image_label.set_word_underline(px_rect)
+            self._image_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        else:
+            self._image_label.set_word_underline(None)
+            self._image_label.setCursor(Qt.CursorShape.OpenHandCursor)
 
     def _drag_release(self, event: QMouseEvent | None) -> None:
+        hit = self._press_word_hit
+        start_pos = self._press_global_pos
         self._drag_pos = None
+        self._press_global_pos = None
+        self._press_word_hit = None
+        if (
+            event is not None
+            and hit is not None
+            and start_pos is not None
+            and (event.globalPosition().toPoint() - start_pos).manhattanLength() <= 4
+        ):
+            self._lookup_word(hit.word, event.globalPosition().toPoint())
+            self._image_label.setCursor(Qt.CursorShape.PointingHandCursor)
+            return
         self._image_label.setCursor(Qt.CursorShape.OpenHandCursor)
         self._leave_timer.start()

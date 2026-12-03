@@ -28,6 +28,8 @@ dependencies = [
     "loguru>=0.8.0",
     "qtawesome>=1.4.2",
     "semver>=3.2.0",
+    "janome>=0.5.2",
+    "budoux>=0.10.5",
 ]
 
 [project.scripts]

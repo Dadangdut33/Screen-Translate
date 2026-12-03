@@ -205,6 +205,12 @@ class QuickTranslatePopup(QWidget):
         self.cb_target.setToolTip("Target language")
         self.cb_target.currentIndexChanged.connect(self._on_language_changed)
 
+        self.btn_define = TransparentToolButton(self._header)
+        self.btn_define.setFixedSize(28, 28)
+        self.btn_define.setIconSize(QSize(15, 15))
+        self.btn_define.setToolTip("Look up in Dictionary")
+        self.btn_define.clicked.connect(self._open_dictionary)
+
         self.btn_pin = TransparentToolButton(self._header)
         self.btn_pin.setCheckable(True)
         self.btn_pin.setFixedSize(28, 28)
@@ -238,6 +244,7 @@ class QuickTranslatePopup(QWidget):
         header_layout.addWidget(self.btn_swap)
         header_layout.addWidget(self.cb_target)
         header_layout.addStretch(1)
+        header_layout.addWidget(self.btn_define)
         header_layout.addWidget(self.btn_pin)
         header_layout.addWidget(self.btn_send_main)
         header_layout.addWidget(self.btn_copy)
@@ -354,6 +361,7 @@ class QuickTranslatePopup(QWidget):
 
     def _refresh_icons(self) -> None:
         self.btn_swap.setIcon(load_qta_icon("mdi6.swap-horizontal"))
+        self.btn_define.setIcon(load_qta_icon("mdi6.book-open-page-variant-outline"))
         self.btn_pin.setIcon(
             load_qta_icon("mdi6.pin" if self._pinned else "mdi6.pin-outline")
         )
@@ -711,6 +719,18 @@ class QuickTranslatePopup(QWidget):
             self._syncing_combos = False
         if self._source_text:
             self._trigger_translation()
+
+    def _open_dictionary(self) -> None:
+        selected = self.lbl_result.selectedText().strip()
+        if selected:
+            word = selected
+            lang = str(self.cb_target.currentData() or "auto")
+        else:
+            word = self._source_text.strip() or self._translated_text.strip()
+            lang = str(self.cb_source.currentData() or "auto")
+        if word and hasattr(self.controller, "lookup_dictionary_word"):
+            anchor = self.mapToGlobal(QPoint(16, self.height()))
+            self.controller.lookup_dictionary_word(word, language=lang, anchor_pos=anchor)
 
     def _on_pin_toggled(self, checked: bool) -> None:
         self._pinned = bool(checked)

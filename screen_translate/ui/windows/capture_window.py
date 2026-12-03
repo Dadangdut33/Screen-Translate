@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import TYPE_CHECKING, Any
 
-from PyQt6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, pyqtSlot
+from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, pyqtSlot
 from PyQt6.QtGui import (
+    QCloseEvent,
     QColor,
     QContextMenuEvent,
+    QCursor,
+    QHideEvent,
     QKeyEvent,
     QMouseEvent,
+    QMoveEvent,
     QPainter,
     QPen,
     QPixmap,
@@ -28,12 +33,14 @@ from PyQt6.QtWidgets import (
     QWidgetAction,
 )
 from qfluentwidgets import (
-    CheckBox,
+    Action,
     ComboBox,
     PrimaryPushButton,
     PrimaryToolButton,
     PushButton,
+    RoundMenu,
     Slider,
+    ToggleToolButton,
     ToolButton,
     TransparentToolButton,
     isDarkTheme,
@@ -81,10 +88,16 @@ class CaptureWindow(QWidget):
         self._pinned = True
         self._always_on_top = True
         self._syncing_combos = False
+        self._is_wayland = os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
         self._lens_translated_pixmap: QPixmap | None = None
         self._lens_original_pixmap: QPixmap | None = None
         self._lens_translated_text: str = ""
         self._lens_showing_translated: bool = True
+        self._lens_word_hits_translated: list[Any] = []
+        self._lens_word_hits_original: list[Any] = []
+        self._lens_hover_word_rect: QRectF | None = None
+        self._press_global_pos: QPoint | None = None
+        self._press_lens_word: str = ""
         self._hover_leave_timer = QTimer(self)
         self._hover_leave_timer.setSingleShot(True)
         self._hover_leave_timer.setInterval(180)
@@ -136,8 +149,21 @@ class CaptureWindow(QWidget):
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(4)
 
-        self._controls_bar = QFrame(self)
+        toolbar_flags = (
+            Qt.WindowType.Widget
+            if self._is_wayland
+            else (
+                Qt.WindowType.Tool
+                | Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.WindowStaysOnTopHint
+            )
+        )
+        self._controls_bar = QFrame(self, toolbar_flags)
         self._controls_bar.setObjectName("CaptureControlsBar")
+        self._controls_bar.setMouseTracking(True)
+        self._controls_bar.installEventFilter(self)
+        if not self._is_wayland:
+            self._controls_bar.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
         controls_outer = QVBoxLayout(self._controls_bar)
         controls_outer.setContentsMargins(8, 6, 8, 6)
         controls_outer.setSpacing(6)
@@ -229,6 +255,17 @@ class CaptureWindow(QWidget):
         top_row.addStretch(1)
 
         # QTranslate-style utility buttons on the right
+        self._btn_dict_mode = ToggleToolButton(self._controls_bar)
+        self._btn_dict_mode.setFixedSize(28, 28)
+        self._btn_dict_mode.setIconSize(QSize(15, 15))
+        dict_on = bool(self.controller.settings.get("dictionary_hover_mode", True))
+        self._btn_dict_mode.setChecked(dict_on)
+        self._btn_dict_mode.setToolTip(
+            "Dictionary hover mode (click words in Lens overlay for definitions)"
+        )
+        self._btn_dict_mode.toggled.connect(self._on_dict_mode_toggled)
+        top_row.addWidget(self._btn_dict_mode)
+
         self._btn_open_main = TransparentToolButton(self._controls_bar)
         self._btn_open_main.setFixedSize(28, 28)
         self._btn_open_main.setIconSize(QSize(15, 15))
@@ -294,30 +331,51 @@ class CaptureWindow(QWidget):
         self._vsep_lang.setObjectName("CaptureVSep")
         self._vsep_lang.setFixedSize(1, 16)
 
-        self.cb_engine = ComboBox(self._controls_bar)
-        self.cb_engine.setMinimumWidth(112)
-        self.cb_engine.setMaximumWidth(220)
-        self.cb_engine.setFixedHeight(26)
-        self.cb_engine.setMaxVisibleItems(10)
-        self.cb_engine.setToolTip("Translation engine")
-        self.cb_engine.currentIndexChanged.connect(self._on_engine_changed)
+        # Compact icon-button dropdown pickers for OCR & Translation engines (keeps bar narrow)
+        self._btn_ocr_picker = TransparentToolButton(self._controls_bar)
+        self._btn_ocr_picker.setFixedSize(28, 28)
+        self._btn_ocr_picker.setIconSize(QSize(15, 15))
+        self._btn_ocr_picker.setToolTip("Choose OCR engine")
+        self._btn_ocr_picker.clicked.connect(self._show_ocr_picker_menu)
 
-        self.chk_no_translation = CheckBox("OCR Only", self._controls_bar)
+        self._btn_engine_picker = TransparentToolButton(self._controls_bar)
+        self._btn_engine_picker.setFixedSize(28, 28)
+        self._btn_engine_picker.setIconSize(QSize(15, 15))
+        self._btn_engine_picker.setToolTip("Choose translation engine")
+        self._btn_engine_picker.clicked.connect(self._show_engine_picker_menu)
+
+        # Hidden backing ComboBoxes kept in sync for state/compatibility
+        self.cb_ocr = ComboBox(self._controls_bar)
+        self.cb_ocr.setMaxVisibleItems(10)
+        self.cb_ocr.currentIndexChanged.connect(self._on_ocr_engine_changed)
+        self.cb_ocr.hide()
+
+        self.cb_engine = ComboBox(self._controls_bar)
+        self.cb_engine.setMaxVisibleItems(10)
+        self.cb_engine.currentIndexChanged.connect(self._on_engine_changed)
+        self.cb_engine.hide()
+
+        self.chk_no_translation = ToggleToolButton(self._controls_bar)
+        self.chk_no_translation.setFixedSize(28, 28)
+        self.chk_no_translation.setIconSize(QSize(15, 15))
         self.chk_no_translation.setToolTip(
-            "Capture and extract text only without translating"
+            "OCR Only (No Translation): OFF (click to skip translation)"
         )
         self.chk_no_translation.toggled.connect(self._on_no_translation_toggled)
 
-        lang_row.addWidget(self.cb_source)
+        lang_row.addWidget(self.cb_source, 1)
         lang_row.addWidget(self._btn_swap)
-        lang_row.addWidget(self.cb_target)
+        lang_row.addWidget(self.cb_target, 1)
         lang_row.addWidget(self._vsep_lang)
-        lang_row.addWidget(self.cb_engine, 1)
+        lang_row.addWidget(self._btn_ocr_picker)
+        lang_row.addWidget(self._btn_engine_picker)
         lang_row.addWidget(self.chk_no_translation)
-        lang_row.addStretch(1)
         controls_outer.addLayout(lang_row)
 
-        layout.addWidget(self._controls_bar)
+        if self._is_wayland:
+            layout.addWidget(self._controls_bar)
+        else:
+            self._controls_bar.hide()
         layout.addStretch()
 
         # Size grip in bottom-right corner
@@ -350,7 +408,11 @@ class CaptureWindow(QWidget):
         anchor_rect: QRect | None = None,
     ) -> None:
         """Render the Lens translated overlay directly inside this CaptureWindow."""
-        from screen_translate.ui.windows.lens_overlay import pil_to_qpixmap, render_lens_pixmap
+        from screen_translate.ui.windows.lens_overlay import (
+            compute_lens_word_hits,
+            pil_to_qpixmap,
+            render_lens_pixmap,
+        )
 
         if (
             str(self.controller.settings.get("capture_mode", "Floating Window")) == "Virtual Overlay"
@@ -360,6 +422,13 @@ class CaptureWindow(QWidget):
             self.setGeometry(anchor_rect)
         self._lens_original_pixmap = pil_to_qpixmap(image)
         self._lens_translated_pixmap = render_lens_pixmap(image, blocks)
+        self._lens_word_hits_translated = compute_lens_word_hits(
+            image.width, image.height, blocks, original=False
+        )
+        self._lens_word_hits_original = compute_lens_word_hits(
+            image.width, image.height, blocks, original=True
+        )
+        self._lens_hover_word_rect = None
         self._lens_translated_text = translated_text or original_text
         self._lens_showing_translated = True
         self._update_controls_visibility()
@@ -411,10 +480,99 @@ class CaptureWindow(QWidget):
                 return i
         return -1
 
+    def _refresh_ocr_combo(self) -> None:
+        """Populate the Capture Window's OCR engine dropdown from ready/selectable OCR engines."""
+        ocr_ctrl = getattr(self.controller, "ocr", None)
+        active_ocr = (
+            self.controller.active_ocr_backend_name()
+            if hasattr(self.controller, "active_ocr_backend_name")
+            else str(self.controller.settings.get("ocr_backend", "Tesseract"))
+        )
+        entries: list[tuple[str, str]] = []
+        if ocr_ctrl is not None:
+            selectable_fn = getattr(ocr_ctrl, "selectable_engines", None)
+            raw = selectable_fn() if callable(selectable_fn) else None
+            if isinstance(raw, list) and all(
+                isinstance(item, tuple) and len(item) == 2 for item in raw
+            ):
+                entries = raw
+            elif hasattr(ocr_ctrl, "ready_engines"):
+                entries = [(eng, "") for eng in ocr_ctrl.ready_engines()]
+
+        self.cb_ocr.clear()
+        self.cb_ocr.setPlaceholderText("OCR" if entries else "Not ready")
+        ocr_ico = load_qta_icon("mdi6.text-recognition")
+        for eng, warn in entries:
+            label = f"{eng}  \u26a0 ({warn})" if warn else eng
+            self.cb_ocr.addItem(label, icon=ocr_ico, userData=eng)
+        idx = self.cb_ocr.findData(active_ocr)
+        if idx < 0 and self.cb_ocr.count() > 0:
+            idx = 0
+        if idx >= 0:
+            self.cb_ocr.setCurrentIndex(idx)
+        busy = bool(getattr(ocr_ctrl, "busy", False)) if ocr_ctrl is not None else False
+        self.cb_ocr.setEnabled(bool(entries) and not busy)
+        self._btn_ocr_picker.setEnabled(bool(entries) and not busy)
+        cur_ocr_label = self.cb_ocr.currentText() or active_ocr or "Not ready"
+        self._btn_ocr_picker.setToolTip(f"OCR engine: {cur_ocr_label}")
+
+    def _show_ocr_picker_menu(self) -> None:
+        if self.cb_ocr.count() == 0:
+            return
+        menu = RoundMenu(parent=self._controls_bar)
+        menu.setMaxVisibleItems(10)
+        current_idx = self.cb_ocr.currentIndex()
+        for i in range(self.cb_ocr.count()):
+            text = self.cb_ocr.itemText(i)
+            act = Action(
+                load_qta_icon("mdi6.check") if i == current_idx else load_qta_icon("mdi6.text-recognition"),
+                text,
+                menu,
+            )
+            act.triggered.connect(lambda _c=False, idx=i: self.cb_ocr.setCurrentIndex(idx))
+            menu.addAction(act)
+        self._menu_open = True
+        menu.closedSignal.connect(self._on_picker_menu_closed)
+        pos = self._btn_ocr_picker.mapToGlobal(QPoint(0, self._btn_ocr_picker.height()))
+        menu.exec(pos)
+
+    def _show_engine_picker_menu(self) -> None:
+        if self.cb_engine.count() == 0:
+            return
+        menu = RoundMenu(parent=self._controls_bar)
+        menu.setMaxVisibleItems(10)
+        current_idx = self.cb_engine.currentIndex()
+        for i in range(self.cb_engine.count()):
+            text = self.cb_engine.itemText(i)
+            act = Action(
+                load_qta_icon("mdi6.check") if i == current_idx else load_qta_icon("mdi6.translate"),
+                text,
+                menu,
+            )
+            act.triggered.connect(lambda _c=False, idx=i: self.cb_engine.setCurrentIndex(idx))
+            menu.addAction(act)
+        self._menu_open = True
+        menu.closedSignal.connect(self._on_picker_menu_closed)
+        pos = self._btn_engine_picker.mapToGlobal(QPoint(0, self._btn_engine_picker.height()))
+        menu.exec(pos)
+
+    def _on_picker_menu_closed(self) -> None:
+        self._menu_open = False
+        self._hover_leave_timer.start()
+
+    def _on_ocr_engine_changed(self, _index: int) -> None:
+        if self._syncing_combos:
+            return
+        engine = str(self.cb_ocr.currentData() or "").strip()
+        self._btn_ocr_picker.setToolTip(f"OCR engine: {self.cb_ocr.currentText() or engine}")
+        if engine and hasattr(self.controller, "set_active_ocr_backend"):
+            self.controller.set_active_ocr_backend(engine)
+
     def _refresh_engine_and_languages(self) -> None:
-        """Populate the Capture Window's engine and language combos from controller state."""
+        """Populate the Capture Window's OCR, translation engine, and language combos from controller state."""
         self._syncing_combos = True
         try:
+            self._refresh_ocr_combo()
             active_engine = self.controller.active_backend_name()
             no_translation = active_engine == "None"
             display_engine = (
@@ -444,17 +602,33 @@ class CaptureWindow(QWidget):
                 eng_idx = 0
             if eng_idx >= 0:
                 self.cb_engine.setCurrentIndex(eng_idx)
+            self._btn_engine_picker.setToolTip(
+                f"Translation engine: {self.cb_engine.currentText() or _friendly_engine_name(display_engine)}"
+            )
 
             self._populate_languages_for_current_engine()
             self._apply_translation_mode_state(no_translation)
         finally:
             self._syncing_combos = False
 
+    def _refresh_ocr_only_button_icon(self, no_translation: bool) -> None:
+        icon_name = "mdi6.translate-off"
+        self.chk_no_translation.setIcon(
+            load_primary_qta_icon(icon_name) if no_translation else load_qta_icon(icon_name)
+        )
+        self.chk_no_translation.setToolTip(
+            "OCR Only (No Translation): ON (click to re-enable translation)"
+            if no_translation
+            else "OCR Only (No Translation): OFF (click to skip translation)"
+        )
+
     def _apply_translation_mode_state(self, no_translation: bool) -> None:
         """Disable target language, swap, and engine selection when in OCR-only mode."""
         self.cb_engine.setEnabled(not no_translation)
+        self._btn_engine_picker.setEnabled(not no_translation)
         self.cb_target.setEnabled(not no_translation)
         self._btn_swap.setEnabled(not no_translation)
+        self._refresh_ocr_only_button_icon(no_translation)
 
     def _on_no_translation_toggled(self, checked: bool) -> None:
         if self._syncing_combos:
@@ -651,8 +825,67 @@ class CaptureWindow(QWidget):
         self._lens_original_pixmap = None
         self._lens_translated_text = ""
         self._lens_showing_translated = True
+        self._lens_word_hits_translated = []
+        self._lens_word_hits_original = []
+        self._lens_hover_word_rect = None
         self._update_controls_visibility()
         self.update()
+
+    def _dictionary_hover_enabled(self) -> bool:
+        if hasattr(self.controller, "dictionary_hover_mode"):
+            return bool(self.controller.dictionary_hover_mode())
+        return bool(self.controller.settings.get("dictionary_hover_mode", True))
+
+    def _on_dict_mode_toggled(self, checked: bool) -> None:
+        flag = bool(checked)
+        if hasattr(self.controller, "set_dictionary_hover_mode"):
+            self.controller.set_dictionary_hover_mode(flag)
+        else:
+            self.controller.settings.set("dictionary_hover_mode", flag)
+            self.sync_dictionary_hover_mode(flag)
+
+    def sync_dictionary_hover_mode(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        if hasattr(self, "_btn_dict_mode"):
+            self._btn_dict_mode.blockSignals(True)
+            self._btn_dict_mode.setChecked(flag)
+            self._btn_dict_mode.blockSignals(False)
+            self._refresh_dict_button_icon(flag)
+        if not flag and self._lens_hover_word_rect is not None:
+            self._lens_hover_word_rect = None
+            self.update()
+
+    def _refresh_dict_button_icon(self, enabled: bool) -> None:
+        icon_name = "mdi6.book-open-page-variant-outline"
+        self._btn_dict_mode.setIcon(
+            load_primary_qta_icon(icon_name) if enabled else load_qta_icon(icon_name)
+        )
+
+    def _hit_lens_word_at(self, local_pos: QPoint) -> Any:
+        if not self.has_lens_result():
+            return None
+        w = max(1, self.width())
+        h = max(1, self.height())
+        nx = local_pos.x() / w
+        ny = local_pos.y() / h
+        hits = (
+            self._lens_word_hits_translated
+            if self._lens_showing_translated
+            else self._lens_word_hits_original
+        )
+        for item in hits:
+            if item.norm_rect.contains(nx, ny):
+                return item
+        return None
+
+    def _lookup_lens_word(self, word: str, global_pos: QPoint) -> None:
+        lang = (
+            str(self.controller.settings.get("targetLang", "en"))
+            if self._lens_showing_translated
+            else str(self.controller.settings.get("sourceLang", "auto"))
+        )
+        if hasattr(self.controller, "lookup_dictionary_word"):
+            self.controller.lookup_dictionary_word(word, language=lang, anchor_pos=global_pos)
 
     def _refresh_button_icons(self) -> None:
         """Keep primary and standard toolbar icons high-contrast for the active theme."""
@@ -672,6 +905,10 @@ class CaptureWindow(QWidget):
         self._btn_lens_toggle.setIcon(toggle_ico)
         self._btn_lens_toggle_icon.setIcon(toggle_ico)
         self._btn_lens_clear.setIcon(load_qta_icon("mdi6.eraser"))
+        self._refresh_dict_button_icon(self._btn_dict_mode.isChecked())
+        self._refresh_ocr_only_button_icon(self.chk_no_translation.isChecked())
+        self._btn_ocr_picker.setIcon(load_qta_icon("mdi6.text-recognition"))
+        self._btn_engine_picker.setIcon(load_qta_icon("mdi6.translate"))
         self._btn_open_main.setIcon(load_qta_icon("mdi6.open-in-new"))
         self._btn_lens_copy.setIcon(load_qta_icon("mdi6.content-copy"))
         self._btn_close.setIcon(load_qta_icon("mdi6.close"))
@@ -713,19 +950,42 @@ class CaptureWindow(QWidget):
         self._btn_lens_toggle_icon.setVisible(has_lens and compact)
         self._btn_lens_toggle_icon.setToolTip(lens_tip)
 
+    def _position_controls_bar(self) -> None:
+        """Position the external floating controls bar above (or below) CaptureWindow."""
+        if self._is_wayland:
+            return
+        self._controls_bar.adjustSize()
+        bar_w = max(self._controls_bar.sizeHint().width(), min(self.width(), 520))
+        bar_h = self._controls_bar.sizeHint().height()
+        self._controls_bar.resize(bar_w, bar_h)
+
+        gap = 4
+        screen = QApplication.screenAt(self.frameGeometry().center()) or QApplication.primaryScreen()
+        if screen is None:
+            self._controls_bar.move(self.x(), max(0, self.y() - bar_h - gap))
+            return
+        sg = screen.geometry()
+        tx = max(sg.left(), min(max(sg.left(), sg.right() - bar_w + 1), self.x()))
+        if self.y() - bar_h - gap >= sg.top():
+            ty = self.y() - bar_h - gap
+        elif self.y() + self.height() + gap + bar_h <= sg.bottom() + 1:
+            ty = self.y() + self.height() + gap
+        else:
+            ty = max(sg.top(), self.y() + 6)
+        self._controls_bar.move(tx, ty)
+
     def _update_controls_visibility(self) -> None:
-        show_controls = self._hovered and self.show_controls_on_hover()
-        self._controls_bar.setVisible(show_controls)
+        show_controls = self._hovered and self.show_controls_on_hover() and self.isVisible()
         self._size_grip.setVisible(show_controls)
         has_lens = self.has_lens_result()
         self._btn_lens_clear.setVisible(has_lens)
         self._update_compact_buttons()
         if isDarkTheme():
-            bar_bg = "rgba(20, 20, 22, 238)"
-            bar_border = "rgba(72, 74, 82, 210)"
+            bar_bg = "rgba(20, 20, 22, 244)"
+            bar_border = "rgba(72, 74, 82, 220)"
             sep_color = "rgba(62, 64, 72, 180)"
         else:
-            bar_bg = "rgba(251, 251, 252, 242)"
+            bar_bg = "rgba(251, 251, 252, 246)"
             bar_border = "rgba(204, 208, 216, 220)"
             sep_color = "rgba(218, 222, 228, 200)"
         self._controls_bar.setStyleSheet(
@@ -741,6 +1001,12 @@ class CaptureWindow(QWidget):
             }}
             """
         )
+        if show_controls:
+            self._position_controls_bar()
+            self._controls_bar.show()
+            self._controls_bar.raise_()
+        else:
+            self._controls_bar.hide()
 
     def changeEvent(self, event: QEvent) -> None:  # type: ignore[override]
         super().changeEvent(event)
@@ -751,6 +1017,38 @@ class CaptureWindow(QWidget):
     def resizeEvent(self, event: object) -> None:  # type: ignore[override]
         super().resizeEvent(event)  # type: ignore[arg-type]
         self._update_compact_buttons()
+        if hasattr(self, "_controls_bar") and self._controls_bar.isVisible():
+            self._position_controls_bar()
+
+    def moveEvent(self, event: QMoveEvent | None) -> None:  # type: ignore[override]
+        super().moveEvent(event)
+        if hasattr(self, "_controls_bar") and self._controls_bar.isVisible():
+            self._position_controls_bar()
+
+    def hideEvent(self, event: QHideEvent | None) -> None:  # type: ignore[override]
+        if hasattr(self, "_controls_bar"):
+            self._controls_bar.hide()
+        super().hideEvent(event)
+
+    def closeEvent(self, event: QCloseEvent | None) -> None:  # type: ignore[override]
+        self._hover_leave_timer.stop()
+        if hasattr(self, "_controls_bar"):
+            self._controls_bar.hide()
+            self._controls_bar.close()
+        super().closeEvent(event)
+
+    def eventFilter(self, watched: QObject | None, event: QEvent | None) -> bool:
+        if watched is getattr(self, "_controls_bar", None) and event is not None:
+            if event.type() == QEvent.Type.Enter:
+                self._hover_leave_timer.stop()
+                if not self._hovered:
+                    self._hovered = True
+                    self._update_controls_visibility()
+                    self.update()
+            elif event.type() == QEvent.Type.Leave:
+                if not self._menu_open and self._drag_pos is None:
+                    self._hover_leave_timer.start()
+        return super().eventFilter(watched, event)
 
     def refresh_appearance(self) -> None:
         """Sync controls visibility, mode labels, engine/languages, and repaint from current settings."""
@@ -760,7 +1058,7 @@ class CaptureWindow(QWidget):
         self.update()
 
     def _has_open_combo_menu(self) -> bool:
-        for cb in (self.cb_source, self.cb_target, self.cb_engine):
+        for cb in (self.cb_source, self.cb_target, self.cb_ocr, self.cb_engine):
             menu = getattr(cb, "dropMenu", None)
             if menu is not None and menu.isVisible():
                 return True
@@ -790,7 +1088,10 @@ class CaptureWindow(QWidget):
         if QApplication.activePopupWidget() is not None or self._has_open_combo_menu():
             self._hover_leave_timer.start()
             return
-        if self.rect().contains(self.mapFromGlobal(self.cursor().pos())):
+        gpos = QCursor.pos()
+        over_self = self.rect().contains(self.mapFromGlobal(gpos))
+        over_bar = self._controls_bar.isVisible() and self._controls_bar.frameGeometry().contains(gpos)
+        if over_self or over_bar:
             return
         self._hovered = False
         self._update_controls_visibility()
@@ -798,14 +1099,49 @@ class CaptureWindow(QWidget):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
         if event.button() == Qt.MouseButton.LeftButton:
+            self._press_global_pos = event.globalPosition().toPoint()
+            dict_active = self._dictionary_hover_enabled() or bool(
+                event.modifiers() & Qt.KeyboardModifier.ControlModifier
+            )
+            hit = self._hit_lens_word_at(event.position().toPoint()) if dict_active else None
+            self._press_lens_word = hit.word if hit is not None else ""
             self._drag_press(event)
             return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
         if self._drag_pos is not None:
-            self._drag_move(event)
+            if (
+                self._press_global_pos is None
+                or (event.globalPosition().toPoint() - self._press_global_pos).manhattanLength() > 4
+            ):
+                self._press_lens_word = ""
+                if self._lens_hover_word_rect is not None:
+                    self._lens_hover_word_rect = None
+                    self.update()
+                self._drag_move(event)
             return
+        if self.has_lens_result():
+            dict_active = self._dictionary_hover_enabled() or bool(
+                event.modifiers() & Qt.KeyboardModifier.ControlModifier
+            )
+            hit = self._hit_lens_word_at(event.position().toPoint()) if dict_active else None
+            if hit is not None:
+                px_rect = QRectF(
+                    hit.norm_rect.x() * self.width(),
+                    hit.norm_rect.y() * self.height(),
+                    hit.norm_rect.width() * self.width(),
+                    hit.norm_rect.height() * self.height(),
+                )
+                if self._lens_hover_word_rect != px_rect:
+                    self._lens_hover_word_rect = px_rect
+                    self.update()
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+            else:
+                if self._lens_hover_word_rect is not None:
+                    self._lens_hover_word_rect = None
+                    self.update()
+                self.unsetCursor()
         super().mouseMoveEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # type: ignore[override]
@@ -819,8 +1155,18 @@ class CaptureWindow(QWidget):
         super().keyPressEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        word = self._press_lens_word
+        start_pos = self._press_global_pos
+        self._press_lens_word = ""
+        self._press_global_pos = None
         if self._drag_pos is not None:
             self._drag_release(event)
+            if (
+                word
+                and start_pos is not None
+                and (event.globalPosition().toPoint() - start_pos).manhattanLength() <= 4
+            ):
+                self._lookup_lens_word(word, event.globalPosition().toPoint())
             return
         super().mouseReleaseEvent(event)
 
@@ -896,6 +1242,11 @@ class CaptureWindow(QWidget):
             act_hover_ctrl.setChecked(self.show_controls_on_hover())
             act_hover_ctrl.triggered.connect(self.set_show_controls_on_hover)
 
+        if (act_dict := menu.addAction("Dictionary Hover Mode")) is not None:
+            act_dict.setCheckable(True)
+            act_dict.setChecked(self._dictionary_hover_enabled())
+            act_dict.triggered.connect(self._on_dict_mode_toggled)
+
         if (act_pin := menu.addAction("Pinned (Frameless)")) is not None:
             act_pin.setCheckable(True)
             act_pin.setChecked(self.is_pinned())
@@ -968,6 +1319,15 @@ class CaptureWindow(QWidget):
             )
             if active_pm is not None and not active_pm.isNull():
                 painter.drawPixmap(self.rect(), active_pm)
+            if self._lens_hover_word_rect is not None:
+                y = min(float(self.height() - 2), self._lens_hover_word_rect.bottom())
+                painter.setPen(QPen(QColor(56, 189, 248, 235), 2))
+                painter.drawLine(
+                    int(self._lens_hover_word_rect.left()),
+                    int(y),
+                    int(self._lens_hover_word_rect.right()),
+                    int(y),
+                )
         else:
             painter.setBrush(fill_color)
             painter.setPen(Qt.PenStyle.NoPen)
@@ -1029,6 +1389,7 @@ class CaptureWindow(QWidget):
         frame_top_left = self.frameGeometry().topLeft()
         was_visible = self.isVisible()
         if was_visible:
+            self._controls_bar.hide()
             self.hide()
         QApplication.processEvents()
 

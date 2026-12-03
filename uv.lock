@@ -333,6 +333,15 @@ wheels = [
 ]
 
 [[package]]
+name = "budoux"
+version = "0.10.5"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/9b/3e/d6fc903a47054a15c275a9b4de918a2d9f55a4e9aae3c057000a1d24c1a5/budoux-0.10.5.tar.gz", hash = "sha256:a8091382680ecafcc7d764ea1dedd0eedcf917734c4f7b9d385410e747a52399", size = 124482, upload-time = "2026-12-02T04:11:09.881Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d8/e0/fbd785a89e106379b4bc683c825d7653228c0b8d59af51e51f6e74b200b5/budoux-0.10.5-py3-none-any.whl", hash = "sha256:9b23993b2c4ae1ff8efff7ffaa0fc661412d1ecdb7eac3c7c5c12398e3eed8f6", size = 115425, upload-time = "2026-12-02T04:11:08.544Z" },
+]
+
+[[package]]
 name = "catalogue"
 version = "2.0.10"
 source = { registry = "https://pypi.org/simple" }
@@ -842,6 +851,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/01/e1/2069291243c926a2ff1cd706c7f3eeb9b62144bf60f77c9fb9ff2fb26bd3/iniconfig-2.3.1.tar.gz", hash = "sha256:67f4b9c50da0dedf52af349e7749a80a9057a5031199791b906c3bb3ae878960", size = 21209, upload-time = "2026-10-06T22:48:38.076Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/56/43/4ca9e49d27a1fcf6bece6f6aec0ea46bb9112489b93d4b688fb415457bdb/iniconfig-2.3.1-py3-none-any.whl", hash = "sha256:9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7", size = 7552, upload-time = "2026-10-06T22:48:36.959Z" },
+]
+
+[[package]]
+name = "janome"
+version = "0.5.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/86/59/ef5c4e60aa5452368a19f55c8f3b86ebe675ac60a695194c1ffe322fdbae/janome-0.5.2.tar.gz", hash = "sha256:53ba04aa68f0a35410db418936460ab66764ac5621c655080c5f5a58b99f83ed", size = 19384089, upload-time = "2026-11-10T10:04:37.445Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b7/12/0866314fafc3e2a9f24ec2093b7a1524ce5df751f5447c9fd83b6650b900/janome-0.5.2-py3-none-any.whl", hash = "sha256:216c78e3f24ae5f25a20a5e3b4386432f4b85b3a4c367fb485dd849b866ce1eb", size = 19650947, upload-time = "2026-11-10T10:04:30.285Z" },
 ]
 
 [[package]]
@@ -4743,7 +4761,9 @@ source = { editable = "." }
 dependencies = [
     { name = "arabic-reshaper" },
     { name = "argostranslate" },
+    { name = "budoux" },
     { name = "deepl" },
+    { name = "janome" },
     { name = "loguru" },
     { name = "numpy" },
     { name = "opencv-python" },
@@ -4773,7 +4793,9 @@ dev = [
 requires-dist = [
     { name = "arabic-reshaper", specifier = ">=3.1.0" },
     { name = "argostranslate", specifier = ">=1.11.0" },
+    { name = "budoux", specifier = ">=0.10.5" },
     { name = "deepl", specifier = ">=2.0.0" },
+    { name = "janome", specifier = ">=0.5.2" },
     { name = "loguru", specifier = ">=0.8.0" },
     { name = "numpy", specifier = ">=2.5.5" },
     { name = "opencv-python", specifier = ">=5.1.0.95" },

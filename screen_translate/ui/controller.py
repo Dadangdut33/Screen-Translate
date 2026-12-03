@@ -94,6 +94,7 @@ if TYPE_CHECKING:
     from screen_translate.ui.pages.ocr_images_page import OCRImagesPage
     from screen_translate.ui.pages.settings_page import SettingsPage
     from screen_translate.ui.windows.capture_window import CaptureWindow
+    from screen_translate.ui.windows.dictionary_popup import DictionaryPopup
     from screen_translate.ui.windows.floating_text_window import FloatingTextWindow
     from screen_translate.ui.windows.lens_overlay import LensOverlayWindow
     from screen_translate.ui.windows.mask_window import MaskWindow
@@ -319,6 +320,7 @@ class AppController(QObject):
         self.result_window: FloatingTextWindow | None = None
         self.mask_window: MaskWindow | None = None
         self.quick_translate_popup: QuickTranslatePopup | None = None
+        self.dictionary_popup: DictionaryPopup | None = None
         self._selection_grabber: Any = None
         self.history_window: HistoryPage | None = None
         self.log_window: LogPage | None = None
@@ -1724,6 +1726,45 @@ class AppController(QObject):
             self.quick_translate_popup = QuickTranslatePopup(self)
         return self.quick_translate_popup
 
+    def _ensure_dictionary_popup(self) -> DictionaryPopup:
+        """Lazily create the floating Dictionary popover window."""
+        if self.dictionary_popup is None:
+            from screen_translate.ui.windows.dictionary_popup import DictionaryPopup
+
+            self.dictionary_popup = DictionaryPopup(self)
+        return self.dictionary_popup
+
+    def dictionary_hover_mode(self) -> bool:
+        """Return whether hover-underline single-click dictionary mode is enabled."""
+        return bool(self.settings.get("dictionary_hover_mode", True))
+
+    def set_dictionary_hover_mode(self, enabled: bool) -> None:
+        """Persist and synchronize dictionary hover mode across all open windows."""
+        flag = bool(enabled)
+        self.settings.set("dictionary_hover_mode", flag)
+        if self.main_window is not None and hasattr(self.main_window, "sync_dictionary_hover_mode"):
+            self.main_window.sync_dictionary_hover_mode(flag)
+        if self.capture_window is not None and hasattr(self.capture_window, "sync_dictionary_hover_mode"):
+            self.capture_window.sync_dictionary_hover_mode(flag)
+        for win in (self.query_window, self.result_window):
+            if win is not None and hasattr(win, "sync_dictionary_hover_mode"):
+                win.sync_dictionary_hover_mode(flag)
+
+    def lookup_dictionary_word(
+        self,
+        word: str,
+        *,
+        language: str = "auto",
+        anchor_pos: Any = None,
+    ) -> bool:
+        """Open the floating Dictionary popup for *word*."""
+        cleaned = word.strip()
+        if not cleaned:
+            return False
+        popup = self._ensure_dictionary_popup()
+        popup.lookup(cleaned, language=language, anchor_pos=anchor_pos)
+        return True
+
     def _grab_selected_text_async(self, callback: Any) -> None:
         """Capture currently selected text from the active app and invoke *callback(text)*."""
         from screen_translate.core.selection_grab import SelectionGrabber
@@ -2353,6 +2394,8 @@ class AppController(QObject):
             overlay.close()
         if self.quick_translate_popup is not None:
             self.quick_translate_popup.close()
+        if self.dictionary_popup is not None:
+            self.dictionary_popup.close()
         hotkey_mgr = getattr(self, "hotkey_manager", None)
         if hotkey_mgr is not None and hasattr(hotkey_mgr, "stop"):
             hotkey_mgr.stop()

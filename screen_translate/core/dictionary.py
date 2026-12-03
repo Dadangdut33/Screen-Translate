@@ -1,0 +1,621 @@
+"""Multilingual dictionary lookup service (no API key required).
+
+Provider chain:
+1. Jisho.org API for Japanese words (readings/furigana, parts of speech, meanings).
+2. FreeDictionaryAPI (Wiktionary-backed, 100+ languages) for language-specific entries.
+3. Wikimedia Wiktionary REST API as a broad cross-language fallback.
+
+Pure Python module (no Qt imports).
+"""
+
+from __future__ import annotations
+
+import html
+import logging
+import re
+import threading
+from dataclasses import dataclass, field
+from functools import lru_cache
+from typing import Any
+from urllib.parse import quote
+
+import requests
+
+logger = logging.getLogger(__name__)
+
+_USER_AGENT = "ScreenTranslate/1.0 (https://github.com/Dadangdut33/Screen-Translate)"
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_WHITESPACE_RE = re.compile(r"\s+")
+_JAPANESE_CHAR_RE = re.compile(r"[\u3040-\u30ff\u31f0-\u31ff\u4e00-\u9fff]")
+_KANA_RE = re.compile(r"[\u3040-\u30ff\u31f0-\u31ff]")
+_KANJI_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf々]")
+_HIRAGANA_RE = re.compile(r"[\u3040-\u309fー]")
+_KATAKANA_RE = re.compile(r"[\u30a0-\u30ff\u31f0-\u31ffー]")
+_THAI_RE = re.compile(r"[\u0e00-\u0e7f]")
+_WORD_CHAR_RE = re.compile(r"[\w'-]")
+_TOKENIZE_RE = re.compile(
+    r"[\u4e00-\u9fff\u3400-\u4dbf々]+|[\u30a0-\u30ff\u31f0-\u31ffー]+|[\u3040-\u309fー]+|[\u0e00-\u0e7f]+|[^\s\u3040-\u30ff\u31f0-\u31ff\u4e00-\u9fff\u3400-\u4dbf\u0e00-\u0e7f]+|\s+"
+)
+
+_TOKENIZER_LOCK = threading.Lock()
+_JANOME_TOKENIZER: Any = None
+_JANOME_FAILED = False
+_BUDOUX_ZH: Any = None
+_BUDOUX_TH: Any = None
+_BUDOUX_FAILED = False
+_PUNCT_STRIP = (
+    " \t\r\n.,;:!?\"'()[]{}<>«»“”\u2018\u2019—\u2013-…/\\|`~@#$%^&*+="
+    "。、\uff01\uff1f「」『』\uff08\uff09【】《》・"
+)
+
+_CACHE_LOCK = threading.Lock()
+_CACHE: dict[tuple[str, str], list[DictionaryEntry]] = {}
+_CACHE_MAX = 256
+
+
+@dataclass(slots=True)
+class DictionarySense:
+    """One definition sense with optional example sentences and synonyms."""
+
+    definition: str
+    examples: list[str] = field(default_factory=list)
+    synonyms: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class DictionaryEntry:
+    """Grouped dictionary entry for one part of speech / reading."""
+
+    word: str
+    language: str
+    part_of_speech: str = ""
+    phonetic: str = ""
+    senses: list[DictionarySense] = field(default_factory=list)
+    synonyms: list[str] = field(default_factory=list)
+    source_name: str = ""
+    source_url: str = ""
+
+
+def clean_lookup_word(raw: str) -> str:
+    """Strip surrounding punctuation and excess whitespace from a clicked/selected word."""
+    cleaned = str(raw or "").strip(_PUNCT_STRIP)
+    return _WHITESPACE_RE.sub(" ", cleaned).strip()
+
+
+def _char_script_group(ch: str) -> str:
+    if _KANJI_RE.match(ch):
+        return "kanji"
+    if _KATAKANA_RE.match(ch):
+        return "katakana"
+    if _HIRAGANA_RE.match(ch):
+        return "hiragana"
+    if _THAI_RE.match(ch):
+        return "thai"
+    if _WORD_CHAR_RE.match(ch):
+        return "word"
+    return "other"
+
+
+def _get_janome_tokenizer() -> Any:
+    global _JANOME_TOKENIZER, _JANOME_FAILED
+    if _JANOME_TOKENIZER is not None or _JANOME_FAILED:
+        return _JANOME_TOKENIZER
+    with _TOKENIZER_LOCK:
+        if _JANOME_TOKENIZER is not None or _JANOME_FAILED:
+            return _JANOME_TOKENIZER
+        try:
+            from janome.tokenizer import Tokenizer
+
+            _JANOME_TOKENIZER = Tokenizer()
+        except Exception:
+            _JANOME_FAILED = True
+            logger.debug("Janome tokenizer unavailable", exc_info=True)
+    return _JANOME_TOKENIZER
+
+
+def _get_budoux_parser(kind: str) -> Any:
+    global _BUDOUX_ZH, _BUDOUX_TH, _BUDOUX_FAILED
+    if _BUDOUX_FAILED:
+        return None
+    if kind == "zh" and _BUDOUX_ZH is not None:
+        return _BUDOUX_ZH
+    if kind == "th" and _BUDOUX_TH is not None:
+        return _BUDOUX_TH
+    with _TOKENIZER_LOCK:
+        try:
+            import budoux
+
+            if kind == "zh" and _BUDOUX_ZH is None:
+                _BUDOUX_ZH = budoux.load_default_simplified_chinese_parser()
+            elif kind == "th" and _BUDOUX_TH is None:
+                _BUDOUX_TH = budoux.load_default_thai_parser()
+        except Exception:
+            _BUDOUX_FAILED = True
+            logger.debug("BudouX parser unavailable", exc_info=True)
+    return _BUDOUX_ZH if kind == "zh" else _BUDOUX_TH
+
+
+@lru_cache(maxsize=256)
+def _tokenize_line_cached(text: str) -> tuple[tuple[str, int, int, str], ...]:
+    """Tokenize one line into ``(surface, start, end, lookup_form)`` tuples.
+
+    Uses Janome for Japanese (real morphological words + dictionary base form),
+    BudouX for Chinese and Thai, and fast regex for space-separated scripts.
+    """
+    if not text:
+        return ()
+
+    # Japanese: any text containing Hiragana or Katakana
+    if _KANA_RE.search(text):
+        tok = _get_janome_tokenizer()
+        if tok is not None:
+            spans: list[tuple[str, int, int, str]] = []
+            offset = 0
+            try:
+                for token in tok.tokenize(text):
+                    surface = str(token.surface)
+                    idx = text.find(surface, offset)
+                    if idx < 0:
+                        idx = offset
+                    end = idx + len(surface)
+                    offset = end
+                    base = str(getattr(token, "base_form", "") or "").strip()
+                    lookup = base if base and base != "*" else surface
+                    spans.append((surface, idx, end, lookup))
+                return tuple(spans)
+            except Exception:
+                logger.debug("Janome tokenization failed; falling back", exc_info=True)
+
+    # Chinese (Hanzi without Kana) or Thai via Google BudouX
+    if _KANJI_RE.search(text) and not _KANA_RE.search(text):
+        parser = _get_budoux_parser("zh")
+        if parser is not None:
+            spans = []
+            offset = 0
+            for chunk in parser.parse(text):
+                end = offset + len(chunk)
+                spans.append((chunk, offset, end, chunk))
+                offset = end
+            return tuple(spans)
+
+    if _THAI_RE.search(text):
+        parser = _get_budoux_parser("th")
+        if parser is not None:
+            spans = []
+            offset = 0
+            for chunk in parser.parse(text):
+                end = offset + len(chunk)
+                spans.append((chunk, offset, end, chunk))
+                offset = end
+            return tuple(spans)
+
+    return ()
+
+
+def segment_word_at_index(text: str, index: int) -> tuple[str, int, int] | None:
+    """Extract a smart word span ``(lookup_word, start, end)`` around *index* in *text*.
+
+    Uses real morphological tokenization (Janome for Japanese, BudouX for Chinese/Thai)
+    when available, falling back to script-run segmentation for space-separated languages.
+    """
+    if not text:
+        return None
+    n = len(text)
+    pos = max(0, min(index, n - 1))
+
+    # 1. Morphological / ML tokenization for Japanese, Chinese, and Thai
+    tokens = _tokenize_line_cached(text)
+    if tokens:
+        for surface, start, end, lookup in tokens:
+            if start <= pos < end:
+                cleaned = clean_lookup_word(lookup) or clean_lookup_word(surface)
+                if not cleaned:
+                    return None
+                lead = len(surface) - len(surface.lstrip(_PUNCT_STRIP))
+                trail = len(surface) - len(surface.rstrip(_PUNCT_STRIP))
+                span_start = start + lead
+                span_end = max(span_start + 1, end - trail)
+                return cleaned, span_start, span_end
+
+    # 2. Standard word segmentation for space-separated languages
+    group = _char_script_group(text[pos])
+    if group == "other" and pos > 0:
+        prev_group = _char_script_group(text[pos - 1])
+        if prev_group != "other":
+            pos -= 1
+            group = prev_group
+    if group == "other":
+        return None
+
+    start = pos
+    while start > 0 and _char_script_group(text[start - 1]) == group:
+        start -= 1
+    end = pos + 1
+    while end < n and _char_script_group(text[end]) == group:
+        end += 1
+
+    raw = text[start:end]
+    cleaned = clean_lookup_word(raw)
+    if not cleaned:
+        return None
+    lead = len(raw) - len(raw.lstrip(_PUNCT_STRIP))
+    trail = len(raw) - len(raw.rstrip(_PUNCT_STRIP))
+    span_start = start + lead
+    span_end = max(span_start + 1, end - trail)
+    return cleaned, span_start, span_end
+
+
+def split_text_tokens(text: str) -> list[str]:
+    """Split text into displayable word tokens (Janome for Japanese, BudouX for Chinese/Thai)."""
+    raw = str(text or "")
+    if not raw:
+        return []
+    tokens = _tokenize_line_cached(raw)
+    if tokens:
+        return [surface for surface, _s, _e, _l in tokens]
+    return _TOKENIZE_RE.findall(raw)
+
+
+def normalize_dict_lang(lang: str) -> str:
+    """Normalize a translation language code like 'zh-CN' or 'auto' for dictionary APIs."""
+    code = str(lang or "").strip().lower().replace("_", "-")
+    if not code or code == "auto":
+        return "auto"
+    aliases = {
+        "zh-cn": "zh",
+        "zh-tw": "zh",
+        "zh-hans": "zh",
+        "zh-hant": "zh",
+        "pt-br": "pt",
+        "pt-pt": "pt",
+        "fr-ca": "fr",
+        "iw": "he",
+        "jw": "jv",
+        "jpn": "ja",
+        "eng": "en",
+        "ind": "id",
+        "kor": "ko",
+        "spa": "es",
+        "fra": "fr",
+        "deu": "de",
+        "rus": "ru",
+    }
+    if code in aliases:
+        return aliases[code]
+    if "-" in code:
+        return code.split("-", 1)[0]
+    return code
+
+
+def _strip_html(raw: str) -> str:
+    text = _HTML_TAG_RE.sub("", str(raw or ""))
+    text = html.unescape(text)
+    return _WHITESPACE_RE.sub(" ", text).strip()
+
+
+def _has_japanese(text: str) -> bool:
+    return bool(_JAPANESE_CHAR_RE.search(text))
+
+
+def _query_jisho(
+    word: str,
+    *,
+    proxies: dict[str, str] | None = None,
+    timeout: float = 10.0,
+) -> list[DictionaryEntry]:
+    """Query Jisho.org for Japanese readings, parts of speech, and English meanings."""
+    url = f"https://jisho.org/api/v1/search/words?keyword={quote(word)}"
+    try:
+        resp = requests.get(
+            url,
+            headers={"User-Agent": _USER_AGENT},
+            proxies=proxies,
+            timeout=timeout,
+        )
+        if not resp.ok:
+            return []
+        payload = resp.json()
+    except (requests.RequestException, ValueError):
+        return []
+
+    items = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(items, list) or not items:
+        return []
+
+    entries: list[DictionaryEntry] = []
+    source_url = f"https://jisho.org/search/{quote(word)}"
+    for item in items[:3]:
+        if not isinstance(item, dict):
+            continue
+        jp_list = item.get("japanese") or []
+        headword = word
+        reading = ""
+        if isinstance(jp_list, list) and jp_list and isinstance(jp_list[0], dict):
+            headword = str(jp_list[0].get("word") or jp_list[0].get("reading") or word)
+            reading = str(jp_list[0].get("reading") or "")
+            if reading == headword:
+                reading = ""
+
+        jlpt = item.get("jlpt") or []
+        jlpt_tag = f" ({', '.join(str(x).upper() for x in jlpt[:2])})" if isinstance(jlpt, list) and jlpt else ""
+
+        raw_senses = item.get("senses") or []
+        senses: list[DictionarySense] = []
+        pos_seen: list[str] = []
+        for s in raw_senses[:6]:
+            if not isinstance(s, dict):
+                continue
+            defs = [str(d).strip() for d in (s.get("english_definitions") or []) if str(d).strip()]
+            if not defs:
+                continue
+            parts = [str(p).strip() for p in (s.get("parts_of_speech") or []) if str(p).strip()]
+            for p in parts:
+                if p not in pos_seen:
+                    pos_seen.append(p)
+            senses.append(DictionarySense(definition="; ".join(defs)))
+
+        if senses:
+            entries.append(
+                DictionaryEntry(
+                    word=headword,
+                    language="Japanese",
+                    part_of_speech=", ".join(pos_seen[:2]) + jlpt_tag,
+                    phonetic=reading,
+                    senses=senses,
+                    source_name="Jisho.org",
+                    source_url=source_url,
+                )
+            )
+    return entries
+
+
+def _query_freedictionaryapi(
+    word: str,
+    lang: str,
+    *,
+    proxies: dict[str, str] | None = None,
+    timeout: float = 10.0,
+) -> list[DictionaryEntry]:
+    """Query freedictionaryapi.com (Wiktionary-backed, 100+ languages)."""
+    url = f"https://freedictionaryapi.com/api/v1/entries/{quote(lang)}/{quote(word)}"
+    try:
+        resp = requests.get(
+            url,
+            headers={"User-Agent": _USER_AGENT},
+            proxies=proxies,
+            timeout=timeout,
+        )
+        if not resp.ok:
+            return []
+        payload = resp.json()
+    except (requests.RequestException, ValueError):
+        return []
+
+    raw_entries = payload.get("entries") if isinstance(payload, dict) else None
+    if not isinstance(raw_entries, list) or not raw_entries:
+        return []
+
+    display_word = str(payload.get("word") or word)
+    source_url = f"https://en.wiktionary.org/wiki/{quote(display_word)}"
+    entries: list[DictionaryEntry] = []
+
+    for raw in raw_entries[:5]:
+        if not isinstance(raw, dict):
+            continue
+        lang_obj = raw.get("language")
+        lang_name = (
+            str(lang_obj.get("name") or lang.upper())
+            if isinstance(lang_obj, dict)
+            else lang.upper()
+        )
+        pos = str(raw.get("partOfSpeech") or "").strip()
+
+        phonetic = ""
+        prons = raw.get("pronunciations")
+        if isinstance(prons, list):
+            for p in prons:
+                if isinstance(p, dict) and str(p.get("text") or "").strip():
+                    phonetic = str(p["text"]).strip()
+                    break
+
+        senses: list[DictionarySense] = []
+        raw_senses = raw.get("senses")
+        if isinstance(raw_senses, list):
+            for s in raw_senses:
+                if not isinstance(s, dict):
+                    continue
+                defn = _strip_html(str(s.get("definition") or ""))
+                examples = [
+                    _strip_html(str(ex))
+                    for ex in (s.get("examples") or [])[:2]
+                    if _strip_html(str(ex))
+                ]
+                syns = [
+                    str(syn).strip()
+                    for syn in (s.get("synonyms") or [])[:6]
+                    if str(syn).strip()
+                ]
+                if defn:
+                    senses.append(DictionarySense(definition=defn, examples=examples, synonyms=syns))
+                # Include top subsenses when a parent sense is just a broad category
+                subs = s.get("subsenses")
+                if isinstance(subs, list):
+                    for sub in subs[:3]:
+                        if not isinstance(sub, dict):
+                            continue
+                        sub_def = _strip_html(str(sub.get("definition") or ""))
+                        if sub_def:
+                            sub_ex = [
+                                _strip_html(str(ex))
+                                for ex in (sub.get("examples") or [])[:1]
+                                if _strip_html(str(ex))
+                            ]
+                            senses.append(DictionarySense(definition=sub_def, examples=sub_ex))
+                if len(senses) >= 6:
+                    break
+
+        entry_syns = [
+            str(syn).strip()
+            for syn in (raw.get("synonyms") or [])[:8]
+            if str(syn).strip()
+        ]
+        if senses:
+            entries.append(
+                DictionaryEntry(
+                    word=display_word,
+                    language=lang_name,
+                    part_of_speech=pos,
+                    phonetic=phonetic,
+                    senses=senses[:6],
+                    synonyms=entry_syns,
+                    source_name="Wiktionary (FreeDictionaryAPI)",
+                    source_url=source_url,
+                )
+            )
+    return entries
+
+
+def _query_wiktionary_rest(
+    word: str,
+    lang: str,
+    *,
+    proxies: dict[str, str] | None = None,
+    timeout: float = 10.0,
+) -> list[DictionaryEntry]:
+    """Query Wikimedia's official Wiktionary REST API as a cross-language fallback."""
+    url = f"https://en.wiktionary.org/api/rest_v1/page/definition/{quote(word)}"
+    try:
+        resp = requests.get(
+            url,
+            headers={"User-Agent": _USER_AGENT},
+            proxies=proxies,
+            timeout=timeout,
+        )
+        if not resp.ok:
+            return []
+        payload = resp.json()
+    except (requests.RequestException, ValueError):
+        return []
+
+    if not isinstance(payload, dict) or not payload:
+        return []
+
+    source_url = f"https://en.wiktionary.org/wiki/{quote(word)}"
+    keys_to_read: list[str] = []
+    if lang != "auto" and lang in payload:
+        keys_to_read = [lang]
+    else:
+        # Prefer English first if present, then up to 2 other languages
+        if "en" in payload:
+            keys_to_read.append("en")
+        for k in payload:
+            if k not in keys_to_read and k != "other":
+                keys_to_read.append(k)
+            if len(keys_to_read) >= 3:
+                break
+        if not keys_to_read and "other" in payload:
+            keys_to_read.append("other")
+
+    entries: list[DictionaryEntry] = []
+    for k in keys_to_read:
+        sections = payload.get(k)
+        if not isinstance(sections, list):
+            continue
+        for sec in sections[:4]:
+            if not isinstance(sec, dict):
+                continue
+            pos = str(sec.get("partOfSpeech") or "").strip()
+            lang_name = str(sec.get("language") or k.upper()).strip()
+            raw_defs = sec.get("definitions") or []
+            senses: list[DictionarySense] = []
+            for d in raw_defs[:5]:
+                if not isinstance(d, dict):
+                    continue
+                defn = _strip_html(str(d.get("definition") or ""))
+                if not defn:
+                    continue
+                examples = [
+                    _strip_html(str(ex))
+                    for ex in (d.get("examples") or [])[:2]
+                    if _strip_html(str(ex))
+                ]
+                senses.append(DictionarySense(definition=defn, examples=examples))
+            if senses:
+                entries.append(
+                    DictionaryEntry(
+                        word=word,
+                        language=lang_name,
+                        part_of_speech=pos,
+                        senses=senses,
+                        source_name="Wiktionary",
+                        source_url=source_url,
+                    )
+                )
+    return entries
+
+
+def wiktionary_search_url(word: str) -> str:
+    """Return a direct Wiktionary URL for *word*."""
+    return f"https://en.wiktionary.org/wiki/{quote(word)}"
+
+
+def clear_dictionary_cache() -> None:
+    """Clear the in-memory dictionary lookup cache."""
+    with _CACHE_LOCK:
+        _CACHE.clear()
+
+
+def lookup_dictionary(
+    word: str,
+    language: str = "auto",
+    *,
+    proxies: dict[str, str] | None = None,
+    timeout: float = 10.0,
+) -> list[DictionaryEntry]:
+    """Look up *word* in free multilingual dictionary APIs with session caching."""
+    cleaned = clean_lookup_word(word)
+    if not cleaned:
+        return []
+    norm_lang = normalize_dict_lang(language)
+    cache_key = (norm_lang, cleaned.lower())
+
+    with _CACHE_LOCK:
+        if cache_key in _CACHE:
+            return list(_CACHE[cache_key])
+
+    entries: list[DictionaryEntry] = []
+    candidates = [cleaned]
+    if cleaned.lower() != cleaned:
+        candidates.append(cleaned.lower())
+
+    # 1. Japanese specialist (Jisho.org) when language is Japanese or word has Kana/Kanji
+    if norm_lang == "ja" or (norm_lang == "auto" and _has_japanese(cleaned)):
+        entries = _query_jisho(cleaned, proxies=proxies, timeout=timeout)
+
+    # 2. FreeDictionaryAPI (100+ languages) when a concrete language is known
+    if not entries and norm_lang != "auto":
+        for cand in candidates:
+            entries = _query_freedictionaryapi(cand, norm_lang, proxies=proxies, timeout=timeout)
+            if entries:
+                break
+
+    # 3. Wikimedia Wiktionary REST API (broad cross-language fallback, great for 'auto')
+    if not entries:
+        for cand in candidates:
+            entries = _query_wiktionary_rest(cand, norm_lang, proxies=proxies, timeout=timeout)
+            if entries:
+                break
+
+    # 4. Final fallback: FreeDictionaryAPI English for ASCII words when lang was 'auto'
+    if not entries and norm_lang == "auto" and cleaned.isascii():
+        for cand in candidates:
+            entries = _query_freedictionaryapi(cand, "en", proxies=proxies, timeout=timeout)
+            if entries:
+                break
+
+    with _CACHE_LOCK:
+        if len(_CACHE) >= _CACHE_MAX:
+            _CACHE.pop(next(iter(_CACHE)))
+        _CACHE[cache_key] = list(entries)
+
+    return entries

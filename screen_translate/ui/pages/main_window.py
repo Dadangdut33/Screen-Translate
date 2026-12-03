@@ -7,7 +7,7 @@ from functools import lru_cache
 from typing import TYPE_CHECKING
 
 import pycountry
-from PyQt6.QtCore import QObject, QRunnable, QSize, Qt, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QObject, QPoint, QRunnable, QSize, Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QCloseEvent, QIcon, QResizeEvent, QShowEvent
 from PyQt6.QtWidgets import (
     QHBoxLayout,
@@ -16,18 +16,17 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QSplitter,
     QSystemTrayIcon,
-    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 from qfluentwidgets import (
-    CheckBox,
     ComboBox,
     FluentWindow,
     IndeterminateProgressBar,
     MessageBox,
     NavigationItemPosition,
     SmoothScrollArea,
+    ToggleToolButton,
     ToolButton,
 )
 from qfluentwidgets import (
@@ -39,8 +38,8 @@ from screen_translate import __version__
 from screen_translate.core.ocr.catalog import VISION_ENGINE
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
-from screen_translate.ui.widgets import SuggestionComboBox
-from screen_translate.ui.widgets.icons import load_qta_icon
+from screen_translate.ui.widgets import DictionaryTextEdit, SuggestionComboBox
+from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
 
 if TYPE_CHECKING:
     from screen_translate.core.translation.base import TranslationBackend
@@ -445,25 +444,38 @@ class MainWindow(FluentWindow):
         )
         self.btn_language_help.setObjectName("WorkspaceActionButton")
         self.btn_language_help.setToolTip("Explain OCR compatibility markers")
-        self.btn_language_help.setFixedSize(38, 38)
+        self.btn_language_help.setFixedSize(36, 36)
         self.btn_language_help.setIconSize(QSize(18, 18))
         languages_layout.addWidget(self.btn_language_help)
 
-        self.chk_no_translation = CheckBox("OCR Only", languages)
-        self.chk_no_translation.setToolTip(
-            "Skip translation and extract text only (OCR-only mode)"
-        )
+        self.btn_dict_mode = ToggleToolButton(languages)
+        self.btn_dict_mode.setObjectName("WorkspaceActionButton")
+        self.btn_dict_mode.setFixedSize(36, 36)
+        self.btn_dict_mode.setIconSize(QSize(18, 18))
+        dict_on = bool(self.controller.settings.get("dictionary_hover_mode", True))
+        self.btn_dict_mode.setChecked(dict_on)
+        self._refresh_dict_mode_icon(dict_on)
+        self._update_dict_mode_tooltip(dict_on)
+        languages_layout.addWidget(self.btn_dict_mode)
+
+        self.chk_no_translation = ToggleToolButton(languages)
+        self.chk_no_translation.setObjectName("WorkspaceActionButton")
+        self.chk_no_translation.setFixedSize(36, 36)
+        self.chk_no_translation.setIconSize(QSize(18, 18))
+        self._refresh_no_translation_icon(False)
         languages_layout.addWidget(self.chk_no_translation)
         layout.addWidget(controls)
         layout.addWidget(languages)
 
         splitter = QSplitter(Qt.Orientation.Vertical)
 
-        self.tb_query = QTextEdit()
+        self.tb_query = DictionaryTextEdit()
+        self.tb_query.set_dictionary_hover_mode(dict_on)
         self.tb_query.setPlaceholderText("Paste or type text here to translate…")
         self.tb_query.setAcceptRichText(False)
 
-        self.tb_result = QTextEdit()
+        self.tb_result = DictionaryTextEdit()
+        self.tb_result.set_dictionary_hover_mode(dict_on)
         self.tb_result.setPlaceholderText("Translation result will appear here…")
         self.tb_result.setReadOnly(False)
 
@@ -684,6 +696,9 @@ class MainWindow(FluentWindow):
         self.btn_swap.clicked.connect(self._swap_languages)
         self.btn_clear.clicked.connect(self._clear_text)
         self.btn_language_help.clicked.connect(self._show_language_help)
+        self.btn_dict_mode.toggled.connect(self._on_dict_mode_toggled)
+        self.tb_query.word_clicked.connect(self._on_query_word_clicked)
+        self.tb_result.word_clicked.connect(self._on_result_word_clicked)
         self.cb_engine.committed.connect(self._on_engine_changed)
         self.chk_no_translation.toggled.connect(self._on_no_translation_toggled)
         self.cb_source.committed.connect(self._on_source_changed)
@@ -719,6 +734,7 @@ class MainWindow(FluentWindow):
         self.chk_no_translation.blockSignals(True)
         self.chk_no_translation.setChecked(no_translation)
         self.chk_no_translation.blockSignals(False)
+        self._refresh_no_translation_icon(no_translation)
 
         self.cb_engine.blockSignals(True)
         self.cb_engine.clear()
@@ -1114,9 +1130,21 @@ class MainWindow(FluentWindow):
         if self.controller.capture_window is not None:
             self.controller.capture_window.refresh_appearance()
 
+    def _refresh_no_translation_icon(self, no_translation: bool) -> None:
+        icon_name = "mdi6.translate-off"
+        self.chk_no_translation.setIcon(
+            load_primary_qta_icon(icon_name) if no_translation else load_qta_icon(icon_name)
+        )
+        self.chk_no_translation.setToolTip(
+            "OCR Only (No Translation): ON (click to re-enable translation)"
+            if no_translation
+            else "OCR Only (No Translation): OFF (click to skip translation and extract text only)"
+        )
+
     @pyqtSlot(bool)
     def _on_no_translation_toggled(self, checked: bool) -> None:
-        """Toggle OCR-only (no translation) mode from the workspace checkbox."""
+        """Toggle OCR-only (no translation) mode from the workspace toggle button."""
+        self._refresh_no_translation_icon(bool(checked))
         if checked:
             self.controller.set_translation_disabled(True)
         else:
@@ -1175,6 +1203,56 @@ class MainWindow(FluentWindow):
         self._persist_selected_language(self.cb_source, "sourceLang")
         self._persist_selected_language(self.cb_target, "targetLang")
         self.refresh_ocr_compatibility_state()
+
+    def _refresh_dict_mode_icon(self, enabled: bool) -> None:
+        icon_name = "mdi6.book-open-page-variant-outline"
+        self.btn_dict_mode.setIcon(
+            load_primary_qta_icon(icon_name) if enabled else load_qta_icon(icon_name)
+        )
+
+    def sync_dictionary_hover_mode(self, enabled: bool) -> None:
+        """Keep Main Window's dictionary toggle and text boxes synced with external changes."""
+        flag = bool(enabled)
+        self.btn_dict_mode.blockSignals(True)
+        self.btn_dict_mode.setChecked(flag)
+        self.btn_dict_mode.blockSignals(False)
+        self.tb_query.set_dictionary_hover_mode(flag)
+        self.tb_result.set_dictionary_hover_mode(flag)
+        self._refresh_dict_mode_icon(flag)
+        self._update_dict_mode_tooltip(flag)
+
+    def _update_dict_mode_tooltip(self, enabled: bool) -> None:
+        if enabled:
+            self.btn_dict_mode.setToolTip(
+                "Dictionary hover mode: ON (hover to underline & click any word for definition; "
+                "click to turn off and use Ctrl+Click instead)"
+            )
+        else:
+            self.btn_dict_mode.setToolTip(
+                "Dictionary hover mode: OFF (hold Ctrl+Click or right-click any word for definition; "
+                "click to enable hover-underline)"
+            )
+
+    @pyqtSlot(bool)
+    def _on_dict_mode_toggled(self, checked: bool) -> None:
+        enabled = bool(checked)
+        if hasattr(self.controller, "set_dictionary_hover_mode"):
+            self.controller.set_dictionary_hover_mode(enabled)
+        else:
+            self.controller.settings.set("dictionary_hover_mode", enabled)
+            self.sync_dictionary_hover_mode(enabled)
+
+    @pyqtSlot(str, QPoint)
+    def _on_query_word_clicked(self, word: str, global_pos: QPoint) -> None:
+        lang = str(self.cb_source.currentData() or self.controller.settings.get("sourceLang", "auto"))
+        if hasattr(self.controller, "lookup_dictionary_word"):
+            self.controller.lookup_dictionary_word(word, language=lang, anchor_pos=global_pos)
+
+    @pyqtSlot(str, QPoint)
+    def _on_result_word_clicked(self, word: str, global_pos: QPoint) -> None:
+        lang = str(self.cb_target.currentData() or self.controller.settings.get("targetLang", "en"))
+        if hasattr(self.controller, "lookup_dictionary_word"):
+            self.controller.lookup_dictionary_word(word, language=lang, anchor_pos=global_pos)
 
     @pyqtSlot()
     def _clear_text(self) -> None:
