@@ -680,3 +680,45 @@ def test_mask_window_hotkey_and_ipc_toggle(app, monkeypatch, tmp_path):
         mask.deleteLater()
         app.processEvents()
 
+
+def test_capture_live_monitoring_hotkey_and_ipc_toggle(app, monkeypatch, tmp_path):
+    from screen_translate.ui.controller import AppController
+    from screen_translate.ui.windows.capture_window import CaptureWindow
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    settings = SettingsManager()
+    by_action = {b["action"]: b for b in hotkeys.default_hotkey_bindings()}
+    assert "capture_live_toggle" in by_action
+    assert by_action["capture_live_toggle"]["shortcut"] == "ctrl+alt+l"
+    assert by_action["capture_live_toggle"]["enabled"] is False
+    assert hotkeys.HOTKEY_ACTION_CLI["capture_live_toggle"] == "capture-live-toggle"
+
+    ctrl = AppController(settings)
+    cap = CaptureWindow(ctrl)
+    ctrl.capture_window = cap
+    ctrl.capture_unavailable_reason = lambda *_a, **_kw: ""  # type: ignore[method-assign]
+    cap.trigger_capture = Mock()  # type: ignore[method-assign]
+    try:
+        assert not cap.is_live_monitoring()
+        res = handle_ipc_request(ctrl, {"action": "capture-live-toggle"})
+        assert res["ok"] is True
+        app.processEvents()
+        assert cap.isVisible()
+        assert cap.is_live_monitoring()
+
+        assert (
+            ctrl.execute_task_binding(
+                {"action": "capture_live_toggle", "shortcut": "ctrl+alt+l", "enabled": True}
+            )
+            is True
+        )
+        assert not cap.is_live_monitoring()
+    finally:
+        cap.set_live_monitoring(False)
+        cap._live_timer.stop()
+        cap._hover_leave_timer.stop()
+        ctrl.capture_window = None
+        cap.close()
+        cap.deleteLater()
+        app.processEvents()
+

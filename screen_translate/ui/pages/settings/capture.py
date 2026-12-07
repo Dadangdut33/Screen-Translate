@@ -268,6 +268,77 @@ def build_capture_page(dialog: Any) -> QWidget:
     )
     vl.addWidget(grp_overlay)
 
+    grp_live = SettingsCardGroup("Live Monitoring", w)
+    live_interval_spin = SpinBox()
+    live_interval_spin.setRange(300, 10000)
+    live_interval_spin.setSingleStep(100)
+    live_interval_spin.setSuffix(" ms")
+    live_interval_spin.setValue(
+        max(300, min(10000, int(dialog.s.get("capture_window_live_interval_ms", 1000))))
+    )
+
+    def _on_live_interval_changed(val: int) -> None:
+        dialog.s.set("capture_window_live_interval_ms", int(val))
+        refresh_capture_window_ui(dialog)
+
+    live_interval_spin.valueChanged.connect(_on_live_interval_changed)
+
+    live_output_combo = ComboBox()
+    for label, mode_id in (
+        ("OCR and Translate", "translate"),
+        ("Translate Overlay (Lens)", "lens"),
+        ("OCR Only", "ocr_only"),
+    ):
+        live_output_combo.addItem(label, userData=mode_id)
+    saved_live_mode = str(dialog.s.get("capture_window_live_output_mode", "translate"))
+    live_output_combo.setCurrentIndex(max(0, live_output_combo.findData(saved_live_mode)))
+    live_output_combo.currentIndexChanged.connect(
+        lambda _i: (
+            dialog.s.set(
+                "capture_window_live_output_mode",
+                str(live_output_combo.currentData() or "translate"),
+            ),
+            refresh_capture_window_ui(dialog),
+        )
+    )
+
+    live_threshold_spin = SpinBox()
+    live_threshold_spin.setRange(1, 30)
+    live_threshold_spin.setSuffix("%")
+    live_threshold_spin.setValue(
+        max(1, min(30, int(dialog.s.get("capture_window_live_threshold_pct", 3))))
+    )
+    live_threshold_spin.valueChanged.connect(
+        lambda val: dialog.s.set("capture_window_live_threshold_pct", int(val))
+    )
+
+    grp_live.addSettingCards(
+        [
+            WidgetSettingCard(
+                load_qta_icon("mdi6.radar"),
+                "Live output action",
+                "Choose whether Live Monitoring translates into windows, overlays Lens inside the capture frame, or copies OCR text only.",
+                live_output_combo,
+                grp_live,
+            ),
+            WidgetSettingCard(
+                load_qta_icon("mdi6.timer-outline"),
+                "Check interval",
+                "How frequently Live Monitoring inspects the capture region for visual changes.",
+                live_interval_spin,
+                grp_live,
+            ),
+            WidgetSettingCard(
+                load_qta_icon("mdi6.tune-variant"),
+                "Change threshold",
+                "Minimum percentage of changed pixels required to trigger a new OCR & translation pass.",
+                live_threshold_spin,
+                grp_live,
+            ),
+        ]
+    )
+    vl.addWidget(grp_live)
+
     grp_visibility = SettingsCardGroup("Window Visibility", w)
     grp_visibility.addSettingCards(
         [

@@ -1054,3 +1054,149 @@ def test_vision_openrouter_free_preset_confirmation_and_full_window_modal_parent
         top_win.deleteLater()
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         app.processEvents()
+
+
+def test_floating_window_set_region_visible_and_repositions_window(controller, app):
+    from screen_translate.ui.windows.capture_window import CaptureWindow
+
+    controller.settings.set("capture_mode", "Floating Window")
+    win = CaptureWindow(controller)
+    controller.capture_window = win
+    try:
+        controller.capture_unavailable_reason = lambda *_a, **_kw: ""  # type: ignore[method-assign]
+        win.resize(620, 180)
+        win.move(50, 60)
+        win._hovered = True
+        win.show()
+        win._update_controls_visibility()
+        app.processEvents()
+
+        # Set Region is available even in Floating Window mode (both full and compact)
+        assert win._btn_set_region.isVisible()
+        assert not win._btn_set_region_icon.isVisible()
+        win.resize(300, 120)
+        app.processEvents()
+        assert not win._btn_set_region.isVisible()
+        assert win._btn_set_region_icon.isVisible()
+
+        # Canceling region selection preserves the Floating Window's current geometry
+        controller.set_capture_region(QRect(300, 300, 500, 200))
+        win.setGeometry(QRect(60, 70, 320, 140))
+        assert controller.start_capture_region_selection() is True
+        assert not win.isVisible()
+        controller.finish_capture_region_selection()
+        app.processEvents()
+        assert win.isVisible()
+        assert win.geometry() == QRect(60, 70, 320, 140)
+
+        # Confirming a new region repositions and resizes Floating Window to that selection
+        assert controller.start_capture_region_selection() is True
+        chosen = QRect(140, 160, 480, 210)
+        controller.set_capture_region(chosen)
+        controller.finish_capture_region_selection()
+        app.processEvents()
+        assert win.geometry() == chosen
+        assert win.isVisible()
+    finally:
+        win._live_timer.stop()
+        win._hover_leave_timer.stop()
+        controller.capture_window = None
+        win.close()
+        win.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
+def test_capture_window_live_monitoring_toggle_diff_and_dedup(controller, app, monkeypatch):
+    from unittest.mock import Mock
+
+    from screen_translate.ui import screen_capture as sc_mod
+    from screen_translate.ui.windows import capture_window as cw_mod
+    from screen_translate.ui.windows.capture_window import CaptureWindow
+
+    controller.capture_unavailable_reason = lambda *_a, **_kw: ""  # type: ignore[method-assign]
+    controller.ocr.busy = False
+    win = CaptureWindow(controller)
+    controller.capture_window = win
+    try:
+        win.resize(620, 180)
+        win.show()
+        win._hovered = True
+        win._update_controls_visibility()
+        app.processEvents()
+
+        # Live toggle button & context menu items exist
+        assert win._btn_live.isVisible()
+        assert not win._btn_live_icon.isVisible()
+        menu = win._build_context_menu()
+        labels = [act.text() for act in menu.actions() if act.text()]
+        assert "Live Monitoring (Auto Capture)" in labels
+        assert "Live Monitoring Options" in labels
+
+        # Frame diff helper catches subtitle text additions while ignoring identical frames
+        blank = Image.new("RGB", (320, 100), (20, 20, 20))
+        with_sub = Image.new("RGB", (320, 100), (20, 20, 20))
+        for x in range(40, 280):
+            for y in range(40, 72):
+                with_sub.putpixel((x, y), (245, 245, 245))
+        sig_a = sc_mod.compute_frame_signature(blank)
+        sig_b = sc_mod.compute_frame_signature(with_sub)
+        assert sc_mod.frame_changed_percent(sig_a, sig_a) == pytest.approx(0.0)
+        assert sc_mod.frame_changed_percent(sig_a, sig_b) >= 3.0
+
+        # Toggling Live ON enables timer, paints LIVE badge cleanly, and runs immediate initial capture
+        spy_trigger = Mock()
+        win.trigger_capture = spy_trigger  # type: ignore[method-assign]
+        win._btn_live.click()
+        app.processEvents()
+        assert win.is_live_monitoring() is True
+        assert win._live_timer.isActive()
+        assert not win.grab().isNull()
+
+        # Initial queued capture runs without stealing focus
+        assert spy_trigger.call_count == 1
+        assert spy_trigger.call_args.kwargs.get("live") is True
+
+        # Simulate idle probe ticks: identical frame should not re-trigger; changed frame should
+        win._hovered = False
+        win._update_controls_visibility()
+        win._live_job_in_flight = False
+        frames = iter([blank, blank, with_sub])
+        monkeypatch.setattr(cw_mod, "capture_rect_image", lambda *_a, **_kw: next(frames))
+        win._on_live_tick()  # Baseline probe (blank)
+        assert spy_trigger.call_count == 1
+        win._on_live_tick()  # Unchanged (blank -> blank)
+        assert spy_trigger.call_count == 1
+        win._on_live_tick()  # Changed (blank -> with_sub)
+        assert spy_trigger.call_count == 2
+
+        # Controller skips duplicate OCR text and suppresses error modals in live context
+        run_translation_spy = Mock()
+        show_crit_spy = Mock()
+        controller.run_translation = run_translation_spy  # type: ignore[method-assign]
+        controller._show_critical = show_crit_spy  # type: ignore[method-assign]
+        controller._active_task_context = {"live_monitoring": True}
+        controller._pending_ocr_translate = True
+        controller._on_ocr_done("Hello world")
+        assert run_translation_spy.call_count == 1
+        controller._active_task_context = {"live_monitoring": True}
+        controller._pending_ocr_translate = True
+        controller._on_ocr_done("Hello world")
+        assert run_translation_spy.call_count == 1
+        controller._active_task_context = {"live_monitoring": True}
+        controller._on_ocr_error("transient error")
+        show_crit_spy.assert_not_called()
+
+        # Toggling OFF stops timer cleanly
+        win.set_live_monitoring(False)
+        assert not win.is_live_monitoring()
+        assert not win._live_timer.isActive()
+    finally:
+        win.set_live_monitoring(False)
+        win._live_timer.stop()
+        win._hover_leave_timer.stop()
+        controller.capture_window = None
+        win.close()
+        win.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()

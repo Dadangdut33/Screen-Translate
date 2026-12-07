@@ -150,6 +150,28 @@ def pixmap_to_pil(pixmap: QPixmap) -> object | None:
         return None
 
 
+def compute_frame_signature(
+    image: Any,
+    size: tuple[int, int] = (64, 32),
+) -> bytes:
+    """Return a compact grayscale thumbnail signature for fast live-change detection."""
+    thumb = image.convert("L").resize(size, Image.Resampling.BILINEAR)
+    return bytes(thumb.tobytes())
+
+
+def frame_changed_percent(
+    prev_sig: bytes | None,
+    curr_sig: bytes | None,
+    *,
+    pixel_delta: int = 14,
+) -> float:
+    """Return percentage (0.0-100.0) of sampled pixels differing by more than *pixel_delta*."""
+    if not prev_sig or not curr_sig or len(prev_sig) != len(curr_sig):
+        return 100.0
+    changed = sum(1 for a, b in zip(prev_sig, curr_sig, strict=True) if abs(a - b) > pixel_delta)
+    return (changed / len(curr_sig)) * 100.0
+
+
 def captured_dir() -> Path:
     """Return the application's captured-images directory (defaults to ``<settings_dir>/captured``)."""
     from screen_translate.config.settings import resolve_saved_images_directory

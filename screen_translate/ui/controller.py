@@ -351,6 +351,9 @@ class AppController(QObject):
         self._pending_lens_blocks: list[OCRTextBlock] = []
         self._pending_lens_in_capture_window: bool = False
         self._capture_window_was_visible_before_region: bool = False
+        self._capture_region_selecting: bool = False
+        self._capture_region_updated: bool = False
+        self._last_live_ocr_text: str = ""
         self._active_custom_runners: list[Any] = []
         self._lens_overlays: list[LensOverlayWindow] = []
         self._libre_server_process: QProcess | None = None
@@ -931,6 +934,8 @@ class AppController(QObject):
         """Persist the capture region selected by the virtual overlay."""
         normalized = rect.normalized()
         self._capture_region_rect = QRect(normalized)
+        self._capture_region_updated = True
+        self._last_live_ocr_text = ""
         self.settings.set(
             "capture_region_geometry",
             f"{normalized.x()},{normalized.y()},{normalized.width()},{normalized.height()}",
@@ -989,23 +994,32 @@ class AppController(QObject):
         if not self.capture_region_overlays:
             logger.warning("No capture region overlays available")
             return False
+        self._capture_region_selecting = True
+        self._capture_region_updated = False
         self._capture_window_was_visible_before_region = bool(
             self.capture_window is not None and self.capture_window.isVisible()
         )
         if self._capture_window_was_visible_before_region and self.capture_window is not None:
-            self.capture_window.hide()
+            if hasattr(self.capture_window, "hide_for_internal_capture"):
+                self.capture_window.hide_for_internal_capture()
+            else:
+                self.capture_window.hide()
         for overlay in self.capture_region_overlays:
             overlay.start_selection()
         return True
 
     def finish_capture_region_selection(self) -> None:
-        """Restore CaptureWindow after virtual region selection and sync it to the chosen region."""
+        """Restore CaptureWindow after region selection and sync it to the chosen region."""
         was_visible = self._capture_window_was_visible_before_region
         self._capture_window_was_visible_before_region = False
+        self._capture_region_selecting = False
+        region_updated = self._capture_region_updated
+        self._capture_region_updated = False
         if self.capture_window is None:
             return
+        is_virtual = str(self.settings.get("capture_mode", "Floating Window")) == "Virtual Overlay"
         if (
-            str(self.settings.get("capture_mode", "Floating Window")) == "Virtual Overlay"
+            (is_virtual or region_updated)
             and self._capture_region_rect is not None
             and not self._capture_region_rect.isEmpty()
         ):
@@ -1014,6 +1028,12 @@ class AppController(QObject):
         if was_visible:
             self.capture_window.show()
             self.capture_window.raise_()
+        if (
+            region_updated
+            and hasattr(self.capture_window, "is_live_monitoring")
+            and self.capture_window.is_live_monitoring()
+        ):
+            self.capture_window.reset_live_baseline(trigger_capture=True)
 
     def is_selected_source_ocr_compatible(self, selected_lang: str | None = None, backend_name: str | None = None) -> bool:
         selected = selected_lang or str(self.settings.get("sourceLang", "auto"))
@@ -1109,23 +1129,54 @@ class AppController(QObject):
             self.ocr_started.emit()
             self.status_busy.emit()
 
+    def _is_live_context(self) -> bool:
+        """Return True when the active OCR/translation task originated from live monitoring."""
+        return bool(self._active_task_context and self._active_task_context.get("live_monitoring"))
+
     @pyqtSlot(object)
     def _on_lens_blocks_recognized(self, blocks_obj: object) -> None:
         blocks = list(blocks_obj) if isinstance(blocks_obj, list) else []
         image = self._pending_lens_image
+        is_live = self._is_live_context()
         if image is None:
             self.status_idle.emit()
             return
         if not blocks:
+            in_capture_win = self._pending_lens_in_capture_window
             self._pending_lens_image = None
             self._pending_lens_rect = None
             self._pending_ocr_run_id = ""
-            if not self.settings.get("supress_no_text_alert", True):
+            self._pending_lens_in_capture_window = False
+            if is_live:
+                self._last_live_ocr_text = ""
+                self._active_task_context = None
+                self._task_hid_main_window = False
+                if in_capture_win and self.capture_window is not None:
+                    self.capture_window.clear_lens_result()
+            elif not self.settings.get("supress_no_text_alert", True):
                 self._show_info("No Text Detected", "No text was found in the selected region.")
             self.status_idle.emit()
             return
 
         original_text = "\n".join(b.text for b in blocks).strip()
+        if (
+            is_live
+            and original_text
+            and original_text == self._last_live_ocr_text
+            and self._pending_lens_in_capture_window
+            and self.capture_window is not None
+            and self.capture_window.has_lens_result()
+        ):
+            self._pending_lens_image = None
+            self._pending_lens_rect = None
+            self._pending_ocr_run_id = ""
+            self._pending_lens_in_capture_window = False
+            self._active_task_context = None
+            self._task_hid_main_window = False
+            self.status_idle.emit()
+            return
+        if is_live:
+            self._last_live_ocr_text = original_text
         if self._resolve_after_flag("copy_ocr_text", bool(self.settings.get("auto_copy_captured", False))) and original_text:
             pyperclip.copy(original_text)
 
@@ -1267,6 +1318,7 @@ class AppController(QObject):
                 original_text,
                 translated_text,
                 anchor_rect=anchor_rect,
+                activate=not self._is_live_context(),
             )
             return
 
@@ -1319,17 +1371,30 @@ class AppController(QObject):
             text: Recognised text.
         """
         logger.info("OCR succeeded (%d chars)", len(text))
+        is_live = self._is_live_context()
 
         replace_nl: bool = self.settings.get("replaceNewLine", True)
         replacer: str = self.settings.get("replaceNewLineWith", " ")
         if replace_nl and replacer != "\n":
             text = text.replace("\n", replacer)
 
+        cleaned = text.strip()
+        if is_live:
+            if not cleaned or cleaned == self._last_live_ocr_text:
+                self._pending_ocr_translate = True
+                self._pending_ocr_grab_result = False
+                self._pending_ocr_run_id = ""
+                self._active_task_context = None
+                self._task_hid_main_window = False
+                self.status_idle.emit()
+                return
+            self._last_live_ocr_text = cleaned
+
         if self._resolve_after_flag("copy_ocr_text", bool(self.settings.get("auto_copy_captured", False))):
             pyperclip.copy(text)
 
-        alert: bool = not self.settings.get("supress_no_text_alert", True)
-        if alert and not text.strip():
+        alert: bool = (not is_live) and (not self.settings.get("supress_no_text_alert", True))
+        if alert and not cleaned:
             self._show_info(
                 "No Text Detected", "No text was found in the selected region."
             )
@@ -1361,6 +1426,7 @@ class AppController(QObject):
 
     @pyqtSlot(str)
     def _on_ocr_error(self, error: str) -> None:
+        is_live = self._is_live_context()
         self._pending_ocr_run_id = ""
         self._pending_ocr_translate = True
         self._pending_ocr_grab_result = False
@@ -1370,20 +1436,23 @@ class AppController(QObject):
         self._pending_lens_rect = None
         self._pending_lens_blocks = []
         self._pending_lens_in_capture_window = False
-        self._report_ocr_error(error)
+        self._report_ocr_error(error, suppress_modal=is_live)
 
     @pyqtSlot(str)
-    def _report_ocr_error(self, error: str) -> None:
+    def _report_ocr_error(self, error: str, *, suppress_modal: bool = False) -> None:
         """Handle OCR failure.
 
         Args:
             error: Error message string.
+            suppress_modal: If True (e.g. live monitoring), emit failure without modal alerts.
         """
         logger.error("OCR failed: %s", error)
         self.ocr_failed.emit(error)
         self.status_idle.emit()
         if self.ocr_images_page is not None:
             self.ocr_images_page.refresh_gallery()
+        if suppress_modal:
+            return
         if "Tesseract is not installed" in error or "Tesseract is not in your PATH" in error:
             from screen_translate.core.ocr.tesseract import (
                 _platform_install_instructions,
@@ -1529,6 +1598,7 @@ class AppController(QObject):
         Args:
             error: Error message string.
         """
+        is_live = self._is_live_context()
         logger.error("Translation failed: %s", error)
         self.translation_failed.emit(error)
         self.status_idle.emit()
@@ -1537,7 +1607,8 @@ class AppController(QObject):
         self._pending_ocr_grab_result = False
         self._active_task_context = None
         self._task_hid_main_window = False
-        self._show_critical("Translation Error", error)
+        if not is_live:
+            self._show_critical("Translation Error", error)
 
     # ------------------------------------------------------------------
     # Text-only translation (no OCR)
@@ -1965,6 +2036,21 @@ class AppController(QObject):
                     self.capture_window.show()
                     self.capture_window.raise_()
                 return True
+            return False
+
+        if action == "capture_live_toggle":
+            if self.capture_window is not None:
+                if self.capture_window.is_live_monitoring():
+                    self.capture_window.set_live_monitoring(False)
+                    return True
+                if self.capture_unavailable_reason():
+                    return False
+                if not self.capture_window.isVisible():
+                    self.capture_window.refresh_appearance()
+                    self.capture_window.show()
+                    self.capture_window.raise_()
+                self.capture_window.set_live_monitoring(True)
+                return self.capture_window.is_live_monitoring()
             return False
 
         if action == "mask_toggle":

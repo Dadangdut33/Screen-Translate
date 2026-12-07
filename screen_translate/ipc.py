@@ -39,6 +39,7 @@ IPC_ACTIONS: tuple[str, ...] = (
     "capture-ocr",
     "capture-grab",
     "capture-toggle",
+    "capture-live-toggle",
     "capture-screen",
     "capture-monitor",
     "capture-region",
@@ -64,6 +65,7 @@ _ACTION_TO_HOTKEY: dict[str, str] = {
     "capture-ocr": "capture_ocr",
     "capture-grab": "capture_grab",
     "capture-toggle": "capture_toggle",
+    "capture-live-toggle": "capture_live_toggle",
     "capture-screen": "capture_screen",
     "capture-monitor": "capture_monitor",
     "capture-region": "capture_region",
@@ -294,6 +296,10 @@ def handle_ipc_request(controller: AppController, request: dict[str, Any]) -> di
     if action == "capture-toggle":
         QTimer.singleShot(0, lambda: dispatch_hotkey_action(controller, "capture_toggle"))
         return {"ok": True, "message": "Toggled capture window."}
+
+    if action == "capture-live-toggle":
+        QTimer.singleShot(0, lambda: dispatch_hotkey_action(controller, "capture_live_toggle"))
+        return {"ok": True, "message": "Toggled capture window live monitoring."}
 
     if action == "mask-toggle":
         QTimer.singleShot(0, lambda: dispatch_hotkey_action(controller, "mask_toggle"))

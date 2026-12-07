@@ -272,6 +272,9 @@ DEFAULTS: dict[str, Any] = {
     "capture_window_idle_opacity": 0.08,
     "capture_window_hover_opacity": 0.35,
     "capture_window_show_controls_on_hover": True,
+    "capture_window_live_interval_ms": 1000,
+    "capture_window_live_threshold_pct": 3,
+    "capture_window_live_output_mode": "translate",
     # LibreTranslate
     "libre_api_key": "",
     "libre_host": "translate.argosopentech.com",
@@ -358,6 +361,12 @@ DEFAULTS: dict[str, Any] = {
             "title": "VN Mode: Capture Window Lens",
             "shortcut": "space",
             "delay_ms": 500,
+            "enabled": False,
+        },
+        {
+            "action": "capture_live_toggle",
+            "shortcut": "ctrl+alt+l",
+            "delay_ms": 0,
             "enabled": False,
         },
         {
