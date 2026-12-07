@@ -133,3 +133,113 @@ def test_ocr_chooser_and_onboarding_preserve_typed_translation(app, monkeypatch,
         window.close()
         window.deleteLater()
         app.processEvents()
+
+
+def test_mask_window_hover_and_context_menu(app, monkeypatch, tmp_path):
+    from qfluentwidgets import Slider
+
+    from screen_translate.config import settings as settings_module
+    from screen_translate.config.settings import SettingsManager
+    from screen_translate.ui.windows.mask_window import MaskWindow
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    settings = SettingsManager()
+    controller = Mock(settings=settings, main_window=None, settings_page=None)
+
+    mask = MaskWindow(controller)
+    try:
+        mask.show()
+        app.processEvents()
+        mask._hovered = False
+        mask._update_controls_visibility()
+        assert not mask._controls_bar.isVisible()
+
+        mask._hovered = True
+        mask._update_controls_visibility()
+        assert mask._controls_bar.isVisible()
+        assert mask._size_grip.isVisible()
+
+        mask.set_overlay_opacity(0.45)
+        assert settings.get("mask_window_opacity") == pytest.approx(0.45)
+        assert mask._opacity_slider.value() == 45
+        assert mask._opacity_lbl.text() == "45%"
+
+        mask.set_show_controls_on_hover(False)
+        assert settings.get("mask_window_show_controls_on_hover") is False
+        assert not mask._controls_bar.isVisible()
+
+        menu = mask._build_context_menu()
+        labels = [act.text() for act in menu.actions() if not act.isSeparator()]
+        assert any("Change Color" in label for label in labels)
+        assert any(label.startswith("Opacity (45%)") for label in labels)
+        assert "Show Controls on Hover" in labels
+        assert "Pinned (Frameless)" in labels
+        assert "Always on Top" in labels
+        assert "Close" in labels
+        assert menu.findChild(Slider) is not None
+    finally:
+        mask._hover_leave_timer.stop()
+        mask.close()
+        mask.deleteLater()
+        app.processEvents()
+
+
+def test_tray_menu_layout_and_ocr_readiness(app, monkeypatch):
+    settings = Mock()
+    settings.get.side_effect = lambda key, default=None: True if key == "ocr_onboarding_completed" else default
+    controller = Mock(
+        settings=settings,
+        capture_window=Mock(),
+        query_window=Mock(),
+        result_window=Mock(),
+        mask_window=Mock(),
+    )
+    controller.ocr.ready_engines.return_value = []
+    controller.ocr.busy = False
+    controller.active_ocr_backend_name.return_value = "Tesseract"
+    controller.capture_unavailable_reason.return_value = "Set up OCR first."
+
+    for method in ("_connect_signals", "_restore_state"):
+        monkeypatch.setattr(MainWindow, method, lambda self: None)
+
+    window = MainWindow(controller)
+    try:
+        tray_menu = window._tray.contextMenu()
+        assert tray_menu is not None
+        top_labels = [act.text() for act in tray_menu.actions() if not act.isSeparator()]
+        assert top_labels == [
+            "Open Capture Window",
+            "Capture Region",
+            "View",
+            "Toggle Main Window",
+            "Exit",
+        ]
+        view_action = next(act for act in tray_menu.actions() if act.text() == "View")
+        view_menu = view_action.menu()
+        assert view_menu is not None
+        view_labels = [act.text() for act in view_menu.actions() if not act.isSeparator()]
+        assert view_labels == [
+            "Tools",
+            "History",
+            "OCR Images",
+            "Log",
+            "Settings",
+            "Query Window",
+            "Result Window",
+            "Mask Window",
+        ]
+
+        window.refresh_ocr_compatibility_state()
+        assert not window._tray_capture_action.isEnabled()
+        assert not window._tray_snip_action.isEnabled()
+
+        controller.capture_unavailable_reason.return_value = ""
+        window.refresh_ocr_compatibility_state()
+        assert window._tray_capture_action.isEnabled()
+        assert window._tray_snip_action.isEnabled()
+    finally:
+        window._is_quitting = True
+        window._tray.hide()
+        window.close()
+        window.deleteLater()
+        app.processEvents()

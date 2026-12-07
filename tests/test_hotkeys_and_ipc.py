@@ -646,3 +646,37 @@ def test_icon_picker_searches_full_mdi6_catalog_and_opens_web(app, monkeypatch):
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         app.processEvents()
 
+
+def test_mask_window_hotkey_and_ipc_toggle(app, monkeypatch, tmp_path):
+    from screen_translate.ui.controller import AppController
+    from screen_translate.ui.windows.mask_window import MaskWindow
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    settings = SettingsManager()
+    by_action = {b["action"]: b for b in hotkeys.default_hotkey_bindings()}
+    assert "mask_toggle" in by_action
+    assert by_action["mask_toggle"]["shortcut"] == "ctrl+alt+m"
+    assert by_action["mask_toggle"]["enabled"] is False
+    assert hotkeys.HOTKEY_ACTION_CLI["mask_toggle"] == "mask-toggle"
+
+    ctrl = AppController(settings)
+    mask = MaskWindow(ctrl)
+    ctrl.mask_window = mask
+    ctrl.capture_unavailable_reason = lambda: "OCR not ready"  # type: ignore[method-assign]
+    try:
+        assert not mask.isVisible()
+        res = handle_ipc_request(ctrl, {"action": "mask-toggle"})
+        assert res["ok"] is True
+        app.processEvents()
+        assert mask.isVisible()
+
+        assert ctrl.execute_task_binding({"action": "mask_toggle", "shortcut": "ctrl+alt+m", "enabled": True}) is True
+        assert not mask.isVisible()
+
+        hotkeys.dispatch_hotkey_action(ctrl, "mask_toggle")
+        assert mask.isVisible()
+    finally:
+        mask.close()
+        mask.deleteLater()
+        app.processEvents()
+

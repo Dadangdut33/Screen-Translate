@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
@@ -736,22 +737,32 @@ class MainWindow(FluentWindow):
         self._tray.setToolTip(f"{_APP_NAME} v{__version__}")
 
         tray_menu = QMenu()
-        tray_menu.addAction(f"{_APP_NAME} {__version__}").setEnabled(False)
-        tray_menu.addSeparator()
-        self._tray_snip_lens_action = tray_menu.addAction("Area Translate Overlay (Lens)", self._trigger_snip_lens)
-        self._tray_snip_action = tray_menu.addAction("Snip & Translate", self._trigger_snip)
-        self._tray_quick_translate_action = tray_menu.addAction(
-            "Translate Selected Text (Popup)",
-            self.controller.quick_translate_selection,
+        self._tray_capture_action = tray_menu.addAction(
+            "Open Capture Window", self._open_capture_window
         )
-        self._tray_capture_action = tray_menu.addAction("Open Capture Window", self._open_capture_window)
+        self._tray_snip_action = tray_menu.addAction(
+            "Capture Region", self._trigger_snip
+        )
         tray_menu.addSeparator()
         view_sub = tray_menu.addMenu("View")
-        view_sub.addAction("Settings", self._open_settings)
-        view_sub.addAction("History", self._open_history)
-        view_sub.addAction("Log", self._open_log)
+        if view_sub is not None:
+            view_sub.addAction("Tools", self._open_tools_from_tray)
+            view_sub.addAction(
+                "History", lambda: self._open_page_from_tray(self._open_history)
+            )
+            view_sub.addAction(
+                "OCR Images", lambda: self._open_page_from_tray(self._open_ocr_images)
+            )
+            view_sub.addAction("Log", lambda: self._open_page_from_tray(self._open_log))
+            view_sub.addAction(
+                "Settings", lambda: self._open_page_from_tray(self._open_settings)
+            )
+            view_sub.addSeparator()
+            view_sub.addAction("Query Window", self._toggle_query_window)
+            view_sub.addAction("Result Window", self._toggle_result_window)
+            view_sub.addAction("Mask Window", self._toggle_mask_window)
         tray_menu.addSeparator()
-        tray_menu.addAction("Show Main Window", self.show_and_raise)
+        tray_menu.addAction("Toggle Main Window", self._toggle_main_window)
         tray_menu.addAction("Exit", self._quit_app)
 
         self._tray.setContextMenu(tray_menu)
@@ -1035,7 +1046,7 @@ class MainWindow(FluentWindow):
         )
         self.cb_ocr.setToolTip(disabled_reason or "OCR engine")
         self.btn_ocr_setup.setToolTip(f"Set up OCR\n{disabled_reason}" if disabled_reason else "Set up OCR")
-        for name in ("_tray_snip_action", "_tray_snip_lens_action", "_tray_capture_action"):
+        for name in ("_tray_snip_action", "_tray_capture_action"):
             action = getattr(self, name, None)
             if action is not None:
                 action.setEnabled(capture_enabled)
@@ -1569,6 +1580,20 @@ class MainWindow(FluentWindow):
         if self.controller.capture_window:
             self.controller.capture_window.hide()
 
+    def _open_page_from_tray(self, opener: Callable[[], None]) -> None:
+        opener()
+        self.show_and_raise()
+
+    def _open_tools_from_tray(self) -> None:
+        self._show_stack_page(self._tools_page, "tools")
+        self.show_and_raise()
+
+    def _toggle_main_window(self) -> None:
+        if self.isVisible() and not self.isMinimized():
+            self.hide()
+        else:
+            self.show_and_raise()
+
     def _open_mask_window(self) -> None:
         if self.controller.mask_window:
             self.controller.mask_window.show_and_raise()
@@ -1576,6 +1601,14 @@ class MainWindow(FluentWindow):
     def _close_mask_window(self) -> None:
         if self.controller.mask_window:
             self.controller.mask_window.hide()
+
+    def _toggle_mask_window(self) -> None:
+        win = self.controller.mask_window
+        if win is not None:
+            if win.isVisible() and not win.isMinimized():
+                win.hide()
+            else:
+                self._open_mask_window()
 
     def _open_query_window(self) -> None:
         if self.controller.query_window:
@@ -1585,6 +1618,14 @@ class MainWindow(FluentWindow):
         if self.controller.query_window:
             self.controller.query_window.hide()
 
+    def _toggle_query_window(self) -> None:
+        win = self.controller.query_window
+        if win is not None:
+            if win.isVisible() and not win.isMinimized():
+                win.hide()
+            else:
+                self._open_query_window()
+
     def _open_result_window(self) -> None:
         if self.controller.result_window:
             self.controller.result_window.show_and_raise()
@@ -1592,6 +1633,14 @@ class MainWindow(FluentWindow):
     def _close_result_window(self) -> None:
         if self.controller.result_window:
             self.controller.result_window.hide()
+
+    def _toggle_result_window(self) -> None:
+        win = self.controller.result_window
+        if win is not None:
+            if win.isVisible() and not win.isMinimized():
+                win.hide()
+            else:
+                self._open_result_window()
 
     def _open_captured_dir(self) -> None:
         import os

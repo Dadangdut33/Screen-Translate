@@ -1967,6 +1967,16 @@ class AppController(QObject):
                 return True
             return False
 
+        if action == "mask_toggle":
+            if self.mask_window is not None:
+                if self.mask_window.isVisible() and not self.mask_window.isMinimized():
+                    self.mask_window.hide()
+                else:
+                    self.mask_window.refresh_from_settings()
+                    self.mask_window.show_and_raise()
+                return True
+            return False
+
         if action == "grab_result":
             copied = self.grab_latest_result_to_clipboard()
             if task_settings.get("override_visibility"):

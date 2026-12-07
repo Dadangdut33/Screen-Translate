@@ -264,6 +264,8 @@ DEFAULTS: dict[str, Any] = {
     "show_result_window_after_capture": True,
     # Mask window
     "mask_window_bg_color": "#555555",
+    "mask_window_opacity": 1.0,
+    "mask_window_show_controls_on_hover": True,
     "capture_window_bg_color": "#000000",
     "capture_window_border_color": "#38bdf8",
     "capture_window_border_opacity": 0.85,
@@ -356,6 +358,12 @@ DEFAULTS: dict[str, Any] = {
             "title": "VN Mode: Capture Window Lens",
             "shortcut": "space",
             "delay_ms": 500,
+            "enabled": False,
+        },
+        {
+            "action": "mask_toggle",
+            "shortcut": "ctrl+alt+m",
+            "delay_ms": 0,
             "enabled": False,
         },
     ],

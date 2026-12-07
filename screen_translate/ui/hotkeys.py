@@ -35,6 +35,7 @@ HOTKEY_ACTIONS: tuple[tuple[str, str, str], ...] = (
     ("capture_monitor", "Capture active monitor", "capture-monitor"),
     ("capture_region", "Capture saved region", "capture-region"),
     ("grab_result", "Grab result (Copy latest translation)", "grab-result"),
+    ("mask_toggle", "Mask Window: Show / Hide", "mask-toggle"),
     ("show_main", "Show / Focus main window", "show"),
     ("toggle_main", "Toggle main window", "toggle"),
 )
@@ -46,7 +47,7 @@ HOTKEY_ACTION_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("capture", "capture_lens", "capture_ocr", "capture_grab", "capture_toggle"),
     ),
     ("Screen & Saved Region", ("capture_screen", "capture_monitor", "capture_region")),
-    ("App & Clipboard", ("grab_result", "show_main", "toggle_main")),
+    ("App & Clipboard", ("grab_result", "mask_toggle", "show_main", "toggle_main")),
 )
 
 CUSTOM_ACTION_PREFIX = "custom:"
@@ -291,6 +292,7 @@ DEFAULT_ACTION_ICONS: dict[str, str] = {
     "capture_monitor": "mdi6.monitor",
     "capture_region": "mdi6.selection-drag",
     "grab_result": "mdi6.clipboard-text-outline",
+    "mask_toggle": "mdi6.blur",
     "show_main": "mdi6.window-restore",
     "toggle_main": "mdi6.application-outline",
     "translate": "mdi6.translate",
@@ -1027,6 +1029,7 @@ def dispatch_hotkey_action(
         "capture_monitor",
         "capture_region",
         "grab_result",
+        "mask_toggle",
         "toggle_main",
     }:
         if hasattr(controller, "execute_task_binding"):

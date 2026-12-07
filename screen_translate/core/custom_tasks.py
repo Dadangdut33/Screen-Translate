@@ -82,6 +82,7 @@ WINDOW_TARGETS: tuple[tuple[str, str], ...] = (
     ("capture", "Capture Window"),
     ("query", "Query Window"),
     ("result", "Result Window"),
+    ("mask", "Mask Window"),
     ("all", "All App Windows"),
 )
 
@@ -446,6 +447,7 @@ class CustomTaskRunner(QObject):
             "capture": [c.capture_window],
             "query": [c.query_window],
             "result": [c.result_window],
+            "mask": [c.mask_window],
             "all": [c.main_window, c.capture_window, c.query_window, c.result_window],
         }
         return [w for w in mapping.get(target, []) if w is not None]

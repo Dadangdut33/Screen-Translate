@@ -43,6 +43,7 @@ IPC_ACTIONS: tuple[str, ...] = (
     "capture-monitor",
     "capture-region",
     "grab-result",
+    "mask-toggle",
     "translate",
     "show",
     "hide",
@@ -67,6 +68,7 @@ _ACTION_TO_HOTKEY: dict[str, str] = {
     "capture-monitor": "capture_monitor",
     "capture-region": "capture_region",
     "grab-result": "grab_result",
+    "mask-toggle": "mask_toggle",
     "show": "show_main",
 }
 
@@ -196,6 +198,7 @@ def handle_ipc_request(controller: AppController, request: dict[str, Any]) -> di
                 "show_main",
                 "toggle_main",
                 "capture_toggle",
+                "mask_toggle",
             }
             and not ocr_override
             and (reason := controller.capture_unavailable_reason())
@@ -291,6 +294,10 @@ def handle_ipc_request(controller: AppController, request: dict[str, Any]) -> di
     if action == "capture-toggle":
         QTimer.singleShot(0, lambda: dispatch_hotkey_action(controller, "capture_toggle"))
         return {"ok": True, "message": "Toggled capture window."}
+
+    if action == "mask-toggle":
+        QTimer.singleShot(0, lambda: dispatch_hotkey_action(controller, "mask_toggle"))
+        return {"ok": True, "message": "Toggled mask window."}
 
     if action in {
         "snip",
