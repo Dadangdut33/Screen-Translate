@@ -20,7 +20,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import ListWidget
+from qfluentwidgets import ListWidget, isDarkTheme
 from qfluentwidgets.components.widgets.list_view import ListItemDelegate
 
 from screen_translate.ui.pages.settings import (
@@ -185,6 +185,7 @@ class SettingsPage(QWidget):
         content_row.setSpacing(12)
 
         self._nav_panel = QWidget()
+        self._nav_panel.setObjectName("SettingsNavPanel")
         self._nav_panel.setFixedWidth(220)
         nav_layout = QVBoxLayout(self._nav_panel)
         nav_layout.setContentsMargins(6, 8, 6, 8)
@@ -324,35 +325,23 @@ class SettingsPage(QWidget):
         self._nav_refresh_timer.start(max(0, delay_ms))
 
     def _refresh_nav_style(self) -> None:
-        """Apply sidebar colors derived from the current palette."""
+        """Apply sidebar colors aligned with the active Fluent theme."""
         if self._nav_panel is None or self._nav_list is None:
             return
 
-        palette = self.palette()
-        window_color = palette.color(QPalette.ColorRole.Window)
-        base_color = palette.color(QPalette.ColorRole.Base)
-        panel_color = QColor(base_color if base_color.isValid() else window_color)
-        border_color = palette.color(QPalette.ColorRole.Mid)
-        text_color = palette.color(QPalette.ColorRole.Text)
-        if not text_color.isValid():
-            text_color = palette.color(QPalette.ColorRole.WindowText)
-        active_bg = palette.color(QPalette.ColorRole.Highlight)
-
-        def _is_dark(color: QColor) -> bool:
-            return color.lightnessF() < 0.5
-
-        def _contrast_text_for(color: QColor) -> QColor:
-            return QColor("#ffffff" if color.lightnessF() < 0.58 else "#111111")
-
-        is_dark_theme = _is_dark(window_color)
+        is_dark_theme = isDarkTheme()
         if is_dark_theme:
-            panel_color = panel_color.lighter(118)
-            border_color = border_color.lighter(135)
+            panel_bg = "rgba(39, 39, 39, 0.90)"
+            border_color = "rgba(255, 255, 255, 0.08)"
+            text_color = QColor(244, 244, 244)
+            active_text = QColor(255, 255, 255)
+            highlight_bg = QColor(255, 255, 255, 20)
         else:
-            panel_color = panel_color.darker(103)
-            border_color = border_color.darker(110)
-            active_bg = active_bg.darker(112)
-        active_text = QColor("#ffffff") if is_dark_theme else QColor("#111111")
+            panel_bg = "rgba(255, 255, 255, 0.92)"
+            border_color = "rgba(0, 0, 0, 0.08)"
+            text_color = QColor(28, 28, 28)
+            active_text = QColor(28, 28, 28)
+            highlight_bg = QColor(0, 0, 0, 18)
 
         for row in range(self._nav_list.count()):
             item = self._nav_list.item(row)
@@ -363,16 +352,16 @@ class SettingsPage(QWidget):
         nav_palette = self._nav_list.palette()
         nav_palette.setColor(QPalette.ColorRole.Text, text_color)
         nav_palette.setColor(QPalette.ColorRole.WindowText, text_color)
-        nav_palette.setColor(QPalette.ColorRole.Highlight, active_bg)
+        nav_palette.setColor(QPalette.ColorRole.Highlight, highlight_bg)
         nav_palette.setColor(QPalette.ColorRole.HighlightedText, active_text)
         self._nav_list.setPalette(nav_palette)
         self._sync_nav_item_colors(text_color=text_color, active_text=active_text)
         self._nav_panel.setStyleSheet(
             f"""
-            QWidget {{
-                background-color: {panel_color.name(QColor.NameFormat.HexArgb)};
-                border: 1px solid {border_color.name(QColor.NameFormat.HexArgb)};
-                border-radius: 6px;
+            QWidget#SettingsNavPanel {{
+                background-color: {panel_bg};
+                border: 1px solid {border_color};
+                border-radius: 10px;
             }}
             QListWidget#SettingsNavList {{
                 background-color: transparent;
@@ -391,11 +380,12 @@ class SettingsPage(QWidget):
                 background-color: transparent;
             }}
             QListWidget#SettingsNavList::item:selected {{
-                background-color: {active_bg.name(QColor.NameFormat.HexArgb)};
+                background-color: transparent;
                 color: {active_text.name(QColor.NameFormat.HexArgb)};
-                font-weight: 700;
+                font-weight: 600;
             }}
             QListWidget#SettingsNavList::item:hover {{
+                background-color: transparent;
                 color: {text_color.name(QColor.NameFormat.HexArgb)};
             }}
             """
@@ -410,19 +400,11 @@ class SettingsPage(QWidget):
         """Force nav item foreground colors so selected text stays readable."""
         if self._nav_list is None:
             return
+        dark = isDarkTheme()
         if text_color is None:
-            palette = self.palette()
-            text_color = palette.color(QPalette.ColorRole.Text)
-            if not text_color.isValid():
-                text_color = palette.color(QPalette.ColorRole.WindowText)
+            text_color = QColor(244, 244, 244) if dark else QColor(28, 28, 28)
         if active_text is None:
-            palette = self.palette()
-            window_color = palette.color(QPalette.ColorRole.Window)
-            active_text = (
-                QColor("#ffffff")
-                if window_color.lightnessF() < 0.5
-                else QColor("#111111")
-            )
+            active_text = QColor(255, 255, 255) if dark else QColor(28, 28, 28)
 
         current_row = self._nav_list.currentRow()
         for row in range(self._nav_list.count()):

@@ -71,6 +71,10 @@ MainWindow QTextEdit {
     padding: 10px;
 }
 
+MainWindow QSplitter::handle {
+    background-color: transparent;
+}
+
 MainWindow QStatusBar {
     background: transparent;
     color: rgb(28, 28, 28);

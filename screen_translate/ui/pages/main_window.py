@@ -7,14 +7,15 @@ from functools import lru_cache
 from typing import TYPE_CHECKING
 
 import pycountry
-from PyQt6.QtCore import QObject, QPoint, QRunnable, QSize, Qt, QTimer, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QCloseEvent, QIcon, QResizeEvent, QShowEvent
+from PyQt6.QtCore import QObject, QPoint, QRectF, QRunnable, QSize, Qt, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QCloseEvent, QColor, QIcon, QPainter, QResizeEvent, QShowEvent
 from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMenu,
     QSizePolicy,
     QSplitter,
+    QSplitterHandle,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
@@ -28,6 +29,8 @@ from qfluentwidgets import (
     SmoothScrollArea,
     ToggleToolButton,
     ToolButton,
+    isDarkTheme,
+    themeColor,
 )
 from qfluentwidgets import (
     FluentIcon as FIF,
@@ -149,6 +152,72 @@ class _LanguageLoadWorker(QRunnable):
             self.signals.finished.emit(self.request_id, langs, targets, self.target_only)
         except Exception as exc:
             self.signals.error.emit(self.request_id, str(exc))
+
+
+class _WorkspaceSplitterHandle(QSplitterHandle):
+    """Theme-aware splitter handle with a centered grip pill instead of a solid bar."""
+
+    def __init__(self, orientation: Qt.Orientation, parent: QSplitter) -> None:
+        super().__init__(orientation, parent)
+        self._hovered = False
+        self._pressed = False
+        self.setMouseTracking(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+
+    def enterEvent(self, event: object) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)  # type: ignore[arg-type]
+
+    def leaveEvent(self, event: object) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)  # type: ignore[arg-type]
+
+    def mousePressEvent(self, event: object) -> None:
+        self._pressed = True
+        self.update()
+        super().mousePressEvent(event)  # type: ignore[arg-type]
+
+    def mouseReleaseEvent(self, event: object) -> None:
+        self._pressed = False
+        self.update()
+        super().mouseReleaseEvent(event)  # type: ignore[arg-type]
+
+    def paintEvent(self, event: object) -> None:
+        """Draw only a subtle centered grip pill so the handle stays transparent."""
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+
+        if self._pressed:
+            pill_color = themeColor()
+        elif isDarkTheme():
+            pill_color = QColor(255, 255, 255, 92 if self._hovered else 42)
+        else:
+            pill_color = QColor(0, 0, 0, 82 if self._hovered else 36)
+
+        painter.setBrush(pill_color)
+        if self.orientation() == Qt.Orientation.Vertical:
+            grip_w = min(48.0, max(24.0, self.width() * 0.08))
+            grip_h = 4.0
+        else:
+            grip_w = 4.0
+            grip_h = min(48.0, max(24.0, self.height() * 0.08))
+        rect = QRectF(
+            (self.width() - grip_w) / 2.0,
+            (self.height() - grip_h) / 2.0,
+            grip_w,
+            grip_h,
+        )
+        painter.drawRoundedRect(rect, 2.0, 2.0)
+
+
+class _WorkspaceSplitter(QSplitter):
+    """Vertical workspace splitter using ``_WorkspaceSplitterHandle``."""
+
+    def createHandle(self) -> QSplitterHandle:
+        return _WorkspaceSplitterHandle(self.orientation(), self)
 
 
 class _PageScrollArea(SmoothScrollArea):
@@ -467,7 +536,9 @@ class MainWindow(FluentWindow):
         layout.addWidget(controls)
         layout.addWidget(languages)
 
-        splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter = _WorkspaceSplitter(Qt.Orientation.Vertical)
+        splitter.setObjectName("WorkspaceSplitter")
+        splitter.setHandleWidth(10)
 
         self.tb_query = DictionaryTextEdit()
         self.tb_query.set_dictionary_hover_mode(dict_on)
