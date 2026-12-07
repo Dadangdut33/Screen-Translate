@@ -237,7 +237,7 @@ def build_capture_page(dialog: Any) -> QWidget:
                 load_qta_icon("mdi6.border-all-variant"),
                 "Border opacity",
                 "Visibility of the capture boundary border so you can always see the exact capture region.",
-                _make_opacity_percent_spin(dialog, "capture_window_border_opacity", 0.85, 10, 100),
+                _make_opacity_percent_spin(dialog, "capture_window_border_opacity", 0.85, 0, 100),
                 grp_overlay,
             ),
             WidgetSettingCard(
@@ -285,9 +285,8 @@ def build_capture_page(dialog: Any) -> QWidget:
 
     live_output_combo = ComboBox()
     for label, mode_id in (
-        ("OCR and Translate", "translate"),
-        ("Translate Overlay (Lens)", "lens"),
-        ("OCR Only", "ocr_only"),
+        ("Capture (Window)", "translate"),
+        ("Lens (Overlay)", "lens"),
     ):
         live_output_combo.addItem(label, userData=mode_id)
     saved_live_mode = str(dialog.s.get("capture_window_live_output_mode", "translate"))
@@ -314,6 +313,17 @@ def build_capture_page(dialog: Any) -> QWidget:
 
     grp_live.addSettingCards(
         [
+            make_switch_setting_card(
+                icon=load_qta_icon("mdi6.circle-slice-8"),
+                title="Show live indicator",
+                content="Display a subtle dot indicator inside the capture window while Live Monitoring is active.",
+                checked=bool(dialog.s.get("capture_window_live_show_indicator", True)),
+                on_changed=lambda value: (
+                    dialog.s.set("capture_window_live_show_indicator", value),
+                    refresh_capture_window_ui(dialog),
+                ),
+                parent=grp_live,
+            ),
             WidgetSettingCard(
                 load_qta_icon("mdi6.radar"),
                 "Live output action",

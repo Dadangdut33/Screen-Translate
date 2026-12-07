@@ -457,6 +457,25 @@ class MonitorDebugWidget(QWidget):
         tc_vl.addWidget(self.table)
         vl.addWidget(table_card)
 
+        # ── Virtual Overlay setup guidance ──
+        virtual_card = CardWidget(self)
+        virtual_vl = QVBoxLayout(virtual_card)
+        virtual_vl.setContentsMargins(16, 14, 16, 14)
+        virtual_vl.setSpacing(8)
+        virtual_vl.addWidget(StrongBodyLabel("Virtual Overlay Region", virtual_card))
+        self._virtual_overlay_info = BodyLabel("", virtual_card)
+        self._virtual_overlay_info.setWordWrap(True)
+        virtual_vl.addWidget(self._virtual_overlay_info)
+        self.btn_open_capture_settings = PushButton("Open Capture Settings")
+        self.btn_open_capture_settings.setIcon(load_qta_icon("mdi6.cog-outline"))
+        self.btn_open_capture_settings.clicked.connect(
+            lambda: self.dialog.open_page("Capture")
+            if hasattr(self.dialog, "open_page")
+            else None
+        )
+        virtual_vl.addWidget(self.btn_open_capture_settings, 0, Qt.AlignmentFlag.AlignLeft)
+        vl.addWidget(virtual_card)
+
         # ── Card 3: Capture Mode Debug Helper ──
         debug_card = CardWidget(self)
         dc_vl = QVBoxLayout(debug_card)
@@ -601,6 +620,22 @@ class MonitorDebugWidget(QWidget):
         self.table.blockSignals(False)
 
         capture_mode = str(self.s.get("capture_mode", "Floating Window"))
+        if capture_mode == "Virtual Overlay":
+            self._virtual_overlay_info.setText(
+                "A Virtual Overlay is a persistent capture region defined in virtual-desktop coordinates. "
+                "It can span monitors and is shown as the orange dashed rectangle in the layout above. "
+                "To set or change it, open the Capture Window and choose Region (or right-click and choose "
+                "Set Capture Region), then drag the desired area. This region is available only when "
+                "Capture mode for capture window is set to Virtual Overlay."
+            )
+        else:
+            self._virtual_overlay_info.setText(
+                "A Virtual Overlay is a persistent capture region defined in virtual-desktop coordinates, "
+                "shown as an orange dashed rectangle in the layout above. It can span multiple monitors. "
+                "To set or change it, first set Capture mode for capture window to Virtual Overlay in "
+                "Capture Settings, then open the Capture Window and choose Region (or right-click and "
+                "choose Set Capture Region) and drag the desired area."
+            )
         capture_backend = str(self.s.get("capture_backend", "Auto"))
         snip_count = len(getattr(self.controller, "snip_overlays", []))
         reg_count = len(getattr(self.controller, "capture_region_overlays", []))

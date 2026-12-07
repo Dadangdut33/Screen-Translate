@@ -172,6 +172,32 @@ def frame_changed_percent(
     return (changed / len(curr_sig)) * 100.0
 
 
+def frame_has_content(
+    image: Any,
+    *,
+    edge_delta: int = 16,
+    min_edge_pct: float = 0.25,
+) -> bool:
+    """Return False when *image* is visually blank/uniform (no crisp text/edges)."""
+    if image is None:
+        return False
+    w_orig, h_orig = getattr(image, "size", (0, 0))
+    if w_orig < 4 or h_orig < 4:
+        return False
+    w, h = 128, 64
+    raw = bytes(image.convert("L").resize((w, h), Image.Resampling.BILINEAR).tobytes())
+    edges = 0
+    for y in range(h):
+        row = y * w
+        for x in range(w - 1):
+            p = raw[row + x]
+            if abs(p - raw[row + x + 1]) >= edge_delta:
+                edges += 1
+            elif y + 1 < h and abs(p - raw[row + w + x]) >= edge_delta:
+                edges += 1
+    return (edges / (w * h)) * 100.0 >= min_edge_pct
+
+
 def captured_dir() -> Path:
     """Return the application's captured-images directory (defaults to ``<settings_dir>/captured``)."""
     from screen_translate.config.settings import resolve_saved_images_directory

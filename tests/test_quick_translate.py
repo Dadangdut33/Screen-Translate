@@ -211,11 +211,11 @@ def test_capture_window_inline_engine_language_and_util_buttons(app, monkeypatch
 
     win = CaptureWindow(ctrl)
     try:
-        # CaptureWindow is always on top (no pin toggle), prioritizes Lens as primary, and caps dropdown height
+        # CaptureWindow is always on top (no pin toggle), uses PrimaryPushButton for trigger, and caps dropdown height
         assert not hasattr(win, "_btn_pin")
         assert win.is_always_on_top() is True
-        assert isinstance(win._btn_capture_lens, PrimaryPushButton)
-        assert not isinstance(win._btn_capture, PrimaryPushButton)
+        assert isinstance(win._btn_capture_trigger, PrimaryPushButton)
+        assert win._btn_mode_lens.isCheckable() and win._btn_mode_capture.isCheckable()
         assert win.cb_engine.maxVisibleItems() == 10
         assert win.cb_source.maxVisibleItems() == 10
         assert win.cb_target.maxVisibleItems() == 10

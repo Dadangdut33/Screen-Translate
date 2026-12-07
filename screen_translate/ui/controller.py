@@ -1255,7 +1255,24 @@ class AppController(QObject):
 
     @pyqtSlot(object)
     def _on_lens_vision_translated(self, result: VisionOverlayResult) -> None:
+        is_live = self._is_live_context()
         image = self._pending_lens_image
+        cleaned = result.full_text.strip()
+        if is_live and (not result.blocks and not cleaned):
+            in_capture_win = self._pending_lens_in_capture_window
+            self._pending_lens_image = None
+            self._pending_lens_rect = None
+            self._pending_ocr_run_id = ""
+            self._pending_lens_in_capture_window = False
+            self._last_live_ocr_text = ""
+            self._active_task_context = None
+            self._task_hid_main_window = False
+            if in_capture_win and self.capture_window is not None:
+                self.capture_window.clear_lens_result()
+            self.status_idle.emit()
+            return
+        if is_live:
+            self._last_live_ocr_text = cleaned
         if image is not None:
             self._show_lens_overlay(image, result.blocks, "", result.full_text)
         if result.full_text:
@@ -1343,6 +1360,15 @@ class AppController(QObject):
         Its immutable context keeps history accurate if the user changes languages
         or translates typed text while the image request is running.
         """
+        is_live = self._is_live_context()
+        cleaned = result.text.strip()
+        if is_live:
+            if not cleaned or cleaned == self._last_live_ocr_text:
+                self._active_task_context = None
+                self._task_hid_main_window = False
+                self.status_idle.emit()
+                return
+            self._last_live_ocr_text = cleaned
         if self.settings.get("auto_copy_translated", False):
             pyperclip.copy(result.text)
         if self.settings.get("save_history", True):
@@ -1361,6 +1387,9 @@ class AppController(QObject):
             self.ocr_images_page.refresh_gallery()
         self.ocr_completed.emit("")  # There is no separate transcription in direct-image mode.
         self.translation_completed.emit(result.text)
+        if is_live:
+            self._active_task_context = None
+            self._task_hid_main_window = False
         self.status_idle.emit()
 
     @pyqtSlot(str)
@@ -2038,20 +2067,45 @@ class AppController(QObject):
                 return True
             return False
 
-        if action == "capture_live_toggle":
-            if self.capture_window is not None:
-                if self.capture_window.is_live_monitoring():
-                    self.capture_window.set_live_monitoring(False)
+        if action in {"capture_live_toggle", "capture_live_capture", "capture_live_lens"}:
+            if self.capture_window is None:
+                return False
+            requested_mode: str | None = None
+            if action == "capture_live_capture":
+                requested_mode = "translate"
+            elif action == "capture_live_lens":
+                requested_mode = "lens"
+            elif task_settings.get("override_after_capture"):
+                override_act = str(task_settings.get("after_capture_action", "")).strip()
+                if override_act in {"translate", "lens", "ocr_only"}:
+                    requested_mode = override_act
+
+            if self.capture_window.is_live_monitoring():
+                if requested_mode is not None and self.capture_window.live_output_mode() != requested_mode:
+                    self.capture_window.set_live_output_mode(requested_mode)
                     return True
-                if self.capture_unavailable_reason():
-                    return False
-                if not self.capture_window.isVisible():
-                    self.capture_window.refresh_appearance()
-                    self.capture_window.show()
-                    self.capture_window.raise_()
-                self.capture_window.set_live_monitoring(True)
-                return self.capture_window.is_live_monitoring()
-            return False
+                self.capture_window.set_live_monitoring(False)
+                return True
+
+            if self.capture_unavailable_reason():
+                return False
+            if requested_mode is not None:
+                self.capture_window.set_live_output_mode(requested_mode)
+            if not self.capture_window.isVisible():
+                self.capture_window.refresh_appearance()
+                self.capture_window.show()
+                self.capture_window.raise_()
+            self.capture_window.set_live_monitoring(True)
+            return self.capture_window.is_live_monitoring()
+
+        if action == "capture_live_mode_toggle":
+            current = str(self.settings.get("capture_window_live_output_mode", "translate")).strip()
+            next_mode = "lens" if current != "lens" else "translate"
+            if self.capture_window is not None:
+                self.capture_window.set_live_output_mode(next_mode)
+            else:
+                self.settings.set("capture_window_live_output_mode", next_mode)
+            return True
 
         if action == "mask_toggle":
             if self.mask_window is not None:

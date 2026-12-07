@@ -40,6 +40,9 @@ IPC_ACTIONS: tuple[str, ...] = (
     "capture-grab",
     "capture-toggle",
     "capture-live-toggle",
+    "capture-live-capture",
+    "capture-live-lens",
+    "capture-live-mode",
     "capture-screen",
     "capture-monitor",
     "capture-region",
@@ -66,6 +69,9 @@ _ACTION_TO_HOTKEY: dict[str, str] = {
     "capture-grab": "capture_grab",
     "capture-toggle": "capture_toggle",
     "capture-live-toggle": "capture_live_toggle",
+    "capture-live-capture": "capture_live_capture",
+    "capture-live-lens": "capture_live_lens",
+    "capture-live-mode": "capture_live_mode_toggle",
     "capture-screen": "capture_screen",
     "capture-monitor": "capture_monitor",
     "capture-region": "capture_region",
@@ -200,6 +206,8 @@ def handle_ipc_request(controller: AppController, request: dict[str, Any]) -> di
                 "show_main",
                 "toggle_main",
                 "capture_toggle",
+                "capture_live_toggle",
+                "capture_live_mode_toggle",
                 "mask_toggle",
             }
             and not ocr_override
@@ -300,6 +308,18 @@ def handle_ipc_request(controller: AppController, request: dict[str, Any]) -> di
     if action == "capture-live-toggle":
         QTimer.singleShot(0, lambda: dispatch_hotkey_action(controller, "capture_live_toggle"))
         return {"ok": True, "message": "Toggled capture window live monitoring."}
+
+    if action == "capture-live-capture":
+        QTimer.singleShot(0, lambda: dispatch_hotkey_action(controller, "capture_live_capture"))
+        return {"ok": True, "message": "Toggled live monitoring (Capture mode)."}
+
+    if action == "capture-live-lens":
+        QTimer.singleShot(0, lambda: dispatch_hotkey_action(controller, "capture_live_lens"))
+        return {"ok": True, "message": "Toggled live monitoring (Lens mode)."}
+
+    if action == "capture-live-mode":
+        QTimer.singleShot(0, lambda: dispatch_hotkey_action(controller, "capture_live_mode_toggle"))
+        return {"ok": True, "message": "Switched live monitoring mode between Capture and Lens."}
 
     if action == "mask-toggle":
         QTimer.singleShot(0, lambda: dispatch_hotkey_action(controller, "mask_toggle"))

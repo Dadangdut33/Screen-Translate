@@ -275,6 +275,7 @@ DEFAULTS: dict[str, Any] = {
     "capture_window_live_interval_ms": 1000,
     "capture_window_live_threshold_pct": 3,
     "capture_window_live_output_mode": "translate",
+    "capture_window_live_show_indicator": True,
     # LibreTranslate
     "libre_api_key": "",
     "libre_host": "translate.argosopentech.com",

@@ -7,7 +7,17 @@ import os
 import time
 from typing import TYPE_CHECKING, Any
 
-from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, pyqtSlot
+from PyQt6.QtCore import (
+    QEvent,
+    QObject,
+    QPoint,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    pyqtSlot,
+)
 from PyQt6.QtGui import (
     QCloseEvent,
     QColor,
@@ -37,14 +47,12 @@ from PyQt6.QtWidgets import (
 from qfluentwidgets import (
     Action,
     ComboBox,
-    PrimaryPushButton,
-    PrimaryToolButton,
     PushButton,
     RoundMenu,
     Slider,
-    TogglePushButton,
     ToggleToolButton,
     ToolButton,
+    TransparentTogglePushButton,
     TransparentToolButton,
     isDarkTheme,
     qconfig,
@@ -55,6 +63,7 @@ from screen_translate.ui.screen_capture import (
     capture_rect_image,
     compute_frame_signature,
     frame_changed_percent,
+    frame_has_content,
     save_cropped_image,
 )
 from screen_translate.ui.theme.style_sheet import StyleSheet
@@ -158,14 +167,9 @@ class CaptureWindow(QWidget):
         is_busy_only = bool(
             reason and getattr(getattr(self.controller, "ocr", None), "busy", False)
         )
-        for btn in (self._btn_capture, self._btn_capture_icon):
+        for btn in (self._btn_capture_trigger, self._btn_capture_trigger_icon):
             btn.setEnabled(not reason)
-            btn.setToolTip(reason or "Capture and Translate")
-        for btn in (self._btn_capture_lens, self._btn_capture_lens_icon):
-            btn.setEnabled(not reason)
-            btn.setToolTip(reason or "Translate and overlay text directly inside this capture window")
-        for btn in (self._btn_live, self._btn_live_icon):
-            btn.setEnabled(self._live_monitoring or not reason or is_busy_only)
+        self._btn_live.setEnabled(self._live_monitoring or not reason or is_busy_only)
         self._sync_live_buttons()
         for btn in (self._btn_set_region, self._btn_set_region_icon):
             btn.setEnabled(not reason)
@@ -191,7 +195,9 @@ class CaptureWindow(QWidget):
         self._controls_bar.setMouseTracking(True)
         self._controls_bar.installEventFilter(self)
         if not self._is_wayland:
-            self._controls_bar.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
+            self._controls_bar.setAttribute(
+                Qt.WidgetAttribute.WA_TranslucentBackground, False
+            )
         controls_outer = QVBoxLayout(self._controls_bar)
         controls_outer.setContentsMargins(8, 6, 8, 6)
         controls_outer.setSpacing(6)
@@ -201,7 +207,9 @@ class CaptureWindow(QWidget):
         top_row.setContentsMargins(0, 0, 0, 0)
         top_row.setSpacing(5)
 
-        self._btn_drag = TransparentToolButton(load_qta_icon("mdi6.drag"), self._controls_bar)
+        self._btn_drag = TransparentToolButton(
+            load_qta_icon("mdi6.drag"), self._controls_bar
+        )
         self._btn_drag.setObjectName("capture_drag_button")
         self._btn_drag.setFixedSize(28, 28)
         self._btn_drag.setIconSize(QSize(15, 15))
@@ -209,61 +217,98 @@ class CaptureWindow(QWidget):
         self._btn_drag.setCursor(Qt.CursorShape.OpenHandCursor)
         top_row.addWidget(self._btn_drag)
 
-        # Lens is prioritized first as the primary action; Capture is secondary
-        self._btn_capture_lens = PrimaryPushButton("Lens", self._controls_bar)
-        self._btn_capture_lens.setFixedHeight(28)
-        self._btn_capture_lens.setIcon(load_primary_qta_icon("mdi6.google-lens"))
-        self._btn_capture_lens.setToolTip("Translate and overlay text directly inside this capture window (Space)")
-        self._btn_capture_lens.clicked.connect(lambda: self.trigger_capture(lens=True))
-        top_row.addWidget(self._btn_capture_lens)
+        # Unified Mode Switch: Lens (in-window overlay) vs Capture (window/text)
+        self._mode_switch = QFrame(self._controls_bar)
+        self._mode_switch.setObjectName("CaptureModeSwitch")
+        self._mode_switch.setFixedHeight(30)
+        mode_layout = QHBoxLayout(self._mode_switch)
+        mode_layout.setContentsMargins(2, 2, 2, 2)
+        mode_layout.setSpacing(2)
 
-        self._btn_capture_lens_icon = PrimaryToolButton(load_primary_qta_icon("mdi6.google-lens"), self._controls_bar)
-        self._btn_capture_lens_icon.setFixedSize(28, 28)
-        self._btn_capture_lens_icon.setIconSize(QSize(15, 15))
-        self._btn_capture_lens_icon.setToolTip("Translate and overlay text directly inside this capture window (Space)")
-        self._btn_capture_lens_icon.clicked.connect(lambda: self.trigger_capture(lens=True))
-        self._btn_capture_lens_icon.hide()
-        top_row.addWidget(self._btn_capture_lens_icon)
+        self._btn_mode_lens = TransparentTogglePushButton("Lens", self._mode_switch)
+        self._btn_mode_lens.setFixedHeight(26)
+        self._btn_mode_lens.setIconSize(QSize(18, 18))
+        self._btn_mode_lens.setToolTip(
+            "Lens mode: translate & overlay text inside this frame"
+        )
+        self._btn_mode_lens.clicked.connect(lambda: self.set_live_output_mode("lens"))
+        mode_layout.addWidget(self._btn_mode_lens)
 
-        self._btn_capture = PushButton("Capture", self._controls_bar)
-        self._btn_capture.setFixedHeight(28)
-        self._btn_capture.setIcon(load_qta_icon("mdi6.camera-outline"))
-        self._btn_capture.setToolTip("Capture and Translate")
-        self._btn_capture.clicked.connect(lambda: self.trigger_capture(lens=False))
-        top_row.addWidget(self._btn_capture)
+        self._btn_mode_capture = TransparentTogglePushButton(
+            "Capture", self._mode_switch
+        )
+        self._btn_mode_capture.setFixedHeight(26)
+        self._btn_mode_capture.setIconSize(QSize(18, 18))
+        self._btn_mode_capture.setToolTip(
+            "Capture mode: send text to Result / Main window"
+        )
+        self._btn_mode_capture.clicked.connect(
+            lambda: self.set_live_output_mode("translate")
+        )
+        mode_layout.addWidget(self._btn_mode_capture)
 
-        self._btn_capture_icon = ToolButton(load_qta_icon("mdi6.camera-outline"), self._controls_bar)
-        self._btn_capture_icon.setFixedSize(28, 28)
-        self._btn_capture_icon.setIconSize(QSize(15, 15))
-        self._btn_capture_icon.setToolTip("Capture and Translate")
-        self._btn_capture_icon.clicked.connect(lambda: self.trigger_capture(lens=False))
-        self._btn_capture_icon.hide()
-        top_row.addWidget(self._btn_capture_icon)
+        top_row.addWidget(self._mode_switch)
 
-        self._btn_live = TogglePushButton("Live", self._controls_bar)
-        self._btn_live.setFixedHeight(28)
-        self._btn_live.setIcon(load_qta_icon("mdi6.radar"))
-        self._btn_live.setToolTip("Live monitoring: watch region for changes and auto-capture")
+        self._btn_mode_lens_icon = ToggleToolButton(self._controls_bar)
+        self._btn_mode_lens_icon.setFixedSize(28, 28)
+        self._btn_mode_lens_icon.setIconSize(QSize(18, 18))
+        self._btn_mode_lens_icon.setToolTip(self._btn_mode_lens.toolTip())
+        self._btn_mode_lens_icon.clicked.connect(
+            lambda: self.set_live_output_mode("lens")
+        )
+        self._btn_mode_lens_icon.hide()
+        top_row.addWidget(self._btn_mode_lens_icon)
+
+        self._btn_mode_capture_icon = ToggleToolButton(self._controls_bar)
+        self._btn_mode_capture_icon.setFixedSize(28, 28)
+        self._btn_mode_capture_icon.setIconSize(QSize(18, 18))
+        self._btn_mode_capture_icon.setToolTip(self._btn_mode_capture.toolTip())
+        self._btn_mode_capture_icon.clicked.connect(
+            lambda: self.set_live_output_mode("translate")
+        )
+        self._btn_mode_capture_icon.hide()
+        top_row.addWidget(self._btn_mode_capture_icon)
+
+        # One-shot action button executing whichever mode is active.
+        self._btn_capture_trigger = PushButton("Translate", self._controls_bar)
+        self._btn_capture_trigger.setFixedHeight(30)
+        self._btn_capture_trigger.setIcon(load_qta_icon("mdi6.play-outline"))
+        self._btn_capture_trigger.setToolTip("Run selected mode")
+        self._btn_capture_trigger.clicked.connect(lambda: self.trigger_capture())
+        top_row.addWidget(self._btn_capture_trigger)
+
+        self._btn_capture_trigger_icon = ToolButton(
+            load_qta_icon("mdi6.play-outline"), self._controls_bar
+        )
+        self._btn_capture_trigger_icon.setFixedSize(30, 30)
+        self._btn_capture_trigger_icon.setIconSize(QSize(15, 15))
+        self._btn_capture_trigger_icon.setToolTip("Run selected mode")
+        self._btn_capture_trigger_icon.clicked.connect(lambda: self.trigger_capture())
+        self._btn_capture_trigger_icon.hide()
+        top_row.addWidget(self._btn_capture_trigger_icon)
+
+        # Keep live monitoring available as a compact toolbar toggle.
+        self._btn_live = ToggleToolButton(self._controls_bar)
+        self._btn_live.setFixedSize(28, 28)
+        self._btn_live.setIconSize(QSize(18, 18))
+        self._btn_live.setIcon(
+            load_primary_qta_icon("mdi6.radar")
+            if self._live_monitoring
+            else load_qta_icon("mdi6.radar")
+        )
+        self._btn_live.setToolTip("Toggle automatic live capture for the selected mode")
         self._btn_live.toggled.connect(self._on_live_button_toggled)
-        top_row.addWidget(self._btn_live)
 
-        self._btn_live_icon = ToggleToolButton(self._controls_bar)
-        self._btn_live_icon.setFixedSize(28, 28)
-        self._btn_live_icon.setIconSize(QSize(15, 15))
-        self._btn_live_icon.setIcon(load_qta_icon("mdi6.radar"))
-        self._btn_live_icon.setToolTip("Live monitoring: watch region for changes and auto-capture")
-        self._btn_live_icon.toggled.connect(self._on_live_button_toggled)
-        self._btn_live_icon.hide()
-        top_row.addWidget(self._btn_live_icon)
-
-        self._btn_set_region = PushButton("Set Region", self._controls_bar)
-        self._btn_set_region.setFixedHeight(28)
+        self._btn_set_region = PushButton("Region", self._controls_bar)
+        self._btn_set_region.setFixedHeight(30)
         self._btn_set_region.setIcon(load_qta_icon("mdi6.selection-drag"))
         self._btn_set_region.setToolTip("Select capture region on screen")
         self._btn_set_region.clicked.connect(self._open_virtual_region_selector)
         top_row.addWidget(self._btn_set_region)
 
-        self._btn_set_region_icon = ToolButton(load_qta_icon("mdi6.selection-drag"), self._controls_bar)
+        self._btn_set_region_icon = ToolButton(
+            load_qta_icon("mdi6.selection-drag"), self._controls_bar
+        )
         self._btn_set_region_icon.setFixedSize(28, 28)
         self._btn_set_region_icon.setIconSize(QSize(15, 15))
         self._btn_set_region_icon.setToolTip("Select capture region on screen")
@@ -280,7 +325,9 @@ class CaptureWindow(QWidget):
         self._btn_lens_toggle.hide()
         top_row.addWidget(self._btn_lens_toggle)
 
-        self._btn_lens_toggle_icon = ToolButton(load_qta_icon("mdi6.image-outline"), self._controls_bar)
+        self._btn_lens_toggle_icon = ToolButton(
+            load_qta_icon("mdi6.image-outline"), self._controls_bar
+        )
         self._btn_lens_toggle_icon.setFixedSize(28, 28)
         self._btn_lens_toggle_icon.setIconSize(QSize(15, 15))
         self._btn_lens_toggle_icon.setToolTip("Show original captured screenshot")
@@ -288,10 +335,14 @@ class CaptureWindow(QWidget):
         self._btn_lens_toggle_icon.hide()
         top_row.addWidget(self._btn_lens_toggle_icon)
 
-        self._btn_lens_clear = TransparentToolButton(load_qta_icon("mdi6.eraser"), self._controls_bar)
+        self._btn_lens_clear = TransparentToolButton(
+            load_qta_icon("mdi6.eraser"), self._controls_bar
+        )
         self._btn_lens_clear.setFixedSize(28, 28)
         self._btn_lens_clear.setIconSize(QSize(15, 15))
-        self._btn_lens_clear.setToolTip("Clear Lens overlay and return to transparent capture box (Esc)")
+        self._btn_lens_clear.setToolTip(
+            "Clear Lens overlay and return to transparent capture box (Esc)"
+        )
         self._btn_lens_clear.clicked.connect(self.clear_lens_result)
         self._btn_lens_clear.hide()
         top_row.addWidget(self._btn_lens_clear)
@@ -299,6 +350,8 @@ class CaptureWindow(QWidget):
         top_row.addStretch(1)
 
         # QTranslate-style utility buttons on the right
+        top_row.addWidget(self._btn_live)
+
         self._btn_dict_mode = ToggleToolButton(self._controls_bar)
         self._btn_dict_mode.setFixedSize(28, 28)
         self._btn_dict_mode.setIconSize(QSize(15, 15))
@@ -440,7 +493,10 @@ class CaptureWindow(QWidget):
 
     def has_lens_result(self) -> bool:
         """Return True when a Lens translated overlay is currently displayed inside CaptureWindow."""
-        return self._lens_translated_pixmap is not None and not self._lens_translated_pixmap.isNull()
+        return (
+            self._lens_translated_pixmap is not None
+            and not self._lens_translated_pixmap.isNull()
+        )
 
     def show_lens_result(
         self,
@@ -460,7 +516,8 @@ class CaptureWindow(QWidget):
         )
 
         if (
-            str(self.controller.settings.get("capture_mode", "Floating Window")) == "Virtual Overlay"
+            str(self.controller.settings.get("capture_mode", "Floating Window"))
+            == "Virtual Overlay"
             and anchor_rect is not None
             and not anchor_rect.isEmpty()
         ):
@@ -569,11 +626,17 @@ class CaptureWindow(QWidget):
         for i in range(self.cb_ocr.count()):
             text = self.cb_ocr.itemText(i)
             act = Action(
-                load_qta_icon("mdi6.check") if i == current_idx else load_qta_icon("mdi6.text-recognition"),
+                (
+                    load_qta_icon("mdi6.check")
+                    if i == current_idx
+                    else load_qta_icon("mdi6.text-recognition")
+                ),
                 text,
                 menu,
             )
-            act.triggered.connect(lambda _c=False, idx=i: self.cb_ocr.setCurrentIndex(idx))
+            act.triggered.connect(
+                lambda _c=False, idx=i: self.cb_ocr.setCurrentIndex(idx)
+            )
             menu.addAction(act)
         self._menu_open = True
         menu.closedSignal.connect(self._on_picker_menu_closed)
@@ -589,15 +652,23 @@ class CaptureWindow(QWidget):
         for i in range(self.cb_engine.count()):
             text = self.cb_engine.itemText(i)
             act = Action(
-                load_qta_icon("mdi6.check") if i == current_idx else load_qta_icon("mdi6.translate"),
+                (
+                    load_qta_icon("mdi6.check")
+                    if i == current_idx
+                    else load_qta_icon("mdi6.translate")
+                ),
                 text,
                 menu,
             )
-            act.triggered.connect(lambda _c=False, idx=i: self.cb_engine.setCurrentIndex(idx))
+            act.triggered.connect(
+                lambda _c=False, idx=i: self.cb_engine.setCurrentIndex(idx)
+            )
             menu.addAction(act)
         self._menu_open = True
         menu.closedSignal.connect(self._on_picker_menu_closed)
-        pos = self._btn_engine_picker.mapToGlobal(QPoint(0, self._btn_engine_picker.height()))
+        pos = self._btn_engine_picker.mapToGlobal(
+            QPoint(0, self._btn_engine_picker.height())
+        )
         menu.exec(pos)
 
     def _on_picker_menu_closed(self) -> None:
@@ -608,7 +679,9 @@ class CaptureWindow(QWidget):
         if self._syncing_combos:
             return
         engine = str(self.cb_ocr.currentData() or "").strip()
-        self._btn_ocr_picker.setToolTip(f"OCR engine: {self.cb_ocr.currentText() or engine}")
+        self._btn_ocr_picker.setToolTip(
+            f"OCR engine: {self.cb_ocr.currentText() or engine}"
+        )
         if engine and hasattr(self.controller, "set_active_ocr_backend"):
             self.controller.set_active_ocr_backend(engine)
 
@@ -620,12 +693,18 @@ class CaptureWindow(QWidget):
             active_engine = self.controller.active_backend_name()
             no_translation = active_engine == "None"
             display_engine = (
-                str(self.controller.settings.get("last_translation_engine", "translators-google"))
+                str(
+                    self.controller.settings.get(
+                        "last_translation_engine", "translators-google"
+                    )
+                )
                 if no_translation
                 else active_engine
             )
             backend_names = [
-                name for name in self.controller.available_backend_names() if name != "None"
+                name
+                for name in self.controller.available_backend_names()
+                if name != "None"
             ]
             if not backend_names and display_engine != "None":
                 backend_names = [display_engine]
@@ -658,13 +737,17 @@ class CaptureWindow(QWidget):
     def _refresh_ocr_only_button_icon(self, no_translation: bool) -> None:
         icon_name = "mdi6.translate-off"
         self.chk_no_translation.setIcon(
-            load_primary_qta_icon(icon_name) if no_translation else load_qta_icon(icon_name)
+            load_primary_qta_icon(icon_name)
+            if no_translation
+            else load_qta_icon(icon_name)
         )
         self.chk_no_translation.setToolTip(
             "OCR Only (No Translation): ON (click to re-enable translation)"
             if no_translation
             else "OCR Only (No Translation): OFF (click to skip translation)"
         )
+        if hasattr(self, "_btn_capture_trigger"):
+            self._sync_live_buttons()
 
     def _apply_translation_mode_state(self, no_translation: bool) -> None:
         """Disable target language, swap, and engine selection when in OCR-only mode."""
@@ -682,7 +765,11 @@ class CaptureWindow(QWidget):
                 self.controller.set_translation_disabled(True)
             else:
                 selected = str(self.cb_engine.currentData() or "").strip()
-                if selected and selected != "None" and hasattr(self.controller, "set_active_backend"):
+                if (
+                    selected
+                    and selected != "None"
+                    and hasattr(self.controller, "set_active_backend")
+                ):
                     self.controller.set_active_backend(selected)
                 else:
                     self.controller.set_translation_disabled(False)
@@ -690,7 +777,9 @@ class CaptureWindow(QWidget):
             if checked:
                 self.controller.set_active_backend("None")
             else:
-                selected = str(self.cb_engine.currentData() or "translators-google").strip()
+                selected = str(
+                    self.cb_engine.currentData() or "translators-google"
+                ).strip()
                 self.controller.set_active_backend(selected or "translators-google")
         self._apply_translation_mode_state(bool(checked))
         self._sync_main_window_state()
@@ -717,11 +806,19 @@ class CaptureWindow(QWidget):
                 label = ""
         if not label:
             label = _cached_pycountry_language_name(code)
-        if bool(self.controller.settings.get("show_source_language_codes", False)) and mark_ocr_compat:
+        if (
+            bool(self.controller.settings.get("show_source_language_codes", False))
+            and mark_ocr_compat
+        ):
             label = f"[{code.upper()}] {label}"
-        if mark_ocr_compat and hasattr(self.controller, "resolve_ocr_language_for_backend"):
+        if mark_ocr_compat and hasattr(
+            self.controller, "resolve_ocr_language_for_backend"
+        ):
             try:
-                if self.controller.resolve_ocr_language_for_backend(backend_name, code) is None:
+                if (
+                    self.controller.resolve_ocr_language_for_backend(backend_name, code)
+                    is None
+                ):
                     label += _OCR_INCOMPATIBLE_SUFFIX
             except Exception:
                 pass
@@ -732,7 +829,8 @@ class CaptureWindow(QWidget):
         if (
             code
             and hasattr(self.controller, "resolve_ocr_language_for_backend")
-            and self.controller.resolve_ocr_language_for_backend(backend_name, code) is None
+            and self.controller.resolve_ocr_language_for_backend(backend_name, code)
+            is None
         ):
             ocr_name = (
                 self.controller.active_ocr_backend_name()
@@ -747,7 +845,9 @@ class CaptureWindow(QWidget):
             self.cb_source.setToolTip("Source language")
 
     def _populate_languages_for_current_engine(self) -> None:
-        engine_name = str(self.cb_engine.currentData() or self.controller.active_backend_name())
+        engine_name = str(
+            self.cb_engine.currentData() or self.controller.active_backend_name()
+        )
         backends = getattr(self.controller, "_backends", {})
         backend = backends.get(engine_name) if isinstance(backends, dict) else None
         src_code = str(self.controller.settings.get("sourceLang", "auto"))
@@ -766,13 +866,19 @@ class CaptureWindow(QWidget):
             try:
                 targets = list(backend.available_target_languages(src_code or "auto"))
             except Exception:
-                targets = [code for code in langs if code.lower() != "auto"] or list(langs)
+                targets = [code for code in langs if code.lower() != "auto"] or list(
+                    langs
+                )
         else:
             targets = [code for code in langs if code.lower() != "auto"] or list(langs)
 
         def _sort_codes(codes: list[str], *, keep_auto_first: bool) -> list[str]:
-            auto_items = [c for c in codes if c.lower() == "auto"] if keep_auto_first else []
-            other_items = [c for c in codes if not (keep_auto_first and c.lower() == "auto")]
+            auto_items = (
+                [c for c in codes if c.lower() == "auto"] if keep_auto_first else []
+            )
+            other_items = [
+                c for c in codes if not (keep_auto_first and c.lower() == "auto")
+            ]
             other_items.sort(
                 key=lambda c: self._format_language_label(
                     c, backend=backend, backend_name=engine_name, mark_ocr_compat=False
@@ -816,7 +922,9 @@ class CaptureWindow(QWidget):
         code = str(self.cb_source.currentData() or "").strip()
         if code:
             self.controller.settings.set("sourceLang", code)
-            engine_name = str(self.cb_engine.currentData() or self.controller.active_backend_name())
+            engine_name = str(
+                self.cb_engine.currentData() or self.controller.active_backend_name()
+            )
             self._update_source_language_tooltip(engine_name)
             self._sync_main_window_state()
 
@@ -853,12 +961,16 @@ class CaptureWindow(QWidget):
             new_src_idx = self._find_lang_index(self.cb_source, tgt)
             if new_src_idx >= 0:
                 self.cb_source.setCurrentIndex(new_src_idx)
-                self.controller.settings.set("sourceLang", str(self.cb_source.currentData() or tgt))
+                self.controller.settings.set(
+                    "sourceLang", str(self.cb_source.currentData() or tgt)
+                )
             if src and src.lower() != "auto":
                 new_tgt_idx = self._find_lang_index(self.cb_target, src)
                 if new_tgt_idx >= 0:
                     self.cb_target.setCurrentIndex(new_tgt_idx)
-                    self.controller.settings.set("targetLang", str(self.cb_target.currentData() or src))
+                    self.controller.settings.set(
+                        "targetLang", str(self.cb_target.currentData() or src)
+                    )
         finally:
             self._syncing_combos = False
         self._sync_main_window_state()
@@ -929,16 +1041,12 @@ class CaptureWindow(QWidget):
             else str(self.controller.settings.get("sourceLang", "auto"))
         )
         if hasattr(self.controller, "lookup_dictionary_word"):
-            self.controller.lookup_dictionary_word(word, language=lang, anchor_pos=global_pos)
+            self.controller.lookup_dictionary_word(
+                word, language=lang, anchor_pos=global_pos
+            )
 
     def _refresh_button_icons(self) -> None:
         """Keep primary and standard toolbar icons high-contrast for the active theme."""
-        lens_primary = load_primary_qta_icon("mdi6.google-lens")
-        self._btn_capture_lens.setIcon(lens_primary)
-        self._btn_capture_lens_icon.setIcon(lens_primary)
-        cam_ico = load_qta_icon("mdi6.camera-outline")
-        self._btn_capture.setIcon(cam_ico)
-        self._btn_capture_icon.setIcon(cam_ico)
         self._sync_live_buttons()
         self._btn_drag.setIcon(load_qta_icon("mdi6.drag"))
         reg_ico = load_qta_icon("mdi6.selection-drag")
@@ -958,6 +1066,11 @@ class CaptureWindow(QWidget):
         self._btn_lens_copy.setIcon(load_qta_icon("mdi6.content-copy"))
         self._btn_close.setIcon(load_qta_icon("mdi6.close"))
         self._btn_swap.setIcon(load_qta_icon("mdi6.swap-horizontal"))
+        self._btn_live.setIcon(
+            load_primary_qta_icon("mdi6.radar")
+            if self._live_monitoring
+            else load_qta_icon("mdi6.radar")
+        )
 
     def _on_theme_changed(self) -> None:
         self._refresh_button_icons()
@@ -965,9 +1078,11 @@ class CaptureWindow(QWidget):
 
     def _update_compact_buttons(self) -> None:
         """Swap between full text+icon buttons and centered icon ToolButtons based on width."""
-        compact = self.width() < 490
+        compact = self.width() < 520
         has_lens = self.has_lens_result()
-        lens_label = "Show Original" if self._lens_showing_translated else "Show Translation"
+        lens_label = (
+            "Show Original" if self._lens_showing_translated else "Show Translation"
+        )
         lens_tip = (
             "Show original captured screenshot"
             if self._lens_showing_translated
@@ -977,14 +1092,28 @@ class CaptureWindow(QWidget):
             "mdi6.image-outline" if self._lens_showing_translated else "mdi6.translate"
         )
 
-        self._btn_capture.setVisible(not compact)
-        self._btn_capture_icon.setVisible(compact)
+        self._btn_mode_lens.setText("" if compact else "Lens")
+        self._btn_mode_capture.setText("" if compact else "Capture")
+        if compact:
+            self._mode_switch.hide()
+            self._btn_mode_lens_icon.show()
+            self._btn_mode_capture_icon.show()
+        else:
+            self._mode_switch.show()
+            self._btn_mode_lens_icon.hide()
+            self._btn_mode_capture_icon.hide()
+            self._mode_switch.setMinimumWidth(0)
+            self._mode_switch.setMaximumWidth(16777215)
+            for seg in (self._btn_mode_lens, self._btn_mode_capture):
+                seg.setMinimumWidth(0)
+                seg.setMaximumWidth(16777215)
+                seg.setFixedHeight(26)
+                seg.setIconSize(QSize(18, 18))
+                seg.adjustSize()
+            self._mode_switch.adjustSize()
 
-        self._btn_capture_lens.setVisible(not compact)
-        self._btn_capture_lens_icon.setVisible(compact)
-
-        self._btn_live.setVisible(not compact)
-        self._btn_live_icon.setVisible(compact)
+        self._btn_capture_trigger.setVisible(not compact)
+        self._btn_capture_trigger_icon.setVisible(compact)
 
         self._btn_set_region.setVisible(not compact)
         self._btn_set_region_icon.setVisible(compact)
@@ -1007,7 +1136,10 @@ class CaptureWindow(QWidget):
         self._controls_bar.resize(bar_w, bar_h)
 
         gap = 4
-        screen = QApplication.screenAt(self.frameGeometry().center()) or QApplication.primaryScreen()
+        screen = (
+            QApplication.screenAt(self.frameGeometry().center())
+            or QApplication.primaryScreen()
+        )
         if screen is None:
             self._controls_bar.move(self.x(), max(0, self.y() - bar_h - gap))
             return
@@ -1022,7 +1154,9 @@ class CaptureWindow(QWidget):
         self._controls_bar.move(tx, ty)
 
     def _update_controls_visibility(self) -> None:
-        show_controls = self._hovered and self.show_controls_on_hover() and self.isVisible()
+        show_controls = (
+            self._hovered and self.show_controls_on_hover() and self.isVisible()
+        )
         self._size_grip.setVisible(show_controls)
         has_lens = self.has_lens_result()
         self._btn_lens_clear.setVisible(has_lens)
@@ -1031,23 +1165,28 @@ class CaptureWindow(QWidget):
             bar_bg = "rgba(20, 20, 22, 244)"
             bar_border = "rgba(72, 74, 82, 220)"
             sep_color = "rgba(62, 64, 72, 180)"
+            switch_bg = "rgba(255, 255, 255, 10)"
         else:
             bar_bg = "rgba(251, 251, 252, 246)"
             bar_border = "rgba(204, 208, 216, 220)"
             sep_color = "rgba(218, 222, 228, 200)"
-        self._controls_bar.setStyleSheet(
-            f"""
+            switch_bg = "rgba(0, 0, 0, 10)"
+        self._controls_bar.setStyleSheet(f"""
             QFrame#CaptureControlsBar {{
                 background-color: {bar_bg};
                 border: 1px solid {bar_border};
                 border-radius: 9px;
             }}
+            QFrame#CaptureModeSwitch {{
+                background-color: {switch_bg};
+                border: 1px solid {sep_color};
+                border-radius: 7px;
+            }}
             QFrame#CaptureHSep, QFrame#CaptureVSep {{
                 background-color: {sep_color};
                 border: none;
             }}
-            """
-        )
+            """)
         if show_controls:
             self._position_controls_bar()
             self._controls_bar.show()
@@ -1058,7 +1197,7 @@ class CaptureWindow(QWidget):
     def changeEvent(self, event: QEvent) -> None:  # type: ignore[override]
         super().changeEvent(event)
         if event.type() in (QEvent.Type.PaletteChange, QEvent.Type.StyleChange):
-            if hasattr(self, "_btn_capture"):
+            if hasattr(self, "_btn_capture_trigger"):
                 self._refresh_button_icons()
 
     def resizeEvent(self, event: object) -> None:  # type: ignore[override]
@@ -1081,7 +1220,9 @@ class CaptureWindow(QWidget):
     def hideEvent(self, event: QHideEvent | None) -> None:  # type: ignore[override]
         if hasattr(self, "_controls_bar"):
             self._controls_bar.hide()
-        if getattr(self, "_live_monitoring", False) and not getattr(self, "_capturing_live_hide", False):
+        if getattr(self, "_live_monitoring", False) and not getattr(
+            self, "_capturing_live_hide", False
+        ):
             self.set_live_monitoring(False)
         super().hideEvent(event)
 
@@ -1113,7 +1254,10 @@ class CaptureWindow(QWidget):
         self._sync_mode_ui()
         self._refresh_engine_and_languages()
         self._sync_live_buttons()
-        if self._live_monitoring and self._live_timer.interval() != self.live_interval_ms():
+        if (
+            self._live_monitoring
+            and self._live_timer.interval() != self.live_interval_ms()
+        ):
             self._live_timer.setInterval(self.live_interval_ms())
         self._update_controls_visibility()
         self.update()
@@ -1151,7 +1295,10 @@ class CaptureWindow(QWidget):
             return
         gpos = QCursor.pos()
         over_self = self.rect().contains(self.mapFromGlobal(gpos))
-        over_bar = self._controls_bar.isVisible() and self._controls_bar.frameGeometry().contains(gpos)
+        over_bar = (
+            self._controls_bar.isVisible()
+            and self._controls_bar.frameGeometry().contains(gpos)
+        )
         if over_self or over_bar:
             return
         self._hovered = False
@@ -1164,7 +1311,11 @@ class CaptureWindow(QWidget):
             dict_active = self._dictionary_hover_enabled() or bool(
                 event.modifiers() & Qt.KeyboardModifier.ControlModifier
             )
-            hit = self._hit_lens_word_at(event.position().toPoint()) if dict_active else None
+            hit = (
+                self._hit_lens_word_at(event.position().toPoint())
+                if dict_active
+                else None
+            )
             self._press_lens_word = hit.word if hit is not None else ""
             self._drag_press(event)
             return
@@ -1174,7 +1325,10 @@ class CaptureWindow(QWidget):
         if self._drag_pos is not None:
             if (
                 self._press_global_pos is None
-                or (event.globalPosition().toPoint() - self._press_global_pos).manhattanLength() > 4
+                or (
+                    event.globalPosition().toPoint() - self._press_global_pos
+                ).manhattanLength()
+                > 4
             ):
                 self._press_lens_word = ""
                 if self._lens_hover_word_rect is not None:
@@ -1186,7 +1340,11 @@ class CaptureWindow(QWidget):
             dict_active = self._dictionary_hover_enabled() or bool(
                 event.modifiers() & Qt.KeyboardModifier.ControlModifier
             )
-            hit = self._hit_lens_word_at(event.position().toPoint()) if dict_active else None
+            hit = (
+                self._hit_lens_word_at(event.position().toPoint())
+                if dict_active
+                else None
+            )
             if hit is not None:
                 px_rect = QRectF(
                     hit.norm_rect.x() * self.width(),
@@ -1210,7 +1368,7 @@ class CaptureWindow(QWidget):
             self.clear_lens_result()
             return
         if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
-            self.trigger_capture(lens=True)
+            self.trigger_capture()
             event.accept()
             return
         super().keyPressEvent(event)
@@ -1225,7 +1383,8 @@ class CaptureWindow(QWidget):
             if (
                 word
                 and start_pos is not None
-                and (event.globalPosition().toPoint() - start_pos).manhattanLength() <= 4
+                and (event.globalPosition().toPoint() - start_pos).manhattanLength()
+                <= 4
             ):
                 self._lookup_lens_word(word, event.globalPosition().toPoint())
             return
@@ -1271,7 +1430,9 @@ class CaptureWindow(QWidget):
         sub.addAction(slider_action)
         sub.addSeparator()
         for pct in presets:
-            act = sub.addAction(f"{pct}%", lambda _checked=False, p=pct: setter(p / 100.0))
+            act = sub.addAction(
+                f"{pct}%", lambda _checked=False, p=pct: setter(p / 100.0)
+            )
             if act is not None:
                 act.setCheckable(True)
                 act.setChecked(abs(cur_pct - pct) <= 3)
@@ -1281,9 +1442,17 @@ class CaptureWindow(QWidget):
         menu = QMenu(self)
         reason = self.controller.capture_unavailable_reason()
 
-        if (act_cap := menu.addAction("Capture & Translate", lambda: self.trigger_capture(lens=False))) is not None:
+        if (
+            act_cap := menu.addAction(
+                "Capture & Translate", lambda: self.trigger_capture(lens=False)
+            )
+        ) is not None:
             act_cap.setEnabled(not reason)
-        if (act_lens := menu.addAction("Area Translate Overlay (Lens)", lambda: self.trigger_capture(lens=True))) is not None:
+        if (
+            act_lens := menu.addAction(
+                "Area Translate Overlay (Lens)", lambda: self.trigger_capture(lens=True)
+            )
+        ) is not None:
             act_lens.setEnabled(not reason)
         if (act_live := menu.addAction("Live Monitoring (Auto Capture)")) is not None:
             act_live.setCheckable(True)
@@ -1297,22 +1466,44 @@ class CaptureWindow(QWidget):
                 ("Output: Translate Overlay (Lens)", "lens"),
                 ("Output: OCR Only", "ocr_only"),
             ):
-                if (m_act := live_menu.addAction(label, lambda _c=False, m=mode_id: self.set_live_output_mode(m))) is not None:
+                if (
+                    m_act := live_menu.addAction(
+                        label, lambda _c=False, m=mode_id: self.set_live_output_mode(m)
+                    )
+                ) is not None:
                     m_act.setCheckable(True)
                     m_act.setChecked(cur_mode == mode_id)
             live_menu.addSeparator()
             cur_ms = self.live_interval_ms()
             for ms in (500, 1000, 1500, 2000, 3000):
                 sec = f"{ms / 1000:.1f}s" if ms % 1000 else f"{ms // 1000}s"
-                if (i_act := live_menu.addAction(f"Check Every {sec}", lambda _c=False, v=ms: self.set_live_interval_ms(v))) is not None:
+                if (
+                    i_act := live_menu.addAction(
+                        f"Check Every {sec}",
+                        lambda _c=False, v=ms: self.set_live_interval_ms(v),
+                    )
+                ) is not None:
                     i_act.setCheckable(True)
                     i_act.setChecked(abs(cur_ms - ms) <= 100)
-        if (act_reg := menu.addAction("Set Capture Region", self._open_virtual_region_selector)) is not None:
+            live_menu.addSeparator()
+            if (ind_act := live_menu.addAction("Show Live Indicator")) is not None:
+                ind_act.setCheckable(True)
+                ind_act.setChecked(self.show_live_indicator())
+                ind_act.triggered.connect(self.set_show_live_indicator)
+        if (
+            act_reg := menu.addAction(
+                "Set Capture Region", self._open_virtual_region_selector
+            )
+        ) is not None:
             act_reg.setEnabled(not reason)
         if self.has_lens_result():
             menu.addSeparator()
             menu.addAction(
-                "Show Original Image" if self._lens_showing_translated else "Show Translated Overlay",
+                (
+                    "Show Original Image"
+                    if self._lens_showing_translated
+                    else "Show Translated Overlay"
+                ),
                 self.toggle_lens_original,
             )
             if self._lens_translated_text:
@@ -1356,7 +1547,7 @@ class CaptureWindow(QWidget):
             menu,
             "Border Opacity",
             self.border_opacity(),
-            10,
+            0,
             (100, 85, 60, 40, 20),
             self.set_border_opacity,
         )
@@ -1365,7 +1556,9 @@ class CaptureWindow(QWidget):
         menu.addSeparator()
 
         if self.controller.main_window is not None:
-            menu.addAction("Show Main Window", self.controller.main_window.show_and_raise)
+            menu.addAction(
+                "Show Main Window", self.controller.main_window.show_and_raise
+            )
             menu.addAction("Settings", self.controller.main_window._open_settings)
         menu.addAction("Close", self.hide)
         return menu
@@ -1393,7 +1586,9 @@ class CaptureWindow(QWidget):
         fill_alpha = max(1, min(230, round(255 * fill_opacity)))
         fill_color.setAlpha(fill_alpha)
 
-        outer = QRectF(1.5, 1.5, max(1.0, self.width() - 3.0), max(1.0, self.height() - 3.0))
+        outer = QRectF(
+            1.5, 1.5, max(1.0, self.width() - 3.0), max(1.0, self.height() - 3.0)
+        )
         if self.has_lens_result():
             active_pm = (
                 self._lens_translated_pixmap
@@ -1416,9 +1611,11 @@ class CaptureWindow(QWidget):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawRoundedRect(outer, 6.0, 6.0)
 
-        border_opacity = min(1.0, self.border_opacity() + (0.15 if self._hovered else 0.0))
+        border_opacity = self.border_opacity()
+        if self._hovered and border_opacity > 0.0:
+            border_opacity = min(1.0, border_opacity + 0.15)
         border_color = QColor(self.border_color())
-        border_color.setAlpha(max(20, min(255, round(255 * border_opacity))))
+        border_color.setAlpha(max(0, min(255, round(255 * border_opacity))))
         pen_width = 2.5 if self._hovered else 2.0
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(border_color, pen_width))
@@ -1429,30 +1626,62 @@ class CaptureWindow(QWidget):
         if corner_len >= 6.0:
             bracket_pen = QPen(border_color, pen_width + 0.8)
             painter.setPen(bracket_pen)
-            left, top, right, bottom = outer.left(), outer.top(), outer.right(), outer.bottom()
-            painter.drawLine(QPoint(round(left), round(top)), QPoint(round(left + corner_len), round(top)))
-            painter.drawLine(QPoint(round(left), round(top)), QPoint(round(left), round(top + corner_len)))
-            painter.drawLine(QPoint(round(right), round(top)), QPoint(round(right - corner_len), round(top)))
-            painter.drawLine(QPoint(round(right), round(top)), QPoint(round(right), round(top + corner_len)))
-            painter.drawLine(QPoint(round(left), round(bottom)), QPoint(round(left + corner_len), round(bottom)))
-            painter.drawLine(QPoint(round(left), round(bottom)), QPoint(round(left), round(bottom - corner_len)))
-            painter.drawLine(QPoint(round(right), round(bottom)), QPoint(round(right - corner_len), round(bottom)))
-            painter.drawLine(QPoint(round(right), round(bottom)), QPoint(round(right), round(bottom - corner_len)))
+            left, top, right, bottom = (
+                outer.left(),
+                outer.top(),
+                outer.right(),
+                outer.bottom(),
+            )
+            painter.drawLine(
+                QPoint(round(left), round(top)),
+                QPoint(round(left + corner_len), round(top)),
+            )
+            painter.drawLine(
+                QPoint(round(left), round(top)),
+                QPoint(round(left), round(top + corner_len)),
+            )
+            painter.drawLine(
+                QPoint(round(right), round(top)),
+                QPoint(round(right - corner_len), round(top)),
+            )
+            painter.drawLine(
+                QPoint(round(right), round(top)),
+                QPoint(round(right), round(top + corner_len)),
+            )
+            painter.drawLine(
+                QPoint(round(left), round(bottom)),
+                QPoint(round(left + corner_len), round(bottom)),
+            )
+            painter.drawLine(
+                QPoint(round(left), round(bottom)),
+                QPoint(round(left), round(bottom - corner_len)),
+            )
+            painter.drawLine(
+                QPoint(round(right), round(bottom)),
+                QPoint(round(right - corner_len), round(bottom)),
+            )
+            painter.drawLine(
+                QPoint(round(right), round(bottom)),
+                QPoint(round(right), round(bottom - corner_len)),
+            )
 
-        if self._live_monitoring:
-            pill_rect = QRectF(8.0, 8.0, 56.0, 18.0)
-            painter.setBrush(QColor(18, 22, 26, 215))
-            painter.setPen(QPen(QColor(34, 197, 94, 210), 1.0))
-            painter.drawRoundedRect(pill_rect, 9.0, 9.0)
-            painter.setBrush(QColor(34, 197, 94))
+        if self._live_monitoring and self.show_live_indicator():
+            pill_rect = QRectF(7.0, 7.0, 42.0, 14.0)
+            painter.setBrush(QColor(18, 22, 26, 72))
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(QRectF(14.0, 13.5, 7.0, 7.0))
-            painter.setPen(QColor(244, 244, 245))
+            painter.drawRoundedRect(pill_rect, 7.0, 7.0)
+            painter.setBrush(QColor(34, 197, 94, 48))
+            painter.drawEllipse(QRectF(10.5, 10.5, 7.0, 7.0))
+            painter.setBrush(QColor(34, 197, 94, 175))
+            painter.drawEllipse(QRectF(11.5, 11.5, 5.0, 5.0))
+            painter.setPen(QColor(245, 245, 248, 155))
             font = QFont(self.font())
-            font.setPointSize(8)
-            font.setBold(True)
+            font.setPointSize(7)
+            font.setWeight(QFont.Weight.DemiBold)
             painter.setFont(font)
-            painter.drawText(QRectF(24.0, 8.0, 36.0, 18.0), Qt.AlignmentFlag.AlignCenter, "LIVE")
+            painter.drawText(
+                QRectF(19.0, 7.0, 27.0, 14.0), Qt.AlignmentFlag.AlignCenter, "LIVE"
+            )
 
     def _drag_press(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -1482,10 +1711,25 @@ class CaptureWindow(QWidget):
     def live_interval_ms(self) -> int:
         """Return live polling interval in milliseconds (300-10000)."""
         try:
-            val = int(self.controller.settings.get("capture_window_live_interval_ms", 1000))
-        except (TypeError, ValueError):
+            val = int(
+                self.controller.settings.get("capture_window_live_interval_ms", 1000)
+            )
+        except TypeError, ValueError:
             val = 1000
         return max(300, min(10000, val))
+
+    def show_live_indicator(self) -> bool:
+        """Return whether the subtle LIVE indicator badge is shown while Live Monitoring is active."""
+        return bool(
+            self.controller.settings.get("capture_window_live_show_indicator", True)
+        )
+
+    def set_show_live_indicator(self, enabled: bool) -> None:
+        """Persist and apply whether the subtle LIVE indicator badge is visible."""
+        self.controller.settings.set(
+            "capture_window_live_show_indicator", bool(enabled)
+        )
+        self.update()
 
     def set_live_interval_ms(self, interval_ms: int) -> None:
         """Persist and apply a new live polling interval."""
@@ -1493,18 +1737,23 @@ class CaptureWindow(QWidget):
         self.controller.settings.set("capture_window_live_interval_ms", clamped)
         if self._live_monitoring:
             self._live_timer.setInterval(clamped)
+        self._sync_live_buttons()
 
     def live_threshold_pct(self) -> float:
         """Return minimum pixel change percentage (1-30) required to trigger capture."""
         try:
-            val = float(self.controller.settings.get("capture_window_live_threshold_pct", 3))
-        except (TypeError, ValueError):
+            val = float(
+                self.controller.settings.get("capture_window_live_threshold_pct", 3)
+            )
+        except TypeError, ValueError:
             val = 3.0
         return max(1.0, min(30.0, val))
 
     def live_output_mode(self) -> str:
         """Return the action run on live change: ``translate``, ``lens``, or ``ocr_only``."""
-        raw = str(self.controller.settings.get("capture_window_live_output_mode", "translate")).strip()
+        raw = str(
+            self.controller.settings.get("capture_window_live_output_mode", "translate")
+        ).strip()
         return raw if raw in {"translate", "lens", "ocr_only"} else "translate"
 
     def set_live_output_mode(self, mode: str) -> None:
@@ -1547,27 +1796,77 @@ class CaptureWindow(QWidget):
     def _sync_live_buttons(self) -> None:
         if not hasattr(self, "_btn_live"):
             return
-        ico = (
+        cur_mode = self.live_output_mode()
+        is_lens = cur_mode == "lens"
+        ocr_only = (
+            hasattr(self, "chk_no_translation") and self.chk_no_translation.isChecked()
+        )
+        mode_name = "Lens Overlay" if is_lens else "Capture & Translate"
+
+        if hasattr(self, "_btn_mode_lens") and hasattr(self, "_btn_mode_capture"):
+            self._btn_mode_lens.blockSignals(True)
+            self._btn_mode_lens.setChecked(is_lens)
+            self._btn_mode_lens.setIcon(
+                load_primary_qta_icon("mdi6.google-lens")
+                if is_lens
+                else load_qta_icon("mdi6.google-lens")
+            )
+            self._btn_mode_lens.blockSignals(False)
+
+            self._btn_mode_capture.blockSignals(True)
+            self._btn_mode_capture.setChecked(not is_lens)
+            self._btn_mode_capture.setIcon(
+                load_primary_qta_icon("mdi6.camera-outline")
+                if not is_lens
+                else load_qta_icon("mdi6.camera-outline")
+            )
+            self._btn_mode_capture.blockSignals(False)
+
+            self._btn_mode_lens_icon.blockSignals(True)
+            self._btn_mode_lens_icon.setChecked(is_lens)
+            self._btn_mode_lens_icon.setIcon(
+                load_primary_qta_icon("mdi6.google-lens")
+                if is_lens
+                else load_qta_icon("mdi6.google-lens")
+            )
+            self._btn_mode_lens_icon.blockSignals(False)
+
+            self._btn_mode_capture_icon.blockSignals(True)
+            self._btn_mode_capture_icon.setChecked(not is_lens)
+            self._btn_mode_capture_icon.setIcon(
+                load_primary_qta_icon("mdi6.camera-outline")
+                if not is_lens
+                else load_qta_icon("mdi6.camera-outline")
+            )
+            self._btn_mode_capture_icon.blockSignals(False)
+
+        if hasattr(self, "_btn_capture_trigger"):
+            reason = self.controller.capture_unavailable_reason()
+            action_label = "Read OCR" if ocr_only else "Translate"
+            action_ico = load_qta_icon(
+                "mdi6.google-lens" if is_lens else "mdi6.camera-outline"
+            )
+            action_tip = reason or f"Run {mode_name} once"
+            self._btn_capture_trigger.setText(action_label)
+            self._btn_capture_trigger.setIcon(action_ico)
+            self._btn_capture_trigger.setToolTip(action_tip)
+            self._btn_capture_trigger_icon.setIcon(action_ico)
+            self._btn_capture_trigger_icon.setToolTip(action_tip)
+
+        tip = (
+            f"Live monitoring is ON ({mode_name}) — switch off to stop"
+            if self._live_monitoring
+            else f"Live monitoring: switch on to auto-run {mode_name}"
+        )
+        self._btn_live.blockSignals(True)
+        self._btn_live.setChecked(self._live_monitoring)
+        self._btn_live.setIcon(
             load_primary_qta_icon("mdi6.radar")
             if self._live_monitoring
             else load_qta_icon("mdi6.radar")
         )
-        mode_name = {
-            "translate": "OCR and Translate",
-            "lens": "Translate Overlay (Lens)",
-            "ocr_only": "OCR Only",
-        }.get(self.live_output_mode(), "OCR and Translate")
-        tip = (
-            f"Live monitoring is ON ({mode_name}) — click to stop"
-            if self._live_monitoring
-            else f"Live monitoring: watch region and auto-run {mode_name}"
-        )
-        for btn in (self._btn_live, self._btn_live_icon):
-            btn.blockSignals(True)
-            btn.setChecked(self._live_monitoring)
-            btn.setIcon(ico)
-            btn.setToolTip(tip)
-            btn.blockSignals(False)
+        self._btn_live.setToolTip(tip)
+        self._btn_live.blockSignals(False)
 
     def _on_live_button_toggled(self, checked: bool) -> None:
         self.set_live_monitoring(checked)
@@ -1597,7 +1896,6 @@ class CaptureWindow(QWidget):
                 self.controller._last_live_ocr_text = ""
             self._sync_live_buttons()
             self._live_timer.start(self.live_interval_ms())
-            QTimer.singleShot(0, self._run_live_initial_capture)
         else:
             self._live_monitoring = False
             self._live_timer.stop()
@@ -1611,14 +1909,6 @@ class CaptureWindow(QWidget):
             self._sync_live_buttons()
         self.update()
 
-    def _run_live_initial_capture(self) -> None:
-        if not self._live_monitoring or not self.isVisible():
-            return
-        if self._live_job_in_flight or getattr(getattr(self.controller, "ocr", None), "busy", False):
-            return
-        self._live_force_capture = False
-        self._trigger_live_capture()
-
     @pyqtSlot()
     def _on_live_pipeline_busy(self) -> None:
         self._live_controller_busy = True
@@ -1629,20 +1919,20 @@ class CaptureWindow(QWidget):
         QTimer.singleShot(0, self._finalize_live_cycle)
 
     def _finalize_live_cycle(self) -> None:
-        if self._live_controller_busy or getattr(getattr(self.controller, "ocr", None), "busy", False):
+        if self._live_controller_busy or getattr(
+            getattr(self.controller, "ocr", None), "busy", False
+        ):
             return
         self._live_job_in_flight = False
         if self._live_monitoring:
             self._live_needs_probe_baseline = True
 
     def _live_task_context(self, output_mode: str) -> dict[str, Any]:
-        show_query = (
-            output_mode != "lens"
-            and bool(self.controller.settings.get("show_query_window_after_capture", True))
+        show_query = output_mode != "lens" and bool(
+            self.controller.settings.get("show_query_window_after_capture", True)
         )
-        show_result = (
-            output_mode == "translate"
-            and bool(self.controller.settings.get("show_result_window_after_capture", True))
+        show_result = output_mode == "translate" and bool(
+            self.controller.settings.get("show_result_window_after_capture", True)
         )
         return {
             "live_monitoring": True,
@@ -1702,13 +1992,23 @@ class CaptureWindow(QWidget):
             return
 
         is_virtual = (
-            str(self.controller.settings.get("capture_mode", "Floating Window")) == "Virtual Overlay"
+            str(self.controller.settings.get("capture_mode", "Floating Window"))
+            == "Virtual Overlay"
         )
-        need_hide = self.has_lens_result() or (not is_virtual and self.idle_opacity() >= 0.45)
+        need_hide = self.has_lens_result() or (
+            not is_virtual and self.idle_opacity() >= 0.45
+        )
         probe_rect = capture_rect
-        if not need_hide and not is_virtual and probe_rect.width() > 32 and probe_rect.height() > 32:
+        if (
+            not need_hide
+            and not is_virtual
+            and probe_rect.width() > 32
+            and probe_rect.height() > 32
+        ):
             probe_rect = probe_rect.adjusted(4, 4, -4, -4)
-        screen = QApplication.screenAt(probe_rect.center()) or QApplication.primaryScreen()
+        screen = (
+            QApplication.screenAt(probe_rect.center()) or QApplication.primaryScreen()
+        )
         if screen is None:
             return
 
@@ -1731,6 +2031,14 @@ class CaptureWindow(QWidget):
         if probe_img is None:
             return
         sig = compute_frame_signature(probe_img)
+        if not frame_has_content(probe_img):
+            self._live_last_probe_sig = sig
+            self._live_needs_probe_baseline = False
+            if self.has_lens_result():
+                self.clear_lens_result()
+            if hasattr(self.controller, "_last_live_ocr_text"):
+                self.controller._last_live_ocr_text = ""
+            return
         if self._live_needs_probe_baseline or self._live_last_probe_sig is None:
             self._live_last_probe_sig = sig
             self._live_needs_probe_baseline = False
@@ -1749,12 +2057,16 @@ class CaptureWindow(QWidget):
         sy: int = int(self.controller.settings.get("offSetY", 0))
         sw: int = int(self.controller.settings.get("offSetW", 0))
         sh: int = int(self.controller.settings.get("offSetH", 0))
-        capture_mode = str(self.controller.settings.get("capture_mode", "Floating Window"))
+        capture_mode = str(
+            self.controller.settings.get("capture_mode", "Floating Window")
+        )
         if capture_mode == "Virtual Overlay":
             stored_rect = self.controller.get_capture_region()
             if stored_rect is None:
                 if allow_selector:
-                    logger.info("No virtual capture region is set yet; opening selector.")
+                    logger.info(
+                        "No virtual capture region is set yet; opening selector."
+                    )
                     self._open_virtual_region_selector()
                 return None
             return QRect(
@@ -1774,14 +2086,18 @@ class CaptureWindow(QWidget):
     @pyqtSlot(bool)
     def trigger_capture(
         self,
-        lens: bool = False,
+        lens: bool | None = None,
         after_action: str | None = None,
         task_context: dict[str, Any] | None = None,
         live: bool = False,
     ) -> None:
         """Grab the screen region beneath this window and start OCR."""
 
-        if not (task_context and task_context.get("ocr_engine")) and self.controller.capture_unavailable_reason():
+        use_lens = (self.live_output_mode() == "lens") if lens is None else bool(lens)
+        if (
+            not (task_context and task_context.get("ocr_engine"))
+            and self.controller.capture_unavailable_reason()
+        ):
             if live:
                 self._live_job_in_flight = False
             return
@@ -1794,7 +2110,9 @@ class CaptureWindow(QWidget):
             self.hide_for_internal_capture()
         QApplication.processEvents()
 
-        capture_mode = str(self.controller.settings.get("capture_mode", "Floating Window"))
+        capture_mode = str(
+            self.controller.settings.get("capture_mode", "Floating Window")
+        )
         capture_rect = self._compute_capture_rect(allow_selector=not live)
         if capture_rect is None:
             if was_visible:
@@ -1805,7 +2123,9 @@ class CaptureWindow(QWidget):
         screen = (
             QApplication.screenAt(capture_rect.center()) or QApplication.primaryScreen()
         )
-        save_full_image = (not live) and bool(self.controller.settings.get("keep_image", True))
+        save_full_image = (not live) and bool(
+            self.controller.settings.get("keep_image", True)
+        )
         should_save_cropped_image = (not live) and bool(
             self.controller.settings.get("save_cropped_image", False)
         )
@@ -1848,34 +2168,42 @@ class CaptureWindow(QWidget):
                 run_id=None if live else run_id,
             )
             if pil_img is not None:
-                if should_save_cropped_image:
-                    save_cropped_image(
-                        pil_img,
-                        run_id=run_id,
-                        tag="capture_cropped",
-                        source="capture-window",
-                    )
-                if lens or after_action == "lens":
-                    self.controller.run_lens_ocr(
-                        pil_img,
-                        anchor_rect=capture_rect,
-                        run_id=run_id,
-                        task_context=task_context,
-                        in_capture_window=True,
-                    )
+                if live and not frame_has_content(pil_img):
+                    self._live_job_in_flight = False
+                    if self.has_lens_result():
+                        self.clear_lens_result()
+                    if hasattr(self.controller, "_last_live_ocr_text"):
+                        self.controller._last_live_ocr_text = ""
                 else:
-                    action = (
-                        str(task_context.get("after_capture_action", "translate"))
-                        if task_context and task_context.get("override_after_capture")
-                        else (after_action or "translate")
-                    )
-                    self.controller.execute_snip_action(
-                        action,
-                        pil_img,
-                        anchor_rect=capture_rect,
-                        run_id=run_id,
-                        task_context=task_context,
-                    )
+                    if should_save_cropped_image:
+                        save_cropped_image(
+                            pil_img,
+                            run_id=run_id,
+                            tag="capture_cropped",
+                            source="capture-window",
+                        )
+                    if use_lens or after_action == "lens":
+                        self.controller.run_lens_ocr(
+                            pil_img,
+                            anchor_rect=capture_rect,
+                            run_id=run_id,
+                            task_context=task_context,
+                            in_capture_window=True,
+                        )
+                    else:
+                        action = (
+                            str(task_context.get("after_capture_action", "translate"))
+                            if task_context
+                            and task_context.get("override_after_capture")
+                            else (after_action or "translate")
+                        )
+                        self.controller.execute_snip_action(
+                            action,
+                            pil_img,
+                            anchor_rect=capture_rect,
+                            run_id=run_id,
+                            task_context=task_context,
+                        )
             else:
                 if live:
                     self._live_job_in_flight = False
@@ -1896,17 +2224,29 @@ class CaptureWindow(QWidget):
 
     def show_controls_on_hover(self) -> bool:
         """Return whether action controls appear when hovering over the capture window."""
-        return bool(self.controller.settings.get("capture_window_show_controls_on_hover", True))
+        return bool(
+            self.controller.settings.get("capture_window_show_controls_on_hover", True)
+        )
 
     def set_show_controls_on_hover(self, enabled: bool) -> None:
         """Persist and apply hover-control visibility."""
-        self.controller.settings.set("capture_window_show_controls_on_hover", bool(enabled))
+        self.controller.settings.set(
+            "capture_window_show_controls_on_hover", bool(enabled)
+        )
         self._update_controls_visibility()
         self.update()
 
     def idle_opacity(self) -> float:
         """Return background fill opacity when not hovered (0.0-1.0)."""
-        return min(1.0, max(0.0, float(self.controller.settings.get("capture_window_idle_opacity", 0.08))))
+        return min(
+            1.0,
+            max(
+                0.0,
+                float(
+                    self.controller.settings.get("capture_window_idle_opacity", 0.08)
+                ),
+            ),
+        )
 
     def set_idle_opacity(self, opacity: float) -> None:
         """Persist and apply idle background fill opacity."""
@@ -1917,7 +2257,15 @@ class CaptureWindow(QWidget):
 
     def hover_opacity(self) -> float:
         """Return background fill opacity when hovered (0.0-1.0)."""
-        return min(1.0, max(0.0, float(self.controller.settings.get("capture_window_hover_opacity", 0.35))))
+        return min(
+            1.0,
+            max(
+                0.0,
+                float(
+                    self.controller.settings.get("capture_window_hover_opacity", 0.35)
+                ),
+            ),
+        )
 
     def set_hover_opacity(self, opacity: float) -> None:
         """Persist and apply hover background fill opacity."""
@@ -1927,18 +2275,28 @@ class CaptureWindow(QWidget):
         self.update()
 
     def border_opacity(self) -> float:
-        """Return border opacity (0.1-1.0)."""
-        return min(1.0, max(0.1, float(self.controller.settings.get("capture_window_border_opacity", 0.85))))
+        """Return border opacity (0.0-1.0)."""
+        return min(
+            1.0,
+            max(
+                0.0,
+                float(
+                    self.controller.settings.get("capture_window_border_opacity", 0.85)
+                ),
+            ),
+        )
 
     def set_border_opacity(self, opacity: float) -> None:
         """Persist and apply border opacity."""
-        val = min(1.0, max(0.1, float(opacity)))
+        val = min(1.0, max(0.0, float(opacity)))
         self.controller.settings.set("capture_window_border_opacity", round(val, 2))
         self.update()
 
     def border_color(self) -> str:
         """Return the configured capture border color."""
-        return str(self.controller.settings.get("capture_window_border_color", "#38bdf8"))
+        return str(
+            self.controller.settings.get("capture_window_border_color", "#38bdf8")
+        )
 
     def set_border_color(self, color: str) -> None:
         """Persist and apply a new capture border color."""
@@ -1967,13 +2325,17 @@ class CaptureWindow(QWidget):
 
     def _pick_border_color(self) -> None:
         current = QColor(self.border_color())
-        chosen = QColorDialog.getColor(current, self, "Choose Capture Window Border Color")
+        chosen = QColorDialog.getColor(
+            current, self, "Choose Capture Window Border Color"
+        )
         if chosen.isValid():
             self.set_border_color(chosen.name())
 
     def _pick_bg_color(self) -> None:
         current = QColor(self.background_color())
-        chosen = QColorDialog.getColor(current, self, "Choose Capture Window Background Color")
+        chosen = QColorDialog.getColor(
+            current, self, "Choose Capture Window Background Color"
+        )
         if chosen.isValid():
             self.set_background_color(chosen.name())
 

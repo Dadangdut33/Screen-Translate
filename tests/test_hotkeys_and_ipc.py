@@ -713,6 +713,23 @@ def test_capture_live_monitoring_hotkey_and_ipc_toggle(app, monkeypatch, tmp_pat
             is True
         )
         assert not cap.is_live_monitoring()
+
+        # Mode-specific live hotkeys & IPC switch Capture <-> Lens cleanly
+        res_lens = handle_ipc_request(ctrl, {"action": "capture-live-lens"})
+        assert res_lens["ok"] is True
+        app.processEvents()
+        assert cap.is_live_monitoring()
+        assert cap.live_output_mode() == "lens"
+
+        assert hotkeys.HOTKEY_ACTION_CLI["capture_live_capture"] == "capture-live-capture"
+        assert ctrl.execute_task_binding({"action": "capture_live_capture", "enabled": True}) is True
+        assert cap.is_live_monitoring()
+        assert cap.live_output_mode() == "translate"
+
+        res_mode = handle_ipc_request(ctrl, {"action": "capture-live-mode"})
+        assert res_mode["ok"] is True
+        app.processEvents()
+        assert cap.live_output_mode() == "lens"
     finally:
         cap.set_live_monitoring(False)
         cap._live_timer.stop()

@@ -287,6 +287,11 @@ def test_monitor_debug_page_renders_and_runs_capture_diagnostic(controller, app,
         debug_widget = settings_page.findChild(MonitorDebugWidget)
         assert debug_widget is not None
         assert debug_widget.table.rowCount() == len(QGuiApplication.screens())
+        assert "orange dashed rectangle" in debug_widget._virtual_overlay_info.text()
+        assert "first set Capture mode" in debug_widget._virtual_overlay_info.text()
+        controller.settings.set("capture_mode", "Virtual Overlay")
+        debug_widget.refresh_layout()
+        assert "available only when" in debug_widget._virtual_overlay_info.text()
         assert (
             "Screen Translate Monitor & Capture Diagnostics"
             in debug_widget.build_diagnostic_report()
@@ -426,6 +431,10 @@ def test_capture_window_hover_controls_opacity_border_and_context_menu(controlle
         # Updating border color & opacities persists to settings
         win.set_border_color("#ff6600")
         win.set_border_opacity(0.6)
+        win.set_border_opacity(0.0)
+        assert win.border_opacity() == pytest.approx(0.0)
+        assert controller.settings.get("capture_window_border_opacity") == pytest.approx(0.0)
+        win.set_border_opacity(0.6)
         win.set_idle_opacity(0.12)
         win.set_hover_opacity(0.45)
         assert controller.settings.get("capture_window_border_color") == "#ff6600"
@@ -469,20 +478,20 @@ def test_capture_window_hover_controls_opacity_border_and_context_menu(controlle
         win.set_show_controls_on_hover(True)
         win.resize(300, 120)
         app.processEvents()
-        assert not win._btn_capture.isVisible()
-        assert win._btn_capture_icon.isVisible()
-        assert not win._btn_capture_lens.isVisible()
-        assert win._btn_capture_lens_icon.isVisible()
-        assert win._btn_capture_icon.toolTip()
-        assert win._btn_capture_lens_icon.toolTip()
+        assert not win._btn_capture_trigger.isVisible()
+        assert win._btn_capture_trigger_icon.isVisible()
+        assert win._btn_mode_lens.text() == ""
+        assert win._btn_mode_capture.text() == ""
+        assert win._btn_capture_trigger_icon.toolTip()
 
         # Wider width restores full text+icon buttons
         win.resize(600, 150)
         app.processEvents()
-        assert win._btn_capture.isVisible()
-        assert not win._btn_capture_icon.isVisible()
-        assert win._btn_capture.text() == "Capture"
-        assert win._btn_capture_lens.text() == "Lens"
+        assert win._btn_capture_trigger.isVisible()
+        assert not win._btn_capture_trigger_icon.isVisible()
+        assert win._btn_capture_trigger.text() == "Translate"
+        assert win._btn_mode_lens.text() == "Lens"
+        assert win._btn_mode_capture.text() == "Capture"
     finally:
         win._hover_leave_timer.stop()
         win.close()
@@ -1125,15 +1134,52 @@ def test_capture_window_live_monitoring_toggle_diff_and_dedup(controller, app, m
         win._update_controls_visibility()
         app.processEvents()
 
-        # Live toggle button & context menu items exist
+        # Live toolbar toggle & unified Lens/Capture segmented toggle exist
+        from qfluentwidgets import ToggleToolButton
+
+        assert isinstance(win._btn_live, ToggleToolButton)
         assert win._btn_live.isVisible()
-        assert not win._btn_live_icon.isVisible()
+        assert "Live monitoring" in win._btn_live.toolTip()
+        assert win._controls_bar.layout().itemAt(0).layout().indexOf(win._btn_live) + 1 == win._controls_bar.layout().itemAt(0).layout().indexOf(win._btn_dict_mode)
+        assert win._btn_mode_lens.isVisible()
+        assert win._btn_mode_capture.isVisible()
+        assert win._btn_mode_capture.isChecked()
+        assert not win._btn_mode_lens.isChecked()
+        win.resize(400, 180)
+        app.processEvents()
+        assert not win._mode_switch.isVisible()
+        assert win._btn_mode_lens_icon.isVisible()
+        assert win._btn_mode_capture_icon.isVisible()
+        assert win._btn_mode_lens_icon.isChecked() is False
+        assert win._btn_mode_capture_icon.isChecked() is True
+        assert not win._btn_mode_lens_icon.icon().isNull()
+        assert not win._btn_mode_capture_icon.icon().isNull()
+        assert win._btn_mode_lens_icon.iconSize().width() == 18
+        assert win._btn_mode_capture_icon.iconSize().width() == 18
         menu = win._build_context_menu()
         labels = [act.text() for act in menu.actions() if act.text()]
         assert "Live Monitoring (Auto Capture)" in labels
         assert "Live Monitoring Options" in labels
+        live_opts_menu = next(act.menu() for act in menu.actions() if act.text() == "Live Monitoring Options")
+        assert any(act.text() == "Show Live Indicator" for act in live_opts_menu.actions())
 
-        # Frame diff helper catches subtitle text additions while ignoring identical frames
+        # Switching task mode directly in CaptureWindow persists to settings
+        win._btn_mode_lens.click()
+        assert controller.settings.get("capture_window_live_output_mode") == "lens"
+        assert win._btn_mode_lens.isChecked()
+        assert not win._btn_mode_capture.isChecked()
+        win._btn_mode_capture.click()
+        assert controller.settings.get("capture_window_live_output_mode") == "translate"
+        assert win._btn_mode_capture.isChecked()
+
+        # Indicator toggle setting hides/shows the subtle indicator cleanly
+        assert win.show_live_indicator() is True
+        win.set_show_live_indicator(False)
+        assert controller.settings.get("capture_window_live_show_indicator") is False
+        win.set_show_live_indicator(True)
+        assert controller.settings.get("capture_window_live_show_indicator") is True
+
+        # Frame content & diff helpers catch subtitle text additions while rejecting blank/uniform frames
         blank = Image.new("RGB", (320, 100), (20, 20, 20))
         with_sub = Image.new("RGB", (320, 100), (20, 20, 20))
         for x in range(40, 280):
@@ -1141,10 +1187,12 @@ def test_capture_window_live_monitoring_toggle_diff_and_dedup(controller, app, m
                 with_sub.putpixel((x, y), (245, 245, 245))
         sig_a = sc_mod.compute_frame_signature(blank)
         sig_b = sc_mod.compute_frame_signature(with_sub)
+        assert sc_mod.frame_has_content(blank) is False
+        assert sc_mod.frame_has_content(with_sub) is True
         assert sc_mod.frame_changed_percent(sig_a, sig_a) == pytest.approx(0.0)
         assert sc_mod.frame_changed_percent(sig_a, sig_b) >= 3.0
 
-        # Toggling Live ON enables timer, paints LIVE badge cleanly, and runs immediate initial capture
+        # Toggling Live mode ON starts monitoring without an immediate capture.
         spy_trigger = Mock()
         win.trigger_capture = spy_trigger  # type: ignore[method-assign]
         win._btn_live.click()
@@ -1152,23 +1200,33 @@ def test_capture_window_live_monitoring_toggle_diff_and_dedup(controller, app, m
         assert win.is_live_monitoring() is True
         assert win._live_timer.isActive()
         assert not win.grab().isNull()
+        assert spy_trigger.call_count == 0
 
-        # Initial queued capture runs without stealing focus
-        assert spy_trigger.call_count == 1
-        assert spy_trigger.call_args.kwargs.get("live") is True
-
-        # Simulate idle probe ticks: identical frame should not re-trigger; changed frame should
+        # Simulate idle probe ticks: blank frames never trigger OCR; changed content frame triggers once
         win._hovered = False
         win._update_controls_visibility()
         win._live_job_in_flight = False
-        frames = iter([blank, blank, with_sub])
+        frames = iter([blank, blank, with_sub, blank])
         monkeypatch.setattr(cw_mod, "capture_rect_image", lambda *_a, **_kw: next(frames))
-        win._on_live_tick()  # Baseline probe (blank)
+        win._on_live_tick()  # First frame establishes baseline without triggering.
+        assert spy_trigger.call_count == 0
+        win._on_live_tick()  # Blank still ignored
+        assert spy_trigger.call_count == 0
+        win._on_live_tick()  # Changed to content frame (blank -> with_sub)
         assert spy_trigger.call_count == 1
-        win._on_live_tick()  # Unchanged (blank -> blank)
+        win._live_job_in_flight = False
+        win._on_live_tick()  # Fading back to blank does NOT trigger OCR/query
         assert spy_trigger.call_count == 1
-        win._on_live_tick()  # Changed (blank -> with_sub)
-        assert spy_trigger.call_count == 2
+
+        # Direct trigger_capture(live=True) with a blank capture never invokes OCR or Lens
+        run_ocr_spy = Mock()
+        run_lens_spy = Mock()
+        controller.run_ocr = run_ocr_spy  # type: ignore[method-assign]
+        controller.run_lens_ocr = run_lens_spy  # type: ignore[method-assign]
+        monkeypatch.setattr(cw_mod, "capture_rect_image", lambda *_a, **_kw: blank)
+        CaptureWindow.trigger_capture(win, live=True)
+        run_ocr_spy.assert_not_called()
+        run_lens_spy.assert_not_called()
 
         # Controller skips duplicate OCR text and suppresses error modals in live context
         run_translation_spy = Mock()
