@@ -22,7 +22,7 @@ Do not mix PySide, PyQt5, or another GUI framework into the app.
 - `screen_translate/core/history.py` and `ocr_images.py`: persisted history and images.
 - `tests/`: pytest suite, with provider and OCR behavior mocked where practical.
 - `pyproject.toml` and `uv.lock`: dependency declarations and reproducible resolution.
-- `INSTALL.md` and `readme.md`: installation, platform requirements, and usage.
+- `readme.md`: installation, platform requirements, and usage.
 
 ## Commands
 

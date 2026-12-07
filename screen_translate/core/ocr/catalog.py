@@ -1,7 +1,7 @@
 """Engine metadata and language mapping, without importing any ML framework.
 
 Language identifiers follow PaddleOCR 3.7 (PP-OCRv5) and EasyOCR 1.7.2.
-See their upstream language catalogs, linked in INSTALL.md.
+See their upstream language catalogs, linked in readme.md.
 """
 
 from __future__ import annotations
