@@ -59,6 +59,21 @@ def test_failed_download_leaves_no_ready_marker(config, monkeypatch):
     assert not neural.model_ready(config, "en")
 
 
+def test_prepare_records_worker_result_without_scanning_files(config, monkeypatch):
+    backend = neural.NeuralOCRBackend(config)
+    marker = neural.model_marker(config, "en")
+    monkeypatch.setattr(backend, "_request", Mock(return_value={"files": ["weight.pth"]}))
+    monkeypatch.setattr(
+        neural,
+        "model_ready",
+        Mock(side_effect=AssertionError("download path must not rescan model files")),
+    )
+
+    backend.prepare("en", threading.Event(), lambda _message: None)
+
+    assert json.loads(marker.read_text(encoding="utf-8")) == ["weight.pth"]
+
+
 def test_inference_never_downloads_missing_models(config, monkeypatch):
     monkeypatch.setattr(neural, "runtime_ready", lambda engine: True)
     child = Mock()

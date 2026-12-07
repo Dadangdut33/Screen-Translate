@@ -357,6 +357,28 @@ def delete_app_tessdata(directory: Path | str | None = None) -> None:
         pass
 
 
+def delete_app_tessdata_language(language: str, directory: Path | str | None = None) -> None:
+    """Delete one language pack only from a marked app-managed tessdata directory."""
+    code = language.strip()
+    if code not in TESSDATA_LANGUAGE_CODES or not _VALID_LANG_RE.match(code):
+        raise OCRError(f"Unsupported Tesseract language pack: {language}")
+    target_dir = _resolve_tessdata_dir(directory).resolve()
+    marker = target_dir / ".screen-translate-tessdata"
+    if not marker.is_file() or target_dir == Path(target_dir.anchor):
+        raise OCRError("This directory is not an app-managed tessdata cache; no files were deleted.")
+    pack = target_dir / f"{code}.traineddata"
+    if not pack.is_file():
+        raise OCRError(f"The app-managed Tesseract language pack '{code}' was not found.")
+    pack.unlink()
+    (target_dir / f"{code}.traineddata.tmp").unlink(missing_ok=True)
+    if not any(target_dir.glob("*.traineddata")):
+        marker.unlink(missing_ok=True)
+        try:
+            target_dir.rmdir()
+        except OSError:
+            pass
+
+
 def _select_windows_installer_asset(assets: list[dict[str, object]]) -> tuple[str, str]:
     arch = platform.machine().lower()
     prefer = "w32-setup" if arch in {"x86", "i386", "i686"} else "w64-setup"

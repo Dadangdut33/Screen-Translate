@@ -236,8 +236,9 @@ def test_tesseract_setup_install_and_language_download(controller, app, monkeypa
     monkeypatch.setattr(ocr_settings, "MessageBox", confirm)
     controller.ocr.install = Mock()
     controller.ocr.uninstall = Mock()
-    controller.ocr.download = Mock()
+    controller.ocr.download_languages = Mock()
     controller.ocr.download_all = Mock()
+    controller.ocr.delete_language = Mock()
 
     page = ocr_settings.TesseractSettings(SimpleNamespace(controller=controller, s=controller.settings))
     try:
@@ -248,20 +249,45 @@ def test_tesseract_setup_install_and_language_download(controller, app, monkeypa
         else:
             controller.ocr.install.assert_not_called()
 
-        idx = page.language.findData("jpn")
-        assert idx >= 0
-        page.language.setCurrentIndex(idx)
+        assert page.language_table.maximumHeight() == 220
+        idx = next(
+            row
+            for row in range(page.language_table.rowCount())
+            if page.language_table.item(row, 1).data(Qt.ItemDataRole.UserRole) == "jpn"
+        )
+        page.language_table.item(idx, 0).setCheckState(Qt.CheckState.Checked)
+        box.exec.return_value = True
         page.download.click()
-        controller.ocr.download.assert_called_once_with("Tesseract", "jpn")
+        controller.ocr.download_languages.assert_called_once_with("Tesseract", ["jpn"])
+        download_prompt = confirm.call_args.args[0]
+        assert "1 Tesseract language pack" in download_prompt
+        assert "Japanese (jpn)" in confirm.call_args.args[1]
 
-        page.download_all.setChecked(True)
-        assert not page.language.isEnabled()
-        page.download.click()
-        if accepted:
-            controller.ocr.download_all.assert_called_once_with("Tesseract")
-        else:
-            controller.ocr.download_all.assert_not_called()
+        page.language_search.setText("french")
+        assert page.language_table.rowCount() >= 1
+        assert all(
+            "french" in page.language_table.item(row, 1).text().casefold()
+            for row in range(page.language_table.rowCount())
+        )
+        if not controller.ocr.status.get("Tesseract"):
+            make_ready(controller, "Tesseract")
+        controller.ocr.status["Tesseract"]["app_languages"] = ["fra"]
+        controller.ocr.status["Tesseract"]["languages"] = ["fra"]
+        page.refresh()
+        french_row = next(
+            row
+            for row in range(page.language_table.rowCount())
+            if page.language_table.item(row, 1).data(Qt.ItemDataRole.UserRole) == "fra"
+        )
+        assert page.language_table.item(french_row, 2).text() == "Downloaded"
+        assert page.language_table.cellWidget(french_row, 3).isEnabled()
+        page.language_table.cellWidget(french_row, 3).click()
+        controller.ocr.delete_language.assert_called_once_with("Tesseract", "fra")
+        box.exec.return_value = accepted
 
+        if not already_ready:
+            controller.ocr.status["Tesseract"]["runtime_ready"] = False
+            page.refresh()
         if already_ready:
             assert page.uninstall.isEnabled()
             page.uninstall.click()
@@ -286,18 +312,51 @@ def test_neural_setup_download_all_uninstall_and_folders(controller, app, monkey
     controller.ocr.status["EasyOCR"]["runtime_exists"] = True
     box = Mock()
     box.exec.return_value = True
-    monkeypatch.setattr(neural_ocr, "MessageBox", Mock(return_value=box))
+    confirm = Mock(return_value=box)
+    monkeypatch.setattr(neural_ocr, "MessageBox", confirm)
     opened: list[str] = []
     monkeypatch.setattr(neural_ocr.QDesktopServices, "openUrl", lambda url: opened.append(url.toLocalFile()) or True)
-    controller.ocr.download_all = Mock()
+    controller.ocr.download_languages = Mock()
     controller.ocr.uninstall = Mock()
+    controller.ocr.delete_language = Mock()
 
     page = neural_ocr.NeuralOCRSettings(SimpleNamespace(controller=controller, s=controller.settings), "EasyOCR")
     try:
-        page.download_all.setChecked(True)
-        assert not page.language.isEnabled()
+        assert page.language_table.maximumHeight() == 220
+        assert page.language_table.rowCount() > 0
+        page.language_search.setText("japanese")
+        assert page.language_table.rowCount() == 1
+        assert page.language_table.item(0, 1).data(Qt.ItemDataRole.UserRole) == "ja"
+        page.language_search.clear()
+        page.select_all_languages.click()
+        assert page._checked_languages == {
+            page.language_table.item(row, 1).data(Qt.ItemDataRole.UserRole)
+            for row in range(page.language_table.rowCount())
+            if page.language_table.item(row, 0).flags() & Qt.ItemFlag.ItemIsUserCheckable
+        }
+        page.select_all_languages.click()
+        assert not page._checked_languages
+        first_check = page.language_table.item(0, 0)
+        first_check.setCheckState(Qt.CheckState.Checked)
         page.download.click()
-        controller.ocr.download_all.assert_called_once_with("EasyOCR")
+        selected_code = page.language_table.item(0, 1).data(Qt.ItemDataRole.UserRole)
+        controller.ocr.download_languages.assert_called_once_with("EasyOCR", [selected_code])
+        assert "1 EasyOCR model" in confirm.call_args.args[0]
+        assert f"({selected_code})" in confirm.call_args.args[1]
+
+        controller.ocr.status["EasyOCR"]["downloaded"] = [selected_code]
+        page.refresh()
+        selected_row = next(
+            row
+            for row in range(page.language_table.rowCount())
+            if page.language_table.item(row, 1).data(Qt.ItemDataRole.UserRole) == selected_code
+        )
+        assert page.language_table.item(selected_row, 2).text() == "Downloaded"
+        assert page.language_table.cellWidget(selected_row, 3).isEnabled()
+        box.exec.return_value = True
+        page.language_table.cellWidget(selected_row, 3).click()
+        controller.ocr.delete_language.assert_called_once_with("EasyOCR", selected_code)
+        box.exec.return_value = True
 
         assert page.uninstall.isEnabled()
         page.uninstall.click()

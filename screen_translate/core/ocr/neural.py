@@ -409,21 +409,16 @@ class NeuralOCRBackend(OCRBackend):
         temporary = marker.with_suffix(".tmp")
         temporary.write_text(json.dumps(result["files"]), encoding="utf-8")
         temporary.replace(marker)
-        if not model_ready(self.config, language):
-            marker.unlink(missing_ok=True)
-            raise OCRError("Model files could not be verified. Please retry the download.")
 
     def prepare(self, language: str, cancel: threading.Event, progress: Progress) -> None:
-        """Download and validate models, marking them ready only after successful loading."""
+        """Download models and record the worker-reported files for later readiness checks."""
         with self._lock:
-            self.close()
-            progress(f"Downloading and loading {self.name} models for {language}…")
+            progress(f"Downloading {self.name} models for {language}…")
             self._prepare_one(language, cancel, progress)
 
     def prepare_all(self, cancel: threading.Event, progress: Progress) -> None:
-        """Download and validate all supported language models for this engine."""
+        """Download all supported language models that are not already ready."""
         with self._lock:
-            self.close()
             languages = language_codes(self.name)
             total = len(languages)
             for idx, language in enumerate(languages, start=1):
@@ -431,7 +426,7 @@ class NeuralOCRBackend(OCRBackend):
                     raise OCRError("OCR operation cancelled.")
                 if model_ready(self.config, language):
                     continue
-                progress(f"[{idx}/{total}] Downloading and validating {self.name} models for '{language}'…")
+                progress(f"[{idx}/{total}] Downloading {self.name} models for '{language}'…")
                 self._prepare_one(language, cancel, progress)
 
     def delete_models(self) -> None:
@@ -444,6 +439,45 @@ class NeuralOCRBackend(OCRBackend):
             if root.name != engine_key(self.name) or root == Path(root.anchor):
                 raise OCRError("Invalid model cache directory; no files were deleted.")
             shutil.rmtree(root)
+
+    def delete_language(self, language: str) -> None:
+        """Delete one validated language model and its files from the managed cache."""
+        if language not in language_codes(self.name):
+            raise OCRError(f"Unsupported {self.name} language: {language}")
+        with self._lock:
+            self.close()
+            root = self.config.model_root.resolve()
+            marker_root = root / ".screen-translate-models"
+            marker = model_marker(self.config, language)
+            if not marker_root.is_file() or root.name != engine_key(self.name) or root == Path(root.anchor):
+                raise OCRError("This directory is not an app-managed model cache; no files were deleted.")
+            try:
+                paths = json.loads(marker.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise OCRError(f"No valid downloaded model was found for '{language}'.") from exc
+            if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+                raise OCRError(f"The model manifest for '{language}' is invalid; no files were deleted.")
+            for relative in paths:
+                model_file = (root / relative).resolve()
+                if not model_file.is_relative_to(root):
+                    raise OCRError("Model manifest contains an unsafe path; no files were deleted.")
+            marker.unlink()
+            referenced_elsewhere: set[Path] = set()
+            for other_marker in (root / "ready").glob("*.json"):
+                try:
+                    other_paths = json.loads(other_marker.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if isinstance(other_paths, list):
+                    referenced_elsewhere.update(
+                        (root / item).resolve()
+                        for item in other_paths
+                        if isinstance(item, str)
+                    )
+            for relative in paths:
+                model_file = (root / relative).resolve()
+                if model_file not in referenced_elsewhere:
+                    model_file.unlink(missing_ok=True)
 
     def extract_text(self, image: Image) -> str:
         return self.recognize(image, self.config.language, threading.Event())

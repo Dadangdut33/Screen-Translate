@@ -9,16 +9,18 @@ from typing import Any
 from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 from qfluentwidgets import (
-    CheckBox,
     ComboBox,
     HyperlinkLabel,
     IndeterminateProgressBar,
@@ -28,6 +30,7 @@ from qfluentwidgets import (
     MessageBox,
     PrimaryPushButton,
     PushButton,
+    ToolButton,
 )
 
 from screen_translate.config.settings import DEFAULTS
@@ -109,6 +112,9 @@ class TesseractSettings(QWidget):
         self.service = dialog.controller.ocr
         self.engine = "Tesseract"
         self.controls: list[QWidget] = []
+        self._checked_languages: set[str] = set()
+        self._downloaded_languages: set[str] = set()
+        self._installed_languages: set[str] = set()
 
         vl = QVBoxLayout(self)
         vl.setContentsMargins(0, 0, 0, 0)
@@ -259,23 +265,33 @@ class TesseractSettings(QWidget):
         self.packs_status.setWordWrap(True)
         form.addRow("Installed:", self.packs_status)
 
-        self.language = ComboBox(packs_group)
-        self.language.setObjectName("tesseract_language")
-        for code in sorted(TESSDATA_LANGUAGE_CODES, key=tesseract_language_label):
-            self.language.addItem(f"{tesseract_language_label(code)} ({code})", userData=code)
-        selected_lang = str(dialog.s.get("tesseract_language", "eng"))
-        self.language.setCurrentIndex(max(0, self.language.findData(selected_lang)))
-        self.language.currentIndexChanged.connect(
-            lambda _index: dialog.s.set("tesseract_language", str(self.language.currentData() or "eng"))
-        )
-        form.addRow("Language pack to download:", self.language)
-        self.controls.append(self.language)
-
-        self.download_all = CheckBox("Download all languages", packs_group)
-        self.download_all.setObjectName("tesseract_download_all")
-        self.download_all.toggled.connect(self._on_download_all_toggled)
-        form.addRow("", self.download_all)
-        self.controls.append(self.download_all)
+        self.language_search = LineEdit(packs_group)
+        self.language_search.setObjectName("tesseract_language_search")
+        self.language_search.setPlaceholderText("Search languages by name or code…")
+        self.language_search.textChanged.connect(lambda _text: self._refresh_language_table())
+        search_row = QWidget(packs_group)
+        search_layout = QHBoxLayout(search_row)
+        search_layout.setContentsMargins(0, 0, 0, 0)
+        search_layout.addWidget(self.language_search, 1)
+        self.select_all_languages = PushButton("Select all", search_row)
+        self.select_all_languages.clicked.connect(self._toggle_select_all_languages)
+        search_layout.addWidget(self.select_all_languages)
+        form.addRow("Search:", search_row)
+        self.language_table = QTableWidget(packs_group)
+        self.language_table.setObjectName("tesseract_language_table")
+        self.language_table.setColumnCount(4)
+        self.language_table.setHorizontalHeaderLabels(["Download", "Language", "Status", ""])
+        self.language_table.verticalHeader().setVisible(False)
+        self.language_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.language_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.language_table.setMaximumHeight(220)
+        self.language_table.setMinimumHeight(90)
+        self.language_table.setColumnWidth(0, 76)
+        self.language_table.setColumnWidth(2, 125)
+        self.language_table.setColumnWidth(3, 78)
+        self.language_table.horizontalHeader().setSectionResizeMode(1, self.language_table.horizontalHeader().ResizeMode.Stretch)
+        self.language_table.itemChanged.connect(self._on_language_item_changed)
+        form.addRow(self.language_table)
 
         self.tessdata_dir = LineEdit(packs_group)
         self.tessdata_dir.setObjectName("tesseract_tessdata_dir")
@@ -550,25 +566,125 @@ class TesseractSettings(QWidget):
         self.dialog.controller.reset_ocr_backend()
         self.message.setText("Tesseract recognition settings reset to defaults.")
 
-    def _on_download_all_toggled(self, checked: bool) -> None:
-        self.download.setText("Download all language packs" if checked else "Download language pack")
-        self.language.setEnabled(not checked and not self.service.busy)
-
     def download_language_packs(self) -> None:
-        if self.download_all.isChecked():
-            box = MessageBox(
-                "Download all Tesseract language packs?",
-                f"Download all {len(TESSDATA_LANGUAGE_CODES)} Tesseract language packs from tessdata_fast?\n\n"
-                "This may take several minutes and use several hundred megabytes of disk space.",
-                self.window(),
-            )
-            box.yesButton.setText("Download all")
-            box.cancelButton.setText("Cancel")
-            if not box.exec():
-                return
-            self.service.download_all("Tesseract")
+        selected = sorted(self._checked_languages)
+        if not selected:
+            self.message.setText("Select at least one language pack that has not been downloaded.")
             return
-        self.service.download("Tesseract", str(self.language.currentData() or "eng"))
+        languages = "\n".join(
+            f"• {tesseract_language_label(code)} ({code})" for code in selected
+        )
+        box = MessageBox(
+            f"Download {len(selected)} Tesseract language pack(s)?",
+            f"The following language packs will be downloaded:\n\n{languages}",
+            self.window(),
+        )
+        box.yesButton.setText("Download")
+        box.cancelButton.setText("Cancel")
+        if not box.exec():
+            return
+        self.service.download_languages("Tesseract", selected)
+
+    def _toggle_select_all_languages(self) -> None:
+        visible_codes = [
+            str(self.language_table.item(row, 1).data(Qt.ItemDataRole.UserRole))
+            for row in range(self.language_table.rowCount())
+            if self.language_table.item(row, 0).flags() & Qt.ItemFlag.ItemIsUserCheckable
+        ]
+        if visible_codes and all(code in self._checked_languages for code in visible_codes):
+            self._checked_languages.difference_update(visible_codes)
+        else:
+            self._checked_languages.update(visible_codes)
+        self._refresh_language_table()
+
+    def _on_language_item_changed(self, item: QTableWidgetItem) -> None:
+        if item.column() != 0:
+            return
+        code_item = self.language_table.item(item.row(), 1)
+        if code_item is None:
+            return
+        code = str(code_item.data(Qt.ItemDataRole.UserRole))
+        if item.checkState() == Qt.CheckState.Checked:
+            self._checked_languages.add(code)
+        else:
+            self._checked_languages.discard(code)
+
+    def _refresh_language_table(
+        self,
+        downloaded: set[str] | None = None,
+        installed: set[str] | None = None,
+    ) -> None:
+        if downloaded is not None:
+            self._downloaded_languages = set(downloaded)
+        if installed is not None:
+            self._installed_languages = set(installed)
+        downloaded = self._downloaded_languages
+        installed = self._installed_languages
+        self._checked_languages.difference_update(downloaded)
+        query = self.language_search.text().strip().casefold()
+        codes = [
+            code
+            for code in sorted(TESSDATA_LANGUAGE_CODES, key=tesseract_language_label)
+            if (
+                not query
+                or query in code.casefold()
+                or query in tesseract_language_label(code).casefold()
+            )
+        ]
+        self.language_table.blockSignals(True)
+        self.language_table.setRowCount(len(codes))
+        for row, code in enumerate(codes):
+            checkbox = QTableWidgetItem()
+            checkbox.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+            is_downloaded = code.casefold() in downloaded
+            checkbox.setCheckState(Qt.CheckState.Unchecked if is_downloaded else (
+                Qt.CheckState.Checked if code in self._checked_languages else Qt.CheckState.Unchecked
+            ))
+            if is_downloaded:
+                checkbox.setFlags(Qt.ItemFlag.NoItemFlags)
+            language = QTableWidgetItem(f"{tesseract_language_label(code)} ({code})")
+            language.setData(Qt.ItemDataRole.UserRole, code)
+            language.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            status = QTableWidgetItem(
+                "Downloaded" if is_downloaded else ("Installed" if code.casefold() in installed else "Not downloaded")
+            )
+            status.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            self.language_table.setItem(row, 0, checkbox)
+            self.language_table.setItem(row, 1, language)
+            self.language_table.setItem(row, 2, status)
+            delete_button = ToolButton(load_qta_icon("mdi6.delete-outline"), self.language_table)
+            delete_button.setFixedSize(28, 28)
+            delete_button.setToolTip("Delete this downloaded language pack")
+            delete_button.setEnabled(is_downloaded and not self.service.busy)
+            if is_downloaded:
+                delete_button.clicked.connect(lambda _checked=False, lang=code: self._delete_language(lang))
+            self.language_table.setCellWidget(row, 3, delete_button)
+        self.language_table.blockSignals(False)
+        self.language_table.setEnabled(not self.service.busy and bool(codes))
+        downloadable = any(code.casefold() not in downloaded for code in codes)
+        self.download.setText("Download selected language packs" if downloadable else "No languages to download")
+        self.download.setEnabled(not self.service.busy and downloadable)
+        visible_codes = [
+            str(self.language_table.item(row, 1).data(Qt.ItemDataRole.UserRole))
+            for row in range(self.language_table.rowCount())
+            if self.language_table.item(row, 0).flags() & Qt.ItemFlag.ItemIsUserCheckable
+        ]
+        all_selected = bool(visible_codes) and all(
+            code in self._checked_languages for code in visible_codes
+        )
+        self.select_all_languages.setText("Clear selection" if all_selected else "Select all")
+        self.select_all_languages.setEnabled(not self.service.busy and bool(visible_codes))
+
+    def _delete_language(self, code: str) -> None:
+        box = MessageBox(
+            "Delete language pack?",
+            f"Delete the app-managed Tesseract language pack '{tesseract_language_label(code)}' ({code})?",
+            self.window(),
+        )
+        box.yesButton.setText("Delete")
+        box.cancelButton.setText("Cancel")
+        if box.exec():
+            self.service.delete_language("Tesseract", code)
 
     def toggle_manual_setup(self, checked: bool) -> None:
         self.manual_panel.setVisible(checked)
@@ -710,6 +826,10 @@ class TesseractSettings(QWidget):
         ready = bool(state and state.get("runtime_ready", False))
         languages = list(state.get("languages", [])) if state else []
         app_languages = list(state.get("app_languages", [])) if state else []
+        self._refresh_language_table(
+            {str(code).casefold() for code in app_languages},
+            {str(code).casefold() for code in languages},
+        )
         exe_path = str(state.get("executable_path", "")) if state else ""
         installed_ver = str(state.get("installed_version", "")).strip() if state else ""
         update_info = self.service.update_info.get("Tesseract", {})
@@ -817,7 +937,8 @@ class TesseractSettings(QWidget):
             self.dialog._tes_path.blockSignals(False)
         for control in self.controls:
             control.setEnabled(not busy)
-        self.language.setEnabled(not busy and not self.download_all.isChecked())
+        self.language_search.setEnabled(not busy)
+        self.language_table.setEnabled(not busy and self.language_table.rowCount() > 0)
 
     def on_progress(self, engine: str, message: str) -> None:
         if engine == "Tesseract":

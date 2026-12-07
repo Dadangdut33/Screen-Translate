@@ -50,6 +50,7 @@ from screen_translate.core.ocr.tesseract import (
 from screen_translate.core.ocr.tesseract_setup import (
     check_tesseract_update,
     delete_app_tessdata,
+    delete_app_tessdata_language,
     download_all_tessdata_languages,
     download_tessdata_language,
     fetch_available_tesseract_versions,
@@ -356,7 +357,7 @@ class OCRController(QObject):
         job.signals.finished.connect(self._finished)
         job.signals.progress.connect(self.progress)
         self._jobs[(engine, action)] = job
-        if action in {"install", "uninstall", "download", "download_all", "delete", "test"}:
+        if action in {"install", "uninstall", "download", "download_all", "download_selected", "delete", "delete_language", "test"}:
             self.status.pop(engine, None)
             self.changed.emit()
         self.busy_changed.emit(True)
@@ -834,12 +835,70 @@ class OCRController(QObject):
             engine, "download_all", lambda cancel, progress: self._neural(config).prepare_all(cancel, progress)
         )
 
+    def download_languages(self, engine: str, languages: list[str]) -> bool:
+        """Download selected OCR language packs/models in one serial job."""
+        if engine == "Tesseract":
+            from screen_translate.core.ocr.tesseract_setup import TESSDATA_LANGUAGE_CODES
+
+            supported = TESSDATA_LANGUAGE_CODES
+        elif engine in NEURAL_ENGINES:
+            supported = set(language_codes(engine))
+        else:
+            raise ValueError(f"Selected language downloads are not supported for {engine}.")
+        selected = list(dict.fromkeys(languages))
+        if not selected or any(language not in supported for language in selected):
+            raise ValueError("Select one or more supported languages to download.")
+        if engine == "Tesseract":
+            tessdata_dir = str(self.settings.get("tesseract_tessdata_dir", ""))
+
+            def prepare_tesseract(cancel: threading.Event, progress: Progress) -> None:
+                total = len(selected)
+                for index, language in enumerate(selected, start=1):
+                    if cancel.is_set():
+                        raise OCRError("OCR operation cancelled.")
+                    progress(f"[{index}/{total}] Downloading Tesseract language pack '{language}'…")
+                    download_tessdata_language(language, cancel, progress, tessdata_dir)
+
+            return self._start(engine, "download_selected", prepare_tesseract)
+        config = self.config(engine)
+
+        def prepare_selected(cancel: threading.Event, progress: Progress) -> None:
+            backend = self._neural(config)
+            total = len(selected)
+            for index, language in enumerate(selected, start=1):
+                if cancel.is_set():
+                    raise OCRError("OCR operation cancelled.")
+                progress(f"[{index}/{total}] Downloading {engine} models for '{language}'…")
+                backend.prepare(language, cancel, progress)
+
+        return self._start(engine, "download_selected", prepare_selected)
+
     def delete_models(self, engine: str) -> bool:
         if engine == "Tesseract":
             tessdata_dir = str(self.settings.get("tesseract_tessdata_dir", ""))
             return self._start(engine, "delete", lambda _cancel, _progress: delete_app_tessdata(tessdata_dir))
         config = self.config(engine)
         return self._start(engine, "delete", lambda _cancel, _progress: self._neural(config).delete_models())
+
+    def delete_language(self, engine: str, language: str) -> bool:
+        """Delete one app-managed OCR language pack/model."""
+        if engine == "Tesseract":
+            tessdata_dir = str(self.settings.get("tesseract_tessdata_dir", ""))
+            return self._start(
+                engine,
+                "delete_language",
+                lambda _cancel, _progress: delete_app_tessdata_language(language, tessdata_dir),
+            )
+        if engine not in NEURAL_ENGINES:
+            raise ValueError(f"Per-language deletion is not supported for {engine}.")
+        config = self.config(engine)
+        if language not in language_codes(engine):
+            raise ValueError(f"Unsupported {engine} language: {language}")
+        return self._start(
+            engine,
+            "delete_language",
+            lambda _cancel, _progress: self._neural(config).delete_language(language),
+        )
 
     def cancel(self) -> None:
         self.cancel_event.set()

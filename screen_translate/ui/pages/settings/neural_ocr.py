@@ -7,9 +7,21 @@ from pathlib import Path
 from typing import Any
 
 import pycountry
-from PyQt6.QtCore import QUrl
+from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtGui import QDesktopServices
-from PyQt6.QtWidgets import QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import (
+    QAbstractItemView,
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
 from qfluentwidgets import (
     CheckBox,
     ComboBox,
@@ -20,6 +32,7 @@ from qfluentwidgets import (
     MessageBox,
     PushButton,
     SpinBox,
+    ToolButton,
 )
 
 from screen_translate.config.settings import DEFAULTS
@@ -37,6 +50,7 @@ from screen_translate.ui.widgets import (
     OCRSetupConsole,
     OCRSetupFlowBanner,
     OCRSystemRequirementsCard,
+    load_qta_icon,
 )
 
 from .common import confirm_reset_defaults
@@ -64,6 +78,8 @@ class NeuralOCRSettings(QWidget):
         self.dialog, self.engine, self.key = dialog, engine, engine_key(engine)
         self.service = dialog.controller.ocr
         self.controls: list[QWidget] = []
+        self._checked_languages: set[str] = set()
+        self._downloaded_languages: set[str] = set()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
@@ -218,20 +234,34 @@ class NeuralOCRSettings(QWidget):
         self.models_status.setWordWrap(True)
         form.addRow("Downloaded:", self.models_status)
 
-        self.language = ComboBox(models_group)
-        self.language.setObjectName(f"{self.key}_language")
-        for code in sorted(language_codes(engine), key=ocr_language_label):
-            self.language.addItem(f"{ocr_language_label(code)} ({code})", userData=code)
-        self.language.setCurrentIndex(max(0, self.language.findData(dialog.s.get(f"{self.key}_language", "en"))))
-        self.language.currentIndexChanged.connect(lambda _index: self.save("language", self.language.currentData()))
-        form.addRow("Language for Auto / download:", self.language)
-        self.controls.append(self.language)
-
-        self.download_all = CheckBox("Download all languages", models_group)
-        self.download_all.setObjectName(f"{self.key}_download_all")
-        self.download_all.toggled.connect(self._on_download_all_toggled)
-        form.addRow("", self.download_all)
-        self.controls.append(self.download_all)
+        form.addRow(QLabel("Select languages to download:", models_group))
+        self.language_search = LineEdit(models_group)
+        self.language_search.setObjectName(f"{self.key}_language_search")
+        self.language_search.setPlaceholderText("Search languages by name or code…")
+        self.language_search.textChanged.connect(lambda _text: self._refresh_language_table())
+        search_row = QWidget(models_group)
+        search_layout = QHBoxLayout(search_row)
+        search_layout.setContentsMargins(0, 0, 0, 0)
+        search_layout.addWidget(self.language_search, 1)
+        self.select_all_languages = PushButton("Select all", search_row)
+        self.select_all_languages.clicked.connect(self._toggle_select_all_languages)
+        search_layout.addWidget(self.select_all_languages)
+        form.addRow("Search:", search_row)
+        self.language_table = QTableWidget(models_group)
+        self.language_table.setObjectName(f"{self.key}_language_table")
+        self.language_table.setColumnCount(4)
+        self.language_table.setHorizontalHeaderLabels(["Download", "Language", "Status", ""])
+        self.language_table.verticalHeader().setVisible(False)
+        self.language_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.language_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.language_table.setMaximumHeight(220)
+        self.language_table.setMinimumHeight(90)
+        self.language_table.setColumnWidth(0, 76)
+        self.language_table.setColumnWidth(2, 125)
+        self.language_table.setColumnWidth(3, 78)
+        self.language_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.language_table.itemChanged.connect(self._on_language_item_changed)
+        form.addRow(self.language_table)
 
         self.directory = LineEdit(models_group)
         self.directory.setObjectName(f"{self.key}_model_directory")
@@ -257,7 +287,7 @@ class NeuralOCRSettings(QWidget):
         actions = QWidget(models_group)
         actions_layout = QHBoxLayout(actions)
         actions_layout.setContentsMargins(0, 0, 0, 0)
-        self.download = PushButton("Download / validate models", actions)
+        self.download = PushButton("Download selected models", actions)
         self.delete = PushButton("Delete downloaded models", actions)
         self.download.clicked.connect(self.download_models)
         self.delete.clicked.connect(self.delete_models)
@@ -445,26 +475,114 @@ class NeuralOCRSettings(QWidget):
         self.refresh()
         self.message.setText("Performance and recognition settings reset to defaults.")
 
-    def _on_download_all_toggled(self, checked: bool) -> None:
-        self.download.setText("Download / validate all models" if checked else "Download / validate models")
-        self.language.setEnabled(not checked and not self.service.busy)
-
     def download_models(self) -> None:
-        if self.download_all.isChecked():
-            total = len(language_codes(self.engine))
-            box = MessageBox(
-                f"Download all {self.engine} models?",
-                f"Download and validate all {total} supported {self.engine} language models?\n\n"
-                "This may take several minutes and use substantial disk space.",
-                self.window(),
-            )
-            box.yesButton.setText("Download all")
-            box.cancelButton.setText("Cancel")
-            if not box.exec():
-                return
-            self.service.download_all(self.engine)
+        selected = sorted(self._checked_languages)
+        if not selected:
+            self.message.setText("Select at least one language that has not been downloaded.")
             return
-        self.service.download(self.engine, str(self.language.currentData()))
+        languages = "\n".join(
+            f"• {ocr_language_label(code)} ({code})" for code in selected
+        )
+        box = MessageBox(
+            f"Download {len(selected)} {self.engine} model(s)?",
+            f"The following languages will be downloaded:\n\n{languages}",
+            self.window(),
+        )
+        box.yesButton.setText("Download")
+        box.cancelButton.setText("Cancel")
+        if not box.exec():
+            return
+        self.service.download_languages(self.engine, selected)
+
+    def _toggle_select_all_languages(self) -> None:
+        visible_codes = [
+            str(self.language_table.item(row, 1).data(Qt.ItemDataRole.UserRole))
+            for row in range(self.language_table.rowCount())
+            if self.language_table.item(row, 0).flags() & Qt.ItemFlag.ItemIsUserCheckable
+        ]
+        if visible_codes and all(code in self._checked_languages for code in visible_codes):
+            self._checked_languages.difference_update(visible_codes)
+        else:
+            self._checked_languages.update(visible_codes)
+        self._refresh_language_table()
+
+    def _on_language_item_changed(self, item: QTableWidgetItem) -> None:
+        if item.column() != 0:
+            return
+        code_item = self.language_table.item(item.row(), 1)
+        if code_item is None:
+            return
+        code = str(code_item.data(Qt.ItemDataRole.UserRole))
+        if item.checkState() == Qt.CheckState.Checked:
+            self._checked_languages.add(code)
+        else:
+            self._checked_languages.discard(code)
+
+    def _refresh_language_table(self, downloaded: set[str] | None = None) -> None:
+        if downloaded is not None:
+            self._downloaded_languages = set(downloaded)
+        downloaded = self._downloaded_languages
+        self._checked_languages.difference_update(downloaded)
+        query = self.language_search.text().strip().casefold()
+        codes = [
+            code
+            for code in sorted(language_codes(self.engine), key=ocr_language_label)
+            if not query or query in code.casefold() or query in ocr_language_label(code).casefold()
+        ]
+        self.language_table.blockSignals(True)
+        self.language_table.setRowCount(len(codes))
+        for row, code in enumerate(codes):
+            check_item = QTableWidgetItem()
+            check_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+            is_downloaded = code.casefold() in downloaded
+            check_item.setCheckState(Qt.CheckState.Unchecked if is_downloaded else (
+                Qt.CheckState.Checked if code in self._checked_languages else Qt.CheckState.Unchecked
+            ))
+            if is_downloaded:
+                check_item.setFlags(Qt.ItemFlag.NoItemFlags)
+            language_item = QTableWidgetItem(f"{ocr_language_label(code)} ({code})")
+            language_item.setData(Qt.ItemDataRole.UserRole, code)
+            language_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            status_item = QTableWidgetItem("Downloaded" if is_downloaded else "Not downloaded")
+            status_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            self.language_table.setItem(row, 0, check_item)
+            self.language_table.setItem(row, 1, language_item)
+            self.language_table.setItem(row, 2, status_item)
+            delete_button = ToolButton(
+                load_qta_icon("mdi6.delete-outline"), self.language_table
+            )
+            delete_button.setFixedSize(28, 28)
+            delete_button.setToolTip("Delete these downloaded language models")
+            delete_button.setEnabled(is_downloaded and not self.service.busy)
+            if is_downloaded:
+                delete_button.clicked.connect(lambda _checked=False, lang=code: self._delete_language(lang))
+            self.language_table.setCellWidget(row, 3, delete_button)
+        self.language_table.blockSignals(False)
+        self.language_table.setEnabled(not self.service.busy and bool(codes))
+        downloadable = any(code.casefold() not in downloaded for code in codes)
+        self.download.setText("Download selected models" if downloadable else "No languages to download")
+        self.download.setEnabled(not self.service.busy and downloadable)
+        visible_codes = [
+            str(self.language_table.item(row, 1).data(Qt.ItemDataRole.UserRole))
+            for row in range(self.language_table.rowCount())
+            if self.language_table.item(row, 0).flags() & Qt.ItemFlag.ItemIsUserCheckable
+        ]
+        all_selected = bool(visible_codes) and all(
+            code in self._checked_languages for code in visible_codes
+        )
+        self.select_all_languages.setText("Clear selection" if all_selected else "Select all")
+        self.select_all_languages.setEnabled(not self.service.busy and bool(visible_codes))
+
+    def _delete_language(self, language: str) -> None:
+        box = MessageBox(
+            "Delete language models?",
+            f"Delete the app-managed {self.engine} models for '{ocr_language_label(language)}' ({language})?",
+            self.window(),
+        )
+        box.yesButton.setText("Delete")
+        box.cancelButton.setText("Cancel")
+        if box.exec():
+            self.service.delete_language(self.engine, language)
 
     def install_runtime(self) -> None:
         missing_uv = find_uv() is None
@@ -644,6 +762,7 @@ class NeuralOCRSettings(QWidget):
 
         if raw_state is not None:
             self.models_status.setText(", ".join(downloaded) or "None")
+        self._refresh_language_table({str(code).casefold() for code in downloaded})
         self.status.setText(
             f"Runtime: {'installed' if ready else 'not installed'}. "
             f"Downloaded languages: {', '.join(downloaded) or 'none'}. " + str(state.get("error", ""))
@@ -721,7 +840,6 @@ class NeuralOCRSettings(QWidget):
             self.message.setText("")
         for control in self.controls:
             control.setEnabled(not busy)
-        self.language.setEnabled(not busy and not self.download_all.isChecked())
 
     def on_progress(self, engine: str, message: str) -> None:
         if engine == self.engine:
