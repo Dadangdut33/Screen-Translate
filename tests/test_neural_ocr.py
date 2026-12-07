@@ -197,3 +197,164 @@ def test_neural_version_check_and_installed_version_marker(tmp_path, monkeypatch
     assert fresh is True
     assert latest == "1.8.0"
     assert cached == ["1.8.0", "1.7.3", "1.7.2"]
+
+
+def test_paddle_prepare_fails_when_recognition_model_files_missing(tmp_path, monkeypatch):
+    from screen_translate.core.ocr import runtime_worker
+    from screen_translate.core.ocr.catalog import paddle_model_names
+
+    models = paddle_model_names("ru")
+    assert models["text_recognition"] == "eslav_PP-OCRv5_mobile_rec"
+
+    # Detection model exists from a previous language, but Russian recognition model did NOT download.
+    det_dir = tmp_path / "paddlex" / "official_models" / models["text_detection"]
+    det_dir.mkdir(parents=True)
+    (det_dir / "inference.pdmodel").write_bytes(b"ok")
+
+    session = runtime_worker.EngineSession()
+    monkeypatch.setattr(session, "load", lambda _req: object())
+    request = {
+        "operation": "prepare",
+        "config": {
+            "engine": "PaddleOCR",
+            "model_root": str(tmp_path),
+            "paddle_models": models,
+        },
+    }
+    with pytest.raises(RuntimeError, match="eslav_PP-OCRv5_mobile_rec"):
+        session.run(request)
+
+
+def test_neural_ocr_settings_shows_visible_error_and_expands_console_on_download_failure(
+    app, monkeypatch, tmp_path
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from screen_translate.config import settings as settings_module
+    from screen_translate.config.settings import SettingsManager
+    from screen_translate.ui.ocr_controller import OCRController
+    from screen_translate.ui.pages.settings import neural_ocr as neural_ocr_mod
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh", lambda self, _eng: None)
+    monkeypatch.setattr(OCRController, "ensure_versions_loaded", lambda self, _eng: None)
+
+    settings = SettingsManager()
+    ocr_ctrl = OCRController(settings)
+    controller = SimpleNamespace(settings=settings, ocr=ocr_ctrl)
+    page = neural_ocr_mod.NeuralOCRSettings(SimpleNamespace(controller=controller, s=settings), "PaddleOCR")
+    info_err_spy = Mock()
+    monkeypatch.setattr(neural_ocr_mod.InfoBar, "error", info_err_spy)
+    try:
+        page.show()
+        app.processEvents()
+        assert not page.console._expanded
+
+        page.on_finished("PaddleOCR", "download_selected", "Failed to download ru: network timeout")
+        assert "network timeout" in page.message.text()
+        assert "#ef4444" in page.message.styleSheet()
+        assert page.console._expanded is True
+        assert "ERROR: Failed to download ru: network timeout" in page.console.output.toPlainText()
+        info_err_spy.assert_called_once()
+    finally:
+        page.close()
+        page.deleteLater()
+        ocr_ctrl._closed = True
+        ocr_ctrl.deleteLater()
+        app.processEvents()
+
+
+def test_install_runtime_gpu_uses_cuda_index_and_records_device(tmp_path, monkeypatch):
+    commands: list[list[str]] = []
+
+    def fake_run_command(cmd, _cancel, _progress):
+        commands.append(list(cmd))
+        # Simulate venv creation so runtime_python().is_file() returns True after venv step
+        if "venv" in cmd:
+            for engine in ("PaddleOCR", "EasyOCR"):
+                py = neural.runtime_python(engine, str(tmp_path))
+                if str(neural.runtime_directory(engine, str(tmp_path))) in cmd:
+                    py.parent.mkdir(parents=True, exist_ok=True)
+                    py.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(neural, "find_uv", lambda: "uv")
+    monkeypatch.setattr(neural, "resolve_compatible_python_version", lambda _specs, fallback="3.13": ("3.13", "Python 3.13"))
+    monkeypatch.setattr(neural, "run_command", fake_run_command)
+    monkeypatch.setattr(neural.sys, "platform", "win32")
+
+    neural.install_runtime(
+        "PaddleOCR",
+        threading.Event(),
+        lambda _msg: None,
+        str(tmp_path),
+        version="3.4.0",
+        device="gpu:0",
+    )
+    assert any(
+        neural.PADDLE_CUDA_INDEX_URL in cmd and any(pkg.startswith("paddlepaddle-gpu") for pkg in cmd)
+        for cmd in commands
+    )
+    assert neural.installed_neural_runtime_device("PaddleOCR", str(tmp_path)) == "gpu:0"
+
+    commands.clear()
+    neural.install_runtime(
+        "EasyOCR",
+        threading.Event(),
+        lambda _msg: None,
+        str(tmp_path),
+        version="1.7.2",
+        device="cuda",
+    )
+    assert any(
+        neural.EASYOCR_CUDA_INDEX_URL in cmd and "torch" in cmd and "torchvision" in cmd
+        for cmd in commands
+    )
+    assert neural.installed_neural_runtime_device("EasyOCR", str(tmp_path)) == "cuda"
+
+
+def test_neural_ocr_device_tabs_before_runtime_and_mismatch_notice(tmp_path, app, monkeypatch):
+    from types import SimpleNamespace
+
+    from PyQt6.QtWidgets import QGroupBox
+
+    from screen_translate.config import settings as settings_module
+    from screen_translate.config.settings import SettingsManager
+    from screen_translate.ui.ocr_controller import OCRController
+    from screen_translate.ui.pages.settings import neural_ocr as neural_ocr_mod
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh", lambda self, _eng: None)
+    monkeypatch.setattr(OCRController, "ensure_versions_loaded", lambda self, _eng: None)
+    monkeypatch.setattr(neural_ocr_mod.sys, "platform", "win32")
+
+    settings = SettingsManager()
+    ocr_ctrl = OCRController(settings)
+    ocr_ctrl.status["PaddleOCR"] = {
+        "runtime_ready": True,
+        "runtime_exists": True,
+        "installed_version": "3.4.0",
+        "installed_device": "cpu",
+        "downloaded": ["en"],
+        "model_cache_exists": True,
+    }
+    controller = SimpleNamespace(settings=settings, ocr=ocr_ctrl)
+    page = neural_ocr_mod.NeuralOCRSettings(SimpleNamespace(controller=controller, s=settings), "PaddleOCR")
+    try:
+        titles = [g.title() for g in page.findChildren(QGroupBox)]
+        assert titles.index("Compute Device") < titles.index("Step 1: Runtime")
+        assert page.selected_device() == "cpu"
+        assert "CPU" in page.runtime_status.text()
+        assert page.runtime_device_mismatch.isHidden()
+
+        # Switch to GPU tab -> persists setting and flags reinstall requirement
+        page._select_device("gpu:0", persist=True)
+        assert settings.get("paddleocr_device") == "gpu:0"
+        assert not page.runtime_device_mismatch.isHidden()
+        assert "Reinstall GPU (CUDA) runtime" in page.install.text()
+    finally:
+        page.close()
+        page.deleteLater()
+        ocr_ctrl._closed = True
+        ocr_ctrl.deleteLater()
+        app.processEvents()

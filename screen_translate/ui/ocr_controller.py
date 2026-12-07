@@ -36,6 +36,7 @@ from screen_translate.core.ocr.neural import (
     check_neural_runtime_update,
     fetch_available_neural_versions,
     install_runtime,
+    installed_neural_runtime_device,
     installed_neural_runtime_version,
     model_ready,
     runtime_directory,
@@ -499,6 +500,7 @@ class OCRController(QObject):
                     ),
                     "runtime_exists": rt_exists,
                     "installed_version": installed_neural_runtime_version(engine, config.runtime_directory),
+                    "installed_device": installed_neural_runtime_device(engine, config.runtime_directory),
                     "downloaded": [language for language in language_codes(engine) if model_ready(config, language)],
                     "model_cache_exists": (config.model_root / ".screen-translate-models").is_file(),
                     "config": asdict(config),
@@ -690,7 +692,9 @@ class OCRController(QObject):
                 ),
             )
 
-        runtime_dir = self.config(engine).runtime_directory
+        runtime_cfg = self.config(engine)
+        runtime_dir = runtime_cfg.runtime_directory
+        selected_device = runtime_cfg.device.strip() or "cpu"
         selected_version = (
             version
             if version is not None
@@ -706,6 +710,8 @@ class OCRController(QObject):
                 kwargs["custom_directory"] = runtime_dir
             if selected_version != "latest":
                 kwargs["version"] = selected_version
+            if selected_device != "cpu":
+                kwargs["device"] = selected_device
             install_runtime(engine, cancel, progress, **kwargs)
 
         return self._start(engine, "install", install)
@@ -865,11 +871,23 @@ class OCRController(QObject):
         def prepare_selected(cancel: threading.Event, progress: Progress) -> None:
             backend = self._neural(config)
             total = len(selected)
+            failures: list[str] = []
             for index, language in enumerate(selected, start=1):
                 if cancel.is_set():
                     raise OCRError("OCR operation cancelled.")
                 progress(f"[{index}/{total}] Downloading {engine} models for '{language}'…")
-                backend.prepare(language, cancel, progress)
+                try:
+                    backend.prepare(language, cancel, progress)
+                except Exception as exc:
+                    if cancel.is_set():
+                        raise OCRError("OCR operation cancelled.") from None
+                    failures.append(f"{language}: {exc}")
+                    progress(f"Failed to download '{language}': {exc}")
+            if failures:
+                raise OCRError(
+                    f"Failed to download {len(failures)} of {total} {engine} model(s):\n"
+                    + "\n".join(failures)
+                )
 
         return self._start(engine, "download_selected", prepare_selected)
 

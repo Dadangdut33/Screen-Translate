@@ -622,6 +622,16 @@ class TesseractSettings(QWidget):
         installed = self._installed_languages
         self._checked_languages.difference_update(downloaded)
         query = self.language_search.text().strip().casefold()
+        render_key = (
+            query,
+            frozenset(downloaded),
+            frozenset(installed),
+            frozenset(self._checked_languages),
+            self.service.busy,
+        )
+        if getattr(self, "_language_table_render_key", None) == render_key:
+            return
+        self._language_table_render_key = render_key
         codes = [
             code
             for code in sorted(TESSDATA_LANGUAGE_CODES, key=tesseract_language_label)
@@ -631,35 +641,47 @@ class TesseractSettings(QWidget):
                 or query in tesseract_language_label(code).casefold()
             )
         ]
+        delete_icon = load_qta_icon("mdi6.delete-outline") if downloaded else None
+        was_updates_enabled = self.language_table.updatesEnabled()
+        self.language_table.setUpdatesEnabled(False)
         self.language_table.blockSignals(True)
-        self.language_table.setRowCount(len(codes))
-        for row, code in enumerate(codes):
-            checkbox = QTableWidgetItem()
-            checkbox.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
-            is_downloaded = code.casefold() in downloaded
-            checkbox.setCheckState(Qt.CheckState.Unchecked if is_downloaded else (
-                Qt.CheckState.Checked if code in self._checked_languages else Qt.CheckState.Unchecked
-            ))
-            if is_downloaded:
-                checkbox.setFlags(Qt.ItemFlag.NoItemFlags)
-            language = QTableWidgetItem(f"{tesseract_language_label(code)} ({code})")
-            language.setData(Qt.ItemDataRole.UserRole, code)
-            language.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            status = QTableWidgetItem(
-                "Downloaded" if is_downloaded else ("Installed" if code.casefold() in installed else "Not downloaded")
-            )
-            status.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            self.language_table.setItem(row, 0, checkbox)
-            self.language_table.setItem(row, 1, language)
-            self.language_table.setItem(row, 2, status)
-            delete_button = ToolButton(load_qta_icon("mdi6.delete-outline"), self.language_table)
-            delete_button.setFixedSize(28, 28)
-            delete_button.setToolTip("Delete this downloaded language pack")
-            delete_button.setEnabled(is_downloaded and not self.service.busy)
-            if is_downloaded:
-                delete_button.clicked.connect(lambda _checked=False, lang=code: self._delete_language(lang))
-            self.language_table.setCellWidget(row, 3, delete_button)
-        self.language_table.blockSignals(False)
+        try:
+            self.language_table.setRowCount(len(codes))
+            for row, code in enumerate(codes):
+                checkbox = QTableWidgetItem()
+                checkbox.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+                is_downloaded = code.casefold() in downloaded
+                checkbox.setCheckState(
+                    Qt.CheckState.Unchecked
+                    if is_downloaded
+                    else (Qt.CheckState.Checked if code in self._checked_languages else Qt.CheckState.Unchecked)
+                )
+                if is_downloaded:
+                    checkbox.setFlags(Qt.ItemFlag.NoItemFlags)
+                language = QTableWidgetItem(f"{tesseract_language_label(code)} ({code})")
+                language.setData(Qt.ItemDataRole.UserRole, code)
+                language.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                status = QTableWidgetItem(
+                    "Downloaded"
+                    if is_downloaded
+                    else ("Installed" if code.casefold() in installed else "Not downloaded")
+                )
+                status.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                self.language_table.setItem(row, 0, checkbox)
+                self.language_table.setItem(row, 1, language)
+                self.language_table.setItem(row, 2, status)
+                if is_downloaded:
+                    delete_button = ToolButton(delete_icon, self.language_table)
+                    delete_button.setFixedSize(28, 28)
+                    delete_button.setToolTip("Delete this downloaded language pack")
+                    delete_button.setEnabled(not self.service.busy)
+                    delete_button.clicked.connect(lambda _checked=False, lang=code: self._delete_language(lang))
+                    self.language_table.setCellWidget(row, 3, delete_button)
+                else:
+                    self.language_table.removeCellWidget(row, 3)
+        finally:
+            self.language_table.blockSignals(False)
+            self.language_table.setUpdatesEnabled(was_updates_enabled)
         self.language_table.setEnabled(not self.service.busy and bool(codes))
         downloadable = any(code.casefold() not in downloaded for code in codes)
         self.download.setText("Download selected language packs" if downloadable else "No languages to download")
@@ -964,15 +986,39 @@ class TesseractSettings(QWidget):
         self.refresh()
 
     def on_finished(self, engine: str, action: str, error: str) -> None:
-        if engine == "Tesseract":
-            if action == "check_update":
-                if error:
-                    self.message.setText(error)
-                    self.console.append_line(f"ERROR: {error}")
-                return
-            summary = error or f"{action.capitalize()} completed."
+        if engine != "Tesseract":
+            return
+        if action == "check_update":
+            if error:
+                self.message.setStyleSheet("color: #ef4444; font-weight: 600;")
+                self.message.setText(error)
+                self.console.append_line(f"ERROR: {error}")
+            return
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        action_label = action.replace("_", " ").capitalize()
+        summary = error or f"{action_label} completed."
+        if error:
+            self.message.setStyleSheet("color: #ef4444; font-weight: 600;")
             self.message.setText(summary)
-            self.console.append_line(f"ERROR: {error}" if error else f"✓ {summary}")
+            self.console.append_line(f"ERROR: {error}")
+            if "cancelled" not in error.lower():
+                self.console.set_expanded(True)
+                parent_win = self.window() if self.isVisible() else None
+                if parent_win is not None and parent_win.isVisible():
+                    InfoBar.error(
+                        title=f"Tesseract {action_label.lower()} failed",
+                        content=error,
+                        orient=Qt.Orientation.Horizontal,
+                        isClosable=True,
+                        position=InfoBarPosition.TOP_RIGHT,
+                        duration=9000,
+                        parent=parent_win,
+                    )
+        else:
+            self.message.setStyleSheet("")
+            self.message.setText(summary)
+            self.console.append_line(f"✓ {summary}")
 
 
 def build_tesseract_page(dialog: Any) -> QWidget:
@@ -1250,21 +1296,38 @@ def build_ocr_page(dialog: Any) -> QWidget:
     dialog._ocr_stack = CurrentPageStackedWidget()
     if hasattr(dialog, "_sync_scroll_geometry"):
         dialog._ocr_stack.currentChanged.connect(lambda _i: dialog._sync_scroll_geometry())
-    pages = [
-        build_tesseract_page(dialog),
-        NeuralOCRSettings(dialog, "PaddleOCR"),
-        NeuralOCRSettings(dialog, "EasyOCR"),
-        UnlimitedOCRSettings(dialog),
-        VisionSettings(dialog),
+    ocr_tab_builders = [
+        lambda: build_tesseract_page(dialog),
+        lambda: NeuralOCRSettings(dialog, "PaddleOCR"),
+        lambda: NeuralOCRSettings(dialog, "EasyOCR"),
+        lambda: UnlimitedOCRSettings(dialog),
+        lambda: VisionSettings(dialog),
     ]
-    for index, (engine, page) in enumerate(zip(OCR_ENGINES, pages, strict=True)):
-        dialog._ocr_stack.addWidget(page)
+    dialog._ocr_lazy_builders = dict(enumerate(ocr_tab_builders))
+
+    def _select_ocr_tab(index: int) -> None:
+        builder = dialog._ocr_lazy_builders.pop(index, None)
+        if builder is not None:
+            placeholder = dialog._ocr_stack.widget(index)
+            built = builder()
+            dialog._ocr_stack.removeWidget(placeholder)
+            if placeholder is not None:
+                placeholder.deleteLater()
+            dialog._ocr_stack.insertWidget(index, built)
+        dialog._ocr_stack.setCurrentIndex(index)
+
+    dialog._select_ocr_tab = _select_ocr_tab
+    for index, engine in enumerate(OCR_ENGINES):
+        dialog._ocr_stack.addWidget(QWidget(dialog._ocr_stack))
         dialog._ocr_sections.addItem(
-            routeKey=engine, text=engine, onClick=lambda _checked=False, i=index: dialog._ocr_stack.setCurrentIndex(i)
+            routeKey=engine,
+            text=engine,
+            onClick=lambda _checked=False, i=index: _select_ocr_tab(i),
         )
     active = dialog.controller.active_ocr_backend_name()
-    dialog._ocr_sections.setCurrentItem(active)
-    dialog._ocr_stack.setCurrentIndex(OCR_ENGINES.index(active) if active in OCR_ENGINES else 0)
+    active_index = OCR_ENGINES.index(active) if active in OCR_ENGINES else 0
+    dialog._ocr_sections.setCurrentItem(active if active in OCR_ENGINES else OCR_ENGINES[0])
+    _select_ocr_tab(active_index)
     vl.addWidget(dialog._ocr_sections)
     vl.addWidget(dialog._ocr_stack)
     grp_offset = SettingsCardGroup("Capture Offset Correction", w)

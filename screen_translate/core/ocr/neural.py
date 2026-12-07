@@ -39,6 +39,13 @@ Progress = Callable[[str], None]
 _PREFIX = "SCREEN_TRANSLATE_OCR:"
 _STABLE_VERSION_RE = re.compile(r"^\d+(?:\.\d+)*$")
 _PYPI_PACKAGES = {"PaddleOCR": "paddleocr", "EasyOCR": "easyocr"}
+PADDLE_CUDA_INDEX_URL = "https://www.paddlepaddle.org.cn/packages/stable/cu126/"
+EASYOCR_CUDA_INDEX_URL = "https://download.pytorch.org/whl/cu126"
+
+
+def is_gpu_device(device: str) -> bool:
+    """Return True when *device* selects GPU acceleration rather than CPU."""
+    return device.strip().lower() not in {"", "cpu"}
 
 
 def _stable_version_tuple(version: str) -> tuple[int, ...] | None:
@@ -102,6 +109,23 @@ def installed_neural_runtime_version(engine: str, custom_directory: str = "") ->
         return ""
     parsed = _read_runtime_marker(engine, custom_directory)
     return parsed[0] if parsed is not None else ""
+
+
+def installed_neural_runtime_device(engine: str, custom_directory: str = "") -> str:
+    """Return the compute device recorded for an installed neural runtime ('cpu' for legacy markers)."""
+    if not runtime_python(engine, custom_directory).is_file():
+        return ""
+    marker = runtime_directory(engine, custom_directory) / "screen-translate-runtime.json"
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if isinstance(data, dict) and data.get("engine") == engine:
+        device = str(data.get("device", "")).strip()
+        return device or "cpu"
+    if _read_runtime_marker(engine, custom_directory) is not None:
+        return "cpu"
+    return ""
 
 
 def runtime_ready(engine: str, custom_directory: str = "") -> bool:
@@ -201,6 +225,46 @@ def _packages_for_version(engine: str, resolved_version: str) -> list[str]:
     return [f"easyocr=={resolved_version}"]
 
 
+def _pip_install_command(
+    uv: str | None,
+    python: str,
+    packages: list[str],
+    *,
+    repair: bool = False,
+    index_url: str = "",
+) -> list[str]:
+    if uv:
+        cmd = [uv, "pip", "install", "--python", python, "--upgrade"]
+        if repair:
+            cmd.append("--reinstall")
+        if index_url:
+            cmd.extend(["--index-url", index_url])
+        cmd.extend(packages)
+        return cmd
+    cmd = [python, "-m", "pip", "install", "--disable-pip-version-check", "--upgrade"]
+    if repair:
+        cmd.append("--force-reinstall")
+    if index_url:
+        cmd.extend(["--index-url", index_url])
+    cmd.extend(packages)
+    return cmd
+
+
+def _pip_uninstall_quiet(
+    uv: str | None,
+    python: str,
+    packages: list[str],
+    cancel: threading.Event,
+    progress: Progress,
+) -> None:
+    cmd = [uv, "pip", "uninstall", "--python", python, *packages] if uv else [python, "-m", "pip", "uninstall", "-y", *packages]
+    try:
+        run_command(cmd, cancel, progress)
+    except OCRError:
+        if cancel.is_set():
+            raise
+
+
 def install_runtime(
     engine: str,
     cancel: threading.Event,
@@ -208,13 +272,16 @@ def install_runtime(
     custom_directory: str = "",
     *,
     version: str = "latest",
+    device: str = "cpu",
 ) -> None:
-    """Install optional frameworks into an isolated Python environment matched to the selected version."""
+    """Install optional frameworks into an isolated Python environment matched to version and device."""
     directory = runtime_directory(engine, custom_directory)
     directory.parent.mkdir(parents=True, exist_ok=True)
     marker = directory / "screen-translate-runtime.json"
     marker.unlink(missing_ok=True)
     uv = find_uv()
+    selected_device = device.strip() or "cpu"
+    wants_gpu = is_gpu_device(selected_device)
 
     requested = version.strip() or "latest"
     if requested == "latest":
@@ -249,38 +316,103 @@ def install_runtime(
                 "Use Install / repair runtime in OCR setup and accept the app-local uv installation."
             )
 
-    progress(f"Installing {engine} {resolved_version}. The first installation may take several minutes…")
+    device_label = "GPU" if wants_gpu else "CPU"
+    progress(
+        f"Installing {engine} {resolved_version} ({device_label} runtime). "
+        "The first installation may take several minutes…"
+    )
     python = str(runtime_python(engine, custom_directory))
-    packages = _packages_for_version(engine, resolved_version)
-    if uv:
-        command = [
-            uv,
-            "pip",
-            "install",
-            "--python",
-            python,
-            "--upgrade",
-            *(["--reinstall"] if repair else []),
-            *packages,
-        ]
+
+    if engine == "PaddleOCR" and wants_gpu and sys.platform != "darwin":
+        if repair:
+            _pip_uninstall_quiet(uv, python, ["paddlepaddle"], cancel, progress)
+        paddle_gpu_pkg = (
+            "paddlepaddle-gpu==3.3.1"
+            if resolved_version == _baseline_version(engine)
+            else "paddlepaddle-gpu>=3.0.0"
+        )
+        progress(f"Installing CUDA-enabled {paddle_gpu_pkg} for PaddleOCR GPU…")
+        try:
+            run_command(
+                _pip_install_command(
+                    uv,
+                    python,
+                    [paddle_gpu_pkg],
+                    repair=repair,
+                    index_url=PADDLE_CUDA_INDEX_URL,
+                ),
+                cancel,
+                progress,
+            )
+        except OCRError:
+            if cancel.is_set():
+                raise
+            progress("CUDA index wheel failed; trying default PyPI for paddlepaddle-gpu…")
+            run_command(
+                _pip_install_command(uv, python, [paddle_gpu_pkg], repair=repair),
+                cancel,
+                progress,
+            )
+        paddleocr_pkg = f"paddleocr=={resolved_version}"
+        run_command(
+            _pip_install_command(uv, python, [paddleocr_pkg], repair=False),
+            cancel,
+            progress,
+        )
+        packages = [paddleocr_pkg, paddle_gpu_pkg]
+    elif engine == "EasyOCR" and selected_device.lower() == "cuda" and sys.platform != "darwin":
+        progress("Installing CUDA-enabled PyTorch for EasyOCR GPU…")
+        try:
+            run_command(
+                _pip_install_command(
+                    uv,
+                    python,
+                    ["torch", "torchvision"],
+                    repair=repair,
+                    index_url=EASYOCR_CUDA_INDEX_URL,
+                ),
+                cancel,
+                progress,
+            )
+        except OCRError:
+            if cancel.is_set():
+                raise
+            progress("CUDA PyTorch wheel failed; falling back to default PyPI…")
+            run_command(
+                _pip_install_command(uv, python, ["torch", "torchvision"], repair=repair),
+                cancel,
+                progress,
+            )
+        easyocr_pkg = f"easyocr=={resolved_version}"
+        run_command(
+            _pip_install_command(uv, python, [easyocr_pkg], repair=False),
+            cancel,
+            progress,
+        )
+        packages = [easyocr_pkg, "torch+cu126", "torchvision+cu126"]
     else:
-        command = [
-            python,
-            "-m",
-            "pip",
-            "install",
-            "--disable-pip-version-check",
-            "--upgrade",
-            *(["--force-reinstall"] if repair else []),
-            *packages,
-        ]
-    run_command(command, cancel, progress)
+        if engine == "PaddleOCR" and repair:
+            _pip_uninstall_quiet(uv, python, ["paddlepaddle-gpu"], cancel, progress)
+        packages = _packages_for_version(engine, resolved_version)
+        run_command(
+            _pip_install_command(uv, python, packages, repair=repair),
+            cancel,
+            progress,
+        )
+
     progress("Checking OCR runtime imports…")
     run_command([python, str(_worker_script(engine, custom_directory)), "--check", engine], cancel, progress)
     if cancel.is_set():
         raise OCRError("OCR operation cancelled.")
     marker.write_text(
-        json.dumps({"engine": engine, "version": resolved_version, "packages": packages}),
+        json.dumps(
+            {
+                "engine": engine,
+                "version": resolved_version,
+                "device": selected_device,
+                "packages": packages,
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -384,8 +516,16 @@ class NeuralOCRBackend(OCRBackend):
             )
         try:
             self._child.send(json.dumps(request))
+            output_tail: list[str] = []
             for line in self._child.receive(cancel, 900 if operation == "prepare" else self.config.timeout):
                 if not line.startswith(_PREFIX):
+                    cleaned = line.strip()
+                    if cleaned:
+                        output_tail.append(cleaned)
+                        if len(output_tail) > 8:
+                            output_tail.pop(0)
+                        if operation == "prepare":
+                            progress(cleaned)
                     continue
                 response = json.loads(line[len(_PREFIX) :])
                 if not isinstance(response, dict):
@@ -393,7 +533,10 @@ class NeuralOCRBackend(OCRBackend):
                 if not response.get("ok"):
                     raise OCRError(f"{self.name}: {response.get('error', 'OCR worker failed')}")
                 return response
-            raise OCRError(f"{self.name} worker exited unexpectedly. Check runtime installation and device settings.")
+            detail = f" Last output: {' | '.join(output_tail[-3:])}" if output_tail else ""
+            raise OCRError(
+                f"{self.name} worker exited unexpectedly. Check runtime installation and device settings.{detail}"
+            )
         except Exception:
             self.close()
             raise

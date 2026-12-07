@@ -96,6 +96,7 @@ DEFAULTS: dict[str, Any] = {
     "save_history": True,
     "dictionary_hover_mode": True,
     "supress_no_text_alert": True,
+    "notify_on_ocr_not_ready": True,
     "run_on_startup": False,
     "theme": "Dark",
     "main_window_initial_width": 950,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -28,16 +29,19 @@ from qfluentwidgets import (
     DoubleSpinBox,
     HyperlinkLabel,
     IndeterminateProgressBar,
+    InfoBar,
+    InfoBarPosition,
     LineEdit,
     MessageBox,
     PushButton,
+    SegmentedWidget,
     SpinBox,
     ToolButton,
 )
 
 from screen_translate.config.settings import DEFAULTS
 from screen_translate.core.ocr.catalog import RUNTIME_PACKAGES, engine_key, language_codes, read_cached_versions
-from screen_translate.core.ocr.neural import runtime_directory
+from screen_translate.core.ocr.neural import is_gpu_device, runtime_directory
 from screen_translate.core.ocr.uv_runtime import find_uv, uv_directory
 from screen_translate.ui.pages.settings.translation_sections.shared import (
     confirm_directory_move,
@@ -56,6 +60,7 @@ from screen_translate.ui.widgets import (
 from .common import confirm_reset_defaults
 
 
+@lru_cache(maxsize=512)
 def ocr_language_label(code: str) -> str:
     aliases = {
         "ch": "Chinese (Simplified)",
@@ -154,11 +159,52 @@ class NeuralOCRSettings(QWidget):
                 ],
             )
         layout.addWidget(self.requirements_card)
+
+        # Compute device selection sits BEFORE Step 1: Runtime because CPU vs GPU
+        # requires a different runtime package build (paddlepaddle vs paddlepaddle-gpu,
+        # CPU PyTorch vs CUDA PyTorch).
+        self._gpu_device = (
+            "mps"
+            if engine == "EasyOCR" and sys.platform == "darwin"
+            else ("cuda" if engine == "EasyOCR" else "gpu:0")
+        )
+        self._gpu_label = "GPU (MPS)" if self._gpu_device == "mps" else "GPU (CUDA)"
+        self.device_group = QGroupBox("Compute Device", self)
+        device_layout = QVBoxLayout(self.device_group)
+        device_layout.setSpacing(6)
+        self.device_tabs = SegmentedWidget(self.device_group)
+        self.device_tabs.setObjectName(f"{self.key}_device_tabs")
+        self.device_tabs.addItem(
+            routeKey="cpu",
+            text="CPU",
+            onClick=lambda _checked=False: self._select_device("cpu", persist=True),
+        )
+        self.device_tabs.addItem(
+            routeKey=self._gpu_device,
+            text=self._gpu_label,
+            onClick=lambda _checked=False, dev=self._gpu_device: self._select_device(dev, persist=True),
+        )
+        device_layout.addWidget(self.device_tabs)
+        self.device_hint = QLabel(self.device_group)
+        self.device_hint.setWordWrap(True)
+        device_layout.addWidget(self.device_hint)
+        saved_device = str(dialog.s.get(f"{self.key}_device", "cpu")).strip() or "cpu"
+        self._selected_device = self._gpu_device if is_gpu_device(saved_device) else "cpu"
+        self.device_tabs.setCurrentItem(self._selected_device)
+        self._update_device_hint()
+        self.controls.append(self.device_tabs)
+        layout.addWidget(self.device_group)
+
         runtime_group = QGroupBox("Step 1: Runtime", self)
         runtime_form = QFormLayout(runtime_group)
         self.runtime_status = QLabel("Checking runtime…", runtime_group)
         self.runtime_status.setWordWrap(True)
         runtime_form.addRow("Status:", self.runtime_status)
+        self.runtime_device_mismatch = QLabel("", runtime_group)
+        self.runtime_device_mismatch.setWordWrap(True)
+        self.runtime_device_mismatch.setStyleSheet("color: #f59e0b; font-weight: 600;")
+        self.runtime_device_mismatch.hide()
+        runtime_form.addRow(self.runtime_device_mismatch)
 
         self.runtime_dir = LineEdit(runtime_group)
         self.runtime_dir.setObjectName(f"{self.key}_runtime_directory")
@@ -325,22 +371,6 @@ class NeuralOCRSettings(QWidget):
 
         tuning = QGroupBox("Performance and recognition")
         form = QFormLayout(tuning)
-        self.device = ComboBox()
-        devices = (
-            ["cpu", "mps"]
-            if engine == "EasyOCR" and sys.platform == "darwin"
-            else ["cpu", "cuda" if engine == "EasyOCR" else "gpu:0"]
-        )
-        self.device.addItems(devices)
-        self.device.setCurrentText(str(dialog.s.get(f"{self.key}_device", "cpu")))
-        self.device.currentTextChanged.connect(lambda value: self.save("device", value))
-        form.addRow("Device:", self.device)
-        self.controls.append(self.device)
-        hint = QLabel(
-            "CPU works with the managed runtime. GPU requires compatible hardware and a GPU-enabled framework in that runtime."
-        )
-        hint.setWordWrap(True)
-        form.addRow(hint)
         self._perf_spins: dict[str, SpinBox] = {}
         for label, key, low, high, default in (
             ("CPU threads:", "cpu_threads", 1, 32, 2),
@@ -422,6 +452,39 @@ class NeuralOCRSettings(QWidget):
         finally:
             self.version.blockSignals(False)
 
+    def selected_device(self) -> str:
+        """Return the active compute device key ('cpu', 'gpu:0', 'cuda', or 'mps')."""
+        return self._selected_device
+
+    def _update_device_hint(self) -> None:
+        if not is_gpu_device(self._selected_device):
+            self.device_hint.setText(
+                "CPU mode installs the standard CPU runtime (works on any machine, no GPU required). "
+                "Switching between CPU and GPU later requires reinstalling the runtime."
+            )
+        elif self.engine == "PaddleOCR":
+            self.device_hint.setText(
+                "GPU (CUDA) mode installs CUDA-enabled paddlepaddle-gpu (NVIDIA CUDA GPU required). "
+                "Switching between CPU and GPU requires reinstalling the runtime."
+            )
+        elif self._gpu_device == "mps":
+            self.device_hint.setText(
+                "GPU (MPS) mode uses Apple Silicon Metal acceleration via PyTorch."
+            )
+        else:
+            self.device_hint.setText(
+                "GPU (CUDA) mode installs CUDA-enabled PyTorch (NVIDIA CUDA GPU required). "
+                "Switching between CPU and GPU requires reinstalling the runtime."
+            )
+
+    def _select_device(self, value: str, *, persist: bool = True) -> None:
+        normalized = self._gpu_device if is_gpu_device(value) else "cpu"
+        self._selected_device = normalized
+        self.device_tabs.setCurrentItem(normalized)
+        self._update_device_hint()
+        if persist:
+            self.save("device", normalized)
+
     def _on_version_changed(self, _index: int) -> None:
         selected = str(self.version.currentData() or "latest")
         self.dialog.s.set(f"{self.key}_runtime_version", selected)
@@ -451,13 +514,13 @@ class NeuralOCRSettings(QWidget):
         if self.variant is not None:
             defaults["variant"] = DEFAULTS.get("paddleocr_variant", "mobile")
 
-        widgets: list[QWidget] = [self.device, self.confidence, self.orientation, *self._perf_spins.values()]
+        widgets: list[QWidget] = [self.confidence, self.orientation, *self._perf_spins.values()]
         if self.variant is not None:
             widgets.append(self.variant)
         for widget in widgets:
             widget.blockSignals(True)
         try:
-            self.device.setCurrentText(str(defaults["device"]))
+            self._select_device(str(defaults["device"]), persist=False)
             for key, spin in self._perf_spins.items():
                 spin.setValue(int(defaults[key]))  # type: ignore[call-overload]
             self.confidence.setValue(float(defaults["confidence"]))  # type: ignore[arg-type]
@@ -524,40 +587,52 @@ class NeuralOCRSettings(QWidget):
         downloaded = self._downloaded_languages
         self._checked_languages.difference_update(downloaded)
         query = self.language_search.text().strip().casefold()
+        render_key = (query, frozenset(downloaded), frozenset(self._checked_languages), self.service.busy)
+        if getattr(self, "_language_table_render_key", None) == render_key:
+            return
+        self._language_table_render_key = render_key
         codes = [
             code
             for code in sorted(language_codes(self.engine), key=ocr_language_label)
             if not query or query in code.casefold() or query in ocr_language_label(code).casefold()
         ]
+        delete_icon = load_qta_icon("mdi6.delete-outline") if downloaded else None
+        was_updates_enabled = self.language_table.updatesEnabled()
+        self.language_table.setUpdatesEnabled(False)
         self.language_table.blockSignals(True)
-        self.language_table.setRowCount(len(codes))
-        for row, code in enumerate(codes):
-            check_item = QTableWidgetItem()
-            check_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
-            is_downloaded = code.casefold() in downloaded
-            check_item.setCheckState(Qt.CheckState.Unchecked if is_downloaded else (
-                Qt.CheckState.Checked if code in self._checked_languages else Qt.CheckState.Unchecked
-            ))
-            if is_downloaded:
-                check_item.setFlags(Qt.ItemFlag.NoItemFlags)
-            language_item = QTableWidgetItem(f"{ocr_language_label(code)} ({code})")
-            language_item.setData(Qt.ItemDataRole.UserRole, code)
-            language_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            status_item = QTableWidgetItem("Downloaded" if is_downloaded else "Not downloaded")
-            status_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            self.language_table.setItem(row, 0, check_item)
-            self.language_table.setItem(row, 1, language_item)
-            self.language_table.setItem(row, 2, status_item)
-            delete_button = ToolButton(
-                load_qta_icon("mdi6.delete-outline"), self.language_table
-            )
-            delete_button.setFixedSize(28, 28)
-            delete_button.setToolTip("Delete these downloaded language models")
-            delete_button.setEnabled(is_downloaded and not self.service.busy)
-            if is_downloaded:
-                delete_button.clicked.connect(lambda _checked=False, lang=code: self._delete_language(lang))
-            self.language_table.setCellWidget(row, 3, delete_button)
-        self.language_table.blockSignals(False)
+        try:
+            self.language_table.setRowCount(len(codes))
+            for row, code in enumerate(codes):
+                check_item = QTableWidgetItem()
+                check_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+                is_downloaded = code.casefold() in downloaded
+                check_item.setCheckState(
+                    Qt.CheckState.Unchecked
+                    if is_downloaded
+                    else (Qt.CheckState.Checked if code in self._checked_languages else Qt.CheckState.Unchecked)
+                )
+                if is_downloaded:
+                    check_item.setFlags(Qt.ItemFlag.NoItemFlags)
+                language_item = QTableWidgetItem(f"{ocr_language_label(code)} ({code})")
+                language_item.setData(Qt.ItemDataRole.UserRole, code)
+                language_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                status_item = QTableWidgetItem("Downloaded" if is_downloaded else "Not downloaded")
+                status_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                self.language_table.setItem(row, 0, check_item)
+                self.language_table.setItem(row, 1, language_item)
+                self.language_table.setItem(row, 2, status_item)
+                if is_downloaded:
+                    delete_button = ToolButton(delete_icon, self.language_table)
+                    delete_button.setFixedSize(28, 28)
+                    delete_button.setToolTip("Delete these downloaded language models")
+                    delete_button.setEnabled(not self.service.busy)
+                    delete_button.clicked.connect(lambda _checked=False, lang=code: self._delete_language(lang))
+                    self.language_table.setCellWidget(row, 3, delete_button)
+                else:
+                    self.language_table.removeCellWidget(row, 3)
+        finally:
+            self.language_table.blockSignals(False)
+            self.language_table.setUpdatesEnabled(was_updates_enabled)
         self.language_table.setEnabled(not self.service.busy and bool(codes))
         downloadable = any(code.casefold() not in downloaded for code in codes)
         self.download.setText("Download selected models" if downloadable else "No languages to download")
@@ -742,6 +817,20 @@ class NeuralOCRSettings(QWidget):
         runtime_exists = bool(state.get("runtime_exists", False))
         downloaded = state.get("downloaded", [])
         installed_ver = str(state.get("installed_version", "")).strip()
+        installed_device = str(state.get("installed_device", "")).strip()
+        selected_device = self.selected_device()
+        selected_is_gpu = is_gpu_device(selected_device)
+        selected_device_label = self._gpu_label if selected_is_gpu else "CPU"
+        installed_is_gpu = is_gpu_device(installed_device)
+        installed_device_label = (self._gpu_label if installed_is_gpu else "CPU") if installed_device else ""
+        # macOS EasyOCR uses the same PyPI PyTorch wheel for CPU and MPS; Windows/Linux CPU vs CUDA needs reinstall.
+        requires_separate_gpu_runtime = not (self.engine == "EasyOCR" and sys.platform == "darwin")
+        device_mismatch = (
+            ready
+            and requires_separate_gpu_runtime
+            and bool(installed_device)
+            and (installed_is_gpu != selected_is_gpu)
+        )
         update_info = self.service.update_info.get(self.engine, {})
         latest_ver = str(update_info.get("latest_version", "")).strip()
         selected_ver = str(self.version.currentData() or "latest")
@@ -749,16 +838,28 @@ class NeuralOCRSettings(QWidget):
         if raw_state is None:
             self.runtime_status.setText("Checking runtime…")
             self.models_status.setText("Checking downloaded models…")
+            self.runtime_device_mismatch.hide()
         elif ready:
-            ver_part = f" ({installed_ver})" if installed_ver else ""
+            meta_parts = [p for p in (installed_ver, installed_device_label) if p]
+            ver_part = f" ({' · '.join(meta_parts)})" if meta_parts else ""
             if update_info.get("update_available") and latest_ver:
                 self.runtime_status.setText(f"Installed{ver_part} — update available ({latest_ver})")
             else:
                 self.runtime_status.setText(f"Installed{ver_part}")
+            if device_mismatch:
+                self.runtime_device_mismatch.setText(
+                    f"⚠ Installed runtime is built for {installed_device_label}, "
+                    f"but {selected_device_label} is selected above. "
+                    f"Reinstall the runtime below to switch to {selected_device_label}."
+                )
+                self.runtime_device_mismatch.show()
+            else:
+                self.runtime_device_mismatch.hide()
         else:
             self.runtime_status.setText(
                 f"Not installed (latest: {latest_ver})" if latest_ver else "Not installed"
             )
+            self.runtime_device_mismatch.hide()
 
         if raw_state is not None:
             self.models_status.setText(", ".join(downloaded) or "None")
@@ -782,13 +883,15 @@ class NeuralOCRSettings(QWidget):
             self.uv_help_link.setText("Install uv →")
 
         if not ready:
-            self.install.setText("Install runtime with uv")
+            self.install.setText(f"Install {selected_device_label} runtime with uv")
+        elif device_mismatch:
+            self.install.setText(f"Reinstall {selected_device_label} runtime with uv")
         elif selected_ver != "latest" and installed_ver and selected_ver != installed_ver:
             self.install.setText(f"Install {selected_ver} with uv")
         elif update_info.get("update_available"):
             self.install.setText("Update runtime with uv")
         else:
-            self.install.setText("Install / repair runtime with uv")
+            self.install.setText(f"Repair {selected_device_label} runtime with uv")
         self.install.setEnabled(not busy)
         self.uninstall.setEnabled(not busy and (ready or runtime_exists))
         self.download.setEnabled(not busy and ready)
@@ -843,6 +946,7 @@ class NeuralOCRSettings(QWidget):
 
     def on_progress(self, engine: str, message: str) -> None:
         if engine == self.engine:
+            self.message.setStyleSheet("")
             self.message.setText(message)
             self.console.append_line(message)
 
@@ -863,12 +967,46 @@ class NeuralOCRSettings(QWidget):
         self.refresh()
 
     def on_finished(self, engine: str, action: str, error: str) -> None:
-        if engine == self.engine:
-            if action == "check_update":
-                if error:
-                    self.message.setText(error)
-                    self.console.append_line(f"ERROR: {error}")
-                return
-            summary = error or f"{action.capitalize()} completed."
+        if engine != self.engine:
+            return
+        if action == "check_update":
+            if error:
+                self.message.setStyleSheet("color: #ef4444; font-weight: 600;")
+                self.message.setText(error)
+                self.console.append_line(f"ERROR: {error}")
+            return
+        action_label = action.replace("_", " ").capitalize()
+        summary = error or f"{action_label} completed."
+        if error:
+            self.message.setStyleSheet("color: #ef4444; font-weight: 600;")
             self.message.setText(summary)
-            self.console.append_line(f"ERROR: {error}" if error else f"✓ {summary}")
+            self.console.append_line(f"ERROR: {error}")
+            if "cancelled" not in error.lower():
+                self.console.set_expanded(True)
+                parent_win = self.window() if self.isVisible() else None
+                if parent_win is not None and parent_win.isVisible():
+                    InfoBar.error(
+                        title=f"{self.engine} {action_label.lower()} failed",
+                        content=error,
+                        orient=Qt.Orientation.Horizontal,
+                        isClosable=True,
+                        position=InfoBarPosition.TOP_RIGHT,
+                        duration=9000,
+                        parent=parent_win,
+                    )
+        else:
+            self.message.setStyleSheet("")
+            self.message.setText(summary)
+            self.console.append_line(f"✓ {summary}")
+            if action in {"download", "download_selected", "download_all", "install"}:
+                parent_win = self.window() if self.isVisible() else None
+                if parent_win is not None and parent_win.isVisible():
+                    InfoBar.success(
+                        title=f"{self.engine} ready",
+                        content=summary,
+                        orient=Qt.Orientation.Horizontal,
+                        isClosable=True,
+                        position=InfoBarPosition.TOP_RIGHT,
+                        duration=4000,
+                        parent=parent_win,
+                    )

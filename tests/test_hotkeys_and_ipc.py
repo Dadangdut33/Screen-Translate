@@ -739,3 +739,32 @@ def test_capture_live_monitoring_hotkey_and_ipc_toggle(app, monkeypatch, tmp_pat
         cap.deleteLater()
         app.processEvents()
 
+
+def test_hotkey_notifies_when_ocr_or_language_not_ready_and_respects_toggle(app, monkeypatch, tmp_path):
+    from screen_translate.ui.controller import AppController
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    settings = SettingsManager()
+    assert settings.get("notify_on_ocr_not_ready") is True
+
+    ctrl = AppController(settings)
+    notices: list[tuple[str, str]] = []
+    ctrl.ocr_unavailable_notified.connect(lambda title, reason: notices.append((title, reason)))
+    ctrl.capture_unavailable_reason = lambda *_a, **_kw: (  # type: ignore[method-assign]
+        "PaddleOCR models for 'ru' are not downloaded. Download them in Settings > OCR > PaddleOCR."
+    )
+    try:
+        assert ctrl.execute_task_binding({"action": "snip", "shortcut": "ctrl+alt+s", "enabled": True}) is False
+        assert len(notices) == 1
+        assert "PaddleOCR models for 'ru' are not downloaded" in notices[0][1]
+
+        # Turning off the setting silences readiness warnings cleanly
+        settings.set("notify_on_ocr_not_ready", False)
+        ctrl._last_unavail_notice = ("", 0.0)
+        assert ctrl.execute_task_binding({"action": "capture", "shortcut": "ctrl+alt+c", "enabled": True}) is False
+        assert len(notices) == 1
+    finally:
+        ctrl.ocr._closed = True
+        ctrl.deleteLater()
+        app.processEvents()
+

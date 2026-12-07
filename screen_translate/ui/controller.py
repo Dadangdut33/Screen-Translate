@@ -295,6 +295,7 @@ class AppController(QObject):
     # Generic status
     status_busy: pyqtSignal = pyqtSignal()
     status_idle: pyqtSignal = pyqtSignal()
+    ocr_unavailable_notified: pyqtSignal = pyqtSignal(str, str)  # (title, reason)
     translation_backends_loading: pyqtSignal = pyqtSignal(bool)
     translation_backends_reloaded: pyqtSignal = pyqtSignal()
 
@@ -354,6 +355,7 @@ class AppController(QObject):
         self._capture_region_selecting: bool = False
         self._capture_region_updated: bool = False
         self._last_live_ocr_text: str = ""
+        self._last_unavail_notice: tuple[str, float] = ("", 0.0)
         self._active_custom_runners: list[Any] = []
         self._lens_overlays: list[LensOverlayWindow] = []
         self._libre_server_process: QProcess | None = None
@@ -986,9 +988,70 @@ class AppController(QObject):
         if self.main_window is not None:
             self.main_window.open_onboarding(reset_to_start=True)
 
+    def notify_capture_unavailable(
+        self,
+        reason: str,
+        *,
+        title: str = "OCR Not Ready",
+    ) -> None:
+        """Show a non-blocking explanation when a keybind or capture cannot start."""
+        cleaned = str(reason or "").strip()
+        if not cleaned or not bool(self.settings.get("notify_on_ocr_not_ready", True)):
+            return
+        now = time.monotonic()
+        prev_reason, prev_ts = self._last_unavail_notice
+        if cleaned == prev_reason and (now - prev_ts) < 1.5:
+            return
+        self._last_unavail_notice = (cleaned, now)
+        logger.warning("%s: %s", title, cleaned)
+        self.ocr_unavailable_notified.emit(title, cleaned)
+
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtWidgets import QSystemTrayIcon
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        mw = self.main_window
+        shown_in_window = False
+        if mw is not None and mw.isVisible() and not mw.isMinimized():
+            InfoBar.warning(
+                title=title,
+                content=cleaned,
+                orient=Qt.Orientation.Horizontal,
+                isClosable=True,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=6000,
+                parent=mw,
+            )
+            shown_in_window = True
+
+        tray = getattr(mw, "_tray", None) if mw is not None else None
+        if mw is None or not mw.isActiveWindow():
+            if tray is not None and tray.isVisible() and QSystemTrayIcon.supportsMessages():
+                tray.showMessage(
+                    title,
+                    cleaned,
+                    QSystemTrayIcon.MessageIcon.Warning,
+                    6000,
+                )
+            elif (
+                not shown_in_window
+                and self.capture_window is not None
+                and self.capture_window.isVisible()
+            ):
+                InfoBar.warning(
+                    title=title,
+                    content=cleaned,
+                    orient=Qt.Orientation.Horizontal,
+                    isClosable=True,
+                    position=InfoBarPosition.TOP_RIGHT,
+                    duration=6000,
+                    parent=self.capture_window,
+                )
+
     def start_capture_region_selection(self) -> bool:
         """Launch the persistent capture-region selector across all screens."""
-        if self.capture_unavailable_reason():
+        if reason := self.capture_unavailable_reason():
+            self.notify_capture_unavailable(reason)
             return False
         self.sync_screen_overlays()
         if not self.capture_region_overlays:
@@ -2087,7 +2150,8 @@ class AppController(QObject):
                 self.capture_window.set_live_monitoring(False)
                 return True
 
-            if self.capture_unavailable_reason():
+            if reason := self.capture_unavailable_reason():
+                self.notify_capture_unavailable(reason)
                 return False
             if requested_mode is not None:
                 self.capture_window.set_live_output_mode(requested_mode)
@@ -2147,10 +2211,18 @@ class AppController(QObject):
             }.get(action, str(task_settings.get("after_capture_action", "translate")))
 
         if action in {"snip", "snip_translate", "snip_lens", "snip_ocr"}:
+            if direct_mode != "copy_image" and not task_settings.get("ocr_engine"):
+                if reason := self.capture_unavailable_reason(self._task_source_lang(task_settings)):
+                    self.notify_capture_unavailable(reason)
+                    return False
             self._apply_pre_capture_visibility(task_settings)
             return self.start_snip_capture(mode=direct_mode, task_context=task_settings)
 
         if action in {"capture", "capture_lens", "capture_ocr", "capture_grab"}:
+            if not task_settings.get("ocr_engine"):
+                if reason := self.capture_unavailable_reason(self._task_source_lang(task_settings)):
+                    self.notify_capture_unavailable(reason)
+                    return False
             self._apply_pre_capture_visibility(task_settings)
             return self.start_capture_window_ocr(
                 lens=(direct_mode == "lens"),
@@ -2175,8 +2247,10 @@ class AppController(QObject):
 
         from screen_translate.ui.screen_capture import capture_rect_image, virtual_desktop_geometry
 
-        if direct_mode != "copy_image" and self.capture_unavailable_reason():
-            return False
+        if direct_mode != "copy_image":
+            if reason := self.capture_unavailable_reason(self._task_source_lang(task_context)):
+                self.notify_capture_unavailable(reason)
+                return False
 
         screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
         if trigger_action == "capture_region":
@@ -2224,8 +2298,10 @@ class AppController(QObject):
         task_context: dict[str, Any] | None = None,
     ) -> bool:
         """Start snip capture, using external region tools when needed on Wayland."""
-        if mode != "copy_image" and not (task_context and task_context.get("ocr_engine")) and self.capture_unavailable_reason():
-            return False
+        if mode != "copy_image" and not (task_context and task_context.get("ocr_engine")):
+            if reason := self.capture_unavailable_reason(self._task_source_lang(task_context)):
+                self.notify_capture_unavailable(reason)
+                return False
         self._active_task_context = dict(task_context) if task_context is not None else None
         native_backend = preferred_interactive_snip_backend()
         if native_backend is not None:
@@ -2244,8 +2320,10 @@ class AppController(QObject):
         task_context: dict[str, Any] | None = None,
     ) -> bool:
         """Trigger the capture window workflow (standard, Lens overlay, OCR-only, or Grab Result)."""
-        if not (task_context and task_context.get("ocr_engine")) and self.capture_unavailable_reason():
-            return False
+        if not (task_context and task_context.get("ocr_engine")):
+            if reason := self.capture_unavailable_reason(self._task_source_lang(task_context)):
+                self.notify_capture_unavailable(reason)
+                return False
         if self.capture_window is not None:
             self.capture_window.trigger_capture(
                 lens=lens,

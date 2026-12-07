@@ -580,11 +580,36 @@ class UnlimitedOCRSettings(QWidget):
 
     def on_progress(self, engine: str, message: str) -> None:
         if engine == UNLIMITED_OCR_ENGINE:
+            self.message.setStyleSheet("")
             self.message.setText(message)
             self.console.append_line(message)
 
     def on_finished(self, engine: str, action: str, error: str) -> None:
-        if engine == UNLIMITED_OCR_ENGINE:
-            summary = error or f"{action.capitalize()} completed."
+        if engine != UNLIMITED_OCR_ENGINE:
+            return
+        from PyQt6.QtCore import Qt
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        action_label = action.replace("_", " ").capitalize()
+        summary = error or f"{action_label} completed."
+        if error:
+            self.message.setStyleSheet("color: #ef4444; font-weight: 600;")
             self.message.setText(summary)
-            self.console.append_line(f"ERROR: {error}" if error else f"✓ {summary}")
+            self.console.append_line(f"ERROR: {error}")
+            if "cancelled" not in error.lower():
+                self.console.set_expanded(True)
+                parent_win = self.window() if self.isVisible() else None
+                if parent_win is not None and parent_win.isVisible():
+                    InfoBar.error(
+                        title=f"Unlimited OCR {action_label.lower()} failed",
+                        content=error,
+                        orient=Qt.Orientation.Horizontal,
+                        isClosable=True,
+                        position=InfoBarPosition.TOP_RIGHT,
+                        duration=9000,
+                        parent=parent_win,
+                    )
+        else:
+            self.message.setStyleSheet("")
+            self.message.setText(summary)
+            self.console.append_line(f"✓ {summary}")

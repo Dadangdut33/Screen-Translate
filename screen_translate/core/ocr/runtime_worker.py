@@ -62,28 +62,44 @@ class EngineSession:
             os.environ["FLAGS_use_mkldnn"] = "0"
             os.environ["FLAGS_enable_pir_api"] = "0"
             os.environ["PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT"] = "False"
-            # BOS supports anonymous direct downloads and needs no account/token.
-            os.environ["PADDLE_PDX_MODEL_SOURCE"] = "BOS"
-            from paddleocr import PaddleOCR
+            # BOS supports anonymous direct downloads and needs no account/token;
+            # fall back to HuggingFace during model downloads if BOS fails.
+            sources = ("BOS", "huggingface") if download else ("BOS",)
+            last_exc: Exception | None = None
+            for idx, source in enumerate(sources):
+                os.environ["PADDLE_PDX_MODEL_SOURCE"] = source
+                from paddleocr import PaddleOCR
 
-            models = config["paddle_models"]
-            options = {}
-            for role, name in models.items():
-                options[f"{role}_model_name"] = name
-                directory = root / "paddlex" / "official_models" / name
-                if not download:
-                    if not directory.is_dir():
-                        raise RuntimeError("Model files are missing. Download this language again in OCR settings.")
-                    options[f"{role}_model_dir"] = str(directory)
-            self.reader = PaddleOCR(
-                **options,
-                device=config["device"],
-                cpu_threads=threads,
-                use_doc_orientation_classify=False,
-                use_doc_unwarping=False,
-                use_textline_orientation=config["orientation"],
-                enable_mkldnn=False,
-            )
+                models = config["paddle_models"]
+                options = {}
+                for role, name in models.items():
+                    options[f"{role}_model_name"] = name
+                    directory = root / "paddlex" / "official_models" / name
+                    if not download:
+                        if not directory.is_dir():
+                            raise RuntimeError("Model files are missing. Download this language again in OCR settings.")
+                        options[f"{role}_model_dir"] = str(directory)
+                try:
+                    self.reader = PaddleOCR(
+                        **options,
+                        device=config["device"],
+                        cpu_threads=threads,
+                        use_doc_orientation_classify=False,
+                        use_doc_unwarping=False,
+                        use_textline_orientation=config["orientation"],
+                        enable_mkldnn=False,
+                    )
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if idx + 1 < len(sources):
+                        print(
+                            f"Download from {source} failed ({exc}); retrying from {sources[idx + 1]}…",
+                            flush=True,
+                        )
+            if last_exc is not None:
+                raise last_exc
         else:
             raise ValueError("Unknown OCR engine")
         self.key = key
@@ -99,12 +115,23 @@ class EngineSession:
             if config["engine"] == "EasyOCR":
                 paths = list((root / "weights").glob("*.pth"))
             else:
-                paths = [
-                    path
-                    for name in config["paddle_models"].values()
-                    for path in (root / "paddlex" / "official_models" / name).rglob("*")
-                    if path.is_file() and not path.name.startswith(".")
-                ]
+                paths = []
+                for name in config["paddle_models"].values():
+                    model_dir = root / "paddlex" / "official_models" / name
+                    model_files = (
+                        [
+                            path
+                            for path in model_dir.rglob("*")
+                            if path.is_file() and not path.name.startswith(".")
+                        ]
+                        if model_dir.is_dir()
+                        else []
+                    )
+                    if not model_files:
+                        raise RuntimeError(
+                            f"Model files for '{name}' were not downloaded. Check your network connection and retry."
+                        )
+                    paths.extend(model_files)
             if not paths:
                 raise RuntimeError("Model download completed without model files. Please retry.")
             return {"files": [str(path.relative_to(root)) for path in paths]}

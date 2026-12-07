@@ -177,7 +177,7 @@ def test_quick_translate_popup_translates_switches_engine_and_sends_to_main(app,
 
 
 def test_capture_window_inline_engine_language_and_util_buttons(app, monkeypatch, tmp_path):
-    from qfluentwidgets import PrimaryPushButton
+    from qfluentwidgets import PushButton
 
     from screen_translate.ui.windows.capture_window import CaptureWindow
 
@@ -211,10 +211,10 @@ def test_capture_window_inline_engine_language_and_util_buttons(app, monkeypatch
 
     win = CaptureWindow(ctrl)
     try:
-        # CaptureWindow is always on top (no pin toggle), uses PrimaryPushButton for trigger, and caps dropdown height
+        # CaptureWindow is always on top (no pin toggle), has trigger + Lens/Capture mode toggle, and caps dropdown height
         assert not hasattr(win, "_btn_pin")
         assert win.is_always_on_top() is True
-        assert isinstance(win._btn_capture_trigger, PrimaryPushButton)
+        assert isinstance(win._btn_capture_trigger, PushButton)
         assert win._btn_mode_lens.isCheckable() and win._btn_mode_capture.isCheckable()
         assert win.cb_engine.maxVisibleItems() == 10
         assert win.cb_source.maxVisibleItems() == 10

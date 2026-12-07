@@ -811,8 +811,17 @@ def build_hotkeys_page(dialog: Any) -> QWidget:
     w = QWidget()
     vl = QVBoxLayout(w)
     vl.setContentsMargins(0, 0, 0, 0)
-    vl.setSpacing(12)
+    vl.setSpacing(10)
     editor = HotkeyBindingsEditor(dialog.controller, w)
     dialog._hotkey_editor = editor
     vl.addWidget(editor, 1)
+    chk_notify = CheckBox("Notify when OCR or language is not ready", w)
+    chk_notify.setObjectName("notify_on_ocr_not_ready_checkbox")
+    chk_notify.setToolTip(
+        "Show a warning when a hotkey or capture cannot run because the OCR engine, "
+        "language model, or OCR key override is missing."
+    )
+    chk_notify.setChecked(bool(dialog.s.get("notify_on_ocr_not_ready", True)))
+    chk_notify.toggled.connect(lambda value: dialog.s.set("notify_on_ocr_not_ready", value))
+    vl.addWidget(chk_notify)
     return w

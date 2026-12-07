@@ -329,6 +329,12 @@ def refresh_ocr_override_table(dialog: SettingsPage, backend_name: str) -> None:
 
 
 def select_override_engine(dialog: SettingsPage, engine: str) -> None:
+    if not hasattr(dialog, "_tbl_ocr_overrides"):
+        if hasattr(dialog, "_ensure_page_built"):
+            dialog._ensure_page_built(3)
+        if not hasattr(dialog, "_tbl_ocr_overrides"):
+            dialog._override_ocr_engine = engine
+            return
     dialog._override_ocr_engine = engine
     dialog._override_ocr_sections.setCurrentItem(engine)
     dialog._tbl_ocr_overrides.setHorizontalHeaderLabels(["Code", "Name", "Resolved", f"{engine} Key Override"])

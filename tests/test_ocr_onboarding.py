@@ -407,7 +407,13 @@ def test_ocr_performance_reset_to_defaults_and_clean_titles(controller, app, mon
     )
     try:
         titles = [g.title() for g in neural_page.findChildren(QGroupBox)]
-        assert titles == ["Step 1: Runtime", "Step 2: Languages && Models", "Setup status", "Performance and recognition"]
+        assert titles == [
+            "Compute Device",
+            "Step 1: Runtime",
+            "Step 2: Languages && Models",
+            "Setup status",
+            "Performance and recognition",
+        ]
 
         # Declining confirmation preserves customized values
         neural_page.reset_performance.click()
@@ -640,3 +646,24 @@ def test_vision_has_language_choices_with_no_text_provider(controller, create_ma
     controller.set_active_ocr_backend("Tesseract")
     assert not window._lang_loading
     assert not window.cb_source.isEnabled() and not window.cb_target.isEnabled()
+
+
+def test_settings_page_defers_heavy_tabs_until_opened(controller, app, monkeypatch):
+    from screen_translate.ui.pages.settings_page import SettingsPage
+
+    monkeypatch.setattr(controller.ocr, "refresh", lambda engine: None)
+    page = SettingsPage(controller)
+    try:
+        # Non-General heavy pages (including OCR) are deferred on initial open
+        assert 2 in page._lazy_page_builders
+        assert not hasattr(page, "_ocr_stack")
+
+        page.open_ocr_setup("EasyOCR")
+        assert 2 not in page._lazy_page_builders
+        assert page._ocr_stack.currentWidget().engine == "EasyOCR"
+        # Non-selected OCR engine sub-tabs remain deferred until clicked
+        assert len(page._ocr_lazy_builders) >= 3
+    finally:
+        page.close()
+        page.deleteLater()
+        app.processEvents()

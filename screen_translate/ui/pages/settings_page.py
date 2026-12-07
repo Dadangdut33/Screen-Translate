@@ -174,8 +174,12 @@ class SettingsPage(QWidget):
 
         self.open_page("OCR")
         if engine in OCR_ENGINES:
+            idx = OCR_ENGINES.index(engine)
             self._ocr_sections.setCurrentItem(engine)
-            self._ocr_stack.setCurrentIndex(OCR_ENGINES.index(engine))
+            if hasattr(self, "_select_ocr_tab"):
+                self._select_ocr_tab(idx)
+            else:
+                self._ocr_stack.setCurrentIndex(idx)
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -208,13 +212,13 @@ class SettingsPage(QWidget):
 
         pages: list[tuple[str, QWidget | Callable[[], QWidget]]] = [
             ("General", build_general_page(self)),
-            ("Capture", build_capture_page(self)),
-            ("OCR", build_ocr_page(self)),
+            ("Capture", lambda: build_capture_page(self)),
+            ("OCR", lambda: build_ocr_page(self)),
             ("OCR Key Override", build_ocr_overrides_page(self)),
             ("Translation", lambda: build_translation_page(self)),
-            ("Hotkeys", build_hotkeys_page(self)),
-            ("Quick Menu", build_snip_menu_page(self)),
-            ("Appearance", build_appearance_page(self)),
+            ("Hotkeys", lambda: build_hotkeys_page(self)),
+            ("Quick Menu", lambda: build_snip_menu_page(self)),
+            ("Appearance", lambda: build_appearance_page(self)),
             ("Backup & Import", lambda: build_backup_page(self)),
             ("Monitor Debug", lambda: build_monitor_debug_page(self)),
         ]
