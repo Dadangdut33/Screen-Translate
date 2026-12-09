@@ -31,7 +31,7 @@ Inspired by software such as Visual Novel Reader (VNR), [Visual Novel OCR](https
 - [How the App Works](#how-the-app-works)
 - [User Requirements](#user-requirements)
 - [Downloads \& Installation](#downloads--installation)
-  - [GitHub Releases \& SourceForge](#github-releases--sourceforge)
+  - [GitHub Releases / SourceForge](#github-releases--sourceforge)
   - [pipx](#pipx)
   - [uvx / uv tool](#uvx--uv-tool)
   - [Silent Startup \& Desktop Integration](#silent-startup--desktop-integration)
@@ -51,25 +51,85 @@ Inspired by software such as Visual Novel Reader (VNR), [Visual Novel OCR](https
 
 ---
 
+<br>
+
+<p align="center">
+    <img src="user_manual/preview.png" alt="Screen Translate Preview">
+</p>
+
 # Features
 
-- **Multiple OCR Engines**: Choose between **Tesseract**, **PaddleOCR** (`3.7.0`), **EasyOCR** (`1.7.2`), **Unlimited OCR** (`Baidu Unlimited-OCR-2`), or **LLM vision** (direct screenshot translation), with a guided first-launch setup wizard, readiness checks, and per-engine language overrides.
+- **Main Window (Light & Dark Themes)**: Fluent UI workspace for typing/pasting text, switching OCR & translation providers, reviewing history, and inspecting saved OCR images.
+  <details open>
+  <summary>Preview (Dark &amp; Light Mode)</summary>
+  <p align="center">
+    <img src="user_manual/1_1_main_window_dark.png" width="700" alt="Main Window Dark Theme"><br>
+    <img src="user_manual/1_2_main_window_light.png" width="700" alt="Main Window Light Theme">
+  </p>
+  </details>
+- **Multiple OCR Engines**: Choose between **Tesseract**, **PaddleOCR** (CPU/GPU runtimes), **EasyOCR** (CPU/GPU runtimes), **Unlimited OCR** (`Baidu Unlimited-OCR-2`), or **LLM Vision** (direct screenshot translation), with a guided first-launch setup wizard, readiness checks, and per-engine language overrides.
 - **Multi-Engine Translation**:
   - **39 online providers** via the [Translators](https://github.com/UlionTse/translators) library (Google, Bing, DeepL, Yandex, Baidu, Papago, Reverso, MyMemory, etc.).
   - **Argos Translate** for offline neural translation (models downloaded inside the app).
-  - **DeepL (Official API)** using your own API key.
+  - **DeepL (Official API)** using your own API key with connection testing and usage quota indicator.
   - **LibreTranslate** (public/self-hosted server or local LibreTranslate server management).
   - **OpenRouter** and **OpenAI-compatible** endpoints (local LLM servers like LM Studio / Ollama or hosted Chat Completions APIs with customizable prompt templates and proxy support).
   - **OCR Only / No Translation** mode when you just want to grab text from the screen.
-- **Snip & Translate + Quick Menu (`ctrl+alt+s`)**: Draw a box anywhere across multiple monitors and pick an action from a customizable Quick Menu (**OCR and Translate**, **Overlay (Lens)**, **Grab Result**, **OCR Only**, **Copy Image**, **Save Image…**, **Reselect**, or **Cancel**).
-- **Area Translate Overlay / Google Lens Mode (`ctrl+alt+t`)**: Detects text blocks in a snipped region (or inside the Capture Window) and overlays the translated text directly on top of the captured image with matched colors, original/translated toggle, and word hover lookup.
-- **Capture Window & VN Mode (`ctrl+alt+c`)**: A frameless, transparent, draggable, and resizable capture box for continuous reading for example subtitles, games, and visual novels,.
-- **Quick Translate Selected Text (`ctrl+alt+q`)**: Highlight text in any app and press `ctrl+alt+q` to pop up a floating translation box right next to your cursor.
-- **Hover Dictionary Lookup**: Hover over words in the main window or Lens overlay to look up definitions, parts of speech, and Japanese readings/furigana (via Jisho.org, FreeDictionaryAPI, and Wiktionary).
-- **Floating Windows, Mask & Tools**: Detachable frameless **Query** and **Result** windows with adjustable font, color, and opacity, plus a **Mask Window** to cover original subtitles/text.
-- **History, Saved OCR Images & Backup**: Searchable translation history, saved captured/preprocessed images for troubleshooting, live log viewer, dark/light themes, and selective **Backup & Import** of settings.
-- **Customizable Hotkeys, Custom Tasks & IPC CLI**: Edit shortcuts, add capture delays, build multi-step custom task workflows, and bind `screen-translate --action ...` commands for Wayland compositors or scripts.
-- **Cross-Platform**: Designed to work on on **Windows**, **macOS**, and **Linux**.(* i have only tested it extensively on Windows and Linux Wayland/X11).
+- **Snip & Translate + Quick Menu (`shift+alt+s`)**: Draw a box anywhere across multiple monitors and pick an action from a customizable Quick Menu (**OCR and Translate**, **Overlay (Lens)**, **Grab Result**, **OCR Only**, **Copy Image**, **Save Image…**, **Reselect**, or **Cancel**).
+  <details open>
+  <summary>Example — Capture &amp; Translate</summary>
+  <p align="center">
+    <img src="user_manual/2_2_capture_example.gif" width="700" alt="Capture and Translate Demo">
+  </p>
+  </details>
+- **Area Translate Overlay / Google Lens Mode (`shift+alt+t`) &amp; Capture Window (`shift+alt+c`)**:
+  - **Lens Mode**: Detects text blocks in a snipped region or inside the Capture Window and draws translated text directly over the image with matched background colors, original/translated toggle, and word dictionary lookup.
+  - **Capture Window**: Frameless, transparent, draggable, and resizable box (or **Virtual Overlay**) for continuous subtitles, games, and visual novels — with on-demand **Live Monitoring** (press `Translate` after arming Live mode), adjustable sensitivity presets, and optional Windows capture exclusion.
+  <details open>
+  <summary>Example — Lens Overlay &amp; Capture Window</summary>
+  <p align="center">
+    <img src="user_manual/2_2_lens_capture_with_capture_window.gif" width="700" alt="Lens Overlay and Capture Window Demo">
+  </p>
+  </details>
+- **Floating Query, Result &amp; Mask Windows**: Detachable frameless **Query** and **Result** windows that float above the Capture Window with edge/corner resizing, custom font, color, border, background opacity, and hover toolbar — plus a **Mask Window** to cover original subtitles/text.
+  <details open>
+  <summary>Preview — Floating Query &amp; Result Windows</summary>
+  <p align="center">
+    <img src="user_manual/2_3_separate_capture_result.png" width="700" alt="Separate Floating Query and Result Windows">
+  </p>
+  </details>
+- **Quick Translate Selected Text (`shift+alt+q`)**: Highlight text in any app and press `shift+alt+q` to pop up a floating translation box right next to your cursor (reuses cached results automatically when triggered again on the same selection), or send selected text to the main window (`shift+alt+w`).
+  <details open>
+  <summary>Example — Quick Translate Selected Text</summary>
+  <p align="center">
+    <img src="user_manual/2_4_send_selected_text.png" width="700" alt="Quick Translate Selected Text">
+  </p>
+  </details>
+- **Interactive Dictionary Lookup**: Click-and-hold (or highlight any custom phrase and click-and-hold) in the main window, floating windows, Quick Translate popup, or Lens overlay to view meanings, parts of speech, and Japanese readings/furigana. Supports native-language Wiktionary (`{lang}.wiktionary.org`) and an on-demand definition translation toggle with target language chooser (**Settings → Dictionary**).
+  <details open>
+  <summary>Preview — Word Lookup &amp; Definition Translation</summary>
+  <p align="center">
+    <img src="user_manual/2_5_dictionary_for_each_words.png" width="700" alt="Native Dictionary Lookup"><br>
+    <img src="user_manual/2_6_dictionary_2.png" width="700" alt="Translated Dictionary Definition">
+  </p>
+  </details>
+- **Customizable Hotkeys, Custom Tasks &amp; IPC CLI**: Edit shortcuts, add capture delays, build custom task workflows, and bind `screen-translate --action ...` commands for Wayland compositors or scripts.
+  <details open>
+  <summary>Preview — Settings, Hotkeys &amp; Custom Tasks</summary>
+  <p align="center">
+    <img src="user_manual/3_1_setting.png" width="700" alt="Settings Page"><br>
+    <img src="user_manual/3_2_setting_hotkeys.png" width="700" alt="Hotkeys Settings"><br>
+    <img src="user_manual/3_3_customizable_task.png" width="700" alt="Customizable Tasks">
+  </p>
+  </details>
+- **System Tray, History &amp; Backup**: Minimize to tray with quick capture/view shortcuts, searchable history, saved OCR images for troubleshooting, live log viewer, and selective **Backup & Import**.
+  <details open>
+  <summary>Preview — System Tray Menu</summary>
+  <p align="center">
+    <img src="user_manual/4_tray_app.png" width="420" alt="System Tray Menu">
+  </p>
+  </details>
+- **Cross-Platform**: Designed to work on **Windows**, **macOS**, and **Linux** (*extensively tested on Windows and Linux Wayland/X11*).
 
 ---
 
@@ -79,24 +139,24 @@ Screen Translate is built around a few simple workflows depending on what you ar
 
 1. **Main Window (Type, Paste, or Manage Everything)**
    - Use the **Translate** page to type or paste text, pick your **OCR engine**, **Translation provider**, and **From / To** languages, or toggle **Dictionary hover mode** and **No translation**.
-   - The sidebar gives quick access to **Tools** (manage floating Query/Result/Capture/Mask windows), **History**, **OCR Images** (inspect what was captured), **Log**, **About**, and **Settings** (all changes save automatically).
+   - The sidebar gives quick access to **Tools** (manage floating Query/Result/Capture/Mask windows), **History**, **OCR Images** (inspect what was captured), **Log**, **About**, and **Settings** (including dedicated **Dictionary** settings; all changes save automatically).
    - Closing the main window minimizes it to the **system tray** so your hotkeys keep running in the background.
 
-2. **Snip & Translate (`ctrl+alt+s`)**
-   - Press `ctrl+alt+s` (or click the **Snip** button) to freeze/capture your screens and drag a rectangle over the text you want.
+2. **Snip & Translate (`shift+alt+s`)**
+   - Press `shift+alt+s` (or click the **Snip** button) to freeze/capture your screens and drag a rectangle over the text you want.
    - A **Quick Menu** appears next to your selection so you can choose what to do right away (e.g., translate to the main/floating window, open a **Lens** overlay, copy the translation, or copy OCR text only). You can customize which buttons appear — or skip the menu and run a default action — in **Settings → Quick Menu** and **Settings → Capture**.
 
-3. **Area Translate Overlay / Lens Mode (`ctrl+alt+t`)**
-   - Press `ctrl+alt+t` and select an area on screen.
-   - Screen Translate detects each text block, translates it, samples the surrounding background colors, and draws the translated text right over the image in a floating overlay window. You can toggle between original and translated text, hover words for dictionary definitions, or copy/save the result.
+3. **Area Translate Overlay / Lens Mode (`shift+alt+t`)**
+   - Press `shift+alt+t` and select an area on screen.
+   - Screen Translate detects each text block, translates it, samples the surrounding background colors, and draws the translated text right over the image in a floating overlay window. You can toggle between original and translated text, click words for dictionary definitions, or copy/save the result.
 
-4. **Capture Window for Subtitles, Games & Visual Novels (`ctrl+alt+c`)**
-   - Press `ctrl+alt+c` (or click **Capture Window** in the sidebar) to open a transparent capture frame. Drag and resize it over the dialogue box or subtitle area you want to watch.
-   - At rest it stays minimal so you can read behind it; hover over it to reveal capture controls (**Capture & Translate**, **Lens Overlay**, engine/language pickers, opacity, pin, etc.).
-   - For visual novels, you can enable the built-in **VN Mode** hotkey preset in **Settings → Hotkeys** (`space`, 500 ms delay) so pressing Space advances the game and updates the Lens overlay inside the Capture Window automatically.
+4. **Capture Window for Subtitles, Games, & Visual Novels (`shift+alt+c`)**
+   - Press `shift+alt+c` (or click **Capture Window** in the tray / sidebar) to open a transparent capture frame. Drag and resize it over the dialogue box or subtitle area you want to watch.
+   - Switch directly between **Lens** and **Capture** mode in the hover toolbar, press **Translate** for a one-shot capture, or toggle the **Live** icon to arm continuous **Live Monitoring** (which starts once you press **Translate**).
 
-5. **Quick Translate Selected Text (`ctrl+alt+q`)**
-   - Select text anywhere on your desktop (browser, PDF, editor, chat) and press `ctrl+alt+q` to open a compact floating popup near your cursor with the translation. You can also enable `ctrl+alt+w` in **Settings → Hotkeys** to send selected text directly to the main window.
+5. **Quick Translate & Interactive Dictionary (`shift+alt+q`)**
+   - Select text anywhere on your desktop and press `shift+alt+q` to open a compact floating translation box near your cursor.
+   - In any translated/captured text box, hover and **click-and-hold** on a word (or highlight a custom span first and click-and-hold it) to open the **Dictionary** popup with native Wiktionary definitions and optional one-click translation.
 
 6. **Wayland / Custom Shortcuts (`--action`)**
    - On **Windows**, **macOS** (with Accessibility permission), and **Linux X11**, global shortcuts work out of the box via `pynput`.
@@ -118,7 +178,7 @@ Screen Translate is built around a few simple workflows depending on what you ar
 
 # Downloads & Installation
 
-## GitHub Releases & SourceForge
+## GitHub Releases / SourceForge
 
 1. Download the latest release for your OS from [GitHub Releases](https://github.com/Dadangdut33/Screen-Translate/releases) or [SourceForge](https://sourceforge.net/projects/screen-translate/):
    - **Windows**: Run the installer (`screen-translate-Windows-X64-Setup.exe`) or extract the portable `.zip` archive and run `screen-translate.exe`.
@@ -178,6 +238,13 @@ You can also pass a `.whl` asset URL from [GitHub Releases](https://github.com/D
 ## First-Launch OCR Setup
 
 The first time you open the main window, an **OCR setup** window helps you pick and prepare an engine:
+
+<details open>
+<summary>Preview — First-Launch Setup Wizard</summary>
+<p align="center">
+  <img src="user_manual/2_1_onboarding.png" width="700" alt="First-Launch OCR Onboarding Wizard">
+</p>
+</details>
 
 | Engine | Best for… | Setup summary |
 | --- | --- | --- |
