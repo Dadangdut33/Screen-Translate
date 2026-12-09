@@ -17,3 +17,5 @@ venv/
 # created when running build_pyinstaller
 LICENSE.txt 
 *.spec
+
+*.egg-info/

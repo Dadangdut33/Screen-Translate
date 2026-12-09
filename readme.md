@@ -47,6 +47,7 @@ Inspired by software such as Visual Novel Reader (VNR), [Visual Novel OCR](https
   - [Building \& Packaging](#building--packaging)
   - [Contributing](#contributing)
 - [Attribution](#attribution)
+- [Changelog](user_manual/Changelog.txt)
 - [Other](#other)
 
 ---
@@ -436,4 +437,5 @@ Also feel free to contribute to the project by submitting a pull request — whe
 
 # Other
 
-Check out my other similar project called [Speech Translate](https://github.com/Dadangdut33/Speech-Translate/) — a real-time speech transcription and translation app powered by OpenAI's Whisper model.
+- **Changelog**: See [Changelog](user_manual/Changelog.txt) for version-by-version release notes.
+- Check out my other similar project called [Speech Translate](https://github.com/Dadangdut33/Speech-Translate/) — a real-time speech transcription and translation app powered by OpenAI's Whisper model.
