@@ -47,7 +47,6 @@ Inspired by software such as Visual Novel Reader (VNR), [Visual Novel OCR](https
   - [Building \& Packaging](#building--packaging)
   - [Contributing](#contributing)
 - [Attribution](#attribution)
-- [Changelog](user_manual/Changelog.txt)
 - [Other](#other)
 
 ---
@@ -72,7 +71,7 @@ Inspired by software such as Visual Novel Reader (VNR), [Visual Novel OCR](https
 - **Multi-Engine Translation**:
   - **39 online providers** via the [Translators](https://github.com/UlionTse/translators) library (Google, Bing, DeepL, Yandex, Baidu, Papago, Reverso, MyMemory, etc.).
   - **Argos Translate** for offline neural translation (installed in a separate managed Python runtime).
-  - **DeepL (Official API)** using your own API key with connection testing and usage quota indicator.
+  - **DeepL (Official API)** using your own API that you can get from the DeepL website.
   - **LibreTranslate** (public/self-hosted server or local LibreTranslate server management).
   - **OpenRouter** and **OpenAI-compatible** endpoints (local LLM servers like LM Studio / Ollama or hosted Chat Completions APIs with customizable prompt templates and proxy support).
   - **OCR Only / No Translation** mode when you just want to grab text from the screen.
