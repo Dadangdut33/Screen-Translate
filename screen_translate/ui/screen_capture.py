@@ -685,7 +685,7 @@ def _capture_interactive_with_gnome_shell(
         )
     except subprocess.CalledProcessError as exc:
         if _looks_like_user_cancel(exc.stderr):
-            raise CaptureCancelledError("GNOME Shell region selection was canceled.")
+            raise CaptureCancelledError("GNOME Shell region selection was canceled.") from exc
         logger.error(
             "GNOME Shell SelectArea failed with stderr: %s",
             exc.stderr.strip(),
@@ -745,7 +745,7 @@ def _capture_interactive_with_spectacle(
                     pass
     except subprocess.CalledProcessError as exc:
         if _looks_like_user_cancel(exc.stderr):
-            raise CaptureCancelledError("Spectacle region selection was canceled.")
+            raise CaptureCancelledError("Spectacle region selection was canceled.") from exc
         logger.error(
             "spectacle snip capture failed with stderr: %s",
             exc.stderr.decode(errors="replace").strip(),

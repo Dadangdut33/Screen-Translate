@@ -33,6 +33,7 @@ from screen_translate.ui.pages.settings import (
     build_monitor_debug_page,
     build_ocr_overrides_page,
     build_ocr_page,
+    build_proxy_page,
     build_snip_menu_page,
     build_translation_page,
 )
@@ -101,6 +102,7 @@ _SETTINGS_NAV_ICONS: dict[str, str] = {
     "OCR": "mdi6.text-recognition",
     "OCR Key Override": "mdi6.key-variant",
     "Translation": "mdi6.translate",
+    "Proxy": "mdi6.server-network",
     "Dictionary": "mdi6.book-open-variant",
     "Hotkeys": "mdi6.keyboard-outline",
     "Quick Menu": "mdi6.menu",
@@ -218,6 +220,7 @@ class SettingsPage(QWidget):
             ("OCR", lambda: build_ocr_page(self)),
             ("OCR Key Override", build_ocr_overrides_page(self)),
             ("Translation", lambda: build_translation_page(self)),
+            ("Proxy", lambda: build_proxy_page(self)),
             ("Dictionary", build_dictionary_page(self)),
             ("Hotkeys", lambda: build_hotkeys_page(self)),
             ("Quick Menu", lambda: build_snip_menu_page(self)),

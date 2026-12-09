@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import platform
-from typing import TYPE_CHECKING, Callable
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
+import qtawesome as qta
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import (
@@ -21,10 +22,9 @@ from qfluentwidgets import (
     CheckBox,
     PushButton,
     Slider,
-    ToolButton,
     TitleLabel,
+    ToolButton,
 )
-import qtawesome as qta
 
 from screen_translate.ui.widgets.icons import load_qta_icon
 
@@ -419,7 +419,7 @@ class ToolsPage(QWidget):
         return (
             f"State: {'Visible' if window.isVisible() else 'Hidden'}\n"
             f"Position: {geo.x()}, {geo.y()}\n"
-            f"Size: {geo.width()} × {geo.height()}"
+            f"Size: {geo.width()} x {geo.height()}"
         )
 
     def _color_icon(self, color: str) -> QIcon:

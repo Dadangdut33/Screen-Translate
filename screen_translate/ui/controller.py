@@ -66,8 +66,13 @@ from screen_translate.core.translation.openrouter_backend import (
     load_openrouter_backend,
 )
 from screen_translate.core.translation.proxy import (
-    build_translation_proxies,
-    translation_no_proxy,
+    PROXY_TARGET_TRANSLATION_DEEPL,
+    PROXY_TARGET_TRANSLATION_LIBRE,
+    PROXY_TARGET_TRANSLATION_OPENAI_COMPATIBLE,
+    PROXY_TARGET_TRANSLATION_OPENROUTER,
+    PROXY_TARGET_TRANSLATION_TRANSLATORS,
+    resolve_proxy_for_target,
+    resolve_proxy_spec_for_target,
 )
 from screen_translate.core.translation.translators_backend import (
     get_all_translators_backends,
@@ -388,11 +393,18 @@ class AppController(QObject):
 
     @staticmethod
     def _translators_key_from_snapshot(snapshot: dict[str, object]) -> tuple[object, ...]:
+        class _SnapshotSettings:
+            def __init__(self, values: dict[str, object]) -> None:
+                self._values = values
+
+            def get(self, key: str, default: object = None) -> object:
+                return self._values.get(key, default)
+
         return (
-            bool(snapshot.get("translation_proxy_enabled", False)),
-            str(snapshot.get("translation_proxy_http", "")),
-            str(snapshot.get("translation_proxy_https", "")),
-            str(snapshot.get("translation_proxy_no_proxy", "")),
+            resolve_proxy_spec_for_target(
+                _SnapshotSettings(snapshot),
+                PROXY_TARGET_TRANSLATION_TRANSLATORS,
+            ),
             str(snapshot.get("translators_region", "")),
         )
 
@@ -412,13 +424,26 @@ class AppController(QObject):
                 return self._values.get(key, default)
 
         settings = _SettingsProxy(snapshot)
-        proxies = build_translation_proxies(settings)
-        no_proxy = translation_no_proxy(settings)
+        translators_proxies, _ = resolve_proxy_for_target(
+            settings, PROXY_TARGET_TRANSLATION_TRANSLATORS
+        )
+        libre_proxies, _ = resolve_proxy_for_target(
+            settings, PROXY_TARGET_TRANSLATION_LIBRE
+        )
+        openrouter_proxies, _ = resolve_proxy_for_target(
+            settings, PROXY_TARGET_TRANSLATION_OPENROUTER
+        )
+        openai_proxies, openai_no_proxy = resolve_proxy_for_target(
+            settings, PROXY_TARGET_TRANSLATION_OPENAI_COMPATIBLE
+        )
+        deepl_proxies, deepl_no_proxy = resolve_proxy_for_target(
+            settings, PROXY_TARGET_TRANSLATION_DEEPL
+        )
         key = AppController._translators_key_from_snapshot(snapshot)
         if cached_translators and cached_translators_key == key:
             backends: list[TranslationBackend] = list(cached_translators)
         else:
-            backends = get_all_translators_backends(proxies=proxies)
+            backends = get_all_translators_backends(proxies=translators_proxies)
 
         argos = load_argos_backend(
             package_dir=str(settings.get("argos_package_dir", ""))
@@ -433,7 +458,7 @@ class AppController(QObject):
             port=str(settings.get("libre_port", "")),
             use_https=bool(settings.get("libre_https", True)),
             api_key=str(settings.get("libre_api_key", "")),
-            proxies=proxies,
+            proxies=libre_proxies,
         )
         backends.append(libre)
 
@@ -448,7 +473,7 @@ class AppController(QObject):
             ),
             user_prompt_template=str(settings.get("openrouter_user_prompt_template", "{{text}}")),
             custom_languages=settings.get("openrouter_custom_languages", {}),
-            proxies=proxies,
+            proxies=openrouter_proxies,
         )
         backends.append(openrouter_backend)
 
@@ -459,16 +484,16 @@ class AppController(QObject):
             timeout=str(settings.get("openai_compatible_timeout", 60)),
             system_prompt_template=str(settings.get("openai_compatible_system_prompt_template", DEFAULT_SYSTEM_PROMPT)),
             user_prompt_template=str(settings.get("openai_compatible_user_prompt_template", "{{text}}")),
-            proxies=proxies,
-            no_proxy=no_proxy,
+            proxies=openai_proxies,
+            no_proxy=openai_no_proxy,
         ))
         backends.append(openai_compatible_backend)
 
         deepl_key = str(settings.get("deepl_api_key", ""))
         deepl_official = load_deepl_official_backend(
             api_key=deepl_key,
-            proxies=proxies,
-            no_proxy=no_proxy,
+            proxies=deepl_proxies,
+            no_proxy=deepl_no_proxy,
         )
         if deepl_official:
             backends.append(deepl_official)
@@ -482,6 +507,8 @@ class AppController(QObject):
             "translation_proxy_http",
             "translation_proxy_https",
             "translation_proxy_no_proxy",
+            "proxy_collections",
+            "proxy_assignments",
             "argos_package_dir",
             "libre_use_local",
             "libre_local_port",

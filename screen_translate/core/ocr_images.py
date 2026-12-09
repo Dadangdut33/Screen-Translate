@@ -6,7 +6,7 @@ import json
 import logging
 import uuid
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -108,7 +108,7 @@ def append_ocr_image_record(
         or (
             existing_run_record.created_at
             if existing_run_record is not None
-            else datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+            else datetime.now(UTC).astimezone().isoformat(timespec="seconds")
         ),
         tag=tag,
         path=str(Path(path)),

@@ -31,7 +31,6 @@ def test_openai_settings_route_saves_and_reloads(app, monkeypatch, tmp_path, the
         "build_libre_section",
         "build_openrouter_section",
         "build_deepl_section",
-        "build_proxy_section",
     ):
         monkeypatch.setattr(translation, builder, lambda _dialog: QWidget())
     setTheme(theme, save=False)

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -135,27 +134,29 @@ def move_directory_contents(source: str | Path, destination: str | Path) -> int:
     return moved
 
 
-def refresh_translation_runtime(dialog: "SettingsPage") -> None:
+def refresh_translation_runtime(dialog: SettingsPage) -> None:
     """Reload translation backends asynchronously after a settings change."""
     dialog.controller.reload_translation_backends()
 
 
 def persist_backend_setting(
-    dialog: "SettingsPage", key: str, value: object
+    dialog: SettingsPage, key: str, value: object
 ) -> None:
-    """Persist a backend-related setting and refresh runtime state."""
+    """Persist a backend-related setting and refresh runtime state if it changed."""
+    if dialog.s.get(key) == value:
+        return
     dialog.s.set(key, value)
     refresh_translation_runtime(dialog)
 
 
-def on_translators_region_changed(dialog: "SettingsPage", region: str) -> None:
+def on_translators_region_changed(dialog: SettingsPage, region: str) -> None:
     """Persist and apply the translators region mode immediately."""
     dialog.s.set("translators_region", region)
     configure_translators_region(region)
     refresh_translation_runtime(dialog)
 
 
-def libre_install_dir(dialog: "SettingsPage") -> Path:
+def libre_install_dir(dialog: SettingsPage) -> Path:
     """Return normalized managed LibreTranslate install directory."""
     raw = str(dialog.s.get("libre_local_dir", "")).strip()
     if not raw:
@@ -163,7 +164,7 @@ def libre_install_dir(dialog: "SettingsPage") -> Path:
     return local_libretranslate_dir_from_setting(raw)
 
 
-def argos_install_dir(dialog: "SettingsPage") -> Path:
+def argos_install_dir(dialog: SettingsPage) -> Path:
     """Return normalized Argos package directory."""
     raw = str(dialog.s.get("argos_package_dir", "")).strip()
     if not raw:
@@ -171,7 +172,7 @@ def argos_install_dir(dialog: "SettingsPage") -> Path:
     return argos_package_dir_from_setting(raw)
 
 
-def libre_package_dir(dialog: "SettingsPage") -> Path:
+def libre_package_dir(dialog: SettingsPage) -> Path:
     """Return normalized local LibreTranslate model/package directory."""
     raw = str(dialog.s.get("libre_local_package_dir", "")).strip()
     if raw:
@@ -179,7 +180,7 @@ def libre_package_dir(dialog: "SettingsPage") -> Path:
     return argos_install_dir(dialog)
 
 
-def update_libre_mode_visibility(dialog: "SettingsPage") -> None:
+def update_libre_mode_visibility(dialog: SettingsPage) -> None:
     """Show either local-install controls or remote-endpoint controls."""
     use_local = bool(dialog.s.get("libre_use_local", False))
     if getattr(dialog, "_grp_libre_local", None) is not None:
@@ -189,7 +190,7 @@ def update_libre_mode_visibility(dialog: "SettingsPage") -> None:
 
 
 def make_reload_line_edit(
-    dialog: "SettingsPage",
+    dialog: SettingsPage,
     key: str,
     placeholder: str = "",
     *,
@@ -203,7 +204,10 @@ def make_reload_line_edit(
         line_edit.setEchoMode(LineEdit.EchoMode.Password)
 
     def save_and_reload() -> None:
-        dialog.s.set(key, line_edit.text())
+        text = line_edit.text()
+        if str(dialog.s.get(key, "")) == text:
+            return
+        dialog.s.set(key, text)
         refresh_translation_runtime(dialog)
 
     line_edit.editingFinished.connect(save_and_reload)
@@ -211,7 +215,7 @@ def make_reload_line_edit(
 
 
 def make_passthrough_line_edit(
-    dialog: "SettingsPage",
+    dialog: SettingsPage,
     key: str,
     placeholder: str = "",
 ) -> LineEdit:
@@ -223,7 +227,7 @@ def make_passthrough_line_edit(
     return line_edit
 
 
-def build_translators_region_combo(dialog: "SettingsPage") -> ComboBox:
+def build_translators_region_combo(dialog: SettingsPage) -> ComboBox:
     """Build the region selector for translators library."""
     combo = ComboBox()
     combo.addItems(["EN", "CN", "Auto"])

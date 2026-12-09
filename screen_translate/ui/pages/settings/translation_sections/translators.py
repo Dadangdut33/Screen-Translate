@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from screen_translate.ui.pages.settings_page import SettingsPage
 
 
-def build_translators_section(dialog: "SettingsPage") -> QWidget:
+def build_translators_section(dialog: SettingsPage) -> QWidget:
     """Build the translators-library settings section."""
     page = QWidget()
     layout = QVBoxLayout(page)

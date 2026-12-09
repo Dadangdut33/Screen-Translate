@@ -11,8 +11,8 @@ from PyQt6.QtWidgets import (
     QFontComboBox,
     QHBoxLayout,
     QLabel,
-    QVBoxLayout,
     QPlainTextEdit,
+    QVBoxLayout,
     QWidget,
 )
 from qfluentwidgets import CheckBox, ComboBox, PushButton

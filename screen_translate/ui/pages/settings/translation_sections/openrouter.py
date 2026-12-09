@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
-from PyQt6.QtGui import QTextOption
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QLabel, QHeaderView, QTableWidgetItem, QVBoxLayout, QWidget
+from PyQt6.QtGui import QTextOption
+from PyQt6.QtWidgets import QHeaderView, QLabel, QTableWidgetItem, QVBoxLayout, QWidget
 from qfluentwidgets import CheckBox, LineEdit, PlainTextEdit, PushButton, TableWidget
 
 from screen_translate.core.translation.openrouter_backend import (
@@ -162,8 +163,8 @@ def _refresh_openrouter_language_table(dialog: SettingsPage) -> None:
             if source == "Custom":
                 btn = PushButton("Delete")
                 btn.clicked.connect(
-                    lambda _checked=False, c=code, l=label: _delete_openrouter_custom_language(
-                        dialog, c, l
+                    lambda _checked=False, c=code, lbl=label: _delete_openrouter_custom_language(
+                        dialog, c, lbl
                     )
                 )
                 table.setCellWidget(row, 3, btn)

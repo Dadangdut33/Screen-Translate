@@ -17,7 +17,7 @@ from .shared import persist_backend_setting
 class _ProxyListEdit(PlainTextEdit):
     """Multi-line proxy editor that persists when editing focus is lost."""
 
-    def __init__(self, dialog: "SettingsPage", key: str, placeholder: str) -> None:
+    def __init__(self, dialog: SettingsPage, key: str, placeholder: str) -> None:
         super().__init__()
         self._dialog = dialog
         self._key = key
@@ -37,7 +37,7 @@ class _ProxyListEdit(PlainTextEdit):
 
 
 def _make_proxy_editor(
-    dialog: "SettingsPage", key: str, placeholder: str
+    dialog: SettingsPage, key: str, placeholder: str
 ) -> PlainTextEdit:
     editor = _ProxyListEdit(dialog, key, placeholder)
     # PlainTextEdit has Expanding vertical policy by default — override it
@@ -46,7 +46,7 @@ def _make_proxy_editor(
     return editor
 
 
-def build_proxy_section(dialog: "SettingsPage") -> QWidget:
+def build_proxy_section(dialog: SettingsPage) -> QWidget:
     """Build the translation proxy settings section."""
     page = QWidget()
     layout = QVBoxLayout(page)

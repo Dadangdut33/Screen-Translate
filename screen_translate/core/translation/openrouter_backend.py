@@ -7,7 +7,6 @@ import os
 import re
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import TypeAlias
 
 import pycountry
 import requests
@@ -19,10 +18,10 @@ _PLACEHOLDER_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}")
 logger = logging.getLogger(__name__)
 _CUSTOM_CODE_RE = re.compile(r"[^a-z0-9]+")
 _ALIAS_PREFIX = "alias::"
-CustomLanguageMap: TypeAlias = dict[str, str]
-CustomLanguageRow: TypeAlias = dict[str, str]
-CustomLanguageList: TypeAlias = list[CustomLanguageRow]
-CustomLanguageSetting: TypeAlias = CustomLanguageMap | CustomLanguageList | str
+type CustomLanguageMap = dict[str, str]
+type CustomLanguageRow = dict[str, str]
+type CustomLanguageList = list[CustomLanguageRow]
+type CustomLanguageSetting = CustomLanguageMap | CustomLanguageList | str
 _LANGUAGE_NAME_OVERRIDES: dict[str, str] = {
     "auto": "Auto Detect",
     "zh-CN": "Chinese (Simplified)",

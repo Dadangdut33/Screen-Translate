@@ -10,7 +10,6 @@ from PyQt6.QtCore import QMetaObject, QProcess, Qt
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import QApplication, QColorDialog, QVBoxLayout, QWidget
 from qfluentwidgets import (
-    CheckBox,
     ComboBox,
     InfoBar,
     InfoBarIcon,
@@ -42,7 +41,7 @@ def _is_theme_current(theme: str) -> bool:
     return qconfig.theme == target_theme
 
 
-def _is_fusion_style_current(dialog: "SettingsPage") -> bool:
+def _is_fusion_style_current(dialog: SettingsPage) -> bool:
     """Return whether the selected Fusion base-style preference matches the live app."""
     app = QApplication.instance()
     if app is None:
@@ -54,12 +53,12 @@ def _is_fusion_style_current(dialog: "SettingsPage") -> bool:
     return bool(current) == expected
 
 
-def _needs_restart(dialog: "SettingsPage", theme: str) -> bool:
+def _needs_restart(dialog: SettingsPage, theme: str) -> bool:
     """Return whether the current appearance settings differ from the live app state."""
     return (not _is_theme_current(theme)) or (not _is_fusion_style_current(dialog))
 
 
-def _update_theme_restart_notice(dialog: "SettingsPage", theme: str) -> None:
+def _update_theme_restart_notice(dialog: SettingsPage, theme: str) -> None:
     """Show or hide the restart notice for appearance changes."""
     notice = getattr(dialog, "_theme_restart_notice", None)
     if notice is None:
@@ -67,7 +66,7 @@ def _update_theme_restart_notice(dialog: "SettingsPage", theme: str) -> None:
     notice.setVisible(_needs_restart(dialog, theme))
 
 
-def _restart_application(dialog: "SettingsPage") -> None:
+def _restart_application(dialog: SettingsPage) -> None:
     """Restart the current application process."""
     app = QApplication.instance()
     program = sys.executable
@@ -98,13 +97,13 @@ def _restart_application(dialog: "SettingsPage") -> None:
     )
 
 
-def on_theme_changed(dialog: "SettingsPage", theme: str) -> None:
+def on_theme_changed(dialog: SettingsPage, theme: str) -> None:
     """Persist the selected theme."""
     dialog.s.set("theme", theme)
     _update_theme_restart_notice(dialog, theme)
 
 
-def on_fusion_base_style_changed(dialog: "SettingsPage", enabled: bool) -> None:
+def on_fusion_base_style_changed(dialog: SettingsPage, enabled: bool) -> None:
     """Persist the Fusion base-style preference."""
     dialog.s.set("use_fusion_base_style", enabled)
     theme_combo = getattr(dialog, "_cb_theme", None)
@@ -112,7 +111,7 @@ def on_fusion_base_style_changed(dialog: "SettingsPage", enabled: bool) -> None:
     _update_theme_restart_notice(dialog, theme)
 
 
-def color_picker_row(dialog: "SettingsPage", key: str) -> PushButton:
+def color_picker_row(dialog: SettingsPage, key: str) -> PushButton:
     """Create a colour-picker button tied to a settings key."""
     btn = PushButton()
     btn.setFixedWidth(60)
@@ -140,7 +139,7 @@ def color_picker_row(dialog: "SettingsPage", key: str) -> PushButton:
     return btn
 
 
-def build_appearance_page(dialog: "SettingsPage") -> QWidget:
+def build_appearance_page(dialog: SettingsPage) -> QWidget:
     """Build the Appearance settings page."""
     w = QWidget()
     vl = QVBoxLayout(w)

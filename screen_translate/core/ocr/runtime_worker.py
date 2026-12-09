@@ -167,10 +167,10 @@ class EngineSession:
                         continue
                     xs = [float(pt[0]) * scale_x for pt in box]
                     ys = [float(pt[1]) * scale_y for pt in box]
-                    x1 = max(0, int(round(min(xs))))
-                    y1 = max(0, int(round(min(ys))))
-                    x2 = min(orig_w, int(round(max(xs))))
-                    y2 = min(orig_h, int(round(max(ys))))
+                    x1 = max(0, round(min(xs)))
+                    y1 = max(0, round(min(ys)))
+                    x2 = min(orig_w, round(max(xs)))
+                    y2 = min(orig_h, round(max(ys)))
                     blocks.append(
                         {
                             "x": x1,
@@ -201,17 +201,17 @@ class EngineSession:
                     conf_val = float(scores[idx]) if idx < len(scores) else 1.0
                     if idx < len(boxes):
                         bx1, by1, bx2, by2 = [float(v) for v in boxes[idx][:4]]
-                        x1 = max(0, int(round(bx1 * scale_x)))
-                        y1 = max(0, int(round(by1 * scale_y)))
-                        x2 = min(orig_w, int(round(bx2 * scale_x)))
-                        y2 = min(orig_h, int(round(by2 * scale_y)))
+                        x1 = max(0, round(bx1 * scale_x))
+                        y1 = max(0, round(by1 * scale_y))
+                        x2 = min(orig_w, round(bx2 * scale_x))
+                        y2 = min(orig_h, round(by2 * scale_y))
                     elif idx < len(polys):
                         xs = [float(pt[0]) * scale_x for pt in polys[idx]]
                         ys = [float(pt[1]) * scale_y for pt in polys[idx]]
-                        x1 = max(0, int(round(min(xs))))
-                        y1 = max(0, int(round(min(ys))))
-                        x2 = min(orig_w, int(round(max(xs))))
-                        y2 = min(orig_h, int(round(max(ys))))
+                        x1 = max(0, round(min(xs)))
+                        y1 = max(0, round(min(ys)))
+                        x2 = min(orig_w, round(max(xs)))
+                        y2 = min(orig_h, round(max(ys)))
                     else:
                         continue
                     blocks.append(

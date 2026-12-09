@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import QProcess, QProcessEnvironment, QUrl
@@ -47,7 +46,7 @@ if TYPE_CHECKING:
     from screen_translate.ui.pages.settings_page import SettingsPage
 
 
-def collect_libre_local_info(dialog: "SettingsPage") -> dict[str, object]:
+def collect_libre_local_info(dialog: SettingsPage) -> dict[str, object]:
     """Collect managed local LibreTranslate status off the UI thread."""
     install_dir = libre_install_dir(dialog)
     info = inspect_local_libretranslate(install_dir)
@@ -103,7 +102,7 @@ def collect_libre_local_info(dialog: "SettingsPage") -> dict[str, object]:
     }
 
 
-def apply_libre_local_info(dialog: "SettingsPage", payload: dict[str, object]) -> None:
+def apply_libre_local_info(dialog: SettingsPage, payload: dict[str, object]) -> None:
     """Apply managed local LibreTranslate status on the UI thread."""
     install_dir = str(payload.get("install_dir", ""))
     package_dir = str(payload.get("package_dir", ""))
@@ -167,7 +166,7 @@ def apply_libre_local_info(dialog: "SettingsPage", payload: dict[str, object]) -
     dialog._libre_local_language_details.setPlainText(details)
 
 
-def _collect_local_libre_language_summary(dialog: "SettingsPage") -> tuple[str, str]:
+def _collect_local_libre_language_summary(dialog: SettingsPage) -> tuple[str, str]:
     """Return a summary and details of locally available LibreTranslate languages."""
     if dialog.controller.is_local_libretranslate_running():
         backend = dialog.controller._backends.get("LibreTranslate")
@@ -217,7 +216,7 @@ def _collect_local_libre_language_summary(dialog: "SettingsPage") -> tuple[str, 
     )
 
 
-def refresh_libre_local_info(dialog: "SettingsPage") -> None:
+def refresh_libre_local_info(dialog: SettingsPage) -> None:
     """Refresh the app-local LibreTranslate installation summary."""
     install_dir = libre_install_dir(dialog)
     dialog._libre_local_dir.blockSignals(True)
@@ -270,7 +269,7 @@ def refresh_libre_local_info(dialog: "SettingsPage") -> None:
 
 
 def set_libre_setup_busy(
-    dialog: "SettingsPage", busy: bool, status_text: str = ""
+    dialog: SettingsPage, busy: bool, status_text: str = ""
 ) -> None:
     """Update the local LibreTranslate setup UI busy state."""
     dialog._btn_libre_setup.setEnabled(not busy)
@@ -290,7 +289,7 @@ def set_libre_setup_busy(
         dialog._lbl_libre_setup_runtime.setText(status_text)
 
 
-def _append_libre_runtime_output(dialog: "SettingsPage", text: str) -> None:
+def _append_libre_runtime_output(dialog: SettingsPage, text: str) -> None:
     """Append readable subprocess output to the Libre runtime output box."""
     lines = [line.rstrip() for line in text.splitlines() if line.strip()]
     if not lines:
@@ -302,7 +301,7 @@ def _append_libre_runtime_output(dialog: "SettingsPage", text: str) -> None:
     )
 
 
-def _on_libre_setup_ready_read(dialog: "SettingsPage") -> None:
+def _on_libre_setup_ready_read(dialog: SettingsPage) -> None:
     """Handle streamed output from LibreTranslate setup subprocess."""
     process: QProcess | None = getattr(dialog, "_libre_setup_process", None)
     if process is None:
@@ -313,7 +312,7 @@ def _on_libre_setup_ready_read(dialog: "SettingsPage") -> None:
         _append_libre_runtime_output(dialog, output)
 
 
-def _run_next_libre_setup_step(dialog: "SettingsPage") -> None:
+def _run_next_libre_setup_step(dialog: SettingsPage) -> None:
     """Run the next queued LibreTranslate setup subprocess step."""
     process: QProcess | None = getattr(dialog, "_libre_setup_process", None)
     steps: list[list[str]] = getattr(dialog, "_libre_setup_steps", [])
@@ -349,7 +348,7 @@ def _run_next_libre_setup_step(dialog: "SettingsPage") -> None:
 
 
 def _finish_libre_setup(
-    dialog: "SettingsPage", exit_code: int, exit_status: QProcess.ExitStatus
+    dialog: SettingsPage, exit_code: int, exit_status: QProcess.ExitStatus
 ) -> None:
     """Handle completion of one LibreTranslate setup step."""
     process: QProcess | None = getattr(dialog, "_libre_setup_process", None)
@@ -367,7 +366,7 @@ def _finish_libre_setup(
     _run_next_libre_setup_step(dialog)
 
 
-def setup_local_libretranslate(dialog: "SettingsPage") -> None:
+def setup_local_libretranslate(dialog: SettingsPage) -> None:
     """Create or update the app-managed local LibreTranslate installation."""
     install_dir = libre_install_dir(dialog)
     install_dir.mkdir(parents=True, exist_ok=True)
@@ -410,7 +409,7 @@ def setup_local_libretranslate(dialog: "SettingsPage") -> None:
     _run_next_libre_setup_step(dialog)
 
 
-def update_local_libre_models(dialog: "SettingsPage") -> None:
+def update_local_libre_models(dialog: SettingsPage) -> None:
     """Run `libretranslate --update-models` for the managed local instance."""
     install_dir = libre_install_dir(dialog)
     info = inspect_local_libretranslate(install_dir)
@@ -489,7 +488,7 @@ def update_local_libre_models(dialog: "SettingsPage") -> None:
     process.start(str(local_libretranslate_command(install_dir)), ["--update-models"])
 
 
-def cancel_local_libre_models_update(dialog: "SettingsPage") -> None:
+def cancel_local_libre_models_update(dialog: SettingsPage) -> None:
     """Cancel the active LibreTranslate model update process."""
     process: QProcess | None = getattr(dialog, "_libre_model_update_process", None)
     if process is None:
@@ -501,7 +500,7 @@ def cancel_local_libre_models_update(dialog: "SettingsPage") -> None:
         process.kill()
 
 
-def browse_libre_local_dir(dialog: "SettingsPage") -> None:
+def browse_libre_local_dir(dialog: SettingsPage) -> None:
     """Choose the managed LibreTranslate installation directory."""
     current = str(libre_install_dir(dialog))
     chosen = QFileDialog.getExistingDirectory(
@@ -514,14 +513,14 @@ def browse_libre_local_dir(dialog: "SettingsPage") -> None:
     apply_libre_local_dir_change(dialog, chosen)
 
 
-def open_libre_local_dir(dialog: "SettingsPage") -> None:
+def open_libre_local_dir(dialog: SettingsPage) -> None:
     """Open the managed LibreTranslate install directory."""
     install_dir = libre_install_dir(dialog)
     install_dir.mkdir(parents=True, exist_ok=True)
     QDesktopServices.openUrl(QUrl.fromLocalFile(str(install_dir)))
 
 
-def browse_libre_package_dir(dialog: "SettingsPage") -> None:
+def browse_libre_package_dir(dialog: SettingsPage) -> None:
     """Choose the local LibreTranslate model/package directory."""
     current = str(libre_package_dir(dialog))
     chosen = QFileDialog.getExistingDirectory(
@@ -534,7 +533,7 @@ def browse_libre_package_dir(dialog: "SettingsPage") -> None:
     apply_libre_package_dir_change(dialog, chosen)
 
 
-def apply_libre_local_dir_change(dialog: "SettingsPage", raw_value: str) -> None:
+def apply_libre_local_dir_change(dialog: SettingsPage, raw_value: str) -> None:
     """Persist a new managed LibreTranslate install directory and move content."""
     old_dir = libre_install_dir(dialog)
     new_dir = normalize_path(raw_value or default_local_libretranslate_dir())
@@ -579,7 +578,7 @@ def apply_libre_local_dir_change(dialog: "SettingsPage", raw_value: str) -> None
     refresh_libre_local_info(dialog)
 
 
-def apply_libre_package_dir_change(dialog: "SettingsPage", raw_value: str) -> None:
+def apply_libre_package_dir_change(dialog: SettingsPage, raw_value: str) -> None:
     """Persist a new local LibreTranslate package directory and move models."""
     old_dir = libre_package_dir(dialog)
     raw_text = raw_value.strip()
@@ -631,21 +630,21 @@ def apply_libre_package_dir_change(dialog: "SettingsPage", raw_value: str) -> No
     refresh_translation_runtime(dialog)
 
 
-def open_libre_package_dir(dialog: "SettingsPage") -> None:
+def open_libre_package_dir(dialog: SettingsPage) -> None:
     """Open the local LibreTranslate model/package directory."""
     package_dir = libre_package_dir(dialog)
     package_dir.mkdir(parents=True, exist_ok=True)
     QDesktopServices.openUrl(QUrl.fromLocalFile(str(package_dir)))
 
 
-def on_libre_use_local_toggled(dialog: "SettingsPage", checked: bool) -> None:
+def on_libre_use_local_toggled(dialog: SettingsPage, checked: bool) -> None:
     """Persist local LibreTranslate mode and refresh UI/backend state."""
     dialog.s.set("libre_use_local", checked)
     update_libre_mode_visibility(dialog)
     refresh_translation_runtime(dialog)
 
 
-def build_libre_section(dialog: "SettingsPage") -> QWidget:
+def build_libre_section(dialog: SettingsPage) -> QWidget:
     """Build the LibreTranslate settings section."""
     page = QWidget()
     layout = QVBoxLayout(page)

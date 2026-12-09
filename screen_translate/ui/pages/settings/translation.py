@@ -28,7 +28,6 @@ from .translation_sections.openrouter import (
     build_openrouter_section,
     collect_openrouter_default_languages,
 )
-from .translation_sections.proxy import build_proxy_section
 from .translation_sections.shared import update_libre_mode_visibility
 from .translation_sections.translators import build_translators_section
 
@@ -162,7 +161,6 @@ def build_translation_page(dialog: SettingsPage) -> QWidget:
         ("openrouter", "OpenRouter", build_openrouter_section(dialog)),
         ("openai_compatible", "OpenAI-compatible", build_openai_compatible_section(dialog)),
         ("deepl", "DeepL", build_deepl_section(dialog)),
-        ("proxy", "Proxy", build_proxy_section(dialog)),
     ]
 
     for idx, (route_key, label, page) in enumerate(pages):

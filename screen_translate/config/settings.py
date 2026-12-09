@@ -320,11 +320,23 @@ DEFAULTS: dict[str, Any] = {
     ),
     "openai_compatible_user_prompt_template": "{{text}}",
     "show_source_language_codes": False,
-    # Translation proxy
+    # Translation / OCR proxy collections & routing
     "translation_proxy_enabled": False,
     "translation_proxy_http": "",
     "translation_proxy_https": "",
     "translation_proxy_no_proxy": "",
+    "proxy_collections": [],
+    "proxy_assignments": {
+        "translation_default": "default",
+        "translation_translators": "inherit",
+        "translation_deepl": "inherit",
+        "translation_libre": "inherit",
+        "translation_openrouter": "inherit",
+        "translation_openai_compatible": "inherit",
+        "ocr_default": "default",
+        "ocr_vision": "inherit",
+        "ocr_unlimited": "inherit",
+    },
     # Hotkeys
     "hk_cap_window": "",
     "hk_cap_window_delay": 1000,

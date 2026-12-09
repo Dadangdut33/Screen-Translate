@@ -82,7 +82,11 @@ from screen_translate.core.ocr.vision import (
     VisionOverlayResult,
     VisionTranslator,
 )
-from screen_translate.core.translation.proxy import parse_proxy_list, translation_no_proxy
+from screen_translate.core.translation.proxy import (
+    PROXY_TARGET_OCR_UNLIMITED,
+    PROXY_TARGET_OCR_VISION,
+    resolve_proxy_for_target,
+)
 
 Progress = Callable[[str], None]
 JobFunction = Callable[[threading.Event, Progress], Any]
@@ -204,10 +208,10 @@ class OCRController(QObject):
         }
 
     def vision_config(self) -> VisionConfig:
-        # Keep readiness deterministic when translation settings contain a proxy list.
-        enabled = bool(self.settings.get("translation_proxy_enabled", False))
-        http = parse_proxy_list(self.settings.get("translation_proxy_http", "")) if enabled else []
-        https = parse_proxy_list(self.settings.get("translation_proxy_https", "")) if enabled else []
+        # Keep readiness deterministic when proxy collection has multiple entries.
+        proxies, no_proxy = resolve_proxy_for_target(
+            self.settings, PROXY_TARGET_OCR_VISION, deterministic=True
+        )
         return VisionConfig(
             base_url=str(self.settings.get("vision_base_url", "http://127.0.0.1:1234/v1")),
             api_key=str(self.settings.get("vision_api_key", "")),
@@ -215,14 +219,15 @@ class OCRController(QObject):
             timeout=int(self.settings.get("vision_timeout", 120)),
             max_image_size=int(self.settings.get("vision_max_image_size", 2048)),
             prompt=str(self.settings.get("vision_prompt", "")) or DEFAULT_VISION_PROMPT,
-            proxy_http=http[0] if http else "", proxy_https=https[0] if https else "",
-            no_proxy=translation_no_proxy(self.settings),
+            proxy_http=proxies.get("http", ""),
+            proxy_https=proxies.get("https", ""),
+            no_proxy=no_proxy,
         )
 
     def unlimited_ocr_config(self) -> UnlimitedOCRConfig:
-        enabled = bool(self.settings.get("translation_proxy_enabled", False))
-        http = parse_proxy_list(self.settings.get("translation_proxy_http", "")) if enabled else []
-        https = parse_proxy_list(self.settings.get("translation_proxy_https", "")) if enabled else []
+        proxies, _ = resolve_proxy_for_target(
+            self.settings, PROXY_TARGET_OCR_UNLIMITED, deterministic=True
+        )
         return UnlimitedOCRConfig(
             mode=str(self.settings.get("unlimited_ocr_mode", "server")),
             base_url=str(self.settings.get("unlimited_ocr_base_url", "http://127.0.0.1:10000")),
@@ -233,9 +238,9 @@ class OCRController(QObject):
             timeout=int(self.settings.get("unlimited_ocr_timeout", 120)),
             device=str(self.settings.get("unlimited_ocr_device", "cuda")),
             runtime_directory=str(self.settings.get("unlimited_ocr_runtime_directory", "")),
-            proxy_enabled=enabled,
-            proxy_http=http[0] if http else "",
-            proxy_https=https[0] if https else "",
+            proxy_enabled=bool(proxies),
+            proxy_http=proxies.get("http", ""),
+            proxy_https=proxies.get("https", ""),
         )
 
     def _config_snapshot(self, engine: str) -> dict[str, Any]:

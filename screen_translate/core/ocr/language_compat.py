@@ -140,8 +140,8 @@ def build_backend_ocr_compatibility_report(
 
 
 def build_translation_backends_ocr_compatibility_report(
-    backends: list["TranslationBackend"],
-    ocr_backend: "OCRBackend",
+    backends: list[TranslationBackend],
+    ocr_backend: OCRBackend,
     backend_overrides: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, dict[str, dict[str, str] | list[str]]]:
     """Build a compatibility report for every translation backend against an OCR backend."""
