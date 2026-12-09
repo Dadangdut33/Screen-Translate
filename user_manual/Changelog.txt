@@ -1,5 +1,17 @@
 # Changelog
-Latest V2.1.1
+Latest V3.0.0
+
+[V3.0.0 Complete Rewrite - PyQt6 Fluent UI, Neural OCR, Lens, Live Monitoring & More]
+- Complete rewrite from Tkinter to PyQt6 + Fluent UI (qfluentwidgets) with Light and Dark theme support, reorganized Settings pages, and a guided first-run Setup & Onboarding wizard
+- Added multiple OCR engines behind a unified interface: Tesseract, PaddleOCR (Mobile/Server with CPU/GPU runtime selection), EasyOCR, Unlimited OCR, and Vision LLM direct image translation, plus OCR language key overrides and missing-model diagnostics
+- Expanded translation backends: DeepL Official API (with dynamic language list, connection test, and live quota indicator), Argos Translate (offline neural), LibreTranslate (managed local or self-hosted), OpenAI-compatible LLMs, Google/Bing/MyMemory/etc., plus OCR-only mode
+- Added Lens overlay mode (translated text overlaid directly on screen), Live Monitoring mode with configurable sensitivity/interval and flicker-free capture exclusion on Windows, virtual overlay & floating window capture modes, and a customizable Snip Quick Menu
+- Added Quick Translate floating popup (Shift+Alt+Q) and Send Selection to Main Window (Shift+Alt+W) with cached repeat triggers and independent language/engine persistence
+- Added built-in Word Dictionary popup with native {lang}.wiktionary.org lookup, optional definition translation, Japanese phrase segmentation, and click-and-hold or highlighted-text lookup
+- Upgraded floating Detached Query/Result windows and Mask window with always-on-top support, edge resizing, opacity, border/color customization, and hover/context menus
+- Added Custom Tasks pipeline builder, configurable global hotkeys (Shift+Alt defaults to avoid VN auto-skip), revamped system tray menu, and IPC CLI triggers for Wayland/external launchers
+- Revamped OCR Images gallery with in-app preview dialog and pagination, plus paginated History page and Monitor Debug diagnostics
+- Overhauled cross-platform packaging and storage: pyproject.toml + uv dependency management, platformdirs user data storage, GitHub Releases update checker, and automated Windows/Linux/macOS builds
 
 [V2.1.1 Add options for tesseract config]
 - added option to add extra tesseract config (config list available at https://muthu.co/all-tesseract-ocr-options)

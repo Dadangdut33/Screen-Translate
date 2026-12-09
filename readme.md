@@ -129,7 +129,7 @@ Inspired by software such as Visual Novel Reader (VNR), [Visual Novel OCR](https
     <img src="user_manual/4_tray_app.png" width="420" alt="System Tray Menu">
   </p>
   </details>
-- **Cross-Platform**: Designed to work on **Windows**, **macOS**, and **Linux** (*extensively tested on Windows and Linux Wayland/X11*).
+- **Cross-Platform**: Designed to work on **Windows**, **macOS**, and **Linux** (*extensively tested on Windows. Tested some on Linux Wayland/X11. MacOS usage not tested personally, you can let me know if any issues arise by creating an issue on GitHub*).
 
 ---
 
