@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -374,6 +375,7 @@ class AppController(QObject):
         self._translators_cache_key: tuple[object, ...] | None = None
         self._translators_cache: list[TranslationBackend] = []
         self._pending_translators_key: tuple[object, ...] | None = None
+        self._translation_warmup_key: tuple[str, int, str, str] | None = None
 
     # ------------------------------------------------------------------
     # Backend management
@@ -596,6 +598,7 @@ class AppController(QObject):
             self._active_backend_name = next(iter(self._backends))
             self.settings.set("engine", self._active_backend_name)
         self.translation_backends_reloaded.emit()
+        self.warmup_active_translation_backend()
         if self._backend_reload_pending:
             self._backend_reload_pending = False
             self.start_async_translation_backends_load()
@@ -789,6 +792,36 @@ class AppController(QObject):
         if name and name != "None":
             self.settings.set("last_translation_engine", name)
         logger.debug("Active backend → %s", name)
+        self.warmup_active_translation_backend()
+
+    def warmup_active_translation_backend(self) -> None:
+        """Silently pre-load the active isolated translation runtime in the background."""
+        backend = self._backends.get(self._active_backend_name)
+        warmup = getattr(backend, "warmup", None)
+        if backend is None or not callable(warmup):
+            return
+        source_lang = str(self.settings.get("sourceLang", "")).strip()
+        target_lang = str(self.settings.get("targetLang", "")).strip()
+        key = (backend.name, id(backend), source_lang, target_lang)
+        if self._translation_warmup_key == key:
+            return
+        self._translation_warmup_key = key
+
+        def _warm() -> None:
+            try:
+                warmup(source_lang, target_lang)
+            except Exception:
+                logger.debug(
+                    "Background translation warmup skipped for %s",
+                    backend.name,
+                    exc_info=True,
+                )
+
+        threading.Thread(
+            target=_warm,
+            daemon=True,
+            name="translation-warmup",
+        ).start()
 
     def is_translation_disabled(self) -> bool:
         """Return True when translation is disabled (OCR-only mode)."""
@@ -2725,6 +2758,7 @@ class AppController(QObject):
 
     def shutdown(self) -> None:
         """Release managed runtime processes owned by the controller."""
+        self._translation_warmup_key = None
         for backend in self._backends.values():
             close = getattr(backend, "close", None)
             if callable(close):

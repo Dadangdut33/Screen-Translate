@@ -56,15 +56,23 @@ def test_argos_backend_uses_isolated_worker(monkeypatch: pytest.MonkeyPatch) -> 
         calls.append({"action": action, **kwargs})
         return {"languages": ["en", "es"], "pairs": [["en", "es"]]}
 
+    created: list[MockProcess] = []
+
     class MockProcess:
         def __init__(self, _command: list[str], *, label: str = "OCR") -> None:
             assert label == "Argos"
             self.process = type("Process", (), {"poll": lambda _self: None})()
             self.lines: queue.Queue[str | None] = queue.Queue()
+            self.actions: list[str] = []
             self.stopped = False
+            created.append(self)
 
         def send(self, request: str) -> None:
             payload = json.loads(request)
+            self.actions.append(payload["action"])
+            if payload["action"] == "warmup":
+                self.lines.put('RESULT:{"warmed":true}')
+                return
             if payload["source"] == "es":
                 self.lines.put('RESULT:{"error":"No direct translation pack"}')
                 return
@@ -87,10 +95,13 @@ def test_argos_backend_uses_isolated_worker(monkeypatch: pytest.MonkeyPatch) -> 
     assert "Argos" in backend.name
     assert backend.available_languages() == ["en", "es"]
     assert backend.available_target_languages("en") == ["es"]
+    backend.warmup("en", "es")
     result = backend.translate("hello", "en", "es")
     assert result == "ARGOSMOCK[en->es]: hello"
+    assert len(created) == 1
     child = backend._child
     assert child is not None
+    assert child.actions == ["warmup", "translate"]
     with pytest.raises(TranslationError, match="No direct translation pack"):
         backend.translate("hello", "es", "en")
     # Worker-returned TranslationError should keep the warm child alive.
@@ -99,6 +110,24 @@ def test_argos_backend_uses_isolated_worker(monkeypatch: pytest.MonkeyPatch) -> 
     assert calls[0]["action"] == "info"
     backend.close()
     assert child.stopped
+
+
+def test_argos_worker_installed_pairs_without_importing_translate():
+    from types import SimpleNamespace
+
+    from screen_translate.core.translation import argos_worker
+
+    packages = [
+        SimpleNamespace(from_code="ja", to_code="en", type="translate"),
+        SimpleNamespace(from_code="en", to_code="es", type="translate"),
+        SimpleNamespace(from_code="en", to_code="fr", type="sbd"),
+    ]
+    codes, pairs = argos_worker._installed_pairs_from_packages(packages)
+    assert codes == ["en", "es", "ja"]
+    assert ("ja", "en") in pairs
+    assert ("en", "es") in pairs
+    assert ("ja", "es") in pairs
+    assert ("en", "fr") not in pairs
 
 
 def test_argos_worker_stages_runtime_and_rejects_invalid_protocol(tmp_path, monkeypatch):
@@ -164,6 +193,7 @@ def test_argos_runtime_installs_from_cpu_torch_index(tmp_path, monkeypatch):
             assert not (runtime / "screen-translate-runtime.json").exists()
 
     monkeypatch.setattr(process, "run_command", run_command)
+    monkeypatch.setattr(argos_backend, "fetch_available_argos_versions", lambda _c=None: ["1.11.0"])
     monkeypatch.setattr(argos_backend.sys, "platform", "linux")
     argos_backend.install_argos_runtime(threading.Event(), lambda _message: None, custom_directory)
 
@@ -176,6 +206,50 @@ def test_argos_runtime_installs_from_cpu_torch_index(tmp_path, monkeypatch):
     assert "--upgrade" not in argos_command
     assert argos_backend.ARGOS_RUNTIME_PACKAGES[0] in argos_command
     assert argos_backend.argos_runtime_ready(custom_directory)
+    assert argos_backend.installed_argos_runtime_version(custom_directory) == "1.11.0"
+
+
+def test_argos_versions_filter_and_pack_uninstall(tmp_path, monkeypatch):
+    from screen_translate.core.ocr import catalog
+    from screen_translate.core.translation import argos_backend
+
+    monkeypatch.setattr(catalog, "version_cache_path", lambda: tmp_path / "versions_cache.json")
+
+    class FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, object]:
+            return {
+                "info": {"version": "1.12.0"},
+                "releases": {
+                    "1.7.0": [{"yanked": False}],
+                    "1.8.9": [{"yanked": False}],
+                    "1.9.6": [{"yanked": False}],
+                    "1.10.0": [{"yanked": True}],
+                    "1.11.0": [{"yanked": False}],
+                    "1.12.0rc1": [{"yanked": False}],
+                },
+            }
+
+    monkeypatch.setattr(argos_backend.requests, "get", lambda *_a, **_kw: FakeResp())
+    versions = argos_backend.fetch_available_argos_versions()
+    assert versions == ["1.12.0", "1.11.0", "1.9.6"]
+
+    with pytest.raises(TranslationError, match="not compatible"):
+        argos_backend.install_argos_runtime(threading.Event(), lambda _m: None, version="1.8.0")
+
+    called: list[tuple[str, dict[str, object]]] = []
+    monkeypatch.setattr(argos_backend, "argos_runtime_ready", lambda _custom="": True)
+    monkeypatch.setattr(
+        argos_backend,
+        "run_argos_operation",
+        lambda action, **kwargs: (called.append((action, kwargs)), {"removed": 2})[1],
+    )
+    removed = argos_backend.uninstall_argos_packages([("en", "ja"), ("ja", "en")])
+    assert removed == 2
+    assert called[0][0] == "uninstall"
+    assert called[0][1]["payload"] == {"all": False, "pairs": [["en", "ja"], ["ja", "en"]]}
 
 
 def test_argos_runtime_system_mode_missing_uv_raises(tmp_path, monkeypatch):

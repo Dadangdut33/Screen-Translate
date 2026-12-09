@@ -14,9 +14,11 @@ from .common import CurrentPageStackedWidget, ScrollableSegmentedWidget
 from .translation_sections.argos import (
     apply_argos_info,
     apply_argos_package_index,
+    apply_argos_versions,
     build_argos_section,
     collect_argos_info,
     collect_argos_package_index,
+    collect_argos_versions,
 )
 from .translation_sections.deepl import build_deepl_section
 from .translation_sections.libre import (
@@ -87,6 +89,8 @@ def _on_section_loaded(dialog: SettingsPage, key: str, payload: object) -> None:
         apply_argos_info(dialog, payload)
     elif key == "argos_index" and isinstance(payload, dict):
         apply_argos_package_index(dialog, payload)
+    elif key == "argos_versions" and isinstance(payload, dict):
+        apply_argos_versions(dialog, payload)
     elif key == "libre_info" and isinstance(payload, dict):
         apply_libre_local_info(dialog, payload)
     elif key == "openrouter_langs" and isinstance(payload, dict):
@@ -103,6 +107,8 @@ def _on_section_error(dialog: SettingsPage, key: str, error: str) -> None:
             dialog._lbl_argos_installed_codes.setText("Unavailable")
     elif key == "argos_index":
         dialog._lbl_argos_index_status.setText(f"Argos package index unavailable: {error}")
+    elif key == "argos_versions":
+        pass
     elif key == "libre_info":
         dialog._lbl_libre_local_status.setText("LibreTranslate status unavailable")
         dialog._lbl_libre_local_running.setText(error)
@@ -120,8 +126,11 @@ def _ensure_translation_section_loaded(
     if route_key == "argos":
         if "argos_info" not in loaded:
             _start_translation_section_load(dialog, "argos_info", lambda: collect_argos_info(dialog))
+        if "argos_versions" not in loaded:
+            _start_translation_section_load(dialog, "argos_versions", collect_argos_versions)
         if "argos_index" not in loaded:
             if argos_runtime_ready(str(dialog.s.get("argos_runtime_directory", ""))):
+                dialog._lbl_argos_index_status.setText("Loading package index…")
                 _start_translation_section_load(
                     dialog,
                     "argos_index",

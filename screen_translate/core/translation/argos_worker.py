@@ -9,9 +9,23 @@ from pathlib import Path
 from typing import Any
 
 _PREFIX = "RESULT:"
+_LAST_PACKAGE_DIR: str | None = None
+_TRANSLATIONS_CACHE: dict[tuple[str, str, str], Any] = {}
+
+
+def _clear_translation_caches() -> None:
+    _TRANSLATIONS_CACHE.clear()
+    translate_mod = sys.modules.get("argostranslate.translate")
+    if translate_mod is not None and hasattr(translate_mod, "get_installed_languages"):
+        cache_clear = getattr(translate_mod.get_installed_languages, "cache_clear", None)
+        if callable(cache_clear):
+            cache_clear()
 
 
 def _configure(package_dir: str) -> None:
+    global _LAST_PACKAGE_DIR
+    if _LAST_PACKAGE_DIR == package_dir:
+        return
     target = Path(package_dir).expanduser()
     target.mkdir(parents=True, exist_ok=True)
     os.environ["ARGOS_PACKAGES_DIR"] = str(target)
@@ -22,6 +36,8 @@ def _configure(package_dir: str) -> None:
     settings.package_data_dir = target
     settings.package_dirs = [target]
     settings.legacy_package_data_dir = target
+    _clear_translation_caches()
+    _LAST_PACKAGE_DIR = package_dir
 
 
 def _package_data(item: Any) -> dict[str, str]:
@@ -35,25 +51,68 @@ def _package_data(item: Any) -> dict[str, str]:
     }
 
 
+def _installed_pairs_from_packages(
+    installed_packages: list[Any],
+) -> tuple[list[str], set[tuple[str, str]]]:
+    """Compute installed codes and direct + 1-hop pivot pairs without importing torch/stanza."""
+    direct: set[tuple[str, str]] = set()
+    codes: set[str] = set()
+    by_source: dict[str, set[str]] = {}
+    for item in installed_packages:
+        if str(getattr(item, "type", "translate")) != "translate":
+            continue
+        src = str(getattr(item, "from_code", "")).strip()
+        tgt = str(getattr(item, "to_code", "")).strip()
+        if not src or not tgt or src == tgt:
+            continue
+        codes.add(src)
+        codes.add(tgt)
+        direct.add((src, tgt))
+        by_source.setdefault(src, set()).add(tgt)
+    pairs = set(direct)
+    for src, mids in by_source.items():
+        for mid in mids:
+            for tgt in by_source.get(mid, ()):
+                if tgt != src:
+                    pairs.add((src, tgt))
+    return sorted(codes), pairs
+
+
+def _get_translation(package_dir: str, source_code: str, target_code: str, translate: Any) -> Any:
+    cache_key = (package_dir, source_code, target_code)
+    cached = _TRANSLATIONS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    languages = translate.get_installed_languages()
+    source = next((language for language in languages if language.code == source_code), None)
+    target = next((language for language in languages if language.code == target_code), None)
+    if source is None or target is None:
+        raise RuntimeError(
+            f"No installed Argos pack for {source_code!r} → {target_code!r}. "
+            "Install language packs in Settings → Translation → Argos."
+        )
+    translation = source.get_translation(target)
+    if translation is None:
+        raise RuntimeError(f"No direct translation pack for {source_code!r} → {target_code!r}.")
+    _TRANSLATIONS_CACHE[cache_key] = translation
+    return translation
+
+
 def _run(request: dict[str, Any]) -> dict[str, Any]:
     action = str(request.get("action", ""))
-    if action not in {"check", "info", "index", "translate", "install"}:
+    if action not in {"check", "info", "index", "warmup", "translate", "install", "uninstall"}:
         raise ValueError(f"Unsupported Argos runtime operation: {action}")
     package_dir = str(request.get("package_dir", "")).strip()
     if package_dir:
         _configure(package_dir)
-    from argostranslate import package, translate
+    from argostranslate import package
+
     if action == "check":
         return {"ready": True}
     if action == "info":
-        languages = translate.get_installed_languages()
-        codes = sorted({str(language.code) for language in languages})
-        pairs: set[tuple[str, str]] = set()
-        for source in languages:
-            for target in languages:
-                if source.code != target.code and source.get_translation(target) is not None:
-                    pairs.add((str(source.code), str(target.code)))
-        installed = [_package_data(item) for item in package.get_installed_packages()]
+        installed_raw = list(package.get_installed_packages())
+        codes, pairs = _installed_pairs_from_packages(installed_raw)
+        installed = [_package_data(item) for item in installed_raw]
         return {
             "languages": codes,
             "pairs": [list(pair) for pair in sorted(pairs)],
@@ -61,21 +120,39 @@ def _run(request: dict[str, Any]) -> dict[str, Any]:
         }
     if action == "index":
         package.update_package_index()
-        return {"packages": [_package_data(item) for item in package.get_available_packages()]}
+        _codes, pairs = _installed_pairs_from_packages(list(package.get_installed_packages()))
+        return {
+            "packages": [_package_data(item) for item in package.get_available_packages()],
+            "pairs": [list(pair) for pair in sorted(pairs)],
+        }
+    if action == "warmup":
+        from argostranslate import translate
+
+        languages = translate.get_installed_languages()
+        source_code = str(request.get("source", "")).strip()
+        target_code = str(request.get("target", "")).strip()
+        if source_code and target_code and source_code != target_code:
+            cache_key = (package_dir, source_code, target_code)
+            translation = _TRANSLATIONS_CACHE.get(cache_key)
+            if translation is None:
+                source = next((language for language in languages if language.code == source_code), None)
+                target = next((language for language in languages if language.code == target_code), None)
+                if source is not None and target is not None:
+                    translation = source.get_translation(target)
+                    if translation is not None:
+                        _TRANSLATIONS_CACHE[cache_key] = translation
+            if translation is not None:
+                try:
+                    translation.translate(" ")
+                except Exception:
+                    pass
+        return {"warmed": True}
     if action == "translate":
+        from argostranslate import translate
+
         source_code = str(request.get("source", ""))
         target_code = str(request.get("target", ""))
-        languages = translate.get_installed_languages()
-        source = next((language for language in languages if language.code == source_code), None)
-        target = next((language for language in languages if language.code == target_code), None)
-        if source is None or target is None:
-            raise RuntimeError(
-                f"No installed Argos pack for {source_code!r} → {target_code!r}. "
-                "Install language packs in Settings → Translation → Argos."
-            )
-        translation = source.get_translation(target)
-        if translation is None:
-            raise RuntimeError(f"No direct translation pack for {source_code!r} → {target_code!r}.")
+        translation = _get_translation(package_dir, source_code, target_code, translate)
         return {"text": str(translation.translate(str(request.get("text", ""))))}
     if action == "install":
         pairs = request.get("pairs", [])
@@ -109,7 +186,29 @@ def _run(request: dict[str, Any]) -> dict[str, Any]:
             step += 1
             print(f"STEP {step}/{total}: Installing Argos pack {source} -> {target}", flush=True)
             package.install_from_path(package_path)
+        _clear_translation_caches()
         return {"installed": len(normalized)}
+    if action == "uninstall":
+        remove_all = bool(request.get("all", False))
+        raw_pairs = request.get("pairs", [])
+        targets = {
+            (str(pair[0]).strip(), str(pair[1]).strip())
+            for pair in raw_pairs
+            if isinstance(pair, list) and len(pair) == 2 and str(pair[0]).strip() and str(pair[1]).strip()
+        }
+        removed = 0
+        for item in list(package.get_installed_packages()):
+            if str(getattr(item, "type", "translate")) != "translate":
+                continue
+            pair = (
+                str(getattr(item, "from_code", "")).strip(),
+                str(getattr(item, "to_code", "")).strip(),
+            )
+            if remove_all or pair in targets:
+                package.uninstall(item)
+                removed += 1
+        _clear_translation_caches()
+        return {"removed": removed}
     raise AssertionError("Validated Argos action was not handled.")
 
 

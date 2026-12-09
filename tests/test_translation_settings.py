@@ -87,6 +87,7 @@ def test_argos_packages_table_lightweight_items_and_background_pairs(app, monkey
             SimpleNamespace(from_code="en", to_code="ja" if i == 0 else f"l{i}")
             for i in range(150)
         ]
+        monkeypatch.setattr(argos_mod, "argos_runtime_ready", lambda _dir="": True)
         argos_mod.apply_argos_package_index(
             dialog,
             {
@@ -98,16 +99,37 @@ def test_argos_packages_table_lightweight_items_and_background_pairs(app, monkey
         # Must not perform blocking argostranslate scan on GUI thread
         refresh_spy.assert_not_called()
         assert dialog._tbl_argos_packs.rowCount() == 150
-        # Lightweight QTableWidgetItems instead of 150 PushButton cellWidgets
-        assert dialog._tbl_argos_packs.cellWidget(0, 3) is None
-        assert dialog._tbl_argos_packs.item(0, 3).text() == "Install"
+        # Lightweight QTableWidgetItems for available rows; delete ToolButton only for installed rows
+        assert dialog._tbl_argos_packs.cellWidget(0, 4) is None
+        assert dialog._tbl_argos_packs.item(0, 4).text() == "Install"
         assert dialog._tbl_argos_packs.item(1, 3).text() == "Installed"
+        from qfluentwidgets import ToolButton
+
+        assert isinstance(dialog._tbl_argos_packs.cellWidget(1, 4), ToolButton)
 
         # Clicking installed row does not install; clicking Install row calls install_argos_table_pack
-        dialog._tbl_argos_packs.cellClicked.emit(1, 3)
+        dialog._tbl_argos_packs.cellClicked.emit(1, 4)
         install_spy.assert_not_called()
-        dialog._tbl_argos_packs.cellClicked.emit(0, 3)
+        dialog._tbl_argos_packs.cellClicked.emit(0, 4)
         install_spy.assert_called_once_with(dialog, "en", "ja")
+
+        # Select all toggles all uninstalled visible pairs and feeds download_selected_argos_packs
+        assert dialog._btn_argos_select_all.text() == "Select all"
+        argos_mod._toggle_select_all_argos_packs(dialog)
+        assert len(dialog._argos_checked_pairs) == 149
+        assert ("en", "l1") not in dialog._argos_checked_pairs
+        assert dialog._btn_argos_select_all.text() == "Clear selection"
+
+        batch_spy = Mock()
+        monkeypatch.setattr(argos_mod, "start_argos_install", batch_spy)
+        argos_mod.download_selected_argos_packs(dialog)
+        assert len(batch_spy.call_args.args[1]) == 149
+
+        argos_mod._toggle_select_all_argos_packs(dialog)
+        assert dialog._argos_checked_pairs == set()
+        assert dialog._btn_argos_select_all.text() == "Select all"
+
+        assert dialog._cb_argos_version.currentData() == "latest"
 
         from screen_translate.ui.widgets import OCRSetupConsole
 
@@ -115,7 +137,7 @@ def test_argos_packages_table_lightweight_items_and_background_pairs(app, monkey
         assert not dialog._argos_runtime_console.output.isVisible()
         argos_mod._append_argos_console(dialog, "Installing CPU-only PyTorch…")
         assert "Installing CPU-only PyTorch…" in dialog._argos_runtime_console.output.toPlainText()
-        argos_mod._finish_argos_runtime(dialog, "simulated failure")
+        argos_mod._finish_argos_runtime(dialog, "install", "simulated failure")
         assert "ERROR: simulated failure" in dialog._argos_runtime_console.output.toPlainText()
     finally:
         page.close()

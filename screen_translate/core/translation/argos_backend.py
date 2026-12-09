@@ -14,13 +14,18 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
+import requests
+
 from screen_translate.core.ocr.base import OCRError
+from screen_translate.core.ocr.catalog import write_cached_versions
+from screen_translate.core.ocr.neural import _compare_versions, _stable_version_tuple
 from screen_translate.core.ocr.process import ManagedProcess
 
 from .base import TranslationBackend, TranslationError
 
 logger = logging.getLogger(__name__)
 ARGOS_VERSION = "1.11.0"
+ARGOS_MIN_COMPATIBLE_VERSION = "1.9.0"
 ARGOS_RUNTIME_PACKAGES = (f"argostranslate=={ARGOS_VERSION}",)
 ARGOS_CPU_TORCH_INDEX = "https://download.pytorch.org/whl/cpu"
 ARGOS_WORKER_PROTOCOL = 1
@@ -105,19 +110,102 @@ def argos_runtime_python(custom_directory: str = "") -> Path:
     return runtime / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
-def argos_runtime_ready(custom_directory: str = "") -> bool:
-    """Return whether the isolated Argos runtime is installed and import-checked."""
+def installed_argos_runtime_version(custom_directory: str = "") -> str:
+    """Return the installed argostranslate version recorded for the managed runtime."""
+    if not argos_runtime_python(custom_directory).is_file():
+        return ""
     marker = argos_runtime_directory(custom_directory) / "screen-translate-runtime.json"
     try:
         data = json.loads(marker.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
-    return (
-        argos_runtime_python(custom_directory).is_file()
-        and isinstance(data, dict)
-        and data.get("package") == ARGOS_RUNTIME_PACKAGES[0]
-        and data.get("worker_protocol") == ARGOS_WORKER_PROTOCOL
-    )
+        return ""
+    if not isinstance(data, dict) or data.get("worker_protocol") != ARGOS_WORKER_PROTOCOL:
+        return ""
+    pkg = str(data.get("package", "")).strip()
+    if not pkg.startswith("argostranslate=="):
+        return ""
+    return str(data.get("version", "")).strip() or pkg.removeprefix("argostranslate==").strip()
+
+
+def argos_runtime_ready(custom_directory: str = "") -> bool:
+    """Return whether the isolated Argos runtime is installed and import-checked."""
+    return bool(installed_argos_runtime_version(custom_directory))
+
+
+def fetch_available_argos_versions(cancel: threading.Event | None = None) -> list[str]:
+    """Fetch compatible stable argostranslate versions from PyPI (newest first)."""
+    if cancel is not None and cancel.is_set():
+        raise TranslationError("Argos version check canceled.")
+    try:
+        response = requests.get("https://pypi.org/pypi/argostranslate/json", timeout=10)
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise TranslationError(f"Could not check Argos Translate versions on PyPI: {exc}") from None
+
+    if cancel is not None and cancel.is_set():
+        raise TranslationError("Argos version check canceled.")
+
+    releases = payload.get("releases", {}) if isinstance(payload, dict) else {}
+    versions: list[str] = []
+    if isinstance(releases, dict):
+        for ver, files_list in releases.items():
+            if not isinstance(ver, str) or _stable_version_tuple(ver) is None:
+                continue
+            if _compare_versions(ver, ARGOS_MIN_COMPATIBLE_VERSION) < 0:
+                continue
+            if not isinstance(files_list, list) or not files_list:
+                continue
+            if all(isinstance(entry, dict) and entry.get("yanked", False) for entry in files_list):
+                continue
+            versions.append(ver)
+
+    info_version = str(payload.get("info", {}).get("version", "")).strip() if isinstance(payload, dict) else ""
+    if (
+        info_version
+        and _stable_version_tuple(info_version) is not None
+        and _compare_versions(info_version, ARGOS_MIN_COMPATIBLE_VERSION) >= 0
+        and info_version not in versions
+    ):
+        versions.append(info_version)
+
+    if ARGOS_VERSION not in versions:
+        versions.append(ARGOS_VERSION)
+
+    versions.sort(key=lambda v: _stable_version_tuple(v) or (0,), reverse=True)
+    result = versions[:25]
+    write_cached_versions("Argos Translate", result, result[0] if result else ARGOS_VERSION)
+    return result
+
+
+def check_argos_runtime_update(
+    cancel: threading.Event,
+    progress: Progress,
+    *,
+    custom_directory: str = "",
+    target_version: str = "latest",
+) -> dict[str, object]:
+    """Check PyPI for compatible Argos Translate versions and compare with installed."""
+    progress("Checking PyPI for Argos Translate updates…")
+    versions = fetch_available_argos_versions(cancel)
+    installed = installed_argos_runtime_version(custom_directory)
+    latest = versions[0] if versions else ARGOS_VERSION
+    requested = target_version.strip() or "latest"
+    target = latest if requested == "latest" else requested
+    if not installed:
+        update_available = False
+    elif requested == "latest":
+        update_available = _compare_versions(installed, latest) < 0
+    else:
+        update_available = installed != target
+    progress(f"Argos Translate: installed {installed or 'none'}, latest {latest}.")
+    return {
+        "installed_version": installed,
+        "latest_version": latest,
+        "target_version": target,
+        "available_versions": versions,
+        "update_available": update_available,
+    }
 
 
 def _argos_worker_script(custom_directory: str = "") -> Path:
@@ -230,6 +318,7 @@ def install_argos_runtime(
     progress: Progress,
     custom_directory: str = "",
     *,
+    version: str = "latest",
     uv_mode: str = "auto",
     uv_directory: str = "",
 ) -> None:
@@ -243,10 +332,32 @@ def install_argos_runtime(
     )
 
     configure_uv_runtime(mode=uv_mode, custom_directory=uv_directory)
+    requested = version.strip() or "latest"
+    if requested == "latest":
+        progress("Resolving latest Argos Translate version…")
+        try:
+            versions = fetch_available_argos_versions(cancel)
+            resolved_version = versions[0] if versions else ARGOS_VERSION
+        except TranslationError:
+            if cancel.is_set():
+                raise
+            resolved_version = ARGOS_VERSION
+    else:
+        if (
+            _stable_version_tuple(requested) is None
+            or _compare_versions(requested, ARGOS_MIN_COMPATIBLE_VERSION) < 0
+        ):
+            raise TranslationError(
+                f"Argos Translate version {requested!r} is not compatible "
+                f"(requires >= {ARGOS_MIN_COMPATIBLE_VERSION})."
+            )
+        resolved_version = requested
+
     runtime = argos_runtime_directory(custom_directory)
     runtime.mkdir(parents=True, exist_ok=True)
     marker = runtime / "screen-translate-runtime.json"
     marker.unlink(missing_ok=True)
+    package_spec = f"argostranslate=={resolved_version}"
     try:
         uv = find_uv(mode=uv_mode, custom_directory=uv_directory)
         if uv is None:
@@ -257,12 +368,12 @@ def install_argos_runtime(
             uv = install_uv(cancel, progress, custom_directory=uv_directory)
         python = argos_runtime_python(custom_directory)
         if not python.is_file():
-            version, reason = resolve_compatible_python_version(
-                [("argostranslate", ARGOS_VERSION), ("torch", None)], fallback="3.12"
+            py_version, reason = resolve_compatible_python_version(
+                [("argostranslate", resolved_version), ("torch", None)], fallback="3.12"
             )
             progress(f"Creating isolated runtime with {reason}…")
             run_command(
-                [uv, "venv", "--python", version, "--seed", str(runtime)],
+                [uv, "venv", "--python", py_version, "--seed", str(runtime)],
                 cancel,
                 progress,
                 watch_dir=runtime,
@@ -303,7 +414,7 @@ def install_argos_runtime(
                     label="Argos",
                 )
 
-        progress(f"Installing Argos Translate {ARGOS_VERSION}…")
+        progress(f"Installing Argos Translate {resolved_version}…")
         run_command(
             [
                 uv,
@@ -311,7 +422,7 @@ def install_argos_runtime(
                 "install",
                 "--python",
                 str(python),
-                *ARGOS_RUNTIME_PACKAGES,
+                package_spec,
             ],
             cancel,
             progress,
@@ -333,7 +444,11 @@ def install_argos_runtime(
         raise TranslationError("Argos runtime installation was canceled.")
     marker.write_text(
         json.dumps(
-            {"package": ARGOS_RUNTIME_PACKAGES[0], "worker_protocol": ARGOS_WORKER_PROTOCOL}
+            {
+                "version": resolved_version,
+                "package": package_spec,
+                "worker_protocol": ARGOS_WORKER_PROTOCOL,
+            }
         ),
         encoding="utf-8",
     )
@@ -413,50 +528,75 @@ class ArgosTranslateBackend(TranslationBackend):
             )
         return self._language_info
 
+    def _ensure_worker_started(self) -> ManagedProcess:
+        if self._child is None or self._child.process.poll() is not None:
+            self.close()
+            self._child = ManagedProcess(
+                [
+                    str(argos_runtime_python(self.custom_directory)),
+                    "-u",
+                    str(_argos_worker_script(self.custom_directory)),
+                ],
+                label="Argos",
+            )
+        return self._child
+
+    def _send_worker_request(self, request: dict[str, Any], *, timeout: float) -> dict[str, Any]:
+        try:
+            if not argos_runtime_ready(self.custom_directory):
+                raise TranslationError(
+                    "Argos runtime is not installed. Install it in Settings → Translation → Argos."
+                )
+            child = self._ensure_worker_started()
+            child.send(json.dumps(request))
+            for line in child.receive(threading.Event(), timeout):
+                if not line.startswith("RESULT:"):
+                    continue
+                result = json.loads(line.removeprefix("RESULT:"))
+                if not isinstance(result, dict):
+                    self.close()
+                    raise TranslationError("Argos runtime returned an invalid response.")
+                if error := result.get("error"):
+                    raise TranslationError(str(error))
+                return result
+            self.close()
+            raise TranslationError("Argos runtime stopped without returning a response.")
+        except OCRError as exc:
+            self.close()
+            raise TranslationError(str(exc)) from exc
+        except (OSError, ValueError) as exc:
+            self.close()
+            raise TranslationError(f"Argos runtime operation failed: {exc}") from exc
+
+    def warmup(self, source_lang: str = "", target_lang: str = "") -> None:
+        """Pre-start the isolated worker and preload Argos translation modules/models."""
+        if not argos_runtime_ready(self.custom_directory):
+            return
+        with self._lock:
+            self._send_worker_request(
+                {
+                    "action": "warmup",
+                    "package_dir": str(argos_package_dir_from_setting(self.package_dir)),
+                    "source": source_lang,
+                    "target": target_lang,
+                },
+                timeout=180,
+            )
+
     def translate(self, text: str, source_lang: str, target_lang: str) -> str:
         """Translate text using installed packs."""
         with self._lock:
-            try:
-                if not argos_runtime_ready(self.custom_directory):
-                    raise TranslationError(
-                        "Argos runtime is not installed. Install it in Settings → Translation → Argos."
-                    )
-                if self._child is None or self._child.process.poll() is not None:
-                    self.close()
-                    self._child = ManagedProcess(
-                        [
-                            str(argos_runtime_python(self.custom_directory)),
-                            "-u",
-                            str(_argos_worker_script(self.custom_directory)),
-                        ],
-                        label="Argos",
-                    )
-                request = {
+            result = self._send_worker_request(
+                {
                     "action": "translate",
                     "package_dir": str(argos_package_dir_from_setting(self.package_dir)),
                     "text": text,
                     "source": source_lang,
                     "target": target_lang,
-                }
-                self._child.send(json.dumps(request))
-                for line in self._child.receive(threading.Event(), 900):
-                    if not line.startswith("RESULT:"):
-                        continue
-                    result = json.loads(line.removeprefix("RESULT:"))
-                    if not isinstance(result, dict):
-                        self.close()
-                        raise TranslationError("Argos runtime returned an invalid response.")
-                    if error := result.get("error"):
-                        raise TranslationError(str(error))
-                    return str(result.get("text", ""))
-                self.close()
-                raise TranslationError("Argos runtime stopped without returning a translation.")
-            except OCRError as exc:
-                self.close()
-                raise TranslationError(str(exc)) from exc
-            except (OSError, ValueError) as exc:
-                self.close()
-                raise TranslationError(f"Argos runtime operation failed: {exc}") from exc
+                },
+                timeout=900,
+            )
+            return str(result.get("text", ""))
 
     def close(self) -> None:
         """Stop the persistent isolated Argos worker."""
@@ -487,3 +627,28 @@ def run_argos_install_cli(
         payload={"pairs": [[src, tgt] for src, tgt in pairs]},
         timeout=1800,
     )
+
+
+def uninstall_argos_packages(
+    pairs: list[tuple[str, str]] | None = None,
+    *,
+    remove_all: bool = False,
+    package_dir: str = "",
+    custom_directory: str = "",
+) -> int:
+    """Uninstall selected or all Argos language packs via the isolated runtime."""
+    if not argos_runtime_ready(custom_directory):
+        raise TranslationError("Argos runtime is not installed. Install it in Settings → Translation → Argos.")
+    payload: dict[str, Any] = {
+        "all": bool(remove_all),
+        "pairs": [[src, tgt] for src, tgt in (pairs or [])],
+    }
+    result = run_argos_operation(
+        "uninstall",
+        package_dir=package_dir,
+        custom_directory=custom_directory,
+        payload=payload,
+        timeout=300,
+    )
+    removed = result.get("removed", 0)
+    return int(removed) if isinstance(removed, int | float | str) else 0

@@ -9,8 +9,9 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import QObject, QProcess, QRunnable, Qt, QUrl, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QBrush, QColor, QDesktopServices
+from PyQt6.QtGui import QBrush, QDesktopServices
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
@@ -24,28 +25,37 @@ from PyQt6.QtWidgets import (
 )
 from qfluentwidgets import (
     BodyLabel,
+    ComboBox,
     LineEdit,
+    MessageBox,
     PushButton,
     TableWidget,
+    ToolButton,
     themeColor,
 )
 
+from screen_translate.core.ocr.catalog import read_cached_versions
 from screen_translate.core.ocr.uv_runtime import find_uv, uv_directory
 from screen_translate.core.translation.argos_backend import (
+    ARGOS_VERSION,
     argos_package_dir_from_setting,
     argos_package_dir_size,
     argos_runtime_directory,
     argos_runtime_python,
     argos_runtime_ready,
     argos_worker_script,
+    check_argos_runtime_update,
     configure_argos_package_dir,
     default_argos_package_dir,
+    fetch_available_argos_versions,
     install_argos_runtime,
+    installed_argos_runtime_version,
     normalize_argos_package_dir_setting,
     run_argos_operation,
+    uninstall_argos_packages,
     uninstall_argos_runtime,
 )
-from screen_translate.ui.widgets import InfoBannerCard, OCRSetupConsole
+from screen_translate.ui.widgets import InfoBannerCard, OCRSetupConsole, load_qta_icon
 
 from .shared import (
     argos_install_dir,
@@ -62,16 +72,31 @@ logger = logging.getLogger(__name__)
 
 class _ArgosRuntimeSignals(QObject):
     progress = pyqtSignal(str)
-    finished = pyqtSignal(str)
+    finished = pyqtSignal(str, str, object)
 
 
 class _ArgosRuntimeWorker(QRunnable):
-    def __init__(self, action: str, runtime_dir: str, uv_mode: str, uv_dir: str) -> None:
+    def __init__(
+        self,
+        action: str,
+        runtime_dir: str,
+        uv_mode: str,
+        uv_dir: str,
+        *,
+        version: str = "latest",
+        package_dir: str = "",
+        pairs: list[tuple[str, str]] | None = None,
+        remove_all: bool = False,
+    ) -> None:
         super().__init__()
         self.action = action
         self.runtime_dir = runtime_dir
         self.uv_mode = uv_mode
         self.uv_dir = uv_dir
+        self.version = version
+        self.package_dir = package_dir
+        self.pairs = list(pairs or [])
+        self.remove_all = remove_all
         self.cancel = threading.Event()
         self.signals = _ArgosRuntimeSignals()
         self.setAutoDelete(True)
@@ -79,22 +104,39 @@ class _ArgosRuntimeWorker(QRunnable):
     @pyqtSlot()
     def run(self) -> None:
         error = ""
+        payload: object = None
         try:
             if self.action == "install":
                 install_argos_runtime(
                     self.cancel,
                     self.signals.progress.emit,
                     self.runtime_dir,
+                    version=self.version,
                     uv_mode=self.uv_mode,
                     uv_directory=self.uv_dir,
                 )
             elif self.action == "uninstall":
                 uninstall_argos_runtime(self.runtime_dir)
+            elif self.action == "check_updates":
+                payload = check_argos_runtime_update(
+                    self.cancel,
+                    self.signals.progress.emit,
+                    custom_directory=self.runtime_dir,
+                    target_version=self.version,
+                )
+            elif self.action == "uninstall_packs":
+                removed = uninstall_argos_packages(
+                    self.pairs,
+                    remove_all=self.remove_all,
+                    package_dir=self.package_dir,
+                    custom_directory=self.runtime_dir,
+                )
+                payload = {"removed": removed}
             else:
                 raise ValueError(f"Unsupported Argos runtime operation: {self.action}")
         except Exception as exc:
             error = str(exc)
-        self.signals.finished.emit(error)
+        self.signals.finished.emit(self.action, error, payload)
 
 if TYPE_CHECKING:
     from screen_translate.ui.pages.settings_page import SettingsPage
@@ -128,6 +170,67 @@ def _collect_installed_pairs(
     return langs, installed_pairs
 
 
+def collect_argos_versions() -> dict[str, object]:
+    """Collect compatible Argos Translate versions off the UI thread."""
+    cached_versions, cached_latest, is_fresh = read_cached_versions("Argos Translate")
+    if is_fresh and cached_versions:
+        return {"versions": cached_versions, "latest": cached_latest}
+    try:
+        versions = fetch_available_argos_versions()
+        return {"versions": versions, "latest": versions[0] if versions else ARGOS_VERSION}
+    except Exception:
+        if cached_versions:
+            return {"versions": cached_versions, "latest": cached_latest}
+        return {"versions": [ARGOS_VERSION], "latest": ARGOS_VERSION}
+
+
+def _populate_argos_versions(
+    dialog: SettingsPage, versions: list[str], latest_version: str = ""
+) -> None:
+    combo: ComboBox | None = getattr(dialog, "_cb_argos_version", None)
+    if combo is None:
+        return
+    current = str(
+        combo.currentData()
+        or dialog.s.get("argos_runtime_version", "latest")
+        or "latest"
+    )
+    combo.blockSignals(True)
+    try:
+        combo.clear()
+        combo.addItem("Latest", userData="latest")
+        seen: set[str] = {"latest"}
+        for ver in versions:
+            cleaned = ver.strip()
+            if not cleaned or cleaned in seen:
+                continue
+            seen.add(cleaned)
+            label = f"{cleaned} (latest)" if latest_version and cleaned == latest_version else cleaned
+            combo.addItem(label, userData=cleaned)
+        if current not in seen:
+            combo.addItem(current, userData=current)
+        combo.setCurrentIndex(max(0, combo.findData(current)))
+    finally:
+        combo.blockSignals(False)
+
+
+def apply_argos_versions(dialog: SettingsPage, payload: dict[str, object]) -> None:
+    """Apply fetched Argos Translate versions on the UI thread."""
+    raw_versions = payload.get("versions", [])
+    versions = [str(v) for v in raw_versions if isinstance(v, str)] if isinstance(raw_versions, list) else []
+    latest = str(payload.get("latest", "")).strip()
+    if versions:
+        _populate_argos_versions(dialog, versions, latest_version=latest)
+
+
+def _on_argos_version_changed(dialog: SettingsPage) -> None:
+    combo: ComboBox | None = getattr(dialog, "_cb_argos_version", None)
+    if combo is None:
+        return
+    selected = str(combo.currentData() or "latest")
+    dialog.s.set("argos_runtime_version", selected)
+
+
 def collect_argos_info(dialog: SettingsPage) -> dict[str, object]:
     """Collect Argos Translate informational data off the UI thread."""
     raw_configured_dir = normalize_argos_package_dir_setting(
@@ -136,6 +239,7 @@ def collect_argos_info(dialog: SettingsPage) -> dict[str, object]:
     package_dir = argos_package_dir_from_setting(raw_configured_dir)
     custom_dir = _argos_runtime_custom_dir(dialog)
     runtime_ready = argos_runtime_ready(custom_dir)
+    installed_version = installed_argos_runtime_version(custom_dir) if runtime_ready else ""
     installed_pairs: set[tuple[str, str]] = set()
     installed_count = 0
     if runtime_ready:
@@ -150,6 +254,7 @@ def collect_argos_info(dialog: SettingsPage) -> dict[str, object]:
         "size_bytes": size_bytes,
         "installed_pairs": installed_pairs,
         "runtime_ready": runtime_ready,
+        "installed_version": installed_version,
         "runtime_dir": str(argos_runtime_directory(custom_dir)),
     }
 
@@ -168,18 +273,20 @@ def apply_argos_info(dialog: SettingsPage, payload: dict[str, object]) -> None:
 
     dialog._lbl_argos_status.setText(f"Installed language packs: {installed_count}")
     ready = bool(payload.get("runtime_ready", False))
+    installed_version = str(payload.get("installed_version", "")).strip()
     if ready:
         dialog._argos_runtime_error = ""
     runtime_error = str(getattr(dialog, "_argos_runtime_error", "") or "").strip()
     if runtime_error:
         dialog._lbl_argos_runtime_status.setText(f"Error: {runtime_error}")
+    elif ready and installed_version:
+        dialog._lbl_argos_runtime_status.setText(f"Installed (v{installed_version})")
     else:
         dialog._lbl_argos_runtime_status.setText("Installed" if ready else "Not installed")
     dialog._lbl_argos_runtime_path.setText(str(payload.get("runtime_dir", "")))
     dialog._btn_argos_install_runtime.setText("Reinstall Runtime" if ready else "Install Runtime")
     dialog._btn_argos_uninstall_runtime.setEnabled(ready)
     dialog._btn_argos_load_index.setEnabled(ready)
-    dialog._btn_argos_install_all.setEnabled(ready)
     dialog._btn_argos_cancel.setEnabled(
         bool(getattr(dialog, "_argos_install_process", None))
     )
@@ -200,6 +307,11 @@ def apply_argos_info(dialog: SettingsPage, payload: dict[str, object]) -> None:
         )
     dialog._argos_installed_pairs = installed_pairs
     refresh_argos_table_install_state(dialog)
+    if ready and not getattr(dialog, "_argos_packages", []):
+        loading: set[str] = getattr(dialog, "_translation_section_loading", set())
+        loaded: set[str] = getattr(dialog, "_translation_section_loaded", set())
+        if "argos_index" not in loading and "argos_index" not in loaded:
+            _trigger_argos_index_refresh(dialog)
 
 
 def collect_argos_package_index(dialog: SettingsPage) -> dict[str, object]:
@@ -223,14 +335,17 @@ def collect_argos_package_index(dialog: SettingsPage) -> dict[str, object]:
         for item in result.get("packages", [])
         if isinstance(item, dict)
     ]
-    info = run_argos_operation(
-        "info",
-        package_dir=_argos_package_dir(dialog),
-        custom_directory=custom_dir,
-    )
+    raw_pairs = result.get("pairs")
+    if not isinstance(raw_pairs, list):
+        info = run_argos_operation(
+            "info",
+            package_dir=_argos_package_dir(dialog),
+            custom_directory=custom_dir,
+        )
+        raw_pairs = info.get("pairs", [])
     installed_pairs = {
         (str(pair[0]), str(pair[1]))
-        for pair in info.get("pairs", [])
+        for pair in raw_pairs
         if isinstance(pair, list) and len(pair) == 2
     }
     return {
@@ -415,18 +530,23 @@ def set_argos_busy(
     runtime_dependent = {
         "_btn_argos_uninstall_runtime",
         "_btn_argos_load_index",
-        "_btn_argos_install_all",
+        "_btn_argos_download_selected",
+        "_btn_argos_delete_all",
+        "_btn_argos_select_all",
     }
     for widget_name in (
         "_btn_argos_refresh",
         "_btn_argos_load_index",
-        "_btn_argos_install_all",
+        "_btn_argos_download_selected",
+        "_btn_argos_delete_all",
+        "_btn_argos_select_all",
         "_btn_argos_open_dir",
         "_btn_argos_browse_dir",
         "_btn_argos_install_runtime",
+        "_btn_argos_check_updates",
         "_btn_argos_uninstall_runtime",
-        "_btn_argos_browse_runtime_dir",
         "_btn_argos_open_runtime_dir",
+        "_cb_argos_version",
         "_le_argos_search",
         "_tbl_argos_packs",
     ):
@@ -438,6 +558,8 @@ def set_argos_busy(
         cancel_btn.setEnabled(
             busy and bool(getattr(dialog, "_argos_install_process", None))
         )
+    if not busy:
+        _update_argos_pack_action_buttons(dialog)
     if status_text:
         dialog._lbl_argos_install_runtime.setText(status_text)
 
@@ -448,16 +570,21 @@ def set_argos_runtime_busy(dialog: SettingsPage, busy: bool, status_text: str = 
     runtime_dependent = {
         "_btn_argos_uninstall_runtime",
         "_btn_argos_load_index",
-        "_btn_argos_install_all",
+        "_btn_argos_download_selected",
+        "_btn_argos_delete_all",
+        "_btn_argos_select_all",
     }
     for widget_name in (
         "_btn_argos_install_runtime",
+        "_btn_argos_check_updates",
         "_btn_argos_uninstall_runtime",
-        "_btn_argos_browse_runtime_dir",
         "_btn_argos_open_runtime_dir",
+        "_cb_argos_version",
         "_btn_argos_refresh",
         "_btn_argos_load_index",
-        "_btn_argos_install_all",
+        "_btn_argos_download_selected",
+        "_btn_argos_delete_all",
+        "_btn_argos_select_all",
         "_btn_argos_open_dir",
         "_btn_argos_browse_dir",
         "_le_argos_search",
@@ -474,6 +601,8 @@ def set_argos_runtime_busy(dialog: SettingsPage, busy: bool, status_text: str = 
         dialog._btn_argos_cancel.setEnabled(
             bool(getattr(dialog, "_argos_install_process", None))
         )
+    if not busy:
+        _update_argos_pack_action_buttons(dialog)
     if status_text:
         dialog._lbl_argos_runtime_status.setText(status_text)
 
@@ -492,7 +621,9 @@ def _on_argos_runtime_progress(dialog: SettingsPage, message: str) -> None:
     _append_argos_console(dialog, message)
 
 
-def _finish_argos_runtime(dialog: SettingsPage, error: str) -> None:
+def _finish_argos_runtime(
+    dialog: SettingsPage, action: str, error: str, payload: object = None
+) -> None:
     dialog._argos_runtime_worker = None
     dialog._argos_runtime_cancel_enabled = False
     if error:
@@ -505,6 +636,49 @@ def _finish_argos_runtime(dialog: SettingsPage, error: str) -> None:
         refresh_translation_runtime(dialog)
         return
     dialog._argos_runtime_error = ""
+    if action == "check_updates" and isinstance(payload, dict):
+        apply_argos_versions(
+            dialog,
+            {
+                "versions": payload.get("available_versions", []),
+                "latest": payload.get("latest_version", ""),
+            },
+        )
+        installed_ver = str(payload.get("installed_version", "")).strip()
+        latest_ver = str(payload.get("latest_version", "")).strip()
+        target_ver = str(payload.get("target_version", "")).strip()
+        if not installed_ver:
+            summary = f"Not installed · Latest compatible version: v{latest_ver}"
+        elif payload.get("update_available"):
+            summary = f"Update available: v{installed_ver} → v{target_ver}"
+        else:
+            summary = f"Up to date (v{installed_ver})"
+        set_argos_runtime_busy(dialog, False, summary)
+        _append_argos_console(dialog, f"✓ {summary}")
+        return
+    if action == "uninstall_packs":
+        raw_removed = payload.get("removed", 0) if isinstance(payload, dict) else 0
+        removed = int(raw_removed) if isinstance(raw_removed, int | float | str) else 0
+        summary = f"Removed {removed} Argos language pack(s)."
+        set_argos_runtime_busy(dialog, False, summary)
+        _append_argos_console(dialog, f"✓ {summary}")
+        dialog._lbl_argos_install_runtime.setText(summary)
+        dialog.controller.invalidate_translation_backend_languages("Argos Translate")
+        if dialog.controller.local_libretranslate_enabled():
+            dialog.controller.stop_local_libretranslate_server()
+            from screen_translate.ui.pages.settings.translation import _start_translation_section_load
+
+            from .libre import collect_libre_local_info
+
+            _start_translation_section_load(
+                dialog, "libre_info", lambda: collect_libre_local_info(dialog)
+            )
+        dialog.controller.invalidate_translation_backend_languages("LibreTranslate")
+        _trigger_argos_info_refresh(dialog)
+        _trigger_argos_index_refresh(dialog)
+        refresh_translation_runtime(dialog)
+        return
+
     installed = argos_runtime_ready(_argos_runtime_custom_dir(dialog))
     summary = "Argos runtime installed successfully." if installed else "Argos runtime uninstalled."
     set_argos_runtime_busy(dialog, False, summary)
@@ -521,26 +695,57 @@ def _finish_argos_runtime(dialog: SettingsPage, error: str) -> None:
     refresh_translation_runtime(dialog)
 
 
-def _start_argos_runtime_operation(dialog: SettingsPage, action: str) -> None:
+def _selected_argos_version(dialog: SettingsPage) -> str:
+    combo: ComboBox | None = getattr(dialog, "_cb_argos_version", None)
+    if combo is not None:
+        return str(combo.currentData() or "latest")
+    return str(dialog.s.get("argos_runtime_version", "latest") or "latest")
+
+
+def _start_argos_runtime_operation(
+    dialog: SettingsPage,
+    action: str,
+    *,
+    pairs: list[tuple[str, str]] | None = None,
+    remove_all: bool = False,
+) -> None:
     dialog._argos_runtime_error = ""
     worker = _ArgosRuntimeWorker(
         action,
         _argos_runtime_custom_dir(dialog),
         str(dialog.s.get("uv_mode", "auto")),
         str(dialog.s.get("uv_directory", "")),
+        version=_selected_argos_version(dialog),
+        package_dir=_argos_package_dir(dialog),
+        pairs=pairs,
+        remove_all=remove_all,
     )
     worker.signals.progress.connect(lambda msg: _on_argos_runtime_progress(dialog, msg))
-    worker.signals.finished.connect(lambda error: _finish_argos_runtime(dialog, error))
+    worker.signals.finished.connect(
+        lambda act, error, payload: _finish_argos_runtime(dialog, act, error, payload)
+    )
     dialog._argos_runtime_worker = worker
-    dialog._argos_runtime_cancel_enabled = action == "install"
-    backend = dialog.controller._backends.get("Argos Translate")
-    close = getattr(backend, "close", None)
-    if callable(close):
-        close()
-    start_msg = "Preparing Argos runtime…" if action == "install" else "Removing Argos runtime…"
+    dialog._argos_runtime_cancel_enabled = action in {"install", "check_updates"}
+    if action in {"install", "uninstall", "uninstall_packs"}:
+        backend = dialog.controller._backends.get("Argos Translate")
+        close = getattr(backend, "close", None)
+        if callable(close):
+            close()
+    start_messages = {
+        "install": "Preparing Argos runtime…",
+        "uninstall": "Removing Argos runtime…",
+        "check_updates": "Checking PyPI for Argos Translate updates…",
+        "uninstall_packs": "Removing selected Argos language pack(s)…",
+    }
+    start_msg = start_messages.get(action, "Running Argos runtime operation…")
     set_argos_runtime_busy(dialog, True, start_msg)
     _append_argos_console(dialog, start_msg)
     dialog.controller._pool.start(worker)
+
+
+def check_argos_updates_from_settings(dialog: SettingsPage) -> None:
+    """Check PyPI for compatible Argos Translate runtime updates."""
+    _start_argos_runtime_operation(dialog, "check_updates")
 
 
 def cancel_argos_runtime_operation(dialog: SettingsPage) -> None:
@@ -585,42 +790,6 @@ def uninstall_argos_runtime_from_settings(dialog: SettingsPage) -> None:
     box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
     if box.exec() == QMessageBox.StandardButton.Yes:
         _start_argos_runtime_operation(dialog, "uninstall")
-
-
-def browse_argos_runtime_dir(dialog: SettingsPage) -> None:
-    """Choose the parent directory for the managed Argos runtime."""
-    current = str(argos_runtime_directory(_argos_runtime_custom_dir(dialog)).parent)
-    chosen = QFileDialog.getExistingDirectory(dialog, "Choose Argos Runtime Directory", current)
-    if chosen:
-        old_runtime = argos_runtime_directory(_argos_runtime_custom_dir(dialog))
-        new_runtime = argos_runtime_directory(chosen)
-        if paths_equivalent(old_runtime, new_runtime):
-            dialog.s.set("argos_runtime_directory", chosen)
-            dialog._lbl_argos_runtime_path.setText(str(new_runtime))
-            refresh_translation_runtime(dialog)
-            return
-        if directory_has_content(old_runtime):
-            if not confirm_directory_move(
-                dialog,
-                title="Move Argos Runtime",
-                subject="The managed Argos Python runtime",
-                source=old_runtime,
-                destination=new_runtime,
-            ):
-                return
-            try:
-                backend = dialog.controller._backends.get("Argos Translate")
-                close = getattr(backend, "close", None)
-                if callable(close):
-                    close()
-                move_directory_contents(old_runtime, new_runtime)
-            except Exception as exc:
-                dialog._lbl_argos_runtime_status.setText(f"Could not move Argos runtime: {exc}")
-                return
-        dialog.s.set("argos_runtime_directory", chosen)
-        dialog._lbl_argos_runtime_path.setText(str(new_runtime))
-        _trigger_argos_info_refresh(dialog)
-        refresh_translation_runtime(dialog)
 
 
 def open_argos_runtime_dir(dialog: SettingsPage) -> None:
@@ -784,52 +953,197 @@ def install_argos_table_pack(
     start_argos_install(dialog, [(from_code, to_code)])
 
 
-def install_all_argos_packs(dialog: SettingsPage) -> None:
-    """Install every Argos language pack shown in the package table."""
-    packages = getattr(dialog, "_argos_packages", [])
+def download_selected_argos_packs(dialog: SettingsPage) -> None:
+    """Install the Argos language packs checked in the package table."""
+    checked: set[tuple[str, str]] = getattr(dialog, "_argos_checked_pairs", set())
+    selected = sorted((src, tgt) for src, tgt in checked if src and tgt)
+    if not selected:
+        dialog._lbl_argos_install_runtime.setText(
+            "Select at least one language pack to download."
+        )
+        return
+    start_argos_install(dialog, selected)
+
+
+def _delete_argos_pack(dialog: SettingsPage, from_code: str, to_code: str) -> None:
+    """Confirm and uninstall one installed Argos language pack."""
+    box = MessageBox(
+        "Delete Argos language pack?",
+        f"Delete the installed Argos language pack for {from_code} → {to_code}?",
+        dialog.window(),
+    )
+    box.yesButton.setText("Delete")
+    box.cancelButton.setText("Cancel")
+    if box.exec():
+        _start_argos_runtime_operation(
+            dialog, "uninstall_packs", pairs=[(from_code, to_code)]
+        )
+
+
+def delete_all_argos_packs(dialog: SettingsPage) -> None:
+    """Confirm and uninstall all installed Argos language packs."""
     installed_pairs: set[tuple[str, str]] = getattr(
         dialog, "_argos_installed_pairs", set()
     )
-    pairs = [
-        (
-            str(getattr(pkg, "from_code", "")).strip(),
-            str(getattr(pkg, "to_code", "")).strip(),
+    if not installed_pairs:
+        dialog._lbl_argos_install_runtime.setText("No installed Argos language packs to delete.")
+        return
+    box = MessageBox(
+        "Delete all Argos language packs?",
+        f"Delete all {len(installed_pairs)} installed Argos language pack(s)?",
+        dialog.window(),
+    )
+    box.yesButton.setText("Delete all")
+    box.cancelButton.setText("Cancel")
+    if box.exec():
+        _start_argos_runtime_operation(dialog, "uninstall_packs", remove_all=True)
+
+
+def _visible_checkable_argos_pairs(dialog: SettingsPage) -> list[tuple[str, str]]:
+    table: TableWidget | None = getattr(dialog, "_tbl_argos_packs", None)
+    if table is None:
+        return []
+    pairs: list[tuple[str, str]] = []
+    for row in range(table.rowCount()):
+        if table.isRowHidden(row):
+            continue
+        check_item = table.item(row, 0)
+        from_item = table.item(row, 1)
+        to_item = table.item(row, 2)
+        if check_item is None or from_item is None or to_item is None:
+            continue
+        if not (check_item.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+            continue
+        pairs.append((from_item.text(), to_item.text()))
+    return pairs
+
+
+def _update_argos_pack_action_buttons(dialog: SettingsPage) -> None:
+    table: TableWidget | None = getattr(dialog, "_tbl_argos_packs", None)
+    ready = argos_runtime_ready(_argos_runtime_custom_dir(dialog))
+    checked: set[tuple[str, str]] = getattr(dialog, "_argos_checked_pairs", set())
+    installed_pairs: set[tuple[str, str]] = getattr(
+        dialog, "_argos_installed_pairs", set()
+    )
+    visible_checkable = _visible_checkable_argos_pairs(dialog)
+    has_downloadable = False
+    if table is not None:
+        for row in range(table.rowCount()):
+            item = table.item(row, 0)
+            if item is not None and (item.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+                has_downloadable = True
+                break
+    all_selected = bool(visible_checkable) and all(
+        pair in checked for pair in visible_checkable
+    )
+    select_all_btn = getattr(dialog, "_btn_argos_select_all", None)
+    if select_all_btn is not None:
+        select_all_btn.setText("Clear selection" if all_selected else "Select all")
+        select_all_btn.setEnabled(ready and bool(visible_checkable))
+    download_btn = getattr(dialog, "_btn_argos_download_selected", None)
+    if download_btn is not None:
+        download_btn.setText(
+            "Download selected packs" if has_downloadable else "No packs to download"
         )
-        for pkg in packages
-        if (
-            str(getattr(pkg, "from_code", "")).strip(),
-            str(getattr(pkg, "to_code", "")).strip(),
-        )
-        not in installed_pairs
-    ]
-    pairs = [(src, tgt) for src, tgt in pairs if src and tgt]
-    start_argos_install(dialog, pairs)
+        download_btn.setEnabled(ready and has_downloadable)
+    delete_btn = getattr(dialog, "_btn_argos_delete_all", None)
+    if delete_btn is not None:
+        delete_btn.setEnabled(ready and bool(installed_pairs))
+
+
+def _toggle_select_all_argos_packs(dialog: SettingsPage) -> None:
+    checked: set[tuple[str, str]] = getattr(dialog, "_argos_checked_pairs", set())
+    dialog._argos_checked_pairs = checked
+    visible = _visible_checkable_argos_pairs(dialog)
+    if visible and all(pair in checked for pair in visible):
+        checked.difference_update(visible)
+    else:
+        checked.update(visible)
+    refresh_argos_table_install_state(dialog)
+
+
+def _on_argos_table_item_changed(dialog: SettingsPage, item: QTableWidgetItem) -> None:
+    if item.column() != 0:
+        return
+    table: TableWidget | None = getattr(dialog, "_tbl_argos_packs", None)
+    if table is None:
+        return
+    from_item = table.item(item.row(), 1)
+    to_item = table.item(item.row(), 2)
+    if from_item is None or to_item is None:
+        return
+    pair = (from_item.text(), to_item.text())
+    checked: set[tuple[str, str]] = getattr(dialog, "_argos_checked_pairs", set())
+    dialog._argos_checked_pairs = checked
+    if item.checkState() == Qt.CheckState.Checked:
+        checked.add(pair)
+    else:
+        checked.discard(pair)
+    _update_argos_pack_action_buttons(dialog)
 
 
 def refresh_argos_table_install_state(dialog: SettingsPage) -> None:
-    """Refresh installed-state labels and action cell styling in the Argos packages table."""
+    """Refresh checkbox, status, and action cell controls in the Argos packages table."""
     table: TableWidget | None = getattr(dialog, "_tbl_argos_packs", None)
     if table is None:
         return
     installed_pairs: set[tuple[str, str]] = getattr(
         dialog, "_argos_installed_pairs", set()
     )
+    checked_pairs: set[tuple[str, str]] = getattr(
+        dialog, "_argos_checked_pairs", set()
+    )
+    checked_pairs.difference_update(installed_pairs)
     accent = themeColor()
-    disabled_brush = QBrush(QColor(128, 128, 128))
     accent_brush = QBrush(accent)
-    for row in range(table.rowCount()):
-        source_item = table.item(row, 0)
-        target_item = table.item(row, 1)
-        status_item = table.item(row, 2)
-        action_item = table.item(row, 3)
-        if source_item is None or target_item is None or status_item is None or action_item is None:
-            continue
-        pair = (source_item.text(), target_item.text())
-        installed = pair in installed_pairs
-        status_item.setText("Installed" if installed else "Available")
-        action_item.setText("Installed" if installed else "Install")
-        action_item.setForeground(disabled_brush if installed else accent_brush)
-        action_item.setData(Qt.ItemDataRole.UserRole, not installed)
+    delete_icon = load_qta_icon("mdi6.delete-outline") if installed_pairs else None
+    was_blocked = table.blockSignals(True)
+    try:
+        for row in range(table.rowCount()):
+            check_item = table.item(row, 0)
+            source_item = table.item(row, 1)
+            target_item = table.item(row, 2)
+            status_item = table.item(row, 3)
+            action_item = table.item(row, 4)
+            if (
+                check_item is None
+                or source_item is None
+                or target_item is None
+                or status_item is None
+                or action_item is None
+            ):
+                continue
+            pair = (source_item.text(), target_item.text())
+            installed = pair in installed_pairs
+            if installed:
+                check_item.setFlags(Qt.ItemFlag.NoItemFlags)
+                check_item.setCheckState(Qt.CheckState.Unchecked)
+            else:
+                check_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+                check_item.setCheckState(
+                    Qt.CheckState.Checked if pair in checked_pairs else Qt.CheckState.Unchecked
+                )
+            status_item.setText("Installed" if installed else "Available")
+            if installed:
+                action_item.setText("")
+                action_item.setData(Qt.ItemDataRole.UserRole, False)
+                delete_button = ToolButton(delete_icon, table)
+                delete_button.setFixedSize(28, 28)
+                delete_button.setToolTip("Delete this installed language pack")
+                delete_button.clicked.connect(
+                    lambda _checked=False, src=pair[0], tgt=pair[1]: _delete_argos_pack(
+                        dialog, src, tgt
+                    )
+                )
+                table.setCellWidget(row, 4, delete_button)
+            else:
+                table.removeCellWidget(row, 4)
+                action_item.setText("Install")
+                action_item.setForeground(accent_brush)
+                action_item.setData(Qt.ItemDataRole.UserRole, True)
+    finally:
+        table.blockSignals(was_blocked)
+    _update_argos_pack_action_buttons(dialog)
 
 
 def filter_argos_packages_table(dialog: SettingsPage, text: str = "") -> None:
@@ -843,7 +1157,7 @@ def filter_argos_packages_table(dialog: SettingsPage, text: str = "") -> None:
     try:
         for row in range(table.rowCount()):
             values: list[str] = []
-            for column in range(3):
+            for column in (1, 2, 3):
                 item = table.item(row, column)
                 if item is not None:
                     values.append(item.text())
@@ -851,18 +1165,19 @@ def filter_argos_packages_table(dialog: SettingsPage, text: str = "") -> None:
             table.setRowHidden(row, bool(needle) and needle not in haystack)
     finally:
         table.setUpdatesEnabled(was_updates_enabled)
+    _update_argos_pack_action_buttons(dialog)
 
 
 def _on_argos_table_cell_clicked(dialog: SettingsPage, row: int, column: int) -> None:
-    """Handle clicks on the lightweight Install cell in column 3."""
-    if column != 3:
+    """Handle clicks on the lightweight Install cell in column 4."""
+    if column != 4:
         return
     table: TableWidget | None = getattr(dialog, "_tbl_argos_packs", None)
     if table is None:
         return
-    src_item = table.item(row, 0)
-    tgt_item = table.item(row, 1)
-    act_item = table.item(row, 3)
+    src_item = table.item(row, 1)
+    tgt_item = table.item(row, 2)
+    act_item = table.item(row, 4)
     if src_item is None or tgt_item is None or act_item is None:
         return
     if not bool(act_item.data(Qt.ItemDataRole.UserRole)):
@@ -871,7 +1186,7 @@ def _on_argos_table_cell_clicked(dialog: SettingsPage, row: int, column: int) ->
 
 
 def rebuild_argos_packages_table(dialog: SettingsPage) -> None:
-    """Rebuild the Argos language-packs table cleanly with lightweight items."""
+    """Rebuild the Argos language-packs table cleanly with OCR-style checkboxes and actions."""
     table: TableWidget | None = getattr(dialog, "_tbl_argos_packs", None)
     if table is None:
         return
@@ -880,23 +1195,36 @@ def rebuild_argos_packages_table(dialog: SettingsPage) -> None:
     sorting = table.isSortingEnabled()
     table.setUpdatesEnabled(False)
     table.setSortingEnabled(False)
+    was_blocked = table.blockSignals(True)
     try:
         table.setRowCount(len(packages))
         for row, pkg in enumerate(packages):
             from_code = str(getattr(pkg, "from_code", "")).strip()
             to_code = str(getattr(pkg, "to_code", "")).strip()
-            table.setItem(row, 0, QTableWidgetItem(from_code))
-            table.setItem(row, 1, QTableWidgetItem(to_code))
-            table.setItem(row, 2, QTableWidgetItem(""))
+            check_item = QTableWidgetItem()
+            check_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+            check_item.setCheckState(Qt.CheckState.Unchecked)
+            from_item = QTableWidgetItem(from_code)
+            from_item.setData(Qt.ItemDataRole.UserRole, (from_code, to_code))
+            from_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            to_item = QTableWidgetItem(to_code)
+            to_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            status_item = QTableWidgetItem("")
+            status_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
             action_item = QTableWidgetItem("Install")
             action_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            table.setItem(row, 3, action_item)
+            table.setItem(row, 0, check_item)
+            table.setItem(row, 1, from_item)
+            table.setItem(row, 2, to_item)
+            table.setItem(row, 3, status_item)
+            table.setItem(row, 4, action_item)
 
         refresh_argos_table_install_state(dialog)
         search_widget = getattr(dialog, "_le_argos_search", None)
         search_text = search_widget.text() if isinstance(search_widget, LineEdit) else ""
         filter_argos_packages_table(dialog, search_text)
     finally:
+        table.blockSignals(was_blocked)
         table.setSortingEnabled(sorting)
         table.setUpdatesEnabled(True)
 
@@ -994,14 +1322,24 @@ def build_argos_section(dialog: SettingsPage) -> QWidget:
     )
     runtime_form.addRow("Status:", dialog._lbl_argos_runtime_status)
     runtime_form.addRow("Runtime directory:", dialog._lbl_argos_runtime_path)
+    dialog._cb_argos_version = ComboBox()
+    dialog._cb_argos_version.setObjectName("argos_runtime_version")
+    cached_versions, cached_latest, _ = read_cached_versions("Argos Translate")
+    _populate_argos_versions(dialog, cached_versions or [ARGOS_VERSION], latest_version=cached_latest)
+    saved_version = str(dialog.s.get("argos_runtime_version", "latest") or "latest")
+    if dialog._cb_argos_version.findData(saved_version) < 0:
+        dialog._cb_argos_version.addItem(saved_version, userData=saved_version)
+    dialog._cb_argos_version.setCurrentIndex(max(0, dialog._cb_argos_version.findData(saved_version)))
+    dialog._cb_argos_version.currentIndexChanged.connect(lambda _idx: _on_argos_version_changed(dialog))
+    runtime_form.addRow("Version:", dialog._cb_argos_version)
     runtime_buttons = QHBoxLayout()
     dialog._btn_argos_install_runtime = PushButton("Install Runtime")
     dialog._btn_argos_install_runtime.clicked.connect(lambda: install_argos_runtime_from_settings(dialog))
+    dialog._btn_argos_check_updates = PushButton("Check for updates")
+    dialog._btn_argos_check_updates.clicked.connect(lambda: check_argos_updates_from_settings(dialog))
     dialog._btn_argos_uninstall_runtime = PushButton("Uninstall Runtime")
     dialog._btn_argos_uninstall_runtime.setEnabled(False)
     dialog._btn_argos_uninstall_runtime.clicked.connect(lambda: uninstall_argos_runtime_from_settings(dialog))
-    dialog._btn_argos_browse_runtime_dir = PushButton("Browse")
-    dialog._btn_argos_browse_runtime_dir.clicked.connect(lambda: browse_argos_runtime_dir(dialog))
     dialog._btn_argos_open_runtime_dir = PushButton("Open Folder")
     dialog._btn_argos_open_runtime_dir.clicked.connect(lambda: open_argos_runtime_dir(dialog))
     dialog._btn_argos_runtime_cancel = PushButton("Cancel")
@@ -1009,8 +1347,8 @@ def build_argos_section(dialog: SettingsPage) -> QWidget:
     dialog._btn_argos_runtime_cancel.clicked.connect(lambda: cancel_argos_runtime_operation(dialog))
     for button in (
         dialog._btn_argos_install_runtime,
+        dialog._btn_argos_check_updates,
         dialog._btn_argos_uninstall_runtime,
-        dialog._btn_argos_browse_runtime_dir,
         dialog._btn_argos_open_runtime_dir,
         dialog._btn_argos_runtime_cancel,
     ):
@@ -1020,12 +1358,13 @@ def build_argos_section(dialog: SettingsPage) -> QWidget:
     runtime_form.addRow(dialog._argos_runtime_console)
     layout.addWidget(runtime_group)
 
+    dialog._argos_checked_pairs = set()
     grp_argos_manage, fl_argos_manage = dialog._group_form(
         "Manage Argos Language Packs"
     )
     lbl_manage = BodyLabel(
-        "Use the Argos package index to install offline translation packs for the "
-        "direct Argos backend. Search the table below and install packs from the action column."
+        "Use the Argos package index to download or delete offline translation packs for the "
+        "direct Argos backend. Select packs or click Install / Delete in the table below."
     )
     lbl_manage.setWordWrap(True)
     fl_argos_manage.addRow(lbl_manage)
@@ -1041,22 +1380,38 @@ def build_argos_section(dialog: SettingsPage) -> QWidget:
     dialog._le_argos_search.textChanged.connect(
         lambda text: filter_argos_packages_table(dialog, text)
     )
-    fl_argos_manage.addRow("Search:", dialog._le_argos_search)
+    search_row = QHBoxLayout()
+    search_row.setContentsMargins(0, 0, 0, 0)
+    search_row.addWidget(dialog._le_argos_search, 1)
+    dialog._btn_argos_select_all = PushButton("Select all")
+    dialog._btn_argos_select_all.setEnabled(False)
+    dialog._btn_argos_select_all.clicked.connect(
+        lambda: _toggle_select_all_argos_packs(dialog)
+    )
+    search_row.addWidget(dialog._btn_argos_select_all)
+    fl_argos_manage.addRow("Search:", search_row)
 
     button_row = QHBoxLayout()
     dialog._btn_argos_load_index = PushButton("Refresh Package Index")
     dialog._btn_argos_load_index.clicked.connect(
         lambda: _trigger_argos_index_refresh(dialog)
     )
-    dialog._btn_argos_install_all = PushButton("Install All Packs")
-    dialog._btn_argos_install_all.clicked.connect(
-        lambda: install_all_argos_packs(dialog)
+    dialog._btn_argos_download_selected = PushButton("Download selected packs")
+    dialog._btn_argos_download_selected.setEnabled(False)
+    dialog._btn_argos_download_selected.clicked.connect(
+        lambda: download_selected_argos_packs(dialog)
+    )
+    dialog._btn_argos_delete_all = PushButton("Delete installed packs")
+    dialog._btn_argos_delete_all.setEnabled(False)
+    dialog._btn_argos_delete_all.clicked.connect(
+        lambda: delete_all_argos_packs(dialog)
     )
     dialog._btn_argos_cancel = PushButton("Stop Download")
     dialog._btn_argos_cancel.setEnabled(False)
     dialog._btn_argos_cancel.clicked.connect(lambda: cancel_argos_install(dialog))
     button_row.addWidget(dialog._btn_argos_load_index)
-    button_row.addWidget(dialog._btn_argos_install_all)
+    button_row.addWidget(dialog._btn_argos_download_selected)
+    button_row.addWidget(dialog._btn_argos_delete_all)
     button_row.addWidget(dialog._btn_argos_cancel)
     button_row.addStretch(1)
     fl_argos_manage.addRow(button_row)
@@ -1071,21 +1426,26 @@ def build_argos_section(dialog: SettingsPage) -> QWidget:
     dialog._tbl_argos_packs = TableWidget()
     dialog._tbl_argos_packs.setBorderVisible(True)
     dialog._tbl_argos_packs.setBorderRadius(8)
+    dialog._tbl_argos_packs.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
     dialog._tbl_argos_packs.setEditTriggers(TableWidget.EditTrigger.NoEditTriggers)
     dialog._tbl_argos_packs.setRowCount(0)
-    dialog._tbl_argos_packs.setColumnCount(4)
+    dialog._tbl_argos_packs.setColumnCount(5)
     dialog._tbl_argos_packs.setHorizontalHeaderLabels(
-        ["From", "To", "Status", "Action"]
+        ["Download", "From", "To", "Status", "Action"]
     )
     dialog._tbl_argos_packs.verticalHeader().setVisible(False)
     header = dialog._tbl_argos_packs.horizontalHeader()
     header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
     header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
     header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-    header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+    header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+    header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
     dialog._tbl_argos_packs.setMinimumHeight(440)
     dialog._tbl_argos_packs.cellClicked.connect(
         lambda row, col: _on_argos_table_cell_clicked(dialog, row, col)
+    )
+    dialog._tbl_argos_packs.itemChanged.connect(
+        lambda item: _on_argos_table_item_changed(dialog, item)
     )
     layout.addWidget(grp_argos_manage)
     layout.addWidget(dialog._tbl_argos_packs, 1)
