@@ -138,7 +138,7 @@ def fetch_available_unlimited_ocr_versions(cancel: threading.Event | None = None
     if UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS not in result:
         result.append(UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS)
     if result:
-        write_cached_versions(UNLIMITED_OCR_ENGINE, result, latest=result[0])
+        write_cached_versions(UNLIMITED_OCR_ENGINE, result, latest_version=result[0])
     return result
 
 
@@ -209,9 +209,10 @@ def fetch_unlimited_ocr_models(config: UnlimitedOCRConfig) -> list[str]:
                 found.append(str(entry["id"]).strip())
     else:
         url = "https://huggingface.co/api/models"
+        hf_params: dict[str, str | int] = {"author": "baidu", "search": "Unlimited-OCR", "limit": 20}
         resp = requests.get(
             url,
-            params={"author": "baidu", "search": "Unlimited-OCR", "limit": 20},
+            params=hf_params,
             timeout=15,
             proxies=proxies,
         )
@@ -358,11 +359,7 @@ def install_unlimited_ocr_runtime(
             capture_output=True,
             text=True,
             timeout=20,
-            **(
-                {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
-                if sys.platform == "win32"
-                else {}
-            ),
+            creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if sys.platform == "win32" else 0,
         )
         if probe.stdout.strip():
             progress(probe.stdout.strip())

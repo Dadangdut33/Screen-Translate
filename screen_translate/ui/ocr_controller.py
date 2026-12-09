@@ -848,6 +848,7 @@ class OCRController(QObject):
 
     def download_languages(self, engine: str, languages: list[str]) -> bool:
         """Download selected OCR language packs/models in one serial job."""
+        supported: set[str] | tuple[str, ...]
         if engine == "Tesseract":
             from screen_translate.core.ocr.tesseract_setup import TESSDATA_LANGUAGE_CODES
 
@@ -1034,27 +1035,27 @@ class OCRController(QObject):
             return UnlimitedOCRBackend(self.unlimited_ocr_config()).recognize_with_blocks(image, cancel)
         if engine == VISION_ENGINE:
             target = str(self.settings.get("targetLang", "en"))
-            config = self.vision_config()
+            vision_cfg = self.vision_config()
             if lens:
-                pairs = VisionTranslator(config).translate_blocks(image, selected, target, cancel)
+                pairs = VisionTranslator(vision_cfg).translate_blocks(image, selected, target, cancel)
                 blocks = [blk for blk, _tr in pairs]
                 text = "\n".join(tr for _blk, tr in pairs if tr.strip()).strip()
                 return text, blocks
-            text = VisionTranslator(config).translate(image, selected, target, cancel)
+            text = VisionTranslator(vision_cfg).translate(image, selected, target, cancel)
             return str(text or "").strip(), []
 
         if engine in NEURAL_ENGINES:
-            config = self.config(engine)
-            language = resolve_neural_language(engine, selected, config.language, overrides)
+            neural_cfg = self.config(engine)
+            language = resolve_neural_language(engine, selected, neural_cfg.language, overrides)
             if language is None:
                 raise OCRError(
                     f"Source language '{selected}' is incompatible with {engine}. Set an OCR Key Override."
                 )
             if lens:
-                blocks = self._neural(config).recognize_blocks(image, language, cancel)
+                blocks = self._neural(neural_cfg).recognize_blocks(image, language, cancel)
                 text = "\n".join(b.text for b in blocks if b.text.strip()).strip()
                 return text, list(blocks)
-            text = self._neural(config).recognize(image, language, cancel)
+            text = self._neural(neural_cfg).recognize(image, language, cancel)
             return str(text or "").strip(), []
 
         if engine != "Tesseract":

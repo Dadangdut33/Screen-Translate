@@ -462,17 +462,27 @@ class AppController(QObject):
         )
         backends.append(libre)
 
+        timeout_raw = settings.get("openrouter_timeout", 60)
+        timeout_val = (
+            float(timeout_raw) if isinstance(timeout_raw, int | float | str) else 60.0
+        )
+        raw_custom_languages = settings.get("openrouter_custom_languages", {})
+        custom_languages_val = (
+            raw_custom_languages
+            if isinstance(raw_custom_languages, dict | list | str)
+            else {}
+        )
         openrouter_backend = load_openrouter_backend(
             api_key=str(settings.get("openrouter_api_key", "")),
             base_url=str(settings.get("openrouter_base_url", "https://openrouter.ai/api/v1")),
             model=str(settings.get("openrouter_model", "openrouter/free")),
-            timeout=float(settings.get("openrouter_timeout", 60)),
+            timeout=timeout_val,
             debug_logging=bool(settings.get("openrouter_debug_logging", False)),
             system_prompt_template=str(
                 settings.get("openrouter_system_prompt_template", "")
             ),
             user_prompt_template=str(settings.get("openrouter_user_prompt_template", "{{text}}")),
-            custom_languages=settings.get("openrouter_custom_languages", {}),
+            custom_languages=custom_languages_val,
             proxies=openrouter_proxies,
         )
         backends.append(openrouter_backend)
@@ -2602,7 +2612,9 @@ class AppController(QObject):
 
             if options.keep_full_image and backend not in {"Spectacle", "GNOME Shell"}:
                 normalized_path = output_dir / capture_filename(prefix="snip_capture")
-                pil_image.save(normalized_path)
+                save_fn = getattr(pil_image, "save", None)
+                if callable(save_fn):
+                    save_fn(normalized_path)
                 logger.info("Saved snip capture to %s", normalized_path)
             if mode == "menu" and bool(self.settings.get("snip_show_action_menu", True)):
                 self._show_native_snip_action_menu(pil_image, run_id, task_context=task_context)

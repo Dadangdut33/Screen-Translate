@@ -2385,6 +2385,7 @@ class CaptureWindow(QWidget):
         sy: int = int(self.controller.settings.get("offSetY", 0))
         sw: int = int(self.controller.settings.get("offSetW", 0))
         sh: int = int(self.controller.settings.get("offSetH", 0))
+        stored_region = self.controller.get_capture_region()
         logger.debug(
             "Capture trigger: mode=%s live=%s window_geo=%s mapToGlobal=%s frame_top_left=%s stored_region=%s offsets=(%d,%d,%d,%d) capture_rect=%s screen=%s",
             capture_mode,
@@ -2392,11 +2393,7 @@ class CaptureWindow(QWidget):
             geo.getRect(),
             (global_top_left.x(), global_top_left.y()),
             (frame_top_left.x(), frame_top_left.y()),
-            (
-                self.controller.get_capture_region().getRect()
-                if self.controller.get_capture_region() is not None
-                else None
-            ),
+            stored_region.getRect() if stored_region is not None else None,
             sx,
             sy,
             sw,

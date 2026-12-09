@@ -586,7 +586,7 @@ def installed_tesseract_version(custom_path: str = "", install_dir: str = "") ->
             encoding="utf-8",
             errors="replace",
             timeout=5,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if os.name == "nt" else 0,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):

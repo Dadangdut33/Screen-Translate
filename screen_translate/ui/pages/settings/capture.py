@@ -214,6 +214,10 @@ def build_capture_page(dialog: Any) -> QWidget:
     )
     vl.addWidget(grp_mode)
 
+    def _set_capture_bool(dlg: Any, key: str, value: bool) -> None:
+        dlg.s.set(key, value)
+        refresh_capture_window_ui(dlg)
+
     grp_overlay = SettingsCardGroup("Capture Window Appearance", w)
     grp_overlay.addSettingCards(
         [
@@ -224,9 +228,8 @@ def build_capture_page(dialog: Any) -> QWidget:
                 checked=bool(
                     dialog.s.get("capture_window_show_controls_on_hover", True)
                 ),
-                on_changed=lambda value: (
-                    dialog.s.set("capture_window_show_controls_on_hover", value),
-                    refresh_capture_window_ui(dialog),
+                on_changed=lambda value: _set_capture_bool(
+                    dialog, "capture_window_show_controls_on_hover", value
                 ),
                 parent=grp_overlay,
             ),
@@ -310,15 +313,14 @@ def build_capture_page(dialog: Any) -> QWidget:
     live_output_combo.setCurrentIndex(
         max(0, live_output_combo.findData(saved_live_mode))
     )
-    live_output_combo.currentIndexChanged.connect(
-        lambda _i: (
-            dialog.s.set(
-                "capture_window_live_output_mode",
-                str(live_output_combo.currentData() or "translate"),
-            ),
-            refresh_capture_window_ui(dialog),
+    def _on_live_output_changed(_idx: int) -> None:
+        dialog.s.set(
+            "capture_window_live_output_mode",
+            str(live_output_combo.currentData() or "translate"),
         )
-    )
+        refresh_capture_window_ui(dialog)
+
+    live_output_combo.currentIndexChanged.connect(_on_live_output_changed)
 
     saved_threshold = max(
         1, min(50, int(dialog.s.get("capture_window_live_threshold_pct", 8)))
@@ -392,9 +394,8 @@ def build_capture_page(dialog: Any) -> QWidget:
             title="Show live indicator",
             content="Display a subtle dot indicator inside the capture window while Live Monitoring is active.",
             checked=bool(dialog.s.get("capture_window_live_show_indicator", True)),
-            on_changed=lambda value: (
-                dialog.s.set("capture_window_live_show_indicator", value),
-                refresh_capture_window_ui(dialog),
+            on_changed=lambda value: _set_capture_bool(
+                dialog, "capture_window_live_show_indicator", value
             ),
             parent=grp_live,
         ),
@@ -443,9 +444,8 @@ def build_capture_page(dialog: Any) -> QWidget:
                 "Turn off to let ShareX, OBS Studio, or other recorders capture the overlay while Live Monitoring is active. Turning this off may cause flicker or visual artifacts in the capture window while Live Monitoring is active."
             ),
             checked=bool(dialog.s.get("capture_window_exclude_from_capture", True)),
-            on_changed=lambda value: (
-                dialog.s.set("capture_window_exclude_from_capture", value),
-                refresh_capture_window_ui(dialog),
+            on_changed=lambda value: _set_capture_bool(
+                dialog, "capture_window_exclude_from_capture", value
             ),
             parent=grp_live,
         )

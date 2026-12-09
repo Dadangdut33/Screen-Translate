@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Sequence
 from datetime import datetime
 
 from PyQt6.QtCore import QEvent, QSize, Qt
@@ -235,21 +236,21 @@ class OCRSystemRequirementsCard(QFrame):
 
         self._tables: list[TableWidget] = []
         self._section_labels: list[QLabel] = []
-        table_specs: list[tuple[str, list[tuple[str, ...]]]] = []
+        table_specs: list[tuple[str, Sequence[tuple[str, ...]]]] = []
         if sections:
             for title, sec_rows in sections:
                 table_specs.append((title, list(sec_rows)))
         elif rows:
             table_specs.append(("", list(rows)))
 
-        for title, sec_rows in table_specs:
+        for title, table_rows in table_specs:
             if title:
                 sec_lbl = QLabel(title, self._details)
                 sec_lbl.setObjectName("OCRReqSectionTitle")
                 details_layout.addWidget(sec_lbl)
                 self._section_labels.append(sec_lbl)
 
-            three_col = bool(sec_rows) and len(sec_rows[0]) == 3
+            three_col = bool(table_rows) and len(table_rows[0]) == 3
             tbl = TableWidget(self._details)
             if three_col:
                 tbl.setColumnCount(3)
@@ -257,7 +258,7 @@ class OCRSystemRequirementsCard(QFrame):
             else:
                 tbl.setColumnCount(2)
                 tbl.setHorizontalHeaderLabels(["Specification", "Details"])
-            tbl.setRowCount(len(sec_rows))
+            tbl.setRowCount(len(table_rows))
             tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
             tbl.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
             tbl.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -274,7 +275,7 @@ class OCRSystemRequirementsCard(QFrame):
             if three_col:
                 hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
 
-            for row_idx, entry in enumerate(sec_rows):
+            for row_idx, entry in enumerate(table_rows):
                 spec_item = QTableWidgetItem(entry[0])
                 spec_font = spec_item.font()
                 spec_font.setBold(True)

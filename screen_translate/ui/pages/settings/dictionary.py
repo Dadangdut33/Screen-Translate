@@ -42,6 +42,12 @@ def build_dictionary_page(dialog: Any) -> QWidget:
         )
     )
 
+    def _on_definition_lang_changed(enabled: bool) -> None:
+        dialog.s.set(
+            "dictionary_definition_lang", "native" if enabled else "english"
+        )
+        clear_dictionary_cache()
+
     grp_dict.addSettingCard(
         make_switch_setting_card(
             icon=load_qta_icon("mdi6.book-open-variant"),
@@ -54,12 +60,7 @@ def build_dictionary_page(dialog: Any) -> QWidget:
             .strip()
             .lower()
             == "native",
-            on_changed=lambda enabled: (
-                dialog.s.set(
-                    "dictionary_definition_lang", "native" if enabled else "english"
-                ),
-                clear_dictionary_cache(),
-            ),
+            on_changed=_on_definition_lang_changed,
             parent=grp_dict,
         )
     )

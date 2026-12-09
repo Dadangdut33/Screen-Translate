@@ -7,6 +7,7 @@ import os
 import re
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Any
 
 import pycountry
 import requests
@@ -69,8 +70,8 @@ class OpenRouterBackendConfig:
 
 def _normalize_custom_language_entries(raw: CustomLanguageSetting) -> list[tuple[str, str]]:
     """Parse custom language definitions from settings text."""
+    entries: list[tuple[str, str]] = []
     if isinstance(raw, dict):
-        entries: list[tuple[str, str]] = []
         for code, label in raw.items():
             code_text = str(code).strip()
             label_text = str(label).strip()
@@ -79,7 +80,6 @@ def _normalize_custom_language_entries(raw: CustomLanguageSetting) -> list[tuple
         return entries
 
     if isinstance(raw, list):
-        entries: list[tuple[str, str]] = []
         for row in raw:
             if isinstance(row, dict):
                 code_text = str(row.get("code", "")).strip()
@@ -88,7 +88,6 @@ def _normalize_custom_language_entries(raw: CustomLanguageSetting) -> list[tuple
                     entries.append((code_text, label_text))
         return entries
 
-    entries: list[tuple[str, str]] = []
     parts: list[str] = []
     for block in str(raw).splitlines():
         stripped = block.strip()
@@ -402,7 +401,7 @@ class OpenRouterBackend(TranslationBackend):
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
         }
-        payload = {
+        payload: dict[str, Any] = {
             "model": self._config.model.strip() or "openrouter/free",
             "temperature": 0,
             "messages": [
@@ -452,10 +451,10 @@ class OpenRouterBackend(TranslationBackend):
             raise
         except Exception as exc:
             detail = ""
-            response = getattr(exc, "response", None)
-            if response is not None:
+            err_response = getattr(exc, "response", None)
+            if err_response is not None:
                 try:
-                    detail = response.text.strip()
+                    detail = str(err_response.text).strip()
                 except Exception:
                     detail = ""
             suffix = f" ({detail})" if detail else ""

@@ -10,6 +10,7 @@ import sys
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote, urlparse
 
 from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, QUrl, pyqtSignal, pyqtSlot
@@ -457,11 +458,14 @@ def fetch_repo_contributors_and_commits(
             if not isinstance(item, dict):
                 continue
             sha = str(item.get("sha") or "").strip()
-            commit_obj = item.get("commit") if isinstance(item.get("commit"), dict) else {}
+            raw_commit = item.get("commit")
+            commit_obj: dict[str, Any] = raw_commit if isinstance(raw_commit, dict) else {}
             msg_full = str(commit_obj.get("message") or "").strip()
             subject = msg_full.splitlines()[0].strip() if msg_full else "(no message)"
-            author_obj = commit_obj.get("author") if isinstance(commit_obj.get("author"), dict) else {}
-            gh_author = item.get("author") if isinstance(item.get("author"), dict) else {}
+            raw_author = commit_obj.get("author")
+            author_obj: dict[str, Any] = raw_author if isinstance(raw_author, dict) else {}
+            raw_gh_author = item.get("author")
+            gh_author: dict[str, Any] = raw_gh_author if isinstance(raw_gh_author, dict) else {}
             author_name = str(
                 gh_author.get("login") or author_obj.get("name") or "Unknown"
             ).strip()

@@ -41,7 +41,8 @@ def bind_spin(
     """Create a spin box pre-filled from settings and auto-save on change."""
     sb = SpinBox()
     sb.setRange(min_val, max_val)
-    sb.setValue(int(settings.get(key, 0)))
+    raw_val = settings.get(key, 0)
+    sb.setValue(int(raw_val) if isinstance(raw_val, int | float | str) else 0)
     sb.valueChanged.connect(lambda v: settings.set(key, v))
     return sb
 

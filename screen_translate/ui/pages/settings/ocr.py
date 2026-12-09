@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -392,15 +393,19 @@ class TesseractSettings(QWidget):
             )
         )
 
+        def _bind_tesseract_switch(key: str) -> Callable[[bool], None]:
+            def _on_changed(value: bool) -> None:
+                dialog.s.set(key, value)
+                dialog.controller.reset_ocr_backend()
+
+            return _on_changed
+
         self.psm5_card = make_switch_setting_card(
             icon=load_qta_icon("mdi6.format-text-rotation-angle-up"),
             title="Auto PSM 5 for vertical scripts",
             content="Automatically use a layout mode better suited for vertical text.",
             checked=bool(dialog.s.get("tesseract_psm5_vertical", False)),
-            on_changed=lambda _value: (
-                dialog.s.set("tesseract_psm5_vertical", _value),
-                dialog.controller.reset_ocr_backend(),
-            ),
+            on_changed=_bind_tesseract_switch("tesseract_psm5_vertical"),
             parent=grp_engine,
         )
         self.grayscale_card = make_switch_setting_card(
@@ -408,10 +413,7 @@ class TesseractSettings(QWidget):
             title="Grayscale + autocontrast preprocessing",
             content="Preprocess the image before OCR to improve readability.",
             checked=bool(dialog.s.get("enhance_with_grayscale", False)),
-            on_changed=lambda _value: (
-                dialog.s.set("enhance_with_grayscale", _value),
-                dialog.controller.reset_ocr_backend(),
-            ),
+            on_changed=_bind_tesseract_switch("enhance_with_grayscale"),
             parent=grp_engine,
         )
         self.cv2_contour_card = make_switch_setting_card(
@@ -419,10 +421,7 @@ class TesseractSettings(QWidget):
             title="Use OpenCV contour text detection",
             content="Use OpenCV contour detection to isolate text regions before OCR.",
             checked=bool(dialog.s.get("enhance_with_cv2_contour", False)),
-            on_changed=lambda _value: (
-                dialog.s.set("enhance_with_cv2_contour", _value),
-                dialog.controller.reset_ocr_backend(),
-            ),
+            on_changed=_bind_tesseract_switch("enhance_with_cv2_contour"),
             parent=grp_engine,
         )
         self.save_cv2_card = make_switch_setting_card(
@@ -430,10 +429,7 @@ class TesseractSettings(QWidget):
             title="Save OpenCV contoured debug image",
             content="Save the intermediate OpenCV contour result for debugging.",
             checked=bool(dialog.s.get("save_cv2_contour_image", False)),
-            on_changed=lambda _value: (
-                dialog.s.set("save_cv2_contour_image", _value),
-                dialog.controller.reset_ocr_backend(),
-            ),
+            on_changed=_bind_tesseract_switch("save_cv2_contour_image"),
             parent=grp_engine,
         )
         grp_engine.addSettingCards(

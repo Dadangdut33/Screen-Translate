@@ -630,16 +630,17 @@ def _query_native_wiktionary(
     if not _WIKI_CODE_RE.fullmatch(lang):
         return []
     url = f"https://{lang}.wiktionary.org/w/api.php"
+    params: dict[str, str | int] = {
+        "action": "parse",
+        "page": word,
+        "prop": "text",
+        "format": "json",
+        "redirects": 1,
+    }
     try:
         resp = requests.get(
             url,
-            params={
-                "action": "parse",
-                "page": word,
-                "prop": "text",
-                "format": "json",
-                "redirects": 1,
-            },
+            params=params,
             headers={"User-Agent": _USER_AGENT},
             proxies=proxies,
             timeout=timeout,

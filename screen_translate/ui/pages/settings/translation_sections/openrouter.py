@@ -6,7 +6,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QTextOption
+from PyQt6.QtGui import QFocusEvent, QTextOption
 from PyQt6.QtWidgets import QHeaderView, QLabel, QTableWidgetItem, QVBoxLayout, QWidget
 from qfluentwidgets import CheckBox, LineEdit, PlainTextEdit, PushButton, TableWidget
 
@@ -47,7 +47,7 @@ class _ReloadPlainTextEdit(PlainTextEdit):
     def _persist(self) -> None:
         self._dialog.s.set(self._key, self.toPlainText())
 
-    def focusOutEvent(self, event) -> None:  # type: ignore[override]
+    def focusOutEvent(self, event: QFocusEvent | None) -> None:  # type: ignore[override]
         super().focusOutEvent(event)
         if self._on_commit is not None:
             self._on_commit()
@@ -302,12 +302,11 @@ def build_openrouter_section(dialog: SettingsPage) -> QWidget:
     dialog._openrouter_debug_logging.setChecked(
         bool(dialog.s.get("openrouter_debug_logging", False))
     )
-    dialog._openrouter_debug_logging.toggled.connect(
-        lambda checked: (
-            dialog.s.set("openrouter_debug_logging", checked),
-            refresh_translation_runtime(dialog),
-        )
-    )
+    def _on_debug_logging_toggled(checked: bool) -> None:
+        dialog.s.set("openrouter_debug_logging", checked)
+        refresh_translation_runtime(dialog)
+
+    dialog._openrouter_debug_logging.toggled.connect(_on_debug_logging_toggled)
     fl_api.addRow(dialog._openrouter_debug_logging)
     layout.addWidget(grp_api)
 

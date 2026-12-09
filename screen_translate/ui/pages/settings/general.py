@@ -136,18 +136,18 @@ def build_general_page(dialog: Any) -> QWidget:
             parent=grp_app,
         )
     )
+    def _on_show_source_codes_changed(value: bool) -> None:
+        dialog.s.set("show_source_language_codes", value)
+        if getattr(dialog.controller, "main_window", None) is not None:
+            dialog.controller.main_window._refresh_lang_combos()
+
     grp_app.addSettingCard(
         make_switch_setting_card(
             icon=load_qta_icon("mdi6.identifier"),
             title="Show source language codes",
             content="Prefix the source-language list with codes like [EN] or [JA].",
             checked=bool(dialog.s.get("show_source_language_codes", False)),
-            on_changed=lambda value: (
-                dialog.s.set("show_source_language_codes", value),
-                dialog.controller.main_window._refresh_lang_combos()
-                if getattr(dialog.controller, "main_window", None) is not None
-                else None
-            ),
+            on_changed=_on_show_source_codes_changed,
             parent=grp_app,
         )
     )

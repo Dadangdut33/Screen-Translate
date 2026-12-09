@@ -64,7 +64,7 @@ def _start_translation_section_load(
     dialog: SettingsPage, key: str, fn: Callable[[], object]
 ) -> None:
     """Start a background loader for a heavy translation settings subsection."""
-    in_progress = getattr(dialog, "_translation_section_loading", set())
+    in_progress: set[str] = getattr(dialog, "_translation_section_loading", set())
     if key in in_progress:
         return
     in_progress.add(key)
@@ -78,7 +78,7 @@ def _start_translation_section_load(
 def _on_section_loaded(dialog: SettingsPage, key: str, payload: object) -> None:
     """Apply a completed background subsection refresh."""
     getattr(dialog, "_translation_section_loading", set()).discard(key)
-    loaded = getattr(dialog, "_translation_section_loaded", set())
+    loaded: set[str] = getattr(dialog, "_translation_section_loaded", set())
     loaded.add(key)
     dialog._translation_section_loaded = loaded
     if key == "argos_info" and isinstance(payload, dict):
@@ -114,7 +114,7 @@ def _ensure_translation_section_loaded(
     dialog: SettingsPage, route_key: str
 ) -> None:
     """Kick off background loads for expensive translation subsections."""
-    loaded = getattr(dialog, "_translation_section_loaded", set())
+    loaded: set[str] = getattr(dialog, "_translation_section_loaded", set())
     if route_key == "argos":
         if "argos_info" not in loaded:
             _start_translation_section_load(dialog, "argos_info", lambda: collect_argos_info(dialog))

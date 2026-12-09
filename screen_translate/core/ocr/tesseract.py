@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from PIL import Image, ImageFilter, ImageOps
@@ -136,7 +137,7 @@ def _preprocess(image: Image.Image, grayscale: bool = True) -> Image.Image:
 
 def _run_cv2_contour_ocr(
     image: Image.Image,
-    pytesseract_module: object,
+    pytesseract_module: Any,
     lang_code: str,
     config: str,
     grayscale: bool,

@@ -505,7 +505,9 @@ def _capture_with_spectacle(
 
             with Image.open(tmp_path) as image:
                 virtual_geometry = (
-                    screen.virtualGeometry() if screen is not None else capture_rect
+                    screen.virtualGeometry()
+                    if hasattr(screen, "virtualGeometry")
+                    else capture_rect
                 )
                 crop_left = max(0, capture_rect.x() - virtual_geometry.x())
                 crop_top = max(0, capture_rect.y() - virtual_geometry.y())

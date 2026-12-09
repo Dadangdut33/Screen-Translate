@@ -100,10 +100,12 @@ def collect_argos_info(dialog: SettingsPage) -> dict[str, object]:
 
 def apply_argos_info(dialog: SettingsPage, payload: dict[str, object]) -> None:
     """Apply Argos Translate informational data on the UI thread."""
-    installed_count = int(payload.get("installed_count", 0))
+    raw_count = payload.get("installed_count", 0)
+    installed_count = int(raw_count) if isinstance(raw_count, int | float | str) else 0
     configured_dir = str(payload.get("configured_dir", ""))
     package_dir = str(payload.get("package_dir", configured_dir))
-    size_bytes = int(payload.get("size_bytes", 0))
+    raw_size = payload.get("size_bytes", 0)
+    size_bytes = int(raw_size) if isinstance(raw_size, int | float | str) else 0
     installed_pairs = payload.get("installed_pairs", set())
     if not isinstance(installed_pairs, set):
         installed_pairs = set()
@@ -145,8 +147,14 @@ def apply_argos_package_index(dialog: SettingsPage, payload: dict[str, object]) 
     if isinstance(payload.get("installed_pairs"), set):
         dialog._argos_installed_pairs = payload["installed_pairs"]
     dialog._argos_packages = available_packages
+    raw_pkg_count = payload.get("count", len(available_packages))
+    pkg_count = (
+        int(raw_pkg_count)
+        if isinstance(raw_pkg_count, int | float | str)
+        else len(available_packages)
+    )
     dialog._lbl_argos_index_status.setText(
-        f"Available online pack pairs: {int(payload.get('count', len(available_packages)))}"
+        f"Available online pack pairs: {pkg_count}"
     )
     rebuild_argos_packages_table(dialog)
 
@@ -456,7 +464,9 @@ def install_argos_table_pack(
 def install_all_argos_packs(dialog: SettingsPage) -> None:
     """Install every Argos language pack shown in the package table."""
     packages = getattr(dialog, "_argos_packages", [])
-    installed_pairs = getattr(dialog, "_argos_installed_pairs", set())
+    installed_pairs: set[tuple[str, str]] = getattr(
+        dialog, "_argos_installed_pairs", set()
+    )
     pairs = [
         (
             str(getattr(pkg, "from_code", "")).strip(),
@@ -478,7 +488,9 @@ def refresh_argos_table_install_state(dialog: SettingsPage) -> None:
     table: TableWidget | None = getattr(dialog, "_tbl_argos_packs", None)
     if table is None:
         return
-    installed_pairs = getattr(dialog, "_argos_installed_pairs", set())
+    installed_pairs: set[tuple[str, str]] = getattr(
+        dialog, "_argos_installed_pairs", set()
+    )
     accent = themeColor()
     disabled_brush = QBrush(QColor(128, 128, 128))
     accent_brush = QBrush(accent)
@@ -586,7 +598,9 @@ def build_argos_section(dialog: SettingsPage) -> QWidget:
     layout.setContentsMargins(0, 0, 0, 0)
     layout.setSpacing(12)
 
-    from .shared import default_argos_package_dir, make_passthrough_line_edit
+    from screen_translate.core.translation.argos_backend import default_argos_package_dir
+
+    from .shared import make_passthrough_line_edit
 
     grp_argos, fl_argos = dialog._group_form("Argos Translate")
     argos_banner = InfoBannerCard(

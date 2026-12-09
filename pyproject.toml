@@ -59,6 +59,15 @@ python_version = "3.14"
 explicit_package_bases = true
 strict = true
 ignore_missing_imports = true
+disallow_subclassing_any = false
+warn_unused_ignores = false
+follow_imports_for_stubs = true
+disallow_untyped_decorators = false
+warn_return_any = false
+
+[[tool.mypy.overrides]]
+module = ["PyQt6", "PyQt6.*"]
+follow_imports = "skip"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

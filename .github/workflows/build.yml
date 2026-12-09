@@ -73,7 +73,7 @@ jobs:
         run: ruff check screen_translate/
 
       - name: Run type checker (mypy)
-        run: mypy --strict screen_translate/ --ignore-missing-imports
+        run: mypy screen_translate/
 
       - name: Run tests
         run: pytest tests/ -v

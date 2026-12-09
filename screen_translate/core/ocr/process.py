@@ -58,7 +58,7 @@ class ManagedProcess:
             errors="replace",
             bufsize=1,
             env=env,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if os.name == "nt" else 0,
             start_new_session=os.name != "nt",
         )
         self.lines: queue.Queue[str | None] = queue.Queue()
@@ -118,7 +118,7 @@ class ManagedProcess:
                         ["taskkill", "/PID", str(self.process.pid), "/T", "/F"],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
-                        creationflags=subprocess.CREATE_NO_WINDOW,
+                        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
                         timeout=10,
                         check=False,
                     )

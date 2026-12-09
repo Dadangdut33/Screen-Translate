@@ -141,10 +141,10 @@ class LibreTranslateBackend(TranslationBackend):
             raise
         except Exception as exc:
             detail = ""
-            response = getattr(exc, "response", None)
-            if response is not None:
+            err_response = getattr(exc, "response", None)
+            if err_response is not None:
                 try:
-                    detail = response.text.strip()
+                    detail = str(err_response.text).strip()
                 except Exception:
                     detail = ""
             suffix = f" ({detail})" if detail else ""

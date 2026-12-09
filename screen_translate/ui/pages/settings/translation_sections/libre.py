@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from PyQt6.QtCore import QProcess, QProcessEnvironment, QUrl
 from PyQt6.QtGui import QDesktopServices
@@ -106,7 +106,7 @@ def apply_libre_local_info(dialog: SettingsPage, payload: dict[str, object]) -> 
     """Apply managed local LibreTranslate status on the UI thread."""
     install_dir = str(payload.get("install_dir", ""))
     package_dir = str(payload.get("package_dir", ""))
-    info = payload.get("info")
+    info: Any = payload.get("info")
     port = str(payload.get("port", "5000"))
     endpoint = str(payload.get("endpoint", f"http://127.0.0.1:{port}"))
     is_running = bool(payload.get("is_running", False))

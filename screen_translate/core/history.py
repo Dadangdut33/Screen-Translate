@@ -72,6 +72,8 @@ def append_history(entry: dict[str, object]) -> HistoryEntry:
     _ensure_dir()
     existing = load_history()
     new_id = len(existing)
+    raw_tags = entry.get("ocr_image_tags", [])
+    raw_paths = entry.get("ocr_image_paths", [])
     record = HistoryEntry(
         id=new_id,
         from_lang=str(entry.get("from", "")),
@@ -80,12 +82,16 @@ def append_history(entry: dict[str, object]) -> HistoryEntry:
         result=str(entry.get("result", "")),
         engine=str(entry.get("engine", "")),
         ocr_run_id=str(entry.get("ocr_run_id", "")),
-        ocr_image_tags=[
-            str(tag) for tag in list(entry.get("ocr_image_tags", []) or [])
-        ],
-        ocr_image_paths=[
-            str(path) for path in list(entry.get("ocr_image_paths", []) or [])
-        ],
+        ocr_image_tags=(
+            [str(tag) for tag in raw_tags]
+            if isinstance(raw_tags, list | tuple | set)
+            else []
+        ),
+        ocr_image_paths=(
+            [str(path) for path in raw_paths]
+            if isinstance(raw_paths, list | tuple | set)
+            else []
+        ),
     )
     existing.append(record)
     _save(existing)

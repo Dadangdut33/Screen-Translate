@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import qtawesome as qta
 from PyQt6.QtCore import Qt, QTimer
@@ -41,7 +41,7 @@ class ToolsPage(QWidget):
         self.controller = main_window.controller
         self.setObjectName("ToolsPage")
 
-        self._tool_cards: dict[str, dict[str, object]] = {}
+        self._tool_cards: dict[str, dict[str, Any]] = {}
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setInterval(350)
         self._refresh_timer.timeout.connect(self._refresh_tools_cards)
@@ -457,7 +457,9 @@ class ToolsPage(QWidget):
         for key, refs in self._tool_cards.items():
             window = self._resolve_tool_window(key)
             enabled = window is not None
-            supports_opacity = enabled and self._supports_opacity_control(key, window)
+            supports_opacity = (
+                window is not None and self._supports_opacity_control(key, window)
+            )
             state_label = refs["state_label"]
             info_label = refs["info_label"]
             opacity_slider = refs["opacity_slider"]
@@ -469,10 +471,12 @@ class ToolsPage(QWidget):
             action_buttons = refs["action_buttons"]
 
             state_label.setText(
-                "Visible" if enabled and window.isVisible() else "Hidden"
+                "Visible" if window is not None and window.isVisible() else "Hidden"
             )
             info_text = (
-                self._window_geometry_text(window) if enabled else "Window unavailable"
+                self._window_geometry_text(window)
+                if window is not None
+                else "Window unavailable"
             )
             if enabled and not supports_opacity:
                 info_text += (

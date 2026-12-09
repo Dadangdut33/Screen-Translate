@@ -92,15 +92,13 @@ class LogPage(QWidget):
         self._chk_scroll.setChecked(True)
         hl.addWidget(self._chk_scroll)
 
+        self._log_view = QPlainTextEdit()
         self._btn_clear = PushButton("Clear")
-        self._btn_clear.clicked.connect(
-            self._log_view.clear if hasattr(self, "_log_view") else lambda: None
-        )
+        self._btn_clear.clicked.connect(self._log_view.clear)
         hl.addWidget(self._btn_clear)
         hl.addStretch()
         vl.addLayout(hl)
 
-        self._log_view = QPlainTextEdit()
         self._log_view.setReadOnly(True)
         self._log_view.setMaximumBlockCount(5000)
         font = self._log_view.font()

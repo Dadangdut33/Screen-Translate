@@ -279,18 +279,18 @@ def handle_ipc_request(controller: AppController, request: dict[str, Any]) -> di
         return {"ok": True, "message": "Translation started."}
 
     if action == "quick-translate":
-        text = str(request.get("text", "")).strip() or None
+        selected_text = str(request.get("text", "")).strip() or None
         QTimer.singleShot(
             0,
-            lambda t=text: controller.quick_translate_selection(text=t),
+            lambda t=selected_text: controller.quick_translate_selection(text=t),
         )
         return {"ok": True, "message": "Triggered quick translate popup."}
 
     if action == "send-selection":
-        text = str(request.get("text", "")).strip() or None
+        selected_text = str(request.get("text", "")).strip() or None
         QTimer.singleShot(
             0,
-            lambda t=text: controller.send_selection_to_main_window(text=t),
+            lambda t=selected_text: controller.send_selection_to_main_window(text=t),
         )
         return {"ok": True, "message": "Triggered send selection to main window."}
 

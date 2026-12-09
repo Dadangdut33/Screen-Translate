@@ -42,6 +42,8 @@ from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.widgets.icons import load_qta_icon
 
 if TYPE_CHECKING:
+    from typing import Any
+
     from qfluentwidgets import BodyLabel, CheckBox, ComboBox, LineEdit, SegmentedWidget, TableWidget
 
     from screen_translate.ui.controller import AppController
@@ -128,6 +130,9 @@ class SettingsPage(QWidget):
     _override_status: BodyLabel
     _override_delegate: _OverrideDelegate
     _override_loader: _OverrideLoader
+
+    if TYPE_CHECKING:
+        def __getattr__(self, name: str) -> Any: ...
 
     def __init__(
         self, controller: AppController, parent: QWidget | None = None
@@ -502,7 +507,8 @@ class SettingsPage(QWidget):
             )
             return
         self._pages.removeWidget(placeholder)
-        placeholder.deleteLater()
+        if placeholder is not None:
+            placeholder.deleteLater()
         self._pages.insertWidget(row, built_page)
         del self._lazy_page_builders[row]
         self._lazy_page_labels.pop(row, None)
