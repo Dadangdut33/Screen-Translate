@@ -1,5 +1,9 @@
 # Changelog
-Latest V3.0.0
+Latest V3.0.1
+
+[V3.0.1 Packaged Build Startup & App Icon Fix]
+- Fixed a startup crash (`TypeError: Cannot log to objects of type 'NoneType'`) in packaged `--windowed` builds when `sys.stdout` and `sys.stderr` are `None`
+- Embedded the application icon into packaged Windows (`screen-translate.exe`) and macOS (`screen-translate.app`) PyInstaller builds
 
 [V3.0.0 Complete Rewrite - PyQt6 Fluent UI, Neural OCR, Lens, Live Monitoring & More]
 - Complete rewrite from Tkinter to PyQt6 + Fluent UI (qfluentwidgets) with Light and Dark theme support, reorganized Settings pages, and a guided first-run Setup & Onboarding wizard
