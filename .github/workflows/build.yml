@@ -153,6 +153,7 @@ jobs:
             --onedir \
             --windowed \
             --name screen-translate \
+            --icon "screen_translate/assets/logo.ico" \
             --exclude-module torch \
             --add-data "pyproject.toml:." \
             --add-data "screen_translate/assets:screen_translate/assets" \
@@ -218,6 +219,7 @@ jobs:
             --onedir \
             --windowed \
             --name screen-translate \
+            --icon "screen_translate/assets/logo.png" \
             --exclude-module torch \
             --add-data "pyproject.toml:." \
             --add-data "screen_translate/assets:screen_translate/assets" \
