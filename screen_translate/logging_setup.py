@@ -68,14 +68,16 @@ def setup_logging(
     _configure_stdlib_intercept()
     set_log_level(level)
     logger.remove()
-    logger.add(
-        sys.stdout,
-        level=level.upper(),
-        format=_loguru_format(),
-        enqueue=True,
-        backtrace=False,
-        diagnose=False,
-    )
+    stream = sys.stdout if sys.stdout is not None else sys.stderr
+    if stream is not None:
+        logger.add(
+            stream,
+            level=level.upper(),
+            format=_loguru_format(),
+            enqueue=True,
+            backtrace=False,
+            diagnose=False,
+        )
 
     if keep_log:
         logger.add(

@@ -68,3 +68,26 @@ def test_restore_defaults(tmp_settings: SettingsManager) -> None:
     tmp_settings.set("sourceLang", "Klingon")
     tmp_settings.restore_defaults()
     assert tmp_settings.get("sourceLang") == "auto"
+
+
+def test_setup_logging_handles_windowed_none_streams(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """PyInstaller --windowed builds set sys.stdout/stderr to None; setup_logging must not crash."""
+    import sys
+
+    from screen_translate import logging_setup
+
+    log_file = tmp_path / "screen_translate.log"
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    monkeypatch.setattr(logging_setup, "get_log_path", lambda: log_file)
+
+    try:
+        logging_setup.setup_logging(keep_log=False)
+        logging_setup.setup_logging(keep_log=True)
+        logging_setup.logger.info("windowed log check")
+        logging_setup.logger.complete()
+        assert log_file.is_file()
+    finally:
+        logging_setup.logger.remove()
