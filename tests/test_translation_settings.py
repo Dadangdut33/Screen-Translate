@@ -108,6 +108,15 @@ def test_argos_packages_table_lightweight_items_and_background_pairs(app, monkey
         install_spy.assert_not_called()
         dialog._tbl_argos_packs.cellClicked.emit(0, 3)
         install_spy.assert_called_once_with(dialog, "en", "ja")
+
+        from screen_translate.ui.widgets import OCRSetupConsole
+
+        assert isinstance(dialog._argos_runtime_console, OCRSetupConsole)
+        assert not dialog._argos_runtime_console.output.isVisible()
+        argos_mod._append_argos_console(dialog, "Installing CPU-only PyTorch…")
+        assert "Installing CPU-only PyTorch…" in dialog._argos_runtime_console.output.toPlainText()
+        argos_mod._finish_argos_runtime(dialog, "simulated failure")
+        assert "ERROR: simulated failure" in dialog._argos_runtime_console.output.toPlainText()
     finally:
         page.close()
         page.deleteLater()

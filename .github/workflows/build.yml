@@ -61,10 +61,12 @@ jobs:
             --onedir \
             --windowed \
             --name screen-translate \
+            --exclude-module torch \
             --add-data "pyproject.toml:." \
             --add-data "screen_translate/assets:screen_translate/assets" \
             --add-data "screen_translate/ui/qss:screen_translate/ui/qss" \
             --add-data "screen_translate/core/ocr/runtime_worker.py:screen_translate/core/ocr" \
+            --add-data "screen_translate/core/translation/argos_worker.py:screen_translate/core/translation" \
             screen_translate/__main__.py
 
       - name: Archive executable bundle
@@ -151,10 +153,12 @@ jobs:
             --onedir \
             --windowed \
             --name screen-translate \
+            --exclude-module torch \
             --add-data "pyproject.toml:." \
             --add-data "screen_translate/assets:screen_translate/assets" \
             --add-data "screen_translate/ui/qss:screen_translate/ui/qss" \
             --add-data "screen_translate/core/ocr/runtime_worker.py:screen_translate/core/ocr" \
+            --add-data "screen_translate/core/translation/argos_worker.py:screen_translate/core/translation" \
             screen_translate/__main__.py
 
       - name: Archive executable bundle
@@ -214,10 +218,12 @@ jobs:
             --onedir \
             --windowed \
             --name screen-translate \
+            --exclude-module torch \
             --add-data "pyproject.toml:." \
             --add-data "screen_translate/assets:screen_translate/assets" \
             --add-data "screen_translate/ui/qss:screen_translate/ui/qss" \
             --add-data "screen_translate/core/ocr/runtime_worker.py:screen_translate/core/ocr" \
+            --add-data "screen_translate/core/translation/argos_worker.py:screen_translate/core/translation" \
             screen_translate/__main__.py
 
       - name: Archive executable bundle

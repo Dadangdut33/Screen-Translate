@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
+import queue
+import threading
 
 import pytest
 
@@ -43,55 +46,189 @@ def test_translators_backend_mock(monkeypatch: pytest.MonkeyPatch) -> None:
     assert result == "MOCK[en->es]: hello"
 
 
-def test_argos_backend_mock(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test Offline argos translates via argostranslate."""
+def test_argos_backend_uses_isolated_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Argos metadata and translations are obtained via the separate worker process."""
+    from screen_translate.core.translation import argos_backend
 
-    # Ensure backend can load
-    class MockLang:
-        def __init__(self, code: str):
-            self.code = code
-        def get_translation(self, tgt):
-            if tgt.code == "es":
-                # Capture variables for the closure
-                src_code = self.code
-                tgt_code = tgt.code
-                class MockTranslation:
-                    def translate(self, text: str) -> str:
-                        return f"ARGOSMOCK[{src_code}->{tgt_code}]: {text}"
-                return MockTranslation()
-            return None
+    calls: list[dict[str, object]] = []
 
-    class MockTranslateModule:
-        @staticmethod
-        def get_installed_languages():
-            return [MockLang("en"), MockLang("es")]
+    def run_operation(action: str, **kwargs: object) -> dict[str, object]:
+        calls.append({"action": action, **kwargs})
+        return {"languages": ["en", "es"], "pairs": [["en", "es"]]}
 
-    import sys
-    import types
+    class MockProcess:
+        def __init__(self, _command: list[str], *, label: str = "OCR") -> None:
+            assert label == "Argos"
+            self.process = type("Process", (), {"poll": lambda _self: None})()
+            self.lines: queue.Queue[str | None] = queue.Queue()
+            self.stopped = False
 
-    mock_root = types.ModuleType("argostranslate")
-    mock_translate = types.ModuleType("argostranslate.translate")
-    mock_package = types.ModuleType("argostranslate.package")
-    mock_translate.get_installed_languages = MockTranslateModule.get_installed_languages  # type: ignore[attr-defined]
-    mock_package.get_available_packages = lambda: []  # type: ignore[attr-defined]
-    mock_root.translate = mock_translate  # type: ignore[attr-defined]
-    mock_root.package = mock_package  # type: ignore[attr-defined]
+        def send(self, request: str) -> None:
+            payload = json.loads(request)
+            if payload["source"] == "es":
+                self.lines.put('RESULT:{"error":"No direct translation pack"}')
+                return
+            self.lines.put(f'RESULT:{{"text":"ARGOSMOCK[{payload["source"]}->{payload["target"]}]: {payload["text"]}"}}')
 
-    monkeypatch.setitem(sys.modules, "argostranslate", mock_root)
-    monkeypatch.setitem(sys.modules, "argostranslate.translate", mock_translate)
-    monkeypatch.setitem(sys.modules, "argostranslate.package", mock_package)
+        def receive(self, _cancel: threading.Event, _timeout: float):
+            while not self.lines.empty():
+                line = self.lines.get_nowait()
+                if line is not None:
+                    yield line
 
+        def stop(self) -> None:
+            self.stopped = True
+
+    monkeypatch.setattr(argos_backend, "run_argos_operation", run_operation)
+    monkeypatch.setattr(argos_backend, "_argos_worker_script", lambda _directory: __file__)
+    monkeypatch.setattr(argos_backend, "argos_runtime_ready", lambda _directory="": True)
+    monkeypatch.setattr(argos_backend, "ManagedProcess", MockProcess)
     backend = ArgosTranslateBackend()
     assert "Argos" in backend.name
-    langs = backend.available_languages()
-    assert "en" in langs
-    assert "es" in langs
-
+    assert backend.available_languages() == ["en", "es"]
+    assert backend.available_target_languages("en") == ["es"]
     result = backend.translate("hello", "en", "es")
     assert result == "ARGOSMOCK[en->es]: hello"
-
+    child = backend._child
+    assert child is not None
     with pytest.raises(TranslationError, match="No direct translation pack"):
         backend.translate("hello", "es", "en")
+    # Worker-returned TranslationError should keep the warm child alive.
+    assert backend._child is child and not child.stopped
+    assert len(calls) == 1
+    assert calls[0]["action"] == "info"
+    backend.close()
+    assert child.stopped
+
+
+def test_argos_worker_stages_runtime_and_rejects_invalid_protocol(tmp_path, monkeypatch):
+    from screen_translate.core.translation import argos_backend
+
+    runtime = tmp_path / "argos-runtime"
+    monkeypatch.setattr(argos_backend, "argos_runtime_directory", lambda _custom="": runtime)
+    monkeypatch.setattr(argos_backend, "argos_runtime_python", lambda _custom="": runtime / "python")
+    runtime.mkdir()
+    (runtime / "python").touch()
+    (runtime / "screen-translate-runtime.json").write_text(
+        json.dumps(
+            {
+                "package": argos_backend.ARGOS_RUNTIME_PACKAGES[0],
+                "worker_protocol": argos_backend.ARGOS_WORKER_PROTOCOL,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class Completed:
+        returncode = 0
+        stdout = 'RESULT:{"languages":["en"]}\n'
+        stderr = ""
+
+    monkeypatch.setattr(argos_backend.subprocess, "run", lambda *args, **kwargs: Completed())
+    result = argos_backend.run_argos_operation("info", package_dir=str(tmp_path / "packs"))
+    assert result == {"languages": ["en"]}
+    assert (runtime / "screen_translate_argos_worker.py").is_file()
+
+    (runtime / "screen-translate-runtime.json").write_text(
+        json.dumps({"package": argos_backend.ARGOS_RUNTIME_PACKAGES[0]}), encoding="utf-8"
+    )
+    assert not argos_backend.argos_runtime_ready()
+
+
+def test_argos_runtime_installs_from_cpu_torch_index(tmp_path, monkeypatch):
+    from screen_translate.core.ocr import process, uv_runtime
+    from screen_translate.core.translation import argos_backend
+
+    custom_directory = str(tmp_path / "runtime")
+    runtime = tmp_path / "runtime" / f"argos-translate-{argos_backend.ARGOS_VERSION}"
+    commands: list[list[str]] = []
+
+    monkeypatch.setattr(argos_backend, "argos_runtime_directory", lambda _custom="": runtime)
+    monkeypatch.setattr(argos_backend, "argos_runtime_python", lambda _custom="": runtime / "bin" / "python")
+    monkeypatch.setattr(uv_runtime, "configure_uv_runtime", lambda **_kwargs: None)
+    monkeypatch.setattr(uv_runtime, "find_uv", lambda **_kwargs: "uv")
+    monkeypatch.setattr(uv_runtime, "install_uv", lambda *_args, **_kwargs: pytest.fail("uv should be found"))
+    monkeypatch.setattr(
+        uv_runtime,
+        "resolve_compatible_python_version",
+        lambda *_args, **_kwargs: ("3.13", "test runtime"),
+    )
+
+    def run_command(command, _cancel, _progress, **_kwargs):
+        commands.append(command)
+        if command[1] == "venv":
+            python = runtime / "bin" / "python"
+            python.parent.mkdir(parents=True, exist_ok=True)
+            python.touch()
+        if '"action": "check"' in command[-1]:
+            assert not (runtime / "screen-translate-runtime.json").exists()
+
+    monkeypatch.setattr(process, "run_command", run_command)
+    monkeypatch.setattr(argos_backend.sys, "platform", "linux")
+    argos_backend.install_argos_runtime(threading.Event(), lambda _message: None, custom_directory)
+
+    pip_commands = [command for command in commands if command[1:3] == ["pip", "install"]]
+    assert len(pip_commands) == 2
+    torch_command, argos_command = pip_commands
+    assert "--index-url" in torch_command
+    assert torch_command[torch_command.index("--index-url") + 1] == argos_backend.ARGOS_CPU_TORCH_INDEX
+    assert "torch" in torch_command
+    assert "--upgrade" not in argos_command
+    assert argos_backend.ARGOS_RUNTIME_PACKAGES[0] in argos_command
+    assert argos_backend.argos_runtime_ready(custom_directory)
+
+
+def test_argos_runtime_system_mode_missing_uv_raises(tmp_path, monkeypatch):
+    from screen_translate.core.ocr import uv_runtime
+    from screen_translate.core.translation import argos_backend
+
+    monkeypatch.setattr(argos_backend, "argos_runtime_directory", lambda _custom="": tmp_path / "runtime")
+    monkeypatch.setattr(uv_runtime, "configure_uv_runtime", lambda **_kwargs: None)
+    monkeypatch.setattr(uv_runtime, "find_uv", lambda **_kwargs: None)
+    monkeypatch.setattr(uv_runtime, "install_uv", lambda *_args, **_kwargs: pytest.fail("must not auto-install uv"))
+
+    with pytest.raises(TranslationError, match="System uv was not found"):
+        argos_backend.install_argos_runtime(threading.Event(), lambda _m: None, uv_mode="system")
+
+
+def test_argos_package_dir_follows_uv_runtime_directory(tmp_path, monkeypatch):
+    from screen_translate.core.ocr import uv_runtime
+    from screen_translate.core.translation import argos_backend
+
+    custom_uv = tmp_path / "custom-uv"
+    legacy = tmp_path / "legacy-argos" / "packages"
+    monkeypatch.setattr(uv_runtime, "_UV_CUSTOM_DIR", str(custom_uv))
+    monkeypatch.setattr(argos_backend, "legacy_argos_package_dir", lambda: legacy)
+    assert argos_backend.default_argos_package_dir() == custom_uv / "models" / "argos-translate"
+    assert argos_backend.argos_package_dir_from_setting("") == custom_uv / "models" / "argos-translate"
+    assert argos_backend.normalize_argos_package_dir_setting(str(legacy)) == ""
+    assert argos_backend.argos_package_dir_from_setting(str(legacy)) == custom_uv / "models" / "argos-translate"
+
+    legacy.mkdir(parents=True)
+    (legacy / "pack.argosmodel").write_text("x", encoding="utf-8")
+    assert argos_backend.normalize_argos_package_dir_setting(str(legacy)) == str(legacy)
+    assert argos_backend.argos_package_dir_from_setting(str(legacy)) == legacy
+
+    explicit = tmp_path / "explicit-packs"
+    assert argos_backend.argos_package_dir_from_setting(str(explicit)) == explicit
+
+
+def test_argos_dir_change_noop_when_unchanged(app, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from screen_translate.core.translation import argos_backend
+    from screen_translate.ui.pages.settings.translation_sections import argos as argos_ui
+
+    monkeypatch.setattr(argos_backend, "legacy_argos_package_dir", lambda: tmp_path / "legacy")
+    settings = Mock()
+    settings.get.return_value = ""
+    controller = Mock()
+    dialog = SimpleNamespace(s=settings, controller=controller)
+
+    argos_ui.apply_argos_dir_change(dialog, "")  # type: ignore[arg-type]
+    settings.set.assert_not_called()
+    controller.reload_translation_backends.assert_not_called()
 
 
 def test_libretranslate_backend_mock(monkeypatch: pytest.MonkeyPatch) -> None:

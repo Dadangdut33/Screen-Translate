@@ -1,54 +1,83 @@
-"""Argos Translate backend - fully offline neural translation."""
+"""Offline Argos Translate backend using an isolated Python runtime."""
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import shutil
+import subprocess
 import sys
+import threading
+from collections.abc import Callable
+from importlib.resources import files
 from pathlib import Path
+from typing import Any
+
+from screen_translate.core.ocr.base import OCRError
+from screen_translate.core.ocr.process import ManagedProcess
 
 from .base import TranslationBackend, TranslationError
 
 logger = logging.getLogger(__name__)
+ARGOS_VERSION = "1.11.0"
+ARGOS_RUNTIME_PACKAGES = (f"argostranslate=={ARGOS_VERSION}",)
+ARGOS_CPU_TORCH_INDEX = "https://download.pytorch.org/whl/cpu"
+ARGOS_WORKER_PROTOCOL = 1
+Progress = Callable[[str], None]
 
 
-def default_argos_package_dir() -> Path:
-    """Return the default Argos package directory."""
+def legacy_argos_package_dir() -> Path:
+    """Return the legacy default Argos language-pack directory."""
     from platformdirs import user_data_dir
 
     return Path(user_data_dir("argos-translate")) / "packages"
 
 
+def default_argos_package_dir() -> Path:
+    """Return the default Argos language-pack directory."""
+    from screen_translate.core.ocr.uv_runtime import default_model_base_directory
+
+    return default_model_base_directory() / "argos-translate"
+
+
+def normalize_argos_package_dir_setting(value: str) -> str:
+    """Clear an empty legacy default so Argos follows app-managed paths."""
+    raw = value.strip()
+    if not raw:
+        return ""
+    try:
+        candidate = Path(raw).expanduser().resolve()
+        legacy = legacy_argos_package_dir().expanduser().resolve()
+    except OSError:
+        return raw
+    if candidate == legacy:
+        try:
+            has_entries = legacy.is_dir() and any(legacy.iterdir())
+        except OSError:
+            has_entries = False
+        if not has_entries:
+            return ""
+    return raw
+
+
 def argos_package_dir_from_setting(value: str) -> Path:
     """Return a normalized Argos package directory from settings."""
-    raw = value.strip()
-    return Path(raw).expanduser() if raw else default_argos_package_dir()
+    normalized = normalize_argos_package_dir_setting(value)
+    return Path(normalized).expanduser() if normalized else default_argos_package_dir()
 
 
 def configure_argos_package_dir(package_dir: str) -> Path:
-    """Apply an Argos package directory to the current process."""
+    """Return and create the configured Argos package directory."""
     target_dir = argos_package_dir_from_setting(package_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
-    os.environ["ARGOS_PACKAGES_DIR"] = str(target_dir)
-    os.environ["ARGOS_PACKAGE_DIR"] = str(target_dir)
-    os.environ["ARGOS_TRANSLATE_PACKAGE_DIR"] = str(target_dir)
-
-    try:
-        import argostranslate.settings as argos_settings
-
-        argos_settings.package_data_dir = target_dir
-        argos_settings.package_dirs = [target_dir]
-        argos_settings.legacy_package_data_dir = target_dir
-    except Exception:
-        pass
-
     return target_dir
 
 
 def argos_package_dir_size(package_dir: str) -> int:
     """Return total size in bytes for the configured Argos package directory."""
     total = 0
-    target_dir = configure_argos_package_dir(package_dir)
+    target_dir = argos_package_dir_from_setting(package_dir)
     for child in target_dir.rglob("*"):
         if child.is_file():
             try:
@@ -58,13 +87,286 @@ def argos_package_dir_size(package_dir: str) -> int:
     return total
 
 
-class ArgosTranslateBackend(TranslationBackend):
-    """Offline neural translation via argostranslate.
+def argos_runtime_directory(custom_directory: str = "") -> Path:
+    """Return the isolated Argos runtime directory."""
+    from screen_translate.core.ocr.uv_runtime import default_runtime_base_directory
 
-    Language packs must be downloaded separately.  If none are installed
-    the backend will still load but ``available_languages()`` returns an
-    empty list and ``translate()`` raises :class:`TranslationError`.
-    """
+    base = (
+        Path(custom_directory).expanduser()
+        if custom_directory.strip()
+        else default_runtime_base_directory()
+    )
+    return base / f"argos-translate-{ARGOS_VERSION}"
+
+
+def argos_runtime_python(custom_directory: str = "") -> Path:
+    """Return the managed Argos Python executable path."""
+    runtime = argos_runtime_directory(custom_directory)
+    return runtime / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+def argos_runtime_ready(custom_directory: str = "") -> bool:
+    """Return whether the isolated Argos runtime is installed and import-checked."""
+    marker = argos_runtime_directory(custom_directory) / "screen-translate-runtime.json"
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        argos_runtime_python(custom_directory).is_file()
+        and isinstance(data, dict)
+        and data.get("package") == ARGOS_RUNTIME_PACKAGES[0]
+        and data.get("worker_protocol") == ARGOS_WORKER_PROTOCOL
+    )
+
+
+def _argos_worker_script(custom_directory: str = "") -> Path:
+    """Copy the Argos worker into the managed runtime."""
+    return _write_argos_worker(
+        argos_runtime_directory(custom_directory) / "screen_translate_argos_worker.py"
+    )
+
+
+def _write_argos_worker(target: Path) -> Path:
+    """Copy the standalone worker to a directory accessible to its runtime."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(
+        files("screen_translate.core.translation")
+        .joinpath("argos_worker.py")
+        .read_bytes()
+    )
+    return target
+
+
+def _run_argos_worker(
+    python_executable: Path,
+    worker_script: Path,
+    request: dict[str, Any],
+    timeout: float,
+) -> dict[str, Any]:
+    """Run one JSON request using a selected Python runtime."""
+    try:
+        completed = subprocess.run(
+            [str(python_executable), "-u", str(worker_script), json.dumps(request)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+            env=os.environ.copy(),
+            creationflags=(
+                int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if os.name == "nt" else 0
+            ),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise TranslationError(f"Argos runtime operation failed: {exc}") from exc
+    for line in reversed(completed.stdout.splitlines()):
+        if line.startswith("RESULT:"):
+            try:
+                result = json.loads(line.removeprefix("RESULT:"))
+            except json.JSONDecodeError as exc:
+                raise TranslationError("Argos runtime returned invalid JSON.") from exc
+            if not isinstance(result, dict):
+                raise TranslationError("Argos runtime returned an invalid response.")
+            if error := result.get("error"):
+                raise TranslationError(str(error))
+            if completed.returncode != 0:
+                raise TranslationError(
+                    completed.stderr.strip()
+                    or f"Argos runtime exited with code {completed.returncode}."
+                )
+            return result
+    if completed.returncode != 0:
+        details = completed.stderr.strip() or completed.stdout.strip() or f"exit code {completed.returncode}"
+        raise TranslationError(f"Argos runtime operation failed: {details}")
+    raise TranslationError("Argos runtime returned an invalid response.")
+
+
+def run_argos_operation(
+    action: str,
+    *,
+    package_dir: str = "",
+    custom_directory: str = "",
+    payload: dict[str, Any] | None = None,
+    timeout: float = 300,
+) -> dict[str, Any]:
+    """Run one operation in the isolated Argos runtime."""
+    if not argos_runtime_ready(custom_directory):
+        raise TranslationError("Argos runtime is not installed. Install it in Settings → Translation → Argos.")
+    request = {
+        "action": action,
+        "package_dir": str(argos_package_dir_from_setting(package_dir)),
+        **(payload or {}),
+    }
+    return _run_argos_worker(
+        argos_runtime_python(custom_directory),
+        _argos_worker_script(custom_directory),
+        request,
+        timeout,
+    )
+
+
+def run_argos_operation_with_python(
+    action: str,
+    *,
+    python_executable: str | Path,
+    worker_directory: str | Path,
+    package_dir: str = "",
+    timeout: float = 300,
+) -> dict[str, Any]:
+    """Run Argos metadata operations in another managed Python environment."""
+    python = Path(python_executable)
+    if not python.is_file():
+        raise TranslationError(f"The Python runtime for Argos is not installed: {python}")
+    request = {
+        "action": action,
+        "package_dir": str(argos_package_dir_from_setting(package_dir)),
+    }
+    worker = _write_argos_worker(Path(worker_directory) / "screen_translate_argos_worker.py")
+    return _run_argos_worker(python, worker, request, timeout)
+
+
+def install_argos_runtime(
+    cancel: threading.Event,
+    progress: Progress,
+    custom_directory: str = "",
+    *,
+    uv_mode: str = "auto",
+    uv_directory: str = "",
+) -> None:
+    """Install Argos and CPU-only PyTorch in a private uv environment."""
+    from screen_translate.core.ocr.process import run_command
+    from screen_translate.core.ocr.uv_runtime import (
+        configure_uv_runtime,
+        find_uv,
+        install_uv,
+        resolve_compatible_python_version,
+    )
+
+    configure_uv_runtime(mode=uv_mode, custom_directory=uv_directory)
+    runtime = argos_runtime_directory(custom_directory)
+    runtime.mkdir(parents=True, exist_ok=True)
+    marker = runtime / "screen-translate-runtime.json"
+    marker.unlink(missing_ok=True)
+    try:
+        uv = find_uv(mode=uv_mode, custom_directory=uv_directory)
+        if uv is None:
+            if uv_mode.strip().lower() == "system":
+                raise TranslationError(
+                    "System uv was not found on PATH. Install uv or switch uv mode in Settings → OCR."
+                )
+            uv = install_uv(cancel, progress, custom_directory=uv_directory)
+        python = argos_runtime_python(custom_directory)
+        if not python.is_file():
+            version, reason = resolve_compatible_python_version(
+                [("argostranslate", ARGOS_VERSION), ("torch", None)], fallback="3.12"
+            )
+            progress(f"Creating isolated runtime with {reason}…")
+            run_command(
+                [uv, "venv", "--python", version, "--seed", str(runtime)],
+                cancel,
+                progress,
+                watch_dir=runtime,
+                label="Argos",
+            )
+
+        if sys.platform != "darwin":
+            progress("Installing CPU-only PyTorch for Argos Translate…")
+            try:
+                run_command(
+                    [
+                        uv,
+                        "pip",
+                        "install",
+                        "--python",
+                        str(python),
+                        "--upgrade",
+                        "--reinstall-package",
+                        "torch",
+                        "--index-url",
+                        ARGOS_CPU_TORCH_INDEX,
+                        "torch",
+                    ],
+                    cancel,
+                    progress,
+                    watch_dir=runtime,
+                    label="Argos",
+                )
+            except OCRError:
+                if cancel.is_set():
+                    raise
+                progress("CPU PyTorch index failed; falling back to PyPI…")
+                run_command(
+                    [uv, "pip", "install", "--python", str(python), "--upgrade", "torch"],
+                    cancel,
+                    progress,
+                    watch_dir=runtime,
+                    label="Argos",
+                )
+
+        progress(f"Installing Argos Translate {ARGOS_VERSION}…")
+        run_command(
+            [
+                uv,
+                "pip",
+                "install",
+                "--python",
+                str(python),
+                *ARGOS_RUNTIME_PACKAGES,
+            ],
+            cancel,
+            progress,
+            watch_dir=runtime,
+            label="Argos",
+        )
+        worker = _argos_worker_script(custom_directory)
+        progress("Verifying Argos runtime…")
+        run_command(
+            [str(python), str(worker), json.dumps({"action": "check"})],
+            cancel,
+            progress,
+            watch_dir=runtime,
+            label="Argos",
+        )
+    except OCRError as exc:
+        raise TranslationError(str(exc)) from exc
+    if cancel.is_set():
+        raise TranslationError("Argos runtime installation was canceled.")
+    marker.write_text(
+        json.dumps(
+            {"package": ARGOS_RUNTIME_PACKAGES[0], "worker_protocol": ARGOS_WORKER_PROTOCOL}
+        ),
+        encoding="utf-8",
+    )
+
+
+def uninstall_argos_runtime(custom_directory: str = "") -> None:
+    """Remove only the app-managed Argos runtime directory."""
+    runtime = argos_runtime_directory(custom_directory)
+    if runtime.exists():
+        shutil.rmtree(runtime)
+
+
+def installed_argos_packages(package_dir: str = "", custom_directory: str = "") -> list[dict[str, str]]:
+    """Return installed package metadata from the isolated runtime."""
+    result = run_argos_operation("info", package_dir=package_dir, custom_directory=custom_directory)
+    packages = result.get("packages", [])
+    return [item for item in packages if isinstance(item, dict)] if isinstance(packages, list) else []
+
+
+def argos_worker_script(custom_directory: str = "") -> Path:
+    """Ensure the standalone worker is staged and return its path."""
+    return _argos_worker_script(custom_directory)
+
+
+class ArgosTranslateBackend(TranslationBackend):
+    """Offline neural translation via language packs in the isolated Argos runtime."""
+
+    def __init__(self, package_dir: str = "", custom_directory: str = "") -> None:
+        self.package_dir = package_dir
+        self.custom_directory = custom_directory
+        self._child: ManagedProcess | None = None
+        self._lock = threading.Lock()
+        self._language_info: dict[str, Any] | None = None
 
     @property
     def name(self) -> str:
@@ -72,146 +374,116 @@ class ArgosTranslateBackend(TranslationBackend):
         return "Argos Translate"
 
     def available_languages(self) -> list[str]:
-        """Return unique language codes from installed packs or the Argos index."""
+        """Return language codes from installed Argos packs."""
         try:
-            from argostranslate import package, translate
-
-            installed = translate.get_installed_languages()
-            codes = {lang.code for lang in installed}
-            if not codes:
-                try:
-                    package.update_package_index()
-                    available = package.get_available_packages()
-                    for pkg in available:
-                        if getattr(pkg, "from_code", ""):
-                            codes.add(str(pkg.from_code))
-                        if getattr(pkg, "to_code", ""):
-                            codes.add(str(pkg.to_code))
-                except Exception as exc:
-                    logger.debug("argostranslate package index unavailable: %s", exc)
-            return sorted(codes)
-        except Exception as exc:
-            logger.debug("argostranslate unavailable: %s", exc)
+            result = self._installed_language_info()
+            return sorted({str(code) for code in result.get("languages", []) if str(code).strip()})
+        except TranslationError as exc:
+            logger.debug("Argos runtime unavailable: %s", exc)
             return []
 
+    def invalidate_languages_cache(self) -> None:
+        """Clear cached installed-language metadata after package changes."""
+        self._language_info = None
+        self.close()
+
+    def available_target_languages(self, source_lang: str) -> list[str]:
+        """Return installed target languages available from *source_lang*."""
+        try:
+            result = self._installed_language_info()
+            pairs = result.get("pairs", [])
+            return sorted(
+                {
+                    str(pair[1])
+                    for pair in pairs
+                    if isinstance(pair, list)
+                    and len(pair) == 2
+                    and pair[0] == source_lang
+                }
+            )
+        except TranslationError as exc:
+            logger.debug("Argos runtime unavailable: %s", exc)
+            return []
+
+    def _installed_language_info(self) -> dict[str, Any]:
+        """Load installed language metadata once per backend instance."""
+        if self._language_info is None:
+            self._language_info = run_argos_operation(
+                "info", package_dir=self.package_dir, custom_directory=self.custom_directory
+            )
+        return self._language_info
+
     def translate(self, text: str, source_lang: str, target_lang: str) -> str:
-        """Translate using Argos Translate.
+        """Translate text using installed packs."""
+        with self._lock:
+            try:
+                if not argos_runtime_ready(self.custom_directory):
+                    raise TranslationError(
+                        "Argos runtime is not installed. Install it in Settings → Translation → Argos."
+                    )
+                if self._child is None or self._child.process.poll() is not None:
+                    self.close()
+                    self._child = ManagedProcess(
+                        [
+                            str(argos_runtime_python(self.custom_directory)),
+                            "-u",
+                            str(_argos_worker_script(self.custom_directory)),
+                        ],
+                        label="Argos",
+                    )
+                request = {
+                    "action": "translate",
+                    "package_dir": str(argos_package_dir_from_setting(self.package_dir)),
+                    "text": text,
+                    "source": source_lang,
+                    "target": target_lang,
+                }
+                self._child.send(json.dumps(request))
+                for line in self._child.receive(threading.Event(), 900):
+                    if not line.startswith("RESULT:"):
+                        continue
+                    result = json.loads(line.removeprefix("RESULT:"))
+                    if not isinstance(result, dict):
+                        self.close()
+                        raise TranslationError("Argos runtime returned an invalid response.")
+                    if error := result.get("error"):
+                        raise TranslationError(str(error))
+                    return str(result.get("text", ""))
+                self.close()
+                raise TranslationError("Argos runtime stopped without returning a translation.")
+            except OCRError as exc:
+                self.close()
+                raise TranslationError(str(exc)) from exc
+            except (OSError, ValueError) as exc:
+                self.close()
+                raise TranslationError(f"Argos runtime operation failed: {exc}") from exc
 
-        Args:
-            text: Text to translate.
-            source_lang: Source language code.
-            target_lang: Target language code.
-        """
-        try:
-            from argostranslate import translate
-
-            installed = translate.get_installed_languages()
-            src_obj = next(
-                (lang for lang in installed if lang.code == source_lang), None
-            )
-            tgt_obj = next(
-                (lang for lang in installed if lang.code == target_lang), None
-            )
-
-            if src_obj is None or tgt_obj is None:
-                raise TranslationError(
-                    f"No installed Argos pack for {source_lang!r} → {target_lang!r}. "
-                    "Use the Settings dialog to install language packs."
-                )
-
-            translation = src_obj.get_translation(tgt_obj)
-            if translation is None:
-                raise TranslationError(
-                    f"No direct translation pack for {source_lang!r} → {target_lang!r}."
-                )
-            return str(translation.translate(text))
-        except TranslationError:
-            raise
-        except Exception as exc:
-            raise TranslationError(str(exc)) from exc
-
-    @staticmethod
-    def install_language_pack(from_lang_code: str, to_lang_code: str) -> None:
-        """Download and install an Argos language pack."""
-        try:
-            from argostranslate import package
-
-            package.update_package_index()
-            available = package.get_available_packages()
-            pkg = next(
-                (
-                    p
-                    for p in available
-                    if p.from_code == from_lang_code and p.to_code == to_lang_code
-                ),
-                None,
-            )
-            if pkg is None:
-                raise TranslationError(
-                    f"No Argos pack found for {from_lang_code!r} → {to_lang_code!r}."
-                )
-            package.install_from_path(pkg.download())
-        except TranslationError:
-            raise
-        except Exception as exc:
-            raise TranslationError(str(exc)) from exc
+    def close(self) -> None:
+        """Stop the persistent isolated Argos worker."""
+        if self._child is not None:
+            self._child.stop()
+            self._child = None
 
 
-def load_argos_backend(package_dir: str = "") -> ArgosTranslateBackend | None:
-    """Return an ArgosTranslateBackend if the package is installed."""
-    try:
-        configure_argos_package_dir(package_dir)
-        import argostranslate  # noqa: F401
-
-        return ArgosTranslateBackend()
-    except ImportError:
-        logger.debug("argostranslate not installed - offline backend unavailable")
+def load_argos_backend(package_dir: str = "", custom_directory: str = "") -> ArgosTranslateBackend | None:
+    """Return the Argos backend only when the managed runtime is installed."""
+    if not argos_runtime_ready(custom_directory):
         return None
+    return ArgosTranslateBackend(package_dir, custom_directory)
 
 
-def run_argos_install_cli(package_dir: str, pairs: list[tuple[str, str]]) -> None:
-    """Install Argos language packs and emit simple progress markers to stdout."""
-    configure_argos_package_dir(package_dir)
-
-    from argostranslate import package
-
-    normalized_pairs = [(src.strip(), tgt.strip()) for src, tgt in pairs if src.strip() and tgt.strip()]
-    if not normalized_pairs:
-        print("STEP 1/1: No Argos language packs selected.", flush=True)
-        return
-
-    total = max(1, len(normalized_pairs) * 3)
-    step = 0
-    for src, tgt in normalized_pairs:
-        step += 1
-        print(f"STEP {step}/{total}: Updating Argos package index for {src} -> {tgt}", flush=True)
-        package.update_package_index()
-        available = package.get_available_packages()
-        pkg = next(
-            (
-                item
-                for item in available
-                if str(getattr(item, "from_code", "")).strip() == src
-                and str(getattr(item, "to_code", "")).strip() == tgt
-            ),
-            None,
-        )
-        if pkg is None:
-            raise RuntimeError(f"No Argos pack found for {src!r} -> {tgt!r}")
-
-        step += 1
-        print(f"STEP {step}/{total}: Downloading Argos pack {src} -> {tgt}", flush=True)
-        package_path = pkg.download()
-
-        step += 1
-        print(f"STEP {step}/{total}: Installing Argos pack {src} -> {tgt}", flush=True)
-        package.install_from_path(package_path)
-
-
-if __name__ == "__main__":
-    import json
-
-    payload = json.loads(sys.argv[1]) if len(sys.argv) > 1 else {}
-    package_dir = str(payload.get("package_dir", ""))
-    pairs = [tuple(item) for item in payload.get("pairs", [])]
-    run_argos_install_cli(package_dir, pairs)
+def run_argos_install_cli(
+    package_dir: str,
+    pairs: list[tuple[str, str]],
+    custom_directory: str = "",
+) -> None:
+    """Install selected Argos language packs in the isolated runtime."""
+    if not argos_runtime_ready(custom_directory):
+        raise TranslationError("Argos runtime is not installed. Install it in Settings → Translation → Argos.")
+    run_argos_operation(
+        "install",
+        package_dir=package_dir,
+        custom_directory=custom_directory,
+        payload={"pairs": [[src, tgt] for src, tgt in pairs]},
+        timeout=1800,
+    )

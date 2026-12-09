@@ -71,7 +71,7 @@ Inspired by software such as Visual Novel Reader (VNR), [Visual Novel OCR](https
 - **Multiple OCR Engines**: Choose between **Tesseract**, **PaddleOCR** (CPU/GPU runtimes), **EasyOCR** (CPU/GPU runtimes), **Unlimited OCR** (`Baidu Unlimited-OCR-2`), or **LLM Vision** (direct screenshot translation), with a guided first-launch setup wizard, readiness checks, and per-engine language overrides.
 - **Multi-Engine Translation**:
   - **39 online providers** via the [Translators](https://github.com/UlionTse/translators) library (Google, Bing, DeepL, Yandex, Baidu, Papago, Reverso, MyMemory, etc.).
-  - **Argos Translate** for offline neural translation (models downloaded inside the app).
+  - **Argos Translate** for offline neural translation (installed in a separate managed Python runtime).
   - **DeepL (Official API)** using your own API key with connection testing and usage quota indicator.
   - **LibreTranslate** (public/self-hosted server or local LibreTranslate server management).
   - **OpenRouter** and **OpenAI-compatible** endpoints (local LLM servers like LM Studio / Ollama or hosted Chat Completions APIs with customizable prompt templates and proxy support).
@@ -264,7 +264,7 @@ The first time you open the main window, an **OCR setup** window helps you pick 
 Configure providers in **Settings → Translation**:
 
 - **Translators (39 online engines)**: Ready out of the box. You can adjust the `translators` region (`EN`, `CN`, or `Auto`) in **Settings → Translation → Translators**.
-- **Argos Translate (Offline Neural)**: Open the **Argos Translate** tab to download/install offline language packages directly inside the app.
+- **Argos Translate (Offline Neural)**: In **Settings → Translation → Argos Translate**, install the managed Argos runtime first, then download offline language packs. Argos and its PyTorch dependencies run in a separate app-managed Python environment, not inside the packaged app; the first runtime setup downloads Python packages and requires an internet connection.
 - **DeepL (Official API)**: Enter your DeepL API key in the **DeepL** tab.
 - **LibreTranslate**: Point to a hosted/self-hosted instance or manage a local LibreTranslate server from the **LibreTranslate** tab.
 - **OpenRouter & OpenAI-compatible**:

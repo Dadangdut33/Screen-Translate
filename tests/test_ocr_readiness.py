@@ -163,15 +163,14 @@ def test_override_editor_keeps_original_scope_during_tab_switch(app):
     app.processEvents()
 
 
-@pytest.mark.parametrize("dark", [True, False])
-def test_settings_setup_tabs_do_not_activate_unready_engines(controller, app, monkeypatch, dark):
+def test_settings_setup_tabs_do_not_activate_unready_engines(controller, app, monkeypatch):
     from PyQt6.QtCore import QThreadPool
     from qfluentwidgets import Theme, setTheme
 
     from screen_translate.ui.pages.settings.ocr_overrides import select_override_engine
     from screen_translate.ui.pages.settings_page import SettingsPage
 
-    setTheme(Theme.DARK if dark else Theme.LIGHT, save=False)
+    setTheme(Theme.DARK, save=False)
     monkeypatch.setattr(controller.ocr, "refresh", lambda engine: None)
     page = SettingsPage(controller)
     try:

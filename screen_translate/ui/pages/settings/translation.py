@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING
 from PyQt6.QtCore import QObject, QRunnable, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import QVBoxLayout, QWidget
 
+from screen_translate.core.translation.argos_backend import argos_runtime_ready
+
 from .common import CurrentPageStackedWidget, ScrollableSegmentedWidget
 from .translation_sections.argos import (
     apply_argos_info,
@@ -119,11 +121,16 @@ def _ensure_translation_section_loaded(
         if "argos_info" not in loaded:
             _start_translation_section_load(dialog, "argos_info", lambda: collect_argos_info(dialog))
         if "argos_index" not in loaded:
-            _start_translation_section_load(
-                dialog,
-                "argos_index",
-                lambda: collect_argos_package_index(dialog),
-            )
+            if argos_runtime_ready(str(dialog.s.get("argos_runtime_directory", ""))):
+                _start_translation_section_load(
+                    dialog,
+                    "argos_index",
+                    lambda: collect_argos_package_index(dialog),
+                )
+            else:
+                dialog._lbl_argos_index_status.setText(
+                    "Install the Argos runtime above to load available language packs."
+                )
     elif route_key == "libre" and "libre_info" not in loaded:
         _start_translation_section_load(dialog, "libre_info", lambda: collect_libre_local_info(dialog))
     elif route_key == "openrouter" and "openrouter_langs" not in loaded:

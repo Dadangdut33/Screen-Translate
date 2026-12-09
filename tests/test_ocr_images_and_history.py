@@ -38,6 +38,18 @@ def test_ocr_images_page_cards_preview_and_pagination(app, monkeypatch, tmp_path
     monkeypatch.setattr(ocr_page_mod, "captured_dir", lambda: tmp_path)
     monkeypatch.setattr(ocr_page_mod, "list_captured_orphans", lambda _d: [])
 
+    previewed_items: list[dict] = []
+
+    def fake_preview(self, item: dict) -> None:
+        dlg = ocr_page_mod._ImagePreviewDialog(item, self.window())
+        assert not dlg._raw_pixmap.isNull()
+        assert not dlg.grab().isNull()
+        previewed_items.append(item)
+        dlg.close()
+        dlg.deleteLater()
+
+    monkeypatch.setattr(ocr_page_mod.OCRImagesPage, "_open_preview_dialog", fake_preview)
+
     page = ocr_page_mod.OCRImagesPage()
     page.resize(900, 680)
     page.show()
@@ -72,17 +84,6 @@ def test_ocr_images_page_cards_preview_and_pagination(app, monkeypatch, tmp_path
         # Clicking the card opens in-app preview dialog rather than external QDesktopServices.openUrl
         open_ext_spy = Mock()
         monkeypatch.setattr(ocr_page_mod.QDesktopServices, "openUrl", open_ext_spy)
-        previewed_items: list[dict] = []
-
-        def fake_preview(self, item: dict) -> None:
-            dlg = ocr_page_mod._ImagePreviewDialog(item, self.window())
-            assert not dlg._raw_pixmap.isNull()
-            assert not dlg.grab().isNull()
-            previewed_items.append(item)
-            dlg.close()
-            dlg.deleteLater()
-
-        monkeypatch.setattr(ocr_page_mod.OCRImagesPage, "_open_preview_dialog", fake_preview)
         press_ev = QMouseEvent(
             QMouseEvent.Type.MouseButtonPress,
             QPointF(20.0, 20.0),

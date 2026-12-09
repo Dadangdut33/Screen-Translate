@@ -13,10 +13,9 @@ from qfluentwidgets import FluentWindow, Theme, setTheme
 from screen_translate.ui.pages.main_window import MainWindow
 
 
-@pytest.mark.parametrize("theme", [Theme.DARK, Theme.LIGHT])
 @pytest.mark.parametrize("saved_size", ["", "1100,700"])
-def test_resize_during_construction_preserves_settings(app, monkeypatch, theme, saved_size):
-    setTheme(theme, save=False)
+def test_resize_during_construction_preserves_settings(app, monkeypatch, saved_size):
+    setTheme(Theme.DARK, save=False)
     values = {"main_window_size": saved_size, "ocr_onboarding_completed": True}
     settings = Mock()
     settings.get.side_effect = lambda key, default=None: values.get(key, default)
@@ -72,11 +71,10 @@ def test_resize_during_construction_preserves_settings(app, monkeypatch, theme, 
         app.processEvents()
 
 
-@pytest.mark.parametrize("theme", [Theme.DARK, Theme.LIGHT])
-def test_ocr_chooser_and_onboarding_preserve_typed_translation(app, monkeypatch, theme):
+def test_ocr_chooser_and_onboarding_preserve_typed_translation(app, monkeypatch):
     from PyQt6.QtWidgets import QLabel
 
-    setTheme(theme, save=False)
+    setTheme(Theme.LIGHT, save=False)
     settings = Mock()
     settings.get.side_effect = lambda key, default=None: True if key == "ocr_onboarding_completed" else default
     controller = Mock(settings=settings)

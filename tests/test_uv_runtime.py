@@ -15,8 +15,9 @@ from screen_translate.core.ocr.base import OCRError
 @pytest.fixture
 def isolated_uv(monkeypatch, tmp_path):
     destination = tmp_path / "app data" / "uv"
-    monkeypatch.setattr(uv_runtime, "uv_directory", lambda: destination)
+    monkeypatch.setattr(uv_runtime, "uv_directory", lambda _custom=None: destination)
     monkeypatch.setattr(uv_runtime.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(uv_runtime, "_uv_release_asset_name", lambda: None)
     return destination
 
 

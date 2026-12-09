@@ -292,6 +292,7 @@ DEFAULTS: dict[str, Any] = {
     "libre_local_package_dir": "",
     # Argos Translate
     "argos_package_dir": "",
+    "argos_runtime_directory": "",
     # DeepL official
     "deepl_api_key": "",
     # OpenRouter

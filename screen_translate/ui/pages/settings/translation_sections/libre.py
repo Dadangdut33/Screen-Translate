@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any
 
 from PyQt6.QtCore import QProcess, QProcessEnvironment, QUrl
@@ -16,11 +17,16 @@ from PyQt6.QtWidgets import (
 )
 from qfluentwidgets import BodyLabel, CheckBox, PlainTextEdit, PushButton
 
-from screen_translate.core.translation.argos_backend import configure_argos_package_dir
+from screen_translate.core.translation.argos_backend import (
+    argos_runtime_ready,
+    run_argos_operation,
+    run_argos_operation_with_python,
+)
 from screen_translate.core.translation.libretranslate_local import (
     default_local_libretranslate_dir,
     inspect_local_libretranslate,
     local_libretranslate_command,
+    local_libretranslate_python,
     local_libretranslate_setup_steps,
 )
 from screen_translate.ui.widgets import InfoBannerCard
@@ -45,6 +51,8 @@ from .shared import (
 if TYPE_CHECKING:
     from screen_translate.ui.pages.settings_page import SettingsPage
 
+logger = logging.getLogger(__name__)
+
 
 def collect_libre_local_info(dialog: SettingsPage) -> dict[str, object]:
     """Collect managed local LibreTranslate status off the UI thread."""
@@ -56,39 +64,18 @@ def collect_libre_local_info(dialog: SettingsPage) -> dict[str, object]:
     is_running = dialog.controller.is_local_libretranslate_running()
 
     try:
-        configure_argos_package_dir(package_dir)
-        import argostranslate.package as argos_package
-
-        packages = [
-            pkg
-            for pkg in argos_package.get_installed_packages()
-            if str(getattr(pkg, "type", "translate")) == "translate"
-        ]
-        codes = sorted(
-            {
-                str(getattr(pkg, "from_code", "")).strip()
-                for pkg in packages
-                if str(getattr(pkg, "from_code", "")).strip()
-            }
-            | {
-                str(getattr(pkg, "to_code", "")).strip()
-                for pkg in packages
-                if str(getattr(pkg, "to_code", "")).strip()
-            }
-        )
+        packages = _installed_libre_argos_packages(dialog, package_dir)
+        codes = _installed_language_codes(packages)
         if codes:
             languages_summary = f"{len(codes)} installed language codes from {len(packages)} local model pairs"
             languages_details = ", ".join(codes)
         else:
             languages_summary = "No local language models detected yet."
-            languages_details = (
-                "Run Update Installed Models to download more LibreTranslate models."
-            )
-    except Exception:
-        languages_summary = "No local language models detected yet."
-        languages_details = (
-            "Run Update Installed Models to download more LibreTranslate models."
-        )
+            languages_details = "Run Update Installed Models to download more LibreTranslate models."
+    except Exception as exc:
+        logger.warning("Could not inspect LibreTranslate language packs: %s", exc)
+        languages_summary = "Local language model status unavailable."
+        languages_details = str(exc)
 
     return {
         "install_dir": str(install_dir),
@@ -166,6 +153,60 @@ def apply_libre_local_info(dialog: SettingsPage, payload: dict[str, object]) -> 
     dialog._libre_local_language_details.setPlainText(details)
 
 
+def _installed_libre_argos_packages(dialog: SettingsPage, package_dir: str) -> list[dict[str, str]]:
+    """Inspect shared language packs using LibreTranslate's isolated Python."""
+    install_dir = libre_install_dir(dialog)
+    python_executable = local_libretranslate_python(install_dir)
+    errors: list[str] = []
+    if python_executable.is_file():
+        try:
+            result = run_argos_operation_with_python(
+                "info",
+                python_executable=python_executable,
+                worker_directory=install_dir,
+                package_dir=package_dir,
+                timeout=60,
+            )
+        except Exception as exc:
+            errors.append(str(exc))
+    else:
+        result = None
+    runtime_directory = str(dialog.s.get("argos_runtime_directory", ""))
+    if result is None and argos_runtime_ready(runtime_directory):
+        try:
+            result = run_argos_operation(
+                "info",
+                package_dir=package_dir,
+                custom_directory=runtime_directory,
+                timeout=60,
+            )
+        except Exception as exc:
+            errors.append(str(exc))
+    if result is None:
+        if errors:
+            raise RuntimeError("; ".join(errors))
+        return []
+    raw_packages = result.get("packages", [])
+    if not isinstance(raw_packages, list):
+        return []
+    return [
+        package
+        for package in raw_packages
+        if isinstance(package, dict) and package.get("type") == "translate"
+    ]
+
+
+def _installed_language_codes(packages: list[dict[str, str]]) -> list[str]:
+    return sorted(
+        {
+            code
+            for package in packages
+            for code in (package.get("from_code", "").strip(), package.get("to_code", "").strip())
+            if code
+        }
+    )
+
+
 def _collect_local_libre_language_summary(dialog: SettingsPage) -> tuple[str, str]:
     """Return a summary and details of locally available LibreTranslate languages."""
     if dialog.controller.is_local_libretranslate_running():
@@ -183,33 +224,15 @@ def _collect_local_libre_language_summary(dialog: SettingsPage) -> tuple[str, st
                     ", ".join(codes),
                 )
     try:
-        configure_argos_package_dir(str(libre_package_dir(dialog)))
-        import argostranslate.package as argos_package
-
-        packages = [
-            pkg
-            for pkg in argos_package.get_installed_packages()
-            if str(getattr(pkg, "type", "translate")) == "translate"
-        ]
-        codes = sorted(
-            {
-                str(getattr(pkg, "from_code", "")).strip()
-                for pkg in packages
-                if str(getattr(pkg, "from_code", "")).strip()
-            }
-            | {
-                str(getattr(pkg, "to_code", "")).strip()
-                for pkg in packages
-                if str(getattr(pkg, "to_code", "")).strip()
-            }
-        )
+        packages = _installed_libre_argos_packages(dialog, str(libre_package_dir(dialog)))
+        codes = _installed_language_codes(packages)
         if codes:
             return (
                 f"{len(codes)} installed language codes from {len(packages)} local model pairs",
                 ", ".join(codes),
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Could not inspect LibreTranslate language packs: %s", exc)
     return (
         "No local language models detected yet.",
         "Run Update Installed Models to download more LibreTranslate models.",

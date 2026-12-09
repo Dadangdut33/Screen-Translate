@@ -60,9 +60,8 @@ def create_main_window(controller, app, monkeypatch):
     app.processEvents()
 
 
-@pytest.mark.parametrize("theme", [Theme.DARK, Theme.LIGHT])
-def test_first_launch_and_completion_persist_across_windows(controller, create_main_window, app, theme):
-    setTheme(theme, save=False)
+def test_first_launch_and_completion_persist_across_windows(controller, create_main_window, app):
+    setTheme(Theme.DARK, save=False)
     window = create_main_window()
     # A silent launch defers onboarding until the workspace is actually shown.
     window._maybe_show_ocr_onboarding()

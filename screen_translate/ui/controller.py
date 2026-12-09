@@ -446,7 +446,8 @@ class AppController(QObject):
             backends = get_all_translators_backends(proxies=translators_proxies)
 
         argos = load_argos_backend(
-            package_dir=str(settings.get("argos_package_dir", ""))
+            package_dir=str(settings.get("argos_package_dir", "")),
+            custom_directory=str(settings.get("argos_runtime_directory", "")),
         )
         if argos:
             backends.append(argos)
@@ -520,6 +521,7 @@ class AppController(QObject):
             "proxy_collections",
             "proxy_assignments",
             "argos_package_dir",
+            "argos_runtime_directory",
             "libre_use_local",
             "libre_local_port",
             "libre_host",
@@ -573,7 +575,14 @@ class AppController(QObject):
         if not isinstance(backends, list):
             logger.warning("Async backend discovery returned unexpected result")
             return
-        self._backends = {b.name: b for b in backends if hasattr(b, "name")}
+        new_backends = {b.name: b for b in backends if hasattr(b, "name")}
+        for name, old_backend in self._backends.items():
+            if new_backends.get(name) is old_backend:
+                continue
+            close = getattr(old_backend, "close", None)
+            if callable(close):
+                close()
+        self._backends = new_backends
         self._translators_cache_key = self._pending_translators_key
         self._translators_cache = [
             b for b in backends if hasattr(b, "name") and str(b.name).startswith("translators-")
@@ -2716,6 +2725,10 @@ class AppController(QObject):
 
     def shutdown(self) -> None:
         """Release managed runtime processes owned by the controller."""
+        for backend in self._backends.values():
+            close = getattr(backend, "close", None)
+            if callable(close):
+                close()
         for overlay in list(self._lens_overlays):
             overlay.close()
         if self.quick_translate_popup is not None:

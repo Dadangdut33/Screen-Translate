@@ -14,7 +14,6 @@ dependencies = [
     "pytesseract>=0.3.13",
     "Pillow>=13.0.0",
     "translators>=6.0.4",
-    "argostranslate>=1.11.0",
     "deepl>=2.0.1",
     "arabic-reshaper>=3.1.0",
     "pyperclip>=1.11.0",

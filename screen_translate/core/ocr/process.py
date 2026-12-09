@@ -47,7 +47,14 @@ def _format_elapsed(seconds: float) -> str:
 
 
 class ManagedProcess:
-    def __init__(self, command: list[str], *, env: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        command: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        label: str = "OCR",
+    ) -> None:
+        self.label = label
         self.process = subprocess.Popen(
             command,
             stdin=subprocess.PIPE,
@@ -89,7 +96,7 @@ class ManagedProcess:
 
     def send(self, line: str) -> None:
         if self.process.poll() is not None or self.process.stdin is None:
-            raise OCRError("OCR worker stopped. Retry the operation to restart it.")
+            raise OCRError(f"{self.label} worker stopped. Retry the operation to restart it.")
         self.process.stdin.write(line + "\n")
         self.process.stdin.flush()
 
@@ -98,10 +105,12 @@ class ManagedProcess:
         while True:
             if cancel.is_set():
                 self.stop()
-                raise OCRError("OCR operation cancelled.")
+                raise OCRError(f"{self.label} operation cancelled.")
             if time.monotonic() > deadline:
                 self.stop()
-                raise OCRError("OCR operation timed out. Check the connection or increase the OCR timeout.")
+                raise OCRError(
+                    f"{self.label} operation timed out. Check the connection or increase the {self.label} timeout."
+                )
             try:
                 line = self.lines.get(timeout=0.1)
             except queue.Empty:
@@ -147,6 +156,7 @@ def run_command(
     *,
     env: dict[str, str] | None = None,
     watch_dir: Path | str | None = None,
+    label: str = "OCR",
 ) -> None:
     """Run installation/check commands off-thread with live output and download heartbeats."""
     child_env = {**(env if env is not None else os.environ), "NO_COLOR": "1"}
@@ -166,17 +176,19 @@ def run_command(
     last_update = 0.0
     last_lines: list[str] = []
 
-    child = ManagedProcess(command, env=child_env)
+    child = ManagedProcess(command, env=child_env, label=label)
     deadline = started_at + 1800.0
     try:
         while True:
             if cancel.is_set():
                 child.stop()
-                raise OCRError("OCR operation cancelled.")
+                raise OCRError(f"{label} operation cancelled.")
             now = time.monotonic()
             if now > deadline:
                 child.stop()
-                raise OCRError("OCR operation timed out. Check the connection or increase the OCR timeout.")
+                raise OCRError(
+                    f"{label} operation timed out. Check the connection or increase the {label} timeout."
+                )
             try:
                 raw_line = child.lines.get(timeout=0.25)
             except queue.Empty:
@@ -221,6 +233,6 @@ def run_command(
 
         code = child.process.wait(timeout=5)
         if code:
-            raise OCRError("OCR runtime setup failed:\n" + "\n".join(last_lines))
+            raise OCRError(f"{label} runtime setup failed:\n" + "\n".join(last_lines))
     finally:
         child.stop()
