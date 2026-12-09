@@ -421,6 +421,15 @@ Project guidance for coding agents lives in [AGENTS.md](AGENTS.md), with imports
 - **Platform installers**:
   - **Windows**: [Inno Setup](https://jrsoftware.org/isdl.php) script at [`packaging/windows/screen_translate.iss`](packaging/windows/screen_translate.iss).
   - **macOS / Linux**: `.dmg` and `.deb` packaging steps are defined in [`.github/workflows/build.yml`](.github/workflows/build.yml).
+- **Bumping version & changelog**:
+  Use [`scripts/bump_version.py`](scripts/bump_version.py) to update `pyproject.toml`, `version.txt`, `packaging/windows/screen_translate.iss`, `user_manual/Changelog.txt`, and `uv.lock` together:
+  ```bash
+  uv run python scripts/bump_version.py patch --dry-run          # Preview next patch bump
+  uv run python scripts/bump_version.py patch --title "Bug Fixes"
+  uv run python scripts/bump_version.py minor --title "New Features" --note "First change" --note "Second change"
+  uv run python scripts/bump_version.py 3.2.0 --no-changelog     # Explicit version without editing Changelog.txt
+  ```
+  By default, changelog bullets are populated from commits since the latest `v*` tag unless `--note` is given. Pass `--no-lock` to skip running `uv lock`.
 
 ## Contributing
 
