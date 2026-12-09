@@ -9,9 +9,10 @@ Latest V3.0.0
 - Added Quick Translate floating popup (Shift+Alt+Q) and Send Selection to Main Window (Shift+Alt+W) with cached repeat triggers and independent language/engine persistence
 - Added built-in Word Dictionary popup with native {lang}.wiktionary.org lookup, optional definition translation, Japanese phrase segmentation, and click-and-hold or highlighted-text lookup
 - Upgraded floating Detached Query/Result windows and Mask window with always-on-top support, edge resizing, opacity, border/color customization, and hover/context menus
-- Added Custom Tasks pipeline builder, configurable global hotkeys (Shift+Alt defaults to avoid VN auto-skip), revamped system tray menu, and IPC CLI triggers for Wayland/external launchers
+- Added Custom Tasks pipeline builder, configurable global hotkeys, revamped system tray menu, and IPC CLI triggers for Wayland/external launchers
 - Revamped OCR Images gallery with in-app preview dialog and pagination, plus paginated History page and Monitor Debug diagnostics
 - Overhauled cross-platform packaging and storage: pyproject.toml + uv dependency management, platformdirs user data storage, GitHub Releases update checker, and automated Windows/Linux/macOS builds
+- Addressess bugs and feature request #28 #27 #24 #21 #20 #19
 
 [V2.1.1 Add options for tesseract config]
 - added option to add extra tesseract config (config list available at https://muthu.co/all-tesseract-ocr-options)
