@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from PyQt6.QtCore import Qt, QUrl
-from PyQt6.QtGui import QAction, QDesktopServices, QPixmap
+from PyQt6.QtCore import QEvent, QSize, Qt, QUrl
+from PyQt6.QtGui import (
+    QAction,
+    QDesktopServices,
+    QEnterEvent,
+    QMouseEvent,
+    QPixmap,
+    QResizeEvent,
+)
 from PyQt6.QtWidgets import (
+    QApplication,
+    QDialog,
     QFrame,
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
     QSizePolicy,
@@ -19,15 +31,21 @@ from PyQt6.QtWidgets import (
 )
 from qfluentwidgets import (
     BodyLabel,
+    CaptionLabel,
     ComboBox,
     DropDownPushButton,
     LineEdit,
     MessageBox,
     PushButton,
     RoundMenu,
-    TitleLabel,
+    SmoothScrollArea,
+    StrongBodyLabel,
+    SubtitleLabel,
+    TransparentToolButton,
+    isDarkTheme,
+    qconfig,
+    themeColor,
 )
-
 from qfluentwidgets.components.layout.flow_layout import AdaptiveFlowLayout
 
 from screen_translate.core.ocr_images import (
@@ -39,6 +57,7 @@ from screen_translate.core.ocr_images import (
 )
 from screen_translate.ui.screen_capture import captured_dir
 from screen_translate.ui.theme.style_sheet import StyleSheet
+from screen_translate.ui.widgets.icons import load_qta_icon
 
 
 def _parse_created_at(value: str) -> datetime:
@@ -54,78 +73,366 @@ def _display_timestamp(value: str) -> str:
     return _parse_created_at(value).strftime("%Y-%m-%d %H:%M")
 
 
+class _ImagePreviewDialog(QDialog):
+    """In-app preview modal shown when clicking an OCR image card."""
+
+    def __init__(self, item: dict[str, Any], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._item = item
+        self._path = str(item.get("path", ""))
+        self._raw_pixmap = QPixmap(self._path)
+
+        file_name = Path(self._path).name or "OCR Image Preview"
+        self.setWindowTitle(f"{file_name} — Preview")
+        self.resize(860, 620)
+        self.setMinimumSize(520, 380)
+        StyleSheet.AUXILIARY_WINDOW.apply(self)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(12)
+
+        header = QVBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(2)
+        title_lbl = StrongBodyLabel(file_name, self)
+        title_lbl.setWordWrap(True)
+        header.addWidget(title_lbl)
+
+        meta_parts: list[str] = [str(item.get("tag", "untagged"))]
+        if item.get("created_at"):
+            meta_parts.append(_display_timestamp(str(item["created_at"])))
+        if not self._raw_pixmap.isNull():
+            meta_parts.append(f"{self._raw_pixmap.width()}x{self._raw_pixmap.height()} px")
+        source = str(item.get("source", "")).strip()
+        if source:
+            meta_parts.append(source)
+        meta_lbl = CaptionLabel(" · ".join(meta_parts), self)
+        meta_lbl.setWordWrap(True)
+        header.addWidget(meta_lbl)
+        layout.addLayout(header)
+
+        self._scroll = SmoothScrollArea(self)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+
+        self._stage = QWidget(self._scroll)
+        self._stage.setObjectName("OCRPreviewStage")
+        stage_layout = QVBoxLayout(self._stage)
+        stage_layout.setContentsMargins(8, 8, 8, 8)
+        stage_layout.addStretch(1)
+
+        self._preview_label = QLabel(self._stage)
+        self._preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._preview_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
+        stage_layout.addWidget(self._preview_label, 1)
+        stage_layout.addStretch(1)
+
+        self._scroll.setWidget(self._stage)
+        self._scroll.enableTransparentBackground()
+        layout.addWidget(self._scroll, 1)
+
+        footer = QHBoxLayout()
+        footer.setContentsMargins(0, 0, 0, 0)
+        footer.setSpacing(8)
+
+        self._btn_open_ext = PushButton("Open Externally", self)
+        self._btn_open_ext.setIcon(load_qta_icon("mdi6.open-in-new"))
+        self._btn_open_ext.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self._path))
+        )
+        footer.addWidget(self._btn_open_ext)
+
+        self._btn_open_folder = PushButton("Open Folder", self)
+        self._btn_open_folder.setIcon(load_qta_icon("mdi6.folder-open-outline"))
+        self._btn_open_folder.clicked.connect(
+            lambda: QDesktopServices.openUrl(
+                QUrl.fromLocalFile(str(Path(self._path).parent))
+            )
+        )
+        footer.addWidget(self._btn_open_folder)
+
+        self._btn_copy = PushButton("Copy Image", self)
+        self._btn_copy.setIcon(load_qta_icon("mdi6.content-copy"))
+        self._btn_copy.setEnabled(not self._raw_pixmap.isNull())
+        self._btn_copy.clicked.connect(self._copy_pixmap)
+        footer.addWidget(self._btn_copy)
+
+        footer.addStretch(1)
+
+        btn_close = PushButton("Close", self)
+        btn_close.clicked.connect(self.accept)
+        footer.addWidget(btn_close)
+        layout.addLayout(footer)
+
+        self._apply_stage_style()
+        self._update_scaled_pixmap()
+
+    def _apply_stage_style(self) -> None:
+        if isDarkTheme():
+            bg = "rgba(255, 255, 255, 0.04)"
+            border = "rgba(255, 255, 255, 0.08)"
+        else:
+            bg = "rgba(0, 0, 0, 0.03)"
+            border = "rgba(0, 0, 0, 0.08)"
+        self._stage.setStyleSheet(
+            f"QWidget#OCRPreviewStage {{ background-color: {bg}; border: 1px solid {border}; border-radius: 10px; }}"
+        )
+
+    def _copy_pixmap(self) -> None:
+        if self._raw_pixmap.isNull():
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setPixmap(self._raw_pixmap)
+
+    def _update_scaled_pixmap(self) -> None:
+        if self._raw_pixmap.isNull():
+            self._preview_label.setText("Preview unavailable")
+            return
+        vp = self._scroll.viewport().size()
+        avail_w = max(240, vp.width() - 28)
+        avail_h = max(180, vp.height() - 28)
+        if self._raw_pixmap.width() <= avail_w and self._raw_pixmap.height() <= avail_h:
+            self._preview_label.setPixmap(self._raw_pixmap)
+        else:
+            self._preview_label.setPixmap(
+                self._raw_pixmap.scaled(
+                    avail_w,
+                    avail_h,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+
+    def resizeEvent(self, event: QResizeEvent | None) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self._update_scaled_pixmap()
+
+
 class _ImageCard(QFrame):
-    """Small gallery card for one saved OCR image."""
+    """Gallery card for one saved OCR image with click-to-preview and subtle icon actions."""
 
     def __init__(
         self,
         item: dict[str, Any],
         *,
+        preview_callback: Callable[[dict[str, Any]], None] | None = None,
         delete_callback: Callable[[dict[str, Any]], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.item = item
+        self._preview_callback = preview_callback
         self._delete_callback = delete_callback
+        self._hovered = False
+
         self.setObjectName("OCRImageCard")
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setSizePolicy(
             QSizePolicy.Policy.Expanding,
             QSizePolicy.Policy.Fixed,
         )
-        self.setMinimumHeight(250)
+        self.setFixedHeight(262)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setContentsMargins(12, 12, 12, 10)
         layout.setSpacing(8)
 
-        preview = QLabel(self)
-        preview.setObjectName("OCRImagePreview")
-        preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        preview.setMinimumHeight(140)
-        preview.setMaximumHeight(140)
+        # Thumbnail stage
+        self._preview = QLabel(self)
+        self._preview.setObjectName("OCRImagePreview")
+        self._preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._preview.setFixedHeight(140)
         pixmap = QPixmap(str(item["path"]))
         if not pixmap.isNull():
-            preview.setPixmap(
+            self._preview.setPixmap(
                 pixmap.scaled(
-                    260,
-                    140,
+                    244,
+                    132,
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation,
                 )
             )
         else:
-            preview.setText("Preview unavailable")
-        layout.addWidget(preview)
+            self._preview.setText("Preview unavailable")
+        layout.addWidget(self._preview)
 
-        tag = BodyLabel(f"Tag: {item['tag']}", self)
-        tag.setObjectName("OCRImageTag")
-        layout.addWidget(tag)
+        # Tag pill + timestamp row
+        meta_row = QHBoxLayout()
+        meta_row.setContentsMargins(0, 0, 0, 0)
+        meta_row.setSpacing(6)
 
-        layout.addWidget(BodyLabel(_display_timestamp(str(item["created_at"])), self))
-        layout.addWidget(BodyLabel(Path(str(item["path"])).name, self))
+        self._tag_lbl = QLabel(str(item.get("tag", "untagged")), self)
+        self._tag_lbl.setObjectName("OCRImageTagPill")
+        meta_row.addWidget(self._tag_lbl)
+        meta_row.addStretch(1)
 
+        self._time_lbl = CaptionLabel(_display_timestamp(str(item["created_at"])), self)
+        meta_row.addWidget(self._time_lbl)
+        layout.addLayout(meta_row)
+
+        # Elided file name (full name in tooltip)
+        raw_name = Path(str(item["path"])).name
+        self._name_lbl = StrongBodyLabel(raw_name, self)
+        self._name_lbl.setToolTip(raw_name)
+        elided = self._name_lbl.fontMetrics().elidedText(
+            raw_name, Qt.TextElideMode.ElideMiddle, 224
+        )
+        self._name_lbl.setText(elided)
+        layout.addWidget(self._name_lbl)
+
+        # Subtle secondary line + icon action row
+        footer_row = QHBoxLayout()
+        footer_row.setContentsMargins(0, 0, 0, 0)
+        footer_row.setSpacing(4)
+
+        sub_parts: list[str] = []
         source = str(item.get("source", "")).strip()
         if source:
-            layout.addWidget(BodyLabel(f"Source: {source}", self))
-
+            sub_parts.append(source)
         history_id = item.get("history_id")
         if history_id is not None:
-            layout.addWidget(BodyLabel(f"History ID: {history_id}", self))
+            sub_parts.append(f"#{history_id}")
+        self._sub_lbl = CaptionLabel(" · ".join(sub_parts), self)
+        if sub_parts:
+            self._sub_lbl.setToolTip(" · ".join(sub_parts))
+        else:
+            self._sub_lbl.hide()
+        footer_row.addWidget(self._sub_lbl, 1)
+        if not sub_parts:
+            footer_row.addStretch(1)
 
-        buttons = QHBoxLayout()
-        buttons.setContentsMargins(0, 0, 0, 0)
-        buttons.setSpacing(8)
-        btn_open = PushButton("Open", self)
-        btn_open.clicked.connect(self._open_image)
-        buttons.addWidget(btn_open)
-        btn_folder = PushButton("Open Folder", self)
-        btn_folder.clicked.connect(self._open_folder)
-        buttons.addWidget(btn_folder)
-        btn_delete = PushButton("Delete", self)
-        btn_delete.clicked.connect(self._delete_image)
-        buttons.addWidget(btn_delete)
-        buttons.addStretch(1)
-        layout.addLayout(buttons)
+        self._actions_widget = QWidget(self)
+        actions_layout = QHBoxLayout(self._actions_widget)
+        actions_layout.setContentsMargins(0, 0, 0, 0)
+        actions_layout.setSpacing(2)
+
+        self._btn_preview = TransparentToolButton(self._actions_widget)
+        self._btn_preview.setFixedSize(26, 26)
+        self._btn_preview.setIconSize(QSize(15, 15))
+        self._btn_preview.setToolTip("Preview image")
+        self._btn_preview.clicked.connect(self._preview_image)
+
+        self._btn_open = TransparentToolButton(self._actions_widget)
+        self._btn_open.setFixedSize(26, 26)
+        self._btn_open.setIconSize(QSize(15, 15))
+        self._btn_open.setToolTip("Open in external viewer")
+        self._btn_open.clicked.connect(self._open_image)
+
+        self._btn_folder = TransparentToolButton(self._actions_widget)
+        self._btn_folder.setFixedSize(26, 26)
+        self._btn_folder.setIconSize(QSize(15, 15))
+        self._btn_folder.setToolTip("Open containing folder")
+        self._btn_folder.clicked.connect(self._open_folder)
+
+        self._btn_delete = TransparentToolButton(self._actions_widget)
+        self._btn_delete.setFixedSize(26, 26)
+        self._btn_delete.setIconSize(QSize(15, 15))
+        self._btn_delete.setToolTip("Delete image")
+        self._btn_delete.clicked.connect(self._delete_image)
+
+        for btn in (
+            self._btn_preview,
+            self._btn_open,
+            self._btn_folder,
+            self._btn_delete,
+        ):
+            actions_layout.addWidget(btn)
+
+        self._actions_opacity = QGraphicsOpacityEffect(self._actions_widget)
+        self._actions_opacity.setOpacity(0.38)
+        self._actions_widget.setGraphicsEffect(self._actions_opacity)
+        footer_row.addWidget(self._actions_widget)
+        layout.addLayout(footer_row)
+
+        self._refresh_card_style()
+        self._refresh_button_icons()
+        qconfig.themeChanged.connect(self._on_theme_changed)
+
+    def _on_theme_changed(self) -> None:
+        self._refresh_card_style()
+        self._refresh_button_icons()
+
+    def _refresh_button_icons(self) -> None:
+        self._btn_preview.setIcon(load_qta_icon("mdi6.eye-outline"))
+        self._btn_open.setIcon(load_qta_icon("mdi6.open-in-new"))
+        self._btn_folder.setIcon(load_qta_icon("mdi6.folder-open-outline"))
+        self._btn_delete.setIcon(load_qta_icon("mdi6.trash-can-outline"))
+
+    def _refresh_card_style(self) -> None:
+        dark = isDarkTheme()
+        accent = themeColor()
+        if dark:
+            card_bg = "rgba(255, 255, 255, 0.045)" if not self._hovered else "rgba(255, 255, 255, 0.075)"
+            border = (
+                f"rgba({accent.red()}, {accent.green()}, {accent.blue()}, 0.65)"
+                if self._hovered
+                else "rgba(255, 255, 255, 0.08)"
+            )
+            thumb_bg = "rgba(0, 0, 0, 0.34)"
+            pill_bg = "rgba(255, 255, 255, 0.09)"
+            pill_fg = "rgb(224, 224, 228)"
+            time_fg = "rgb(161, 161, 170)"
+        else:
+            card_bg = "rgba(255, 255, 255, 0.88)" if not self._hovered else "rgba(255, 255, 255, 1.0)"
+            border = (
+                f"rgba({accent.red()}, {accent.green()}, {accent.blue()}, 0.72)"
+                if self._hovered
+                else "rgba(0, 0, 0, 0.08)"
+            )
+            thumb_bg = "rgba(0, 0, 0, 0.04)"
+            pill_bg = "rgba(0, 0, 0, 0.06)"
+            pill_fg = "rgb(40, 40, 46)"
+            time_fg = "rgb(100, 100, 110)"
+
+        self.setStyleSheet(
+            f"""
+            QFrame#OCRImageCard {{
+                background-color: {card_bg};
+                border: 1px solid {border};
+                border-radius: 10px;
+            }}
+            QLabel#OCRImagePreview {{
+                background-color: {thumb_bg};
+                border-radius: 7px;
+            }}
+            QLabel#OCRImageTagPill {{
+                background-color: {pill_bg};
+                color: {pill_fg};
+                border-radius: 4px;
+                padding: 2px 7px;
+                font-size: 11px;
+                font-weight: 600;
+            }}
+            """
+        )
+        self._time_lbl.setStyleSheet(f"color: {time_fg};")
+        self._sub_lbl.setStyleSheet(f"color: {time_fg};")
+
+    def enterEvent(self, event: QEnterEvent | None) -> None:  # type: ignore[override]
+        self._hovered = True
+        self._actions_opacity.setOpacity(1.0)
+        self._refresh_card_style()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:  # type: ignore[override]
+        self._hovered = False
+        self._actions_opacity.setOpacity(0.38)
+        self._refresh_card_style()
+        super().leaveEvent(event)
+
+    def _preview_image(self) -> None:
+        if self._preview_callback is not None:
+            self._preview_callback(self.item)
+            return
+        dlg = _ImagePreviewDialog(self.item, self.window())
+        dlg.exec()
 
     def _open_image(self) -> None:
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.item["path"])))
@@ -135,9 +442,17 @@ class _ImageCard(QFrame):
             QUrl.fromLocalFile(str(Path(self.item["path"]).parent))
         )
 
-    def mousePressEvent(self, event: object) -> None:  # type: ignore[override]
-        self._open_image()
-        super().mousePressEvent(event)  # type: ignore[arg-type]
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton:
+            child = self.childAt(event.position().toPoint())
+            if not (
+                child is self._actions_widget
+                or (child is not None and self._actions_widget.isAncestorOf(child))
+            ):
+                self._preview_image()
+                event.accept()
+                return
+        super().mousePressEvent(event)
 
     def _delete_image(self) -> None:
         if self._delete_callback is not None:
@@ -153,65 +468,138 @@ class OCRImagesPage(QWidget):
         StyleSheet.AUXILIARY_WINDOW.apply(self)
         self._focused_paths: set[str] = set()
         self._focused_run_id: str = ""
+        self._page_size: int = 16
+        self._current_page: int = 1
+        self._total_pages: int = 1
         self._build_ui()
+        self._refresh_theme_styles()
+        qconfig.themeChanged.connect(self._refresh_theme_styles)
         self.refresh_gallery()
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(12)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(14)
 
-        header_card = QFrame(self)
-        header_card.setObjectName("PageHeaderCard")
-        header_card_layout = QVBoxLayout(header_card)
-        header_card_layout.setContentsMargins(16, 16, 16, 16)
+        self._header_card = QFrame(self)
+        self._header_card.setObjectName("PageHeaderCard")
+        header_card_layout = QVBoxLayout(self._header_card)
+        header_card_layout.setContentsMargins(16, 14, 16, 14)
         header_card_layout.setSpacing(12)
 
         title_row = QHBoxLayout()
         title_row.setContentsMargins(0, 0, 0, 0)
-        title_row.addWidget(TitleLabel("OCR Images", self))
+        title_row.setSpacing(10)
+        title_row.addWidget(SubtitleLabel("OCR Images", self._header_card))
+        self._count_label = CaptionLabel("", self._header_card)
+        title_row.addWidget(self._count_label)
         title_row.addStretch(1)
         header_card_layout.addLayout(title_row)
 
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(12)
+        header.setSpacing(10)
 
-        self._group_by = ComboBox()
+        self._group_by = ComboBox(self._header_card)
         self._group_by.addItem("By Tag", userData="tag")
         self._group_by.addItem("By Date", userData="date")
-        self._group_by.currentIndexChanged.connect(self.refresh_gallery)
+        self._group_by.currentIndexChanged.connect(self._on_filter_changed)
         header.addWidget(self._group_by)
 
-        self._scope = ComboBox()
+        self._scope = ComboBox(self._header_card)
         self._scope.addItem("OCR-related only", userData="ocr_only")
         self._scope.addItem("All saved captures", userData="all")
         self._scope.currentIndexChanged.connect(self._on_filter_changed)
         header.addWidget(self._scope)
 
-        self._search = LineEdit(self)
-        self._search.setPlaceholderText("Search tag, file name, source...")
+        self._search = LineEdit(self._header_card)
+        self._search.setPlaceholderText("Search tag, file name, source…")
         self._search.textChanged.connect(self._on_search_changed)
-        self._search.setMinimumWidth(220)
-        header.addWidget(self._search)
+        self._search.setMinimumWidth(200)
+        header.addWidget(self._search, 1)
 
-        btn_refresh = PushButton("Refresh", self)
-        btn_refresh.clicked.connect(self.refresh_gallery)
-        header.addWidget(btn_refresh)
+        self._btn_refresh = PushButton("Refresh", self._header_card)
+        self._btn_refresh.clicked.connect(self.refresh_gallery)
+        header.addWidget(self._btn_refresh)
 
-        self._btn_utils = DropDownPushButton("Utilities", self)
+        self._btn_utils = DropDownPushButton("Utilities", self._header_card)
         self._utils_menu = self._build_utils_menu()
         self._btn_utils.setMenu(self._utils_menu)
         header.addWidget(self._btn_utils)
 
         header_card_layout.addLayout(header)
-        layout.addWidget(header_card)
+        layout.addWidget(self._header_card)
 
         self._content = QWidget(self)
         self._content_layout = QVBoxLayout(self._content)
-        self._content_layout.setContentsMargins(0, 0, 0, 0)
-        self._content_layout.setSpacing(18)
-        layout.addWidget(self._content)
+        self._content_layout.setContentsMargins(2, 0, 2, 0)
+        self._content_layout.setSpacing(16)
+        layout.addWidget(self._content, 1)
+
+        # Pagination footer bar
+        self._pagination_bar = QFrame(self)
+        self._pagination_bar.setObjectName("OCRPaginationBar")
+        pag_layout = QHBoxLayout(self._pagination_bar)
+        pag_layout.setContentsMargins(14, 8, 14, 8)
+        pag_layout.setSpacing(10)
+
+        self._lbl_page_summary = CaptionLabel("Showing 0 of 0", self._pagination_bar)
+        pag_layout.addWidget(self._lbl_page_summary)
+
+        per_page_lbl = CaptionLabel("Per page:", self._pagination_bar)
+        pag_layout.addWidget(per_page_lbl)
+
+        self._cb_page_size = ComboBox(self._pagination_bar)
+        for size_val in (12, 16, 24, 48):
+            self._cb_page_size.addItem(str(size_val), userData=size_val)
+        idx = self._cb_page_size.findData(self._page_size)
+        if idx >= 0:
+            self._cb_page_size.setCurrentIndex(idx)
+        self._cb_page_size.currentIndexChanged.connect(self._on_page_size_changed)
+        pag_layout.addWidget(self._cb_page_size)
+
+        pag_layout.addStretch(1)
+
+        self._btn_prev_page = TransparentToolButton(self._pagination_bar)
+        self._btn_prev_page.setFixedSize(28, 28)
+        self._btn_prev_page.setIconSize(QSize(16, 16))
+        self._btn_prev_page.setToolTip("Previous page")
+        self._btn_prev_page.clicked.connect(self._prev_page)
+        pag_layout.addWidget(self._btn_prev_page)
+
+        self._lbl_page_num = BodyLabel("Page 1 / 1", self._pagination_bar)
+        pag_layout.addWidget(self._lbl_page_num)
+
+        self._btn_next_page = TransparentToolButton(self._pagination_bar)
+        self._btn_next_page.setFixedSize(28, 28)
+        self._btn_next_page.setIconSize(QSize(16, 16))
+        self._btn_next_page.setToolTip("Next page")
+        self._btn_next_page.clicked.connect(self._next_page)
+        pag_layout.addWidget(self._btn_next_page)
+
+        layout.addWidget(self._pagination_bar)
+
+    def _refresh_theme_styles(self) -> None:
+        if isDarkTheme():
+            card_bg = "rgba(255, 255, 255, 0.04)"
+            border = "rgba(255, 255, 255, 0.08)"
+            muted = "rgb(161, 161, 170)"
+        else:
+            card_bg = "rgba(255, 255, 255, 0.88)"
+            border = "rgba(0, 0, 0, 0.08)"
+            muted = "rgb(100, 100, 110)"
+
+        surface_css = (
+            f"background-color: {card_bg}; border: 1px solid {border}; border-radius: 10px;"
+        )
+        self._header_card.setStyleSheet(f"QFrame#PageHeaderCard {{ {surface_css} }}")
+        self._pagination_bar.setStyleSheet(f"QFrame#OCRPaginationBar {{ {surface_css} }}")
+        self._count_label.setStyleSheet(f"color: {muted};")
+        self._lbl_page_summary.setStyleSheet(f"color: {muted};")
+        self._btn_refresh.setIcon(load_qta_icon("mdi6.refresh"))
+        self._btn_utils.setIcon(load_qta_icon("mdi6.wrench-outline"))
+        self._btn_prev_page.setIcon(load_qta_icon("mdi6.chevron-left"))
+        self._btn_next_page.setIcon(load_qta_icon("mdi6.chevron-right"))
 
     def _build_utils_menu(self) -> RoundMenu:
         """Build the gallery utilities menu."""
@@ -230,13 +618,32 @@ class OCRImagesPage(QWidget):
 
     def _on_filter_changed(self) -> None:
         """Refresh after grouping/scope changes."""
+        self._current_page = 1
         self.refresh_gallery()
 
     def _on_search_changed(self, _: str) -> None:
         """Clear exact-path focus when the user types manually."""
         self._focused_paths = set()
         self._focused_run_id = ""
+        self._current_page = 1
         self.refresh_gallery()
+
+    def _on_page_size_changed(self, _index: int) -> None:
+        val = self._cb_page_size.currentData()
+        if isinstance(val, int) and val > 0:
+            self._page_size = val
+            self._current_page = 1
+            self.refresh_gallery()
+
+    def _prev_page(self) -> None:
+        if self._current_page > 1:
+            self._current_page -= 1
+            self.refresh_gallery()
+
+    def _next_page(self) -> None:
+        if self._current_page < self._total_pages:
+            self._current_page += 1
+            self.refresh_gallery()
 
     def _clear_content(self) -> None:
         while self._content_layout.count():
@@ -244,12 +651,17 @@ class OCRImagesPage(QWidget):
             widget = item.widget()
             child_layout = item.layout()
             if widget is not None:
+                widget.hide()
+                widget.setParent(None)
                 widget.deleteLater()
             elif child_layout is not None:
                 while child_layout.count():
                     inner = child_layout.takeAt(0)
-                    if inner.widget() is not None:
-                        inner.widget().deleteLater()
+                    w = inner.widget()
+                    if w is not None:
+                        w.hide()
+                        w.setParent(None)
+                        w.deleteLater()
 
     def _manifest_items(self) -> list[dict[str, Any]]:
         return [
@@ -303,8 +715,12 @@ class OCRImagesPage(QWidget):
                 filtered.append(item)
         return filtered
 
+    def _open_preview_dialog(self, item: dict[str, Any]) -> None:
+        dlg = _ImagePreviewDialog(item, self.window())
+        dlg.exec()
+
     def refresh_gallery(self) -> None:
-        """Rebuild the gallery using current grouping and scope selections."""
+        """Rebuild the current gallery page using current filters and pagination."""
         self._clear_content()
         items = sorted(
             self._all_items(),
@@ -312,20 +728,42 @@ class OCRImagesPage(QWidget):
             reverse=True,
         )
 
+        total_count = len(items)
+        self._count_label.setText(
+            f"{total_count} image{'s' if total_count != 1 else ''}"
+        )
+        self._total_pages = max(1, math.ceil(total_count / self._page_size))
+        self._current_page = max(1, min(self._current_page, self._total_pages))
+
         if not items:
-            self._content_layout.addWidget(
-                BodyLabel("No saved OCR images found.", self)
-            )
+            self._lbl_page_summary.setText("Showing 0 of 0")
+            self._lbl_page_num.setText("Page 1 / 1")
+            self._btn_prev_page.setEnabled(False)
+            self._btn_next_page.setEnabled(False)
+            empty_lbl = BodyLabel("No saved OCR images found.", self._content)
+            empty_lbl.setContentsMargins(6, 12, 6, 12)
+            self._content_layout.addWidget(empty_lbl)
             self._content_layout.addStretch(1)
             return
 
+        start_idx = (self._current_page - 1) * self._page_size
+        end_idx = min(total_count, start_idx + self._page_size)
+        page_items = items[start_idx:end_idx]
+
+        self._lbl_page_summary.setText(
+            f"Showing {start_idx + 1}-{end_idx} of {total_count}"
+        )
+        self._lbl_page_num.setText(f"Page {self._current_page} / {self._total_pages}")
+        self._btn_prev_page.setEnabled(self._current_page > 1)
+        self._btn_next_page.setEnabled(self._current_page < self._total_pages)
+
         grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
         if self._group_by.currentData() == "date":
-            for item in items:
+            for item in page_items:
                 key = _parse_created_at(str(item["created_at"])).strftime("%Y-%m-%d")
                 grouped[key].append(item)
         else:
-            for item in items:
+            for item in page_items:
                 grouped[str(item.get("tag", "untagged"))].append(item)
 
         for section_name, section_items in grouped.items():
@@ -333,19 +771,24 @@ class OCRImagesPage(QWidget):
             section_layout = QVBoxLayout(section)
             section_layout.setContentsMargins(0, 0, 0, 0)
             section_layout.setSpacing(10)
-            section_layout.addWidget(TitleLabel(section_name, section))
+
+            sec_hdr = StrongBodyLabel(
+                f"{section_name} ({len(section_items)})", section
+            )
+            section_layout.addWidget(sec_hdr)
 
             flow_host = QWidget(section)
             flow = AdaptiveFlowLayout(flow_host)
             flow.setContentsMargins(0, 0, 0, 0)
-            flow.setHorizontalSpacing(12)
-            flow.setVerticalSpacing(12)
-            flow.setWidgetMinimumWidth(220)
-            flow.setWidgetMaximumWidth(280)
+            flow.setHorizontalSpacing(14)
+            flow.setVerticalSpacing(14)
+            flow.setWidgetMinimumWidth(235)
+            flow.setWidgetMaximumWidth(285)
             for item in section_items:
                 flow.addWidget(
                     _ImageCard(
                         item,
+                        preview_callback=self._open_preview_dialog,
                         delete_callback=self._confirm_delete_image,
                         parent=flow_host,
                     )
@@ -360,6 +803,7 @@ class OCRImagesPage(QWidget):
         normalized = [str(Path(path)) for path in paths if str(path).strip()]
         self._focused_paths = set(normalized)
         self._focused_run_id = ""
+        self._current_page = 1
         first_label = Path(normalized[0]).name if normalized else ""
         self._search.blockSignals(True)
         self._search.setText(first_label)
@@ -371,6 +815,7 @@ class OCRImagesPage(QWidget):
         normalized_run_id = run_id.strip()
         self._focused_run_id = normalized_run_id
         self._focused_paths = set()
+        self._current_page = 1
         items = [
             item
             for item in self._manifest_items()
@@ -418,6 +863,7 @@ class OCRImagesPage(QWidget):
         clear_all_captured_images(captured_dir())
         self._focused_paths = set()
         self._focused_run_id = ""
+        self._current_page = 1
         self._search.clear()
         self.refresh_gallery()
 

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import os
+import sys
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -24,6 +26,7 @@ from PyQt6.QtGui import (
     QContextMenuEvent,
     QCursor,
     QFont,
+    QGuiApplication,
     QHideEvent,
     QKeyEvent,
     QMouseEvent,
@@ -31,6 +34,7 @@ from PyQt6.QtGui import (
     QPainter,
     QPen,
     QPixmap,
+    QShowEvent,
 )
 from PyQt6.QtWidgets import (
     QApplication,
@@ -56,6 +60,7 @@ from qfluentwidgets import (
     TransparentToolButton,
     isDarkTheme,
     qconfig,
+    setCustomStyleSheet,
 )
 
 from screen_translate.core.ocr_images import new_ocr_run_id
@@ -68,13 +73,49 @@ from screen_translate.ui.screen_capture import (
 )
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
-from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
+from screen_translate.ui.widgets.icons import (
+    load_colored_qta_icon,
+    load_primary_qta_icon,
+    load_qta_icon,
+)
 from screen_translate.ui.windows.quick_translate_popup import _friendly_engine_name
 
 if TYPE_CHECKING:
     from screen_translate.ui.controller import AppController
 
 logger = logging.getLogger(__name__)
+
+LIVE_SENSITIVITY_PRESETS: tuple[tuple[str, str, int, int], ...] = (
+    ("very_low", "Very Low (Strict — best for games)", 12, 42),
+    ("low", "Low (Games / animated BG — Default)", 8, 34),
+    ("medium", "Medium (Balanced)", 5, 28),
+    ("high", "High (Subtle / small text)", 2, 20),
+)
+
+_WDA_NONE = 0x00000000
+_WDA_EXCLUDEFROMCAPTURE = 0x00000011
+
+
+def _set_win32_exclude_from_capture(widget: QWidget, exclude: bool = True) -> bool:
+    """Toggle OS-level screen-capture exclusion for *widget* on Windows 10 2004+ / 11.
+
+    Returns True when *exclude* is active and successfully applied by DWM.
+    """
+    if sys.platform != "win32":
+        return False
+    if QGuiApplication.platformName() in {"offscreen", "minimal"}:
+        return False
+    try:
+        if sys.getwindowsversion().build < 19041:
+            return False
+        hwnd = int(widget.winId())
+        if not hwnd:
+            return False
+        affinity = _WDA_EXCLUDEFROMCAPTURE if exclude else _WDA_NONE
+        ok = bool(ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, affinity))
+        return ok if exclude else False
+    except Exception:
+        return False
 
 
 class CaptureWindow(QWidget):
@@ -116,13 +157,17 @@ class CaptureWindow(QWidget):
         self._press_global_pos: QPoint | None = None
         self._press_lens_word: str = ""
         self._live_monitoring: bool = False
+        self._live_armed: bool = False
         self._live_last_probe_sig: bytes | None = None
+        self._live_pending_sig: bytes | None = None
         self._live_needs_probe_baseline: bool = False
         self._live_force_capture: bool = False
         self._live_job_in_flight: bool = False
         self._live_job_started_at: float = 0.0
+        self._live_cooldown_until: float = 0.0
         self._live_controller_busy: bool = False
         self._capturing_live_hide: bool = False
+        self._excluded_from_capture: bool = False
         self._live_timer = QTimer(self)
         self._live_timer.timeout.connect(self._on_live_tick)
         self._hover_leave_timer = QTimer(self)
@@ -169,7 +214,9 @@ class CaptureWindow(QWidget):
         )
         for btn in (self._btn_capture_trigger, self._btn_capture_trigger_icon):
             btn.setEnabled(not reason)
-        self._btn_live.setEnabled(self._live_monitoring or not reason or is_busy_only)
+        self._btn_live.setEnabled(
+            self._live_monitoring or self._live_armed or not reason or is_busy_only
+        )
         self._sync_live_buttons()
         for btn in (self._btn_set_region, self._btn_set_region_icon):
             btn.setEnabled(not reason)
@@ -269,12 +316,12 @@ class CaptureWindow(QWidget):
         self._btn_mode_capture_icon.hide()
         top_row.addWidget(self._btn_mode_capture_icon)
 
-        # One-shot action button executing whichever mode is active.
+        # One-shot action button executing whichever mode is active (or stopping live mode).
         self._btn_capture_trigger = PushButton("Translate", self._controls_bar)
         self._btn_capture_trigger.setFixedHeight(30)
         self._btn_capture_trigger.setIcon(load_qta_icon("mdi6.play-outline"))
         self._btn_capture_trigger.setToolTip("Run selected mode")
-        self._btn_capture_trigger.clicked.connect(lambda: self.trigger_capture())
+        self._btn_capture_trigger.clicked.connect(self._on_capture_trigger_clicked)
         top_row.addWidget(self._btn_capture_trigger)
 
         self._btn_capture_trigger_icon = ToolButton(
@@ -283,7 +330,7 @@ class CaptureWindow(QWidget):
         self._btn_capture_trigger_icon.setFixedSize(30, 30)
         self._btn_capture_trigger_icon.setIconSize(QSize(15, 15))
         self._btn_capture_trigger_icon.setToolTip("Run selected mode")
-        self._btn_capture_trigger_icon.clicked.connect(lambda: self.trigger_capture())
+        self._btn_capture_trigger_icon.clicked.connect(self._on_capture_trigger_clicked)
         self._btn_capture_trigger_icon.hide()
         top_row.addWidget(self._btn_capture_trigger_icon)
 
@@ -1191,8 +1238,29 @@ class CaptureWindow(QWidget):
             self._position_controls_bar()
             self._controls_bar.show()
             self._controls_bar.raise_()
+            if hasattr(self.controller, "raise_detached_windows"):
+                self.controller.raise_detached_windows()
         else:
             self._controls_bar.hide()
+
+    def _sync_capture_exclusion(self) -> None:
+        """Apply OS-level capture exclusion only while Live Monitoring is active and enabled."""
+        want_exclude = bool(
+            self._live_monitoring and self.exclude_from_capture_enabled()
+        )
+        self._excluded_from_capture = _set_win32_exclude_from_capture(
+            self, exclude=want_exclude
+        )
+        if hasattr(self, "_controls_bar") and self._controls_bar.isWindow():
+            _set_win32_exclude_from_capture(
+                self._controls_bar, exclude=self._excluded_from_capture
+            )
+
+    def showEvent(self, event: QShowEvent | None) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        self._sync_capture_exclusion()
+        if hasattr(self.controller, "raise_detached_windows"):
+            self.controller.raise_detached_windows()
 
     def changeEvent(self, event: QEvent) -> None:  # type: ignore[override]
         super().changeEvent(event)
@@ -1207,6 +1275,7 @@ class CaptureWindow(QWidget):
             self._position_controls_bar()
         if getattr(self, "_live_monitoring", False) and self._drag_pos is None:
             self._live_last_probe_sig = None
+            self._live_pending_sig = None
             self._live_needs_probe_baseline = True
 
     def moveEvent(self, event: QMoveEvent | None) -> None:  # type: ignore[override]
@@ -1215,6 +1284,7 @@ class CaptureWindow(QWidget):
             self._position_controls_bar()
         if getattr(self, "_live_monitoring", False) and self._drag_pos is None:
             self._live_last_probe_sig = None
+            self._live_pending_sig = None
             self._live_needs_probe_baseline = True
 
     def hideEvent(self, event: QHideEvent | None) -> None:  # type: ignore[override]
@@ -1254,6 +1324,7 @@ class CaptureWindow(QWidget):
         self._sync_mode_ui()
         self._refresh_engine_and_languages()
         self._sync_live_buttons()
+        self._sync_capture_exclusion()
         if (
             self._live_monitoring
             and self._live_timer.interval() != self.live_interval_ms()
@@ -1303,6 +1374,11 @@ class CaptureWindow(QWidget):
             return
         self._hovered = False
         self._update_controls_visibility()
+        if self._live_monitoring:
+            self._live_pending_sig = None
+            self._live_needs_probe_baseline = True
+            if QGuiApplication.platformName() not in {"offscreen", "minimal"}:
+                self._live_cooldown_until = time.monotonic() + 0.35
         self.update()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
@@ -1486,10 +1562,32 @@ class CaptureWindow(QWidget):
                     i_act.setCheckable(True)
                     i_act.setChecked(abs(cur_ms - ms) <= 100)
             live_menu.addSeparator()
+            if (sens_menu := live_menu.addMenu("Sensitivity")) is not None:
+                cur_pct = round(self.live_threshold_pct())
+                cur_delta = self.live_pixel_delta()
+                for _key, label, pct, delta in LIVE_SENSITIVITY_PRESETS:
+                    if (
+                        s_act := sens_menu.addAction(
+                            label,
+                            lambda _c=False, p=pct, d=delta: self.set_live_sensitivity(p, d),
+                        )
+                    ) is not None:
+                        s_act.setCheckable(True)
+                        s_act.setChecked(cur_pct == pct and cur_delta == delta)
+            live_menu.addSeparator()
             if (ind_act := live_menu.addAction("Show Live Indicator")) is not None:
                 ind_act.setCheckable(True)
                 ind_act.setChecked(self.show_live_indicator())
                 ind_act.triggered.connect(self.set_show_live_indicator)
+            if sys.platform == "win32":
+                if (
+                    excl_act := live_menu.addAction(
+                        "Exclude from Screen Capture (Flicker-Free)"
+                    )
+                ) is not None:
+                    excl_act.setCheckable(True)
+                    excl_act.setChecked(self.exclude_from_capture_enabled())
+                    excl_act.triggered.connect(self.set_exclude_from_capture_enabled)
         if (
             act_reg := menu.addAction(
                 "Set Capture Region", self._open_virtual_region_selector
@@ -1731,6 +1829,19 @@ class CaptureWindow(QWidget):
         )
         self.update()
 
+    def exclude_from_capture_enabled(self) -> bool:
+        """Return whether Capture Window excludes itself from OS screen captures during live mode."""
+        return bool(
+            self.controller.settings.get("capture_window_exclude_from_capture", True)
+        )
+
+    def set_exclude_from_capture_enabled(self, enabled: bool) -> None:
+        """Persist and apply Windows capture-exclusion during Live Monitoring."""
+        self.controller.settings.set(
+            "capture_window_exclude_from_capture", bool(enabled)
+        )
+        self._sync_capture_exclusion()
+
     def set_live_interval_ms(self, interval_ms: int) -> None:
         """Persist and apply a new live polling interval."""
         clamped = max(300, min(10000, int(interval_ms)))
@@ -1740,14 +1851,33 @@ class CaptureWindow(QWidget):
         self._sync_live_buttons()
 
     def live_threshold_pct(self) -> float:
-        """Return minimum pixel change percentage (1-30) required to trigger capture."""
+        """Return minimum pixel change percentage (1-50) required to trigger capture."""
         try:
             val = float(
-                self.controller.settings.get("capture_window_live_threshold_pct", 3)
+                self.controller.settings.get("capture_window_live_threshold_pct", 8)
             )
         except TypeError, ValueError:
-            val = 3.0
-        return max(1.0, min(30.0, val))
+            val = 8.0
+        return max(1.0, min(50.0, val))
+
+    def live_pixel_delta(self) -> int:
+        """Return per-pixel brightness delta (8-80) required before counting as changed."""
+        try:
+            val = int(
+                self.controller.settings.get("capture_window_live_pixel_delta", 34)
+            )
+        except TypeError, ValueError:
+            val = 34
+        return max(8, min(80, val))
+
+    def set_live_sensitivity(self, threshold_pct: int, pixel_delta: int) -> None:
+        """Persist live monitoring sensitivity and clear pending confirmation."""
+        pct = max(1, min(50, int(threshold_pct)))
+        delta = max(8, min(80, int(pixel_delta)))
+        self.controller.settings.set("capture_window_live_threshold_pct", pct)
+        self.controller.settings.set("capture_window_live_pixel_delta", delta)
+        self._live_pending_sig = None
+        logger.debug("Live sensitivity updated: threshold=%d%% pixel_delta=%d", pct, delta)
 
     def live_output_mode(self) -> str:
         """Return the action run on live change: ``translate``, ``lens``, or ``ocr_only``."""
@@ -1769,10 +1899,19 @@ class CaptureWindow(QWidget):
     def reset_live_baseline(self, *, trigger_capture: bool = False) -> None:
         """Reset stored visual/text baselines so the next check starts fresh."""
         self._live_last_probe_sig = None
+        self._live_pending_sig = None
         self._live_needs_probe_baseline = not trigger_capture
         self._live_force_capture = trigger_capture
+        self._live_cooldown_until = 0.0
         if hasattr(self.controller, "_last_live_ocr_text"):
             self.controller._last_live_ocr_text = ""
+
+    def _wait_for_compositor_hide(self) -> None:
+        """Let the OS window compositor finish hiding the overlay before screen grab."""
+        QApplication.processEvents()
+        if QGuiApplication.platformName() not in {"offscreen", "minimal"}:
+            time.sleep(0.04)
+            QApplication.processEvents()
 
     def hide_for_internal_capture(self) -> None:
         """Hide temporarily without stopping active live monitoring."""
@@ -1792,6 +1931,8 @@ class CaptureWindow(QWidget):
             self.activateWindow()
         else:
             self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
+        if hasattr(self.controller, "raise_detached_windows"):
+            self.controller.raise_detached_windows()
 
     def _sync_live_buttons(self) -> None:
         if not hasattr(self, "_btn_live"):
@@ -1840,36 +1981,100 @@ class CaptureWindow(QWidget):
             )
             self._btn_mode_capture_icon.blockSignals(False)
 
+        trigger_live_qss = """
+        PushButton {
+            border: 1px solid rgba(34, 197, 94, 0.85);
+            background-color: rgba(34, 197, 94, 0.22);
+            border-radius: 6px;
+        }
+        """
+        tool_live_qss = """
+        ToolButton, ToggleToolButton {
+            border: 1px solid rgba(34, 197, 94, 0.85);
+            background-color: rgba(34, 197, 94, 0.22);
+            border-radius: 6px;
+        }
+        """
         if hasattr(self, "_btn_capture_trigger"):
             reason = self.controller.capture_unavailable_reason()
-            action_label = "Read OCR" if ocr_only else "Translate"
-            action_ico = load_qta_icon(
-                "mdi6.google-lens" if is_lens else "mdi6.camera-outline"
-            )
-            action_tip = reason or f"Run {mode_name} once"
+            if self._live_monitoring:
+                action_label = "Live · Stop"
+                action_ico = load_colored_qta_icon("mdi6.stop-circle-outline", "#22c55e")
+                action_tip = reason or f"Live monitoring is active ({mode_name}) — click to stop"
+                setCustomStyleSheet(self._btn_capture_trigger, trigger_live_qss, trigger_live_qss)
+                setCustomStyleSheet(self._btn_capture_trigger_icon, tool_live_qss, tool_live_qss)
+            else:
+                action_label = "Read OCR" if ocr_only else "Translate"
+                action_ico = load_qta_icon(
+                    "mdi6.google-lens" if is_lens else "mdi6.camera-outline"
+                )
+                if self._live_armed:
+                    action_tip = reason or f"Run {mode_name} and start Live monitoring"
+                else:
+                    action_tip = reason or f"Run {mode_name} once"
+                setCustomStyleSheet(self._btn_capture_trigger, "", "")
+                setCustomStyleSheet(self._btn_capture_trigger_icon, "", "")
             self._btn_capture_trigger.setText(action_label)
             self._btn_capture_trigger.setIcon(action_ico)
             self._btn_capture_trigger.setToolTip(action_tip)
+            self._btn_capture_trigger.adjustSize()
             self._btn_capture_trigger_icon.setIcon(action_ico)
             self._btn_capture_trigger_icon.setToolTip(action_tip)
 
-        tip = (
-            f"Live monitoring is ON ({mode_name}) — switch off to stop"
-            if self._live_monitoring
-            else f"Live monitoring: switch on to auto-run {mode_name}"
-        )
+        is_live_checked = self._live_armed or self._live_monitoring
+        if self._live_monitoring:
+            tip = f"Live monitoring is ON ({mode_name}) — switch off to stop"
+            live_ico = load_colored_qta_icon("mdi6.radar", "#22c55e")
+        elif self._live_armed:
+            tip = f"Live monitoring armed ({mode_name}) — press Translate to start"
+            live_ico = load_primary_qta_icon("mdi6.radar")
+        else:
+            tip = "Live monitoring: click to arm (starts when you press Translate)"
+            live_ico = load_qta_icon("mdi6.radar")
         self._btn_live.blockSignals(True)
-        self._btn_live.setChecked(self._live_monitoring)
-        self._btn_live.setIcon(
-            load_primary_qta_icon("mdi6.radar")
-            if self._live_monitoring
-            else load_qta_icon("mdi6.radar")
+        self._btn_live.setChecked(is_live_checked)
+        self._btn_live.setIcon(live_ico)
+        setCustomStyleSheet(
+            self._btn_live,
+            tool_live_qss if self._live_monitoring else "",
+            tool_live_qss if self._live_monitoring else "",
         )
         self._btn_live.setToolTip(tip)
         self._btn_live.blockSignals(False)
+        if hasattr(self, "_controls_bar") and self._controls_bar.isVisible():
+            self._position_controls_bar()
+
+    def is_live_armed(self) -> bool:
+        """Return True when Live mode is armed to start on the next Translate trigger."""
+        return self._live_armed
+
+    def _on_capture_trigger_clicked(self) -> None:
+        if self._live_monitoring:
+            self.set_live_monitoring(False)
+        elif self._live_armed:
+            self.set_live_monitoring(True)
+            self.trigger_capture()
+        else:
+            self.trigger_capture()
 
     def _on_live_button_toggled(self, checked: bool) -> None:
-        self.set_live_monitoring(checked)
+        if checked:
+            reason = self.controller.capture_unavailable_reason()
+            is_busy_only = bool(
+                reason and getattr(getattr(self.controller, "ocr", None), "busy", False)
+            )
+            if reason and not is_busy_only:
+                self._live_armed = False
+                self._sync_live_buttons()
+                return
+            self._live_armed = True
+            self._sync_live_buttons()
+        else:
+            self._live_armed = False
+            if self._live_monitoring:
+                self.set_live_monitoring(False)
+            else:
+                self._sync_live_buttons()
 
     def set_live_monitoring(self, enabled: bool) -> None:
         """Enable or disable live screen-change monitoring for the capture region."""
@@ -1887,11 +2092,14 @@ class CaptureWindow(QWidget):
                 self._sync_live_buttons()
                 return
             self._live_monitoring = True
+            self._live_armed = True
             self._live_job_in_flight = False
             self._live_controller_busy = False
             self._live_last_probe_sig = None
+            self._live_pending_sig = None
             self._live_needs_probe_baseline = True
             self._live_force_capture = False
+            self._live_cooldown_until = 0.0
             if hasattr(self.controller, "_last_live_ocr_text"):
                 self.controller._last_live_ocr_text = ""
             self._sync_live_buttons()
@@ -1902,11 +2110,14 @@ class CaptureWindow(QWidget):
             self._live_job_in_flight = False
             self._live_controller_busy = False
             self._live_last_probe_sig = None
+            self._live_pending_sig = None
             self._live_needs_probe_baseline = False
             self._live_force_capture = False
+            self._live_cooldown_until = 0.0
             if hasattr(self.controller, "_last_live_ocr_text"):
                 self.controller._last_live_ocr_text = ""
             self._sync_live_buttons()
+        self._sync_capture_exclusion()
         self.update()
 
     @pyqtSlot()
@@ -1925,7 +2136,10 @@ class CaptureWindow(QWidget):
             return
         self._live_job_in_flight = False
         if self._live_monitoring:
+            self._live_pending_sig = None
             self._live_needs_probe_baseline = True
+            if QGuiApplication.platformName() not in {"offscreen", "minimal"}:
+                self._live_cooldown_until = time.monotonic() + 0.5
 
     def _live_task_context(self, output_mode: str) -> dict[str, Any]:
         show_query = output_mode != "lens" and bool(
@@ -1976,6 +2190,8 @@ class CaptureWindow(QWidget):
             self._live_job_in_flight = False
         if getattr(getattr(self.controller, "ocr", None), "busy", False):
             return
+        if time.monotonic() < self._live_cooldown_until:
+            return
 
         reason = self.controller.capture_unavailable_reason()
         if reason:
@@ -1995,12 +2211,13 @@ class CaptureWindow(QWidget):
             str(self.controller.settings.get("capture_mode", "Floating Window"))
             == "Virtual Overlay"
         )
-        need_hide = self.has_lens_result() or (
-            not is_virtual and self.idle_opacity() >= 0.45
+        need_hide = (not self._excluded_from_capture) and (
+            self.has_lens_result() or (not is_virtual and self.idle_opacity() >= 0.45)
         )
         probe_rect = capture_rect
         if (
-            not need_hide
+            not self._excluded_from_capture
+            and not need_hide
             and not is_virtual
             and probe_rect.width() > 32
             and probe_rect.height() > 32
@@ -2015,7 +2232,7 @@ class CaptureWindow(QWidget):
         was_visible = self.isVisible()
         if need_hide and was_visible:
             self.hide_for_internal_capture()
-            QApplication.processEvents()
+            self._wait_for_compositor_hide()
         try:
             probe_img = capture_rect_image(
                 probe_rect,
@@ -2033,6 +2250,7 @@ class CaptureWindow(QWidget):
         sig = compute_frame_signature(probe_img)
         if not frame_has_content(probe_img):
             self._live_last_probe_sig = sig
+            self._live_pending_sig = None
             self._live_needs_probe_baseline = False
             if self.has_lens_result():
                 self.clear_lens_result()
@@ -2041,13 +2259,46 @@ class CaptureWindow(QWidget):
             return
         if self._live_needs_probe_baseline or self._live_last_probe_sig is None:
             self._live_last_probe_sig = sig
+            self._live_pending_sig = None
             self._live_needs_probe_baseline = False
             return
 
-        diff_pct = frame_changed_percent(self._live_last_probe_sig, sig)
-        if diff_pct >= self.live_threshold_pct():
-            self._live_last_probe_sig = sig
-            self._trigger_live_capture()
+        threshold = self.live_threshold_pct()
+        pixel_delta = self.live_pixel_delta()
+        diff_pct = frame_changed_percent(
+            self._live_last_probe_sig,
+            sig,
+            pixel_delta=pixel_delta,
+        )
+        if diff_pct < threshold:
+            self._live_pending_sig = None
+            return
+
+        logger.debug(
+            "Live probe: diff=%.2f%% (threshold=%.1f%%, pixel_delta=%d, pending=%s)",
+            diff_pct,
+            threshold,
+            pixel_delta,
+            self._live_pending_sig is not None,
+        )
+
+        # Require 2 consecutive changed ticks to settle before triggering OCR
+        if self._live_pending_sig is None:
+            self._live_pending_sig = sig
+            return
+
+        pending_diff = frame_changed_percent(
+            self._live_pending_sig,
+            sig,
+            pixel_delta=pixel_delta,
+        )
+        if pending_diff >= threshold:
+            self._live_pending_sig = sig
+            return
+
+        self._live_last_probe_sig = sig
+        self._live_pending_sig = None
+        self._trigger_live_capture()
 
     def _compute_capture_rect(self, *, allow_selector: bool = True) -> QRect | None:
         """Compute the global screen capture rectangle using current mode and offsets."""
@@ -2106,16 +2357,17 @@ class CaptureWindow(QWidget):
         global_top_left = self.mapToGlobal(QPoint(0, 0))
         frame_top_left = self.frameGeometry().topLeft()
         was_visible = self.isVisible()
-        if was_visible:
+        should_hide = was_visible and not self._excluded_from_capture
+        if should_hide:
             self.hide_for_internal_capture()
-        QApplication.processEvents()
+            self._wait_for_compositor_hide()
 
         capture_mode = str(
             self.controller.settings.get("capture_mode", "Floating Window")
         )
         capture_rect = self._compute_capture_rect(allow_selector=not live)
         if capture_rect is None:
-            if was_visible:
+            if should_hide:
                 self._show_overlay_preserving_focus(activate=not live)
             if live:
                 self._live_job_in_flight = False
@@ -2215,7 +2467,7 @@ class CaptureWindow(QWidget):
         elif live:
             self._live_job_in_flight = False
 
-        if was_visible:
+        if should_hide:
             self._show_overlay_preserving_focus(activate=not live)
 
     @pyqtSlot(bool)

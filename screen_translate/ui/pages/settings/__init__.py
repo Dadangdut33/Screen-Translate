@@ -3,6 +3,7 @@
 from .appearance import build_appearance_page
 from .backup import build_backup_page
 from .capture import build_capture_page
+from .dictionary import build_dictionary_page
 from .general import build_general_page
 from .hotkeys import build_hotkeys_page
 from .monitor_debug import build_monitor_debug_page
@@ -15,6 +16,7 @@ __all__ = [
     "build_appearance_page",
     "build_backup_page",
     "build_capture_page",
+    "build_dictionary_page",
     "build_general_page",
     "build_hotkeys_page",
     "build_monitor_debug_page",

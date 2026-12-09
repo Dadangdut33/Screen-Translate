@@ -49,8 +49,12 @@ _PUNCT_STRIP = (
 )
 
 _CACHE_LOCK = threading.Lock()
-_CACHE: dict[tuple[str, str], list[DictionaryEntry]] = {}
+_CACHE: dict[tuple[str, str, str], list[DictionaryEntry]] = {}
 _CACHE_MAX = 256
+_WIKI_CODE_RE = re.compile(r"^[a-z]{2,3}$")
+_OL_BLOCK_RE = re.compile(r"<ol([^>]*)>(.*?)</ol>", flags=re.S | re.I)
+_NESTED_LIST_RE = re.compile(r"<(ul|dl)[^>]*>.*?</\1>", flags=re.S | re.I)
+_LI_BLOCK_RE = re.compile(r"<li[^>]*>(.*?)</li>", flags=re.S | re.I)
 
 
 @dataclass(slots=True)
@@ -135,11 +139,72 @@ def _get_budoux_parser(kind: str) -> Any:
     return _BUDOUX_ZH if kind == "zh" else _BUDOUX_TH
 
 
+def _merge_japanese_tokens(
+    raw_tokens: list[tuple[str, int, int, str, str]],
+) -> tuple[tuple[str, int, int, str], ...]:
+    """Merge Japanese polite/inflection tails (e.g. おはようございます, 食べました) into one word span."""
+    merged: list[tuple[str, int, int, str]] = []
+    i = 0
+    n = len(raw_tokens)
+    while i < n:
+        surface, start, end, pos, base = raw_tokens[i]
+        is_interj = pos.startswith("感動詞")
+        is_sahen_noun = pos.startswith("名詞,サ変接続")
+        is_verb_or_adj = pos.startswith("動詞,自立") or pos.startswith("形容詞,自立")
+
+        if not (is_interj or is_sahen_noun or is_verb_or_adj):
+            lookup = base if base and base != "*" else surface
+            merged.append((surface, start, end, lookup))
+            i += 1
+            continue
+
+        cur_surface = surface
+        cur_end = end
+        j = i + 1
+
+        if is_sahen_noun and j < n:
+            next_surf, _ns, next_end, next_pos, next_base = raw_tokens[j]
+            if next_pos.startswith("動詞,自立") and next_base == "する":
+                cur_surface += next_surf
+                cur_end = next_end
+                j += 1
+
+        while j < n:
+            next_surf, _ns, next_end, next_pos, _nb = raw_tokens[j]
+            if next_pos.startswith(("助動詞", "動詞,非自立", "動詞,接尾")):
+                cur_surface += next_surf
+                cur_end = next_end
+                j += 1
+                continue
+            if (
+                (is_sahen_noun or is_verb_or_adj)
+                and next_pos.startswith("助詞,接続助詞")
+                and next_surf in {"て", "で"}
+            ):
+                cur_surface += next_surf
+                cur_end = next_end
+                j += 1
+                continue
+            break
+
+        if is_interj:
+            lookup = cur_surface
+        elif is_sahen_noun:
+            lookup = surface
+        else:
+            lookup = base if base and base != "*" else surface
+
+        merged.append((cur_surface, start, cur_end, lookup))
+        i = j
+
+    return tuple(merged)
+
+
 @lru_cache(maxsize=256)
 def _tokenize_line_cached(text: str) -> tuple[tuple[str, int, int, str], ...]:
     """Tokenize one line into ``(surface, start, end, lookup_form)`` tuples.
 
-    Uses Janome for Japanese (real morphological words + dictionary base form),
+    Uses Janome for Japanese (real morphological words + merged polite/inflection tails),
     BudouX for Chinese and Thai, and fast regex for space-separated scripts.
     """
     if not text:
@@ -149,7 +214,7 @@ def _tokenize_line_cached(text: str) -> tuple[tuple[str, int, int, str], ...]:
     if _KANA_RE.search(text):
         tok = _get_janome_tokenizer()
         if tok is not None:
-            spans: list[tuple[str, int, int, str]] = []
+            raw_tokens: list[tuple[str, int, int, str, str]] = []
             offset = 0
             try:
                 for token in tok.tokenize(text):
@@ -159,10 +224,10 @@ def _tokenize_line_cached(text: str) -> tuple[tuple[str, int, int, str], ...]:
                         idx = offset
                     end = idx + len(surface)
                     offset = end
+                    pos = str(getattr(token, "part_of_speech", "") or "")
                     base = str(getattr(token, "base_form", "") or "").strip()
-                    lookup = base if base and base != "*" else surface
-                    spans.append((surface, idx, end, lookup))
-                return tuple(spans)
+                    raw_tokens.append((surface, idx, end, pos, base))
+                return _merge_japanese_tokens(raw_tokens)
             except Exception:
                 logger.debug("Janome tokenization failed; falling back", exc_info=True)
 
@@ -554,9 +619,79 @@ def _query_wiktionary_rest(
     return entries
 
 
-def wiktionary_search_url(word: str) -> str:
-    """Return a direct Wiktionary URL for *word*."""
-    return f"https://en.wiktionary.org/wiki/{quote(word)}"
+def _query_native_wiktionary(
+    word: str,
+    lang: str,
+    *,
+    proxies: dict[str, str] | None = None,
+    timeout: float = 10.0,
+) -> list[DictionaryEntry]:
+    """Query native-language Wiktionary (`{lang}.wiktionary.org`) via MediaWiki parse API."""
+    if not _WIKI_CODE_RE.fullmatch(lang):
+        return []
+    url = f"https://{lang}.wiktionary.org/w/api.php"
+    try:
+        resp = requests.get(
+            url,
+            params={
+                "action": "parse",
+                "page": word,
+                "prop": "text",
+                "format": "json",
+                "redirects": 1,
+            },
+            headers={"User-Agent": _USER_AGENT},
+            proxies=proxies,
+            timeout=timeout,
+        )
+        if not resp.ok:
+            return []
+        payload = resp.json()
+    except (requests.RequestException, ValueError):
+        return []
+
+    parse_obj = payload.get("parse") if isinstance(payload, dict) else None
+    text_obj = parse_obj.get("text") if isinstance(parse_obj, dict) else None
+    raw_html = text_obj.get("*") if isinstance(text_obj, dict) else None
+    if not isinstance(raw_html, str) or not raw_html:
+        return []
+
+    senses: list[DictionarySense] = []
+    for attrs, ol_body in _OL_BLOCK_RE.findall(raw_html):
+        if "references" in attrs.lower():
+            continue
+        cleaned_ol = _NESTED_LIST_RE.sub("", ol_body)
+        for li_html in _LI_BLOCK_RE.findall(cleaned_ol):
+            defn = _strip_html(li_html)
+            if not defn or defn.startswith("↑"):
+                continue
+            senses.append(DictionarySense(definition=defn))
+            if len(senses) >= 6:
+                break
+        if len(senses) >= 6:
+            break
+
+    if not senses:
+        return []
+
+    title = str(parse_obj.get("title") or word) if isinstance(parse_obj, dict) else word
+    source_url = f"https://{lang}.wiktionary.org/wiki/{quote(title)}"
+    return [
+        DictionaryEntry(
+            word=title,
+            language=lang.upper(),
+            senses=senses,
+            source_name=f"Wiktionary ({lang.upper()})",
+            source_url=source_url,
+        )
+    ]
+
+
+def wiktionary_search_url(word: str, lang: str = "en") -> str:
+    """Return a direct Wiktionary URL for *word* on the chosen language edition."""
+    norm = normalize_dict_lang(lang)
+    edition = norm if _WIKI_CODE_RE.fullmatch(norm) else "en"
+    return f"https://{edition}.wiktionary.org/wiki/{quote(word)}"
 
 
 def clear_dictionary_cache() -> None:
@@ -569,6 +704,7 @@ def lookup_dictionary(
     word: str,
     language: str = "auto",
     *,
+    definition_lang: str = "english",
     proxies: dict[str, str] | None = None,
     timeout: float = 10.0,
 ) -> list[DictionaryEntry]:
@@ -577,7 +713,8 @@ def lookup_dictionary(
     if not cleaned:
         return []
     norm_lang = normalize_dict_lang(language)
-    cache_key = (norm_lang, cleaned.lower())
+    def_mode = "native" if str(definition_lang).strip().lower() == "native" else "english"
+    cache_key = (norm_lang, def_mode, cleaned.lower())
 
     with _CACHE_LOCK:
         if cache_key in _CACHE:
@@ -588,8 +725,26 @@ def lookup_dictionary(
     if cleaned.lower() != cleaned:
         candidates.append(cleaned.lower())
 
+    # 0. Native-language Wiktionary ({lang}.wiktionary.org) when preferred and concrete non-English language is known
+    if def_mode == "native" and norm_lang not in {"auto", "en"}:
+        for cand in candidates:
+            entries = _query_native_wiktionary(
+                cand, norm_lang, proxies=proxies, timeout=timeout
+            )
+            if entries:
+                break
+        if (
+            not entries
+            and norm_lang == "ja"
+            and cleaned.endswith("ございます")
+            and len(cleaned) > 5
+        ):
+            entries = _query_native_wiktionary(
+                cleaned[:-5], "ja", proxies=proxies, timeout=timeout
+            )
+
     # 1. Japanese specialist (Jisho.org) when language is Japanese or word has Kana/Kanji
-    if norm_lang == "ja" or (norm_lang == "auto" and _has_japanese(cleaned)):
+    if not entries and (norm_lang == "ja" or (norm_lang == "auto" and _has_japanese(cleaned))):
         entries = _query_jisho(cleaned, proxies=proxies, timeout=timeout)
 
     # 2. FreeDictionaryAPI (100+ languages) when a concrete language is known

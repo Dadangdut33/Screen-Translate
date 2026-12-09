@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 import time
 from types import SimpleNamespace
@@ -11,9 +12,13 @@ import pytest
 from PyQt6.QtWidgets import QFormLayout, QGroupBox
 from qfluentwidgets import Theme, setTheme
 
+from screen_translate import logging_setup
 from screen_translate.config.settings import SettingsManager
 from screen_translate.core.translation.base import TranslationError
-from screen_translate.core.translation.deepl_official_backend import DeepLOfficialBackend
+from screen_translate.core.translation.deepl_official_backend import (
+    DeepLOfficialBackend,
+    format_deepl_quota_short,
+)
 from screen_translate.ui.pages.settings.translation_sections.deepl import build_deepl_section
 
 
@@ -156,11 +161,49 @@ def test_deepl_test_connection_reports_plan_usage_and_errors(monkeypatch):
         "character_count": 1234,
         "character_limit": 500000,
         "limit_reached": False,
+        "percent_used": 0.2,
+        "remaining": 498766,
     }
+    assert backend._last_usage == {
+        "plan": "Free",
+        "character_count": 1234,
+        "character_limit": 500000,
+        "limit_reached": False,
+        "percent_used": 0.2,
+        "remaining": 498766,
+    }
+    assert backend.get_usage_info() == backend._last_usage
 
     _install_fake_deepl_2x(monkeypatch, auth_error_on_usage=True)
     with pytest.raises(TranslationError, match="authentication failed"):
         DeepLOfficialBackend(api_key="bad-key").test_connection()
+
+
+def test_deepl_logger_suppression_and_quota_formatting(monkeypatch):
+    assert "deepl" in logging_setup._THIRD_PARTY_LOGGERS
+    deepl_logger = logging.getLogger("deepl")
+    deepl_logger.setLevel(logging.DEBUG)
+    _install_fake_deepl_2x(monkeypatch)
+    DeepLOfficialBackend(api_key="abc:fx")
+    assert deepl_logger.level >= logging.WARNING
+
+    c_norm, d_norm, s_norm = format_deepl_quota_short(
+        {"plan": "Free", "character_count": 12340, "character_limit": 500000, "percent_used": 2.5, "remaining": 487660, "limit_reached": False}
+    )
+    assert s_norm == "normal"
+    assert "12.3k / 500k (2.5%)" in c_norm
+    assert "12,340 / 500,000" in d_norm
+
+    _c_warn, _d_warn, s_warn = format_deepl_quota_short(
+        {"plan": "Pro", "character_count": 820, "character_limit": 1000, "percent_used": 82.0, "remaining": 180, "limit_reached": False}
+    )
+    assert s_warn == "warning"
+
+    c_err, _d_err, s_err = format_deepl_quota_short(
+        {"plan": "Free", "character_count": 500000, "character_limit": 500000, "percent_used": 100.0, "remaining": 0, "limit_reached": True}
+    )
+    assert s_err == "error"
+    assert "Limit reached" in c_err
 
 
 @pytest.mark.parametrize("theme", [Theme.DARK, Theme.LIGHT])
@@ -195,7 +238,35 @@ def test_deepl_settings_test_connection_button_success_and_error(app, monkeypatc
         assert "3 source / 4 target languages" in dialog._lbl_deepl_status.text()
         assert "1,234 / 500,000 chars" in dialog._lbl_deepl_status.text()
         assert "#16a34a" in dialog._lbl_deepl_status.styleSheet()
+        assert "1,234 / 500,000 chars" in dialog._lbl_deepl_quota.text()
+        assert dialog._lbl_deepl_status.wordWrap() is True
+        assert dialog._lbl_deepl_quota.wordWrap() is True
+        assert dialog._lbl_deepl_status.heightForWidth(320) > 0
+        assert dialog._lbl_deepl_quota.heightForWidth(320) > 0
+        assert dialog._lbl_deepl_status.sizeHint().height() > 0
+        assert dialog._lbl_deepl_quota.sizeHint().height() > 0
+        assert dialog._pb_deepl_quota.value() == 2
+        assert not dialog._lbl_deepl_quota.isHidden()
+        assert not dialog._pb_deepl_quota.isHidden()
         assert controller.reload_translation_backends.call_count == 1
+
+        # Refresh quota button works independently and updates the quota widgets
+        _install_fake_deepl_2x(
+            monkeypatch,
+            usage=SimpleNamespace(
+                character=SimpleNamespace(count=425000, limit=500000),
+                any_limit_reached=False,
+            ),
+        )
+        dialog._btn_deepl_quota.click()
+        deadline = time.monotonic() + 3.0
+        while not dialog._btn_deepl_quota.isEnabled() and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.005)
+        app.processEvents()
+        assert "425,000 / 500,000" in dialog._lbl_deepl_quota.text()
+        assert "#f59e0b" in dialog._lbl_deepl_quota.styleSheet()
+        assert dialog._pb_deepl_quota.value() == 850
 
         _install_fake_deepl_2x(monkeypatch, auth_error_on_usage=True)
         dialog._btn_deepl_test.click()
@@ -210,4 +281,119 @@ def test_deepl_settings_test_connection_button_success_and_error(app, monkeypatc
     finally:
         section.close()
         section.deleteLater()
+        app.processEvents()
+
+
+def test_main_window_shows_and_hides_deepl_quota_indicator(app, monkeypatch, tmp_path):
+    from screen_translate.config import settings as settings_module
+    from screen_translate.ui.controller import AppController
+    from screen_translate.ui.ocr_controller import OCRController
+    from screen_translate.ui.pages.main_window import MainWindow
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
+    monkeypatch.setattr(OCRController, "refresh", lambda self, engine: None)
+    monkeypatch.setattr(OCRController, "ensure_versions_loaded", lambda self, engine, force=False: None)
+    for method in ("_build_tray", "_connect_signals", "_restore_state"):
+        monkeypatch.setattr(MainWindow, method, lambda self: None)
+
+    _install_fake_deepl_2x(
+        monkeypatch,
+        usage=SimpleNamespace(
+            character=SimpleNamespace(count=25000, limit=500000),
+            any_limit_reached=False,
+        ),
+    )
+
+    controller = AppController(SettingsManager())
+    deepl_backend = DeepLOfficialBackend(api_key="key-main:fx")
+    controller._backends["DeepL (official)"] = deepl_backend
+    controller._backends["translators-google"] = SimpleNamespace(
+        name="translators-google",
+        available_languages=lambda: ["auto", "en"],
+        available_target_languages=lambda _src: ["en", "es"],
+    )
+    controller.available_backend_names = lambda: ["translators-google", "DeepL (official)", "None"]  # type: ignore[method-assign]
+    controller.set_active_backend("DeepL (official)")
+
+    window = MainWindow(controller)
+    controller.main_window = window
+    try:
+        window.cb_engine.addItems(["translators-google", "DeepL (official)"])
+        window.cb_engine.setCurrentIndex(1)
+        window.chk_no_translation.toggled.connect(window._on_no_translation_toggled)
+        window._refresh_deepl_quota()
+
+        deadline = time.monotonic() + 3.0
+        while window._deepl_quota_in_flight and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.005)
+        app.processEvents()
+
+        assert not window._lbl_deepl_quota.isHidden()
+        assert "25k / 500k" in window._lbl_deepl_quota.text()
+        assert "25,000 / 500,000" in window._lbl_deepl_quota.toolTip()
+
+        # Quota refreshes automatically after standard translation (even within 10s throttle window)
+        _install_fake_deepl_2x(
+            monkeypatch,
+            usage=SimpleNamespace(
+                character=SimpleNamespace(count=25500, limit=500000),
+                any_limit_reached=False,
+            ),
+        )
+        window._on_translation_result("Translated")
+        window._deepl_quota_refresh_timer.setInterval(10)
+        deadline = time.monotonic() + 3.0
+        while (
+            window._deepl_quota_refresh_timer.isActive()
+            or window._deepl_quota_in_flight
+        ) and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.005)
+        app.processEvents()
+        assert "25.5k / 500k" in window._lbl_deepl_quota.text()
+
+        # Quota also refreshes after Lens translation completion
+        _install_fake_deepl_2x(
+            monkeypatch,
+            usage=SimpleNamespace(
+                character=SimpleNamespace(count=26000, limit=500000),
+                any_limit_reached=False,
+            ),
+        )
+        window._on_lens_completed("Original", "Translated")
+        window._deepl_quota_refresh_timer.setInterval(10)
+        deadline = time.monotonic() + 3.0
+        while (
+            window._deepl_quota_refresh_timer.isActive()
+            or window._deepl_quota_in_flight
+        ) and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.005)
+        app.processEvents()
+        assert "26k / 500k" in window._lbl_deepl_quota.text()
+
+        window.chk_no_translation.setChecked(True)
+        app.processEvents()
+        assert window._lbl_deepl_quota.isHidden()
+
+        window.chk_no_translation.setChecked(False)
+        app.processEvents()
+        assert not window._lbl_deepl_quota.isHidden()
+
+        other_idx = window.cb_engine.findText("translators-google")
+        assert other_idx >= 0
+        window.cb_engine.setCurrentIndex(other_idx)
+        window._on_engine_changed(other_idx)
+        app.processEvents()
+        assert window._lbl_deepl_quota.isHidden()
+    finally:
+        controller._pool.waitForDone(2000)
+        controller.main_window = None
+        window._is_quitting = True
+        window.close()
+        window.deleteLater()
+        controller.ocr._closed = True
+        controller.deleteLater()
         app.processEvents()

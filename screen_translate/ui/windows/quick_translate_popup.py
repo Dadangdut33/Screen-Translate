@@ -142,6 +142,9 @@ class QuickTranslatePopup(QWidget):
         self._pinned = False
         self._source_text = ""
         self._translated_text = ""
+        self._last_cached_key: tuple[str, str, str, str] | None = None
+        self._last_cached_source: str = ""
+        self._last_cached_result: str = ""
         self._request_id = 0
         self._syncing_combos = False
         self._show_original = False
@@ -456,6 +459,14 @@ class QuickTranslatePopup(QWidget):
     # Public API
     # ------------------------------------------------------------------
 
+    def _translation_cache_key(self) -> tuple[str, str, str, str]:
+        engine_name = str(
+            self.cb_engine.currentData() or self.controller.active_backend_name()
+        )
+        src_code = str(self.cb_source.currentData() or "auto")
+        tgt_code = str(self.cb_target.currentData() or "en")
+        return (self._source_text, engine_name, src_code, tgt_code)
+
     def show_for_text(
         self,
         text: str,
@@ -464,14 +475,19 @@ class QuickTranslatePopup(QWidget):
         source_lang: str | None = None,
         target_lang: str | None = None,
         engine: str | None = None,
+        fallback_to_previous: bool = False,
     ) -> None:
         """Display the popup near *anchor_pos* and translate *text* asynchronously."""
-        self._source_text = text.strip()
+        cleaned = text.strip()
+        if not cleaned and fallback_to_previous and self._last_cached_source:
+            cleaned = self._last_cached_source
+        self._source_text = cleaned
         self._translated_text = ""
         self._refresh_engines_and_languages(
             preferred_engine=engine,
             preferred_source=source_lang,
             preferred_target=target_lang,
+            prefer_settings=not fallback_to_previous,
         )
         self._update_original_label()
         self._position_near(anchor_pos or QCursor.pos())
@@ -484,6 +500,16 @@ class QuickTranslatePopup(QWidget):
             self.lbl_result.setText(
                 "No selected text was captured. Highlight text in any application and press the shortcut again."
             )
+            return
+
+        if (
+            self._last_cached_result
+            and self._last_cached_key == self._translation_cache_key()
+        ):
+            self._request_id += 1
+            self._translated_text = self._last_cached_result
+            self._set_status("")
+            self.lbl_result.setText(self._translated_text)
             return
 
         self._trigger_translation()
@@ -510,22 +536,44 @@ class QuickTranslatePopup(QWidget):
     # Engine & Language Population
     # ------------------------------------------------------------------
 
+    def _resolve_controller_engine(self) -> str:
+        """Return the active engine, or remembered engine when OCR-only mode is enabled."""
+        if hasattr(self.controller, "preferred_translation_backend_name"):
+            resolved = str(self.controller.preferred_translation_backend_name() or "").strip()
+            if resolved and resolved != "None":
+                return resolved
+        active = str(self.controller.active_backend_name() or "").strip()
+        if active and active != "None":
+            return active
+        remembered = str(self.controller.settings.get("last_translation_engine", "")).strip()
+        if remembered and remembered != "None":
+            return remembered
+        for name in self.controller.available_backend_names():
+            if name and name != "None":
+                return name
+        return ""
+
     def _refresh_engines_and_languages(
         self,
         *,
         preferred_engine: str | None = None,
         preferred_source: str | None = None,
         preferred_target: str | None = None,
+        prefer_settings: bool = False,
     ) -> None:
         self._syncing_combos = True
         try:
-            active_engine = preferred_engine or self.controller.active_backend_name()
+            active_engine = (
+                preferred_engine
+                if preferred_engine and preferred_engine != "None"
+                else self._resolve_controller_engine()
+            )
             backend_names = [
                 name
                 for name in self.controller.available_backend_names()
                 if name != "None"
             ]
-            if not backend_names and active_engine != "None":
+            if not backend_names and active_engine and active_engine != "None":
                 backend_names = [active_engine]
 
             self.cb_engine.clear()
@@ -544,6 +592,7 @@ class QuickTranslatePopup(QWidget):
             self._populate_languages_for_current_engine(
                 preferred_source=preferred_source,
                 preferred_target=preferred_target,
+                prefer_settings=prefer_settings,
             )
         finally:
             self._syncing_combos = False
@@ -553,19 +602,32 @@ class QuickTranslatePopup(QWidget):
         *,
         preferred_source: str | None = None,
         preferred_target: str | None = None,
+        prefer_settings: bool = False,
     ) -> None:
-        engine_name = str(self.cb_engine.currentData() or self.controller.active_backend_name())
+        engine_name = str(self.cb_engine.currentData() or self._resolve_controller_engine())
         backend = self.controller._backends.get(engine_name)
-        src_code = (
-            preferred_source
-            or str(self.cb_source.currentData() or "")
-            or str(self.controller.settings.get("sourceLang", "auto"))
-        )
-        tgt_code = (
-            preferred_target
-            or str(self.cb_target.currentData() or "")
-            or str(self.controller.settings.get("targetLang", "en"))
-        )
+        if prefer_settings:
+            src_code = (
+                preferred_source
+                or str(self.controller.settings.get("sourceLang", "") or "")
+                or str(self.cb_source.currentData() or "auto")
+            )
+            tgt_code = (
+                preferred_target
+                or str(self.controller.settings.get("targetLang", "") or "")
+                or str(self.cb_target.currentData() or "en")
+            )
+        else:
+            src_code = (
+                preferred_source
+                or str(self.cb_source.currentData() or "")
+                or str(self.controller.settings.get("sourceLang", "auto"))
+            )
+            tgt_code = (
+                preferred_target
+                or str(self.cb_target.currentData() or "")
+                or str(self.controller.settings.get("targetLang", "en"))
+            )
 
         langs: list[str] = []
         if backend is not None and hasattr(backend, "available_languages"):
@@ -616,7 +678,7 @@ class QuickTranslatePopup(QWidget):
     def _trigger_translation(self) -> None:
         if not self._source_text:
             return
-        engine_name = str(self.cb_engine.currentData() or self.controller.active_backend_name())
+        engine_name = str(self.cb_engine.currentData() or self._resolve_controller_engine())
         backend = self.controller._backends.get(engine_name)
         if backend is None:
             self._set_status("Unavailable")
@@ -649,6 +711,9 @@ class QuickTranslatePopup(QWidget):
         self.lbl_result.setText(self._translated_text or "(Empty translation)")
 
         if self._translated_text:
+            self._last_cached_key = self._translation_cache_key()
+            self._last_cached_source = self._source_text
+            self._last_cached_result = self._translated_text
             self.controller._last_translated_text = self._translated_text
             if bool(self.controller.settings.get("auto_copy_translated", False)):
                 try:
@@ -682,9 +747,28 @@ class QuickTranslatePopup(QWidget):
     # Actions & Signals
     # ------------------------------------------------------------------
 
+    def _sync_other_windows(self) -> None:
+        mw = getattr(self.controller, "main_window", None)
+        if mw is not None and hasattr(mw, "_restore_state"):
+            mw._restore_state()
+        cw = getattr(self.controller, "capture_window", None)
+        if cw is not None and hasattr(cw, "refresh_appearance"):
+            cw.refresh_appearance()
+
+    def _persist_language_selection(self, *, sync_windows: bool = True) -> None:
+        src = str(self.cb_source.currentData() or "").strip()
+        tgt = str(self.cb_target.currentData() or "").strip()
+        if src:
+            self.controller.settings.set("sourceLang", src)
+        if tgt:
+            self.controller.settings.set("targetLang", tgt)
+        if sync_windows:
+            self._sync_other_windows()
+
     def _on_language_changed(self, _index: int) -> None:
         if self._syncing_combos:
             return
+        self._persist_language_selection()
         self.activateWindow()
         if self._source_text:
             self._trigger_translation()
@@ -698,6 +782,17 @@ class QuickTranslatePopup(QWidget):
             self._populate_languages_for_current_engine()
         finally:
             self._syncing_combos = False
+        eng = str(self.cb_engine.currentData() or "").strip()
+        if eng and eng != "None":
+            self.controller.settings.set("last_translation_engine", eng)
+            is_disabled = (
+                self.controller.is_translation_disabled()
+                if hasattr(self.controller, "is_translation_disabled")
+                else (self.controller.active_backend_name() == "None")
+            )
+            if not is_disabled and hasattr(self.controller, "set_active_backend"):
+                self.controller.set_active_backend(eng)
+        self._persist_language_selection()
         if self._source_text:
             self._trigger_translation()
 
@@ -717,6 +812,7 @@ class QuickTranslatePopup(QWidget):
                     self.cb_target.setCurrentIndex(new_tgt_idx)
         finally:
             self._syncing_combos = False
+        self._persist_language_selection()
         if self._source_text:
             self._trigger_translation()
 

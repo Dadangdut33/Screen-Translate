@@ -91,6 +91,55 @@ def _exception_tuple(deepl_module: object, *names: str) -> tuple[type[BaseExcept
     return tuple(classes)
 
 
+def _format_compact_chars(value: int) -> str:
+    """Format character counts concisely for status indicators."""
+    if value >= 1_000_000:
+        formatted = f"{value / 1_000_000:.1f}".rstrip("0").rstrip(".")
+        return f"{formatted}M"
+    if value >= 1_000:
+        formatted = f"{value / 1_000:.1f}".rstrip("0").rstrip(".")
+        return f"{formatted}k"
+    return str(value)
+
+
+def format_deepl_quota_short(usage: dict[str, Any]) -> tuple[str, str, str]:
+    """Return ``(compact_text, detailed_text, severity)`` for a DeepL usage payload."""
+    plan = str(usage.get("plan", "")).strip()
+    plan_label = f"DeepL {plan}" if plan else "DeepL"
+    char_count = usage.get("character_count")
+    char_limit = usage.get("character_limit")
+    percent_used = usage.get("percent_used")
+    remaining = usage.get("remaining")
+    limit_reached = bool(usage.get("limit_reached", False))
+
+    if limit_reached or (isinstance(percent_used, (int, float)) and percent_used >= 95.0):
+        severity = "error"
+    elif isinstance(percent_used, (int, float)) and percent_used >= 80.0:
+        severity = "warning"
+    else:
+        severity = "normal"
+
+    if isinstance(char_count, int) and isinstance(char_limit, int) and char_limit > 0:
+        pct = float(percent_used) if isinstance(percent_used, (int, float)) else round((char_count / char_limit) * 100.0, 1)
+        rem = int(remaining) if isinstance(remaining, int) else max(0, char_limit - char_count)
+        compact = f"{plan_label}: {_format_compact_chars(char_count)} / {_format_compact_chars(char_limit)} ({pct:.1f}%)"
+        detailed = f"{plan_label} Quota: {char_count:,} / {char_limit:,} chars ({pct:.1f}% used · {rem:,} remaining)"
+        if limit_reached:
+            compact += " · Limit reached"
+            detailed += " · Limit reached"
+    elif isinstance(char_count, int):
+        compact = f"{plan_label}: {char_count:,} chars"
+        detailed = f"{plan_label} Quota: {char_count:,} chars used"
+        if limit_reached:
+            compact += " · Limit reached"
+            detailed += " · Limit reached"
+    else:
+        compact = f"{plan_label}: Quota unavailable"
+        detailed = f"{plan_label} Quota: Unavailable"
+
+    return compact, detailed, severity
+
+
 class DeepLOfficialBackend(TranslationBackend):
     """Official DeepL API backend via the ``deepl-python`` package."""
 
@@ -116,8 +165,13 @@ class DeepLOfficialBackend(TranslationBackend):
         self._target_langs: list[str] = []
         self._language_names: dict[str, str] = {}
         self._fetched_from_api = False
+        self._last_usage: dict[str, Any] | None = None
         self._proxies = proxies or {}
         self._no_proxy = no_proxy
+
+        deepl_logger = logging.getLogger("deepl")
+        if deepl_logger.level == logging.NOTSET or deepl_logger.level < logging.WARNING:
+            deepl_logger.setLevel(logging.WARNING)
 
     def _create_client(self, deepl_module: object) -> Any:
         """Create a DeepL client supporting both deepl>=2.0 (DeepLClient) and 1.x (Translator)."""
@@ -197,8 +251,41 @@ class DeepLOfficialBackend(TranslationBackend):
         self._fetch_langs()
         return list(self._target_langs)
 
-    def test_connection(self) -> dict[str, Any]:
-        """Verify the configured API key, fetch usage, and refresh supported languages."""
+    def _build_usage_payload(self, deepl_module: object, usage: object) -> dict[str, Any]:
+        """Normalize DeepL usage object into a serializable dictionary."""
+        free_check = getattr(deepl_module, "is_free_account_auth_key", None)
+        is_free = (
+            bool(free_check(self._api_key))
+            if callable(free_check)
+            else self._api_key.endswith(":fx")
+        )
+        char_usage = getattr(usage, "character", None)
+        character_count = getattr(char_usage, "count", None)
+        character_limit = getattr(char_usage, "limit", None)
+        limit_reached = bool(getattr(usage, "any_limit_reached", False))
+
+        if (
+            isinstance(character_count, int)
+            and isinstance(character_limit, int)
+            and character_limit > 0
+        ):
+            percent_used: float | None = round((character_count / character_limit) * 100.0, 1)
+            remaining: int | None = max(0, character_limit - character_count)
+        else:
+            percent_used = None
+            remaining = None
+
+        return {
+            "plan": "Free" if is_free else "Pro",
+            "character_count": character_count,
+            "character_limit": character_limit,
+            "limit_reached": limit_reached,
+            "percent_used": percent_used,
+            "remaining": remaining,
+        }
+
+    def _run_deepl_call(self, operation: Any) -> Any:
+        """Execute *operation(deepl_module, client)* with proxy env and friendly DeepL errors."""
         if not self._api_key:
             raise TranslationError("DeepL API key is required.")
 
@@ -210,9 +297,7 @@ class DeepLOfficialBackend(TranslationBackend):
         try:
             with temporary_proxy_env(self._proxies, self._no_proxy):
                 client = self._create_client(deepl)
-                usage = client.get_usage()
-                sources = client.get_source_languages()
-                targets = client.get_target_languages()
+                return deepl, operation(deepl, client)
         except auth_errors as exc:
             raise TranslationError(
                 "Invalid DeepL API key (authentication failed). "
@@ -227,26 +312,29 @@ class DeepLOfficialBackend(TranslationBackend):
         except Exception as exc:
             raise TranslationError(str(exc) or type(exc).__name__) from exc
 
-        self._apply_api_languages(sources, targets)
+    def get_usage_info(self) -> dict[str, Any]:
+        """Fetch current DeepL character quota usage and cache it on this backend."""
+        deepl_mod, usage = self._run_deepl_call(lambda _deepl, client: client.get_usage())
+        payload = self._build_usage_payload(deepl_mod, usage)
+        self._last_usage = dict(payload)
+        return payload
 
-        free_check = getattr(deepl, "is_free_account_auth_key", None)
-        is_free = (
-            bool(free_check(self._api_key))
-            if callable(free_check)
-            else self._api_key.endswith(":fx")
+    def test_connection(self) -> dict[str, Any]:
+        """Verify the configured API key, fetch usage, and refresh supported languages."""
+        deepl_mod, (usage, sources, targets) = self._run_deepl_call(
+            lambda _deepl, client: (
+                client.get_usage(),
+                client.get_source_languages(),
+                client.get_target_languages(),
+            )
         )
-        char_usage = getattr(usage, "character", None)
-        character_count = getattr(char_usage, "count", None)
-        character_limit = getattr(char_usage, "limit", None)
-        limit_reached = bool(getattr(usage, "any_limit_reached", False))
-
+        self._apply_api_languages(sources, targets)
+        payload = self._build_usage_payload(deepl_mod, usage)
+        self._last_usage = dict(payload)
         return {
-            "plan": "Free" if is_free else "Pro",
+            **payload,
             "source_count": len(self._source_langs),
             "target_count": len(self._target_langs),
-            "character_count": character_count,
-            "character_limit": character_limit,
-            "limit_reached": limit_reached,
         }
 
     def translate(self, text: str, source_lang: str, target_lang: str) -> str:

@@ -822,7 +822,7 @@ def load_hotkey_bindings(settings: SettingsManager) -> list[dict[str, Any]]:
         "hk_snip_cap" in all_keys or "hk_cap_window" in all_keys
     ):
         migrated: list[dict[str, Any]] = []
-        snip_hk = str(settings.get("hk_snip_cap", "ctrl+alt+t")).strip()
+        snip_hk = str(settings.get("hk_snip_cap", "shift+alt+t")).strip()
         snip_delay = int(settings.get("hk_snip_cap_delay", 0))
         if snip_hk:
             migrated.append(

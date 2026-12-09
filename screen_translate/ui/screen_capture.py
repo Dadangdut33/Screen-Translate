@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
+from PIL import Image, ImageFilter
 from PyQt6.QtCore import QRect
 from PyQt6.QtGui import QGuiApplication, QImage, QPixmap
 
@@ -154,8 +154,9 @@ def compute_frame_signature(
     image: Any,
     size: tuple[int, int] = (64, 32),
 ) -> bytes:
-    """Return a compact grayscale thumbnail signature for fast live-change detection."""
-    thumb = image.convert("L").resize(size, Image.Resampling.BILINEAR)
+    """Return a lightly smoothed grayscale thumbnail signature for noise-resilient live diff."""
+    blurred = image.convert("L").filter(ImageFilter.BoxBlur(1))
+    thumb = blurred.resize(size, Image.Resampling.BILINEAR)
     return bytes(thumb.tobytes())
 
 
@@ -163,12 +164,25 @@ def frame_changed_percent(
     prev_sig: bytes | None,
     curr_sig: bytes | None,
     *,
-    pixel_delta: int = 14,
+    pixel_delta: int = 34,
+    compensate_brightness: bool = True,
 ) -> float:
     """Return percentage (0.0-100.0) of sampled pixels differing by more than *pixel_delta*."""
     if not prev_sig or not curr_sig or len(prev_sig) != len(curr_sig):
         return 100.0
-    changed = sum(1 for a, b in zip(prev_sig, curr_sig, strict=True) if abs(a - b) > pixel_delta)
+    if compensate_brightness:
+        mean_shift = (sum(curr_sig) - sum(prev_sig)) / len(curr_sig)
+        changed = sum(
+            1
+            for a, b in zip(prev_sig, curr_sig, strict=True)
+            if abs((b - a) - mean_shift) > pixel_delta
+        )
+    else:
+        changed = sum(
+            1
+            for a, b in zip(prev_sig, curr_sig, strict=True)
+            if abs(a - b) > pixel_delta
+        )
     return (changed / len(curr_sig)) * 100.0
 
 
@@ -297,20 +311,26 @@ def capture_rect_image(
 
     # Check live screens so spanning rectangles and negative-offset secondary monitors work accurately.
     live_screens = list(QGuiApplication.screens())
+    grabbed: object | None = None
     if live_screens:
         intersecting = [s for s in live_screens if capture_rect.intersects(s.geometry())]
         if len(intersecting) > 1:
-            stitched = _grab_multi_screen_rect(capture_rect)
-            if stitched is not None:
-                return stitched
+            grabbed = _grab_multi_screen_rect(capture_rect)
         elif len(intersecting) == 1:
-            target_screen = intersecting[0]
-            grabbed = _grab_single_screen_rect(target_screen, capture_rect)
-            if grabbed is not None:
-                return grabbed
+            grabbed = _grab_single_screen_rect(intersecting[0], capture_rect)
 
-    grabbed = _grab_single_screen_rect(screen, capture_rect)
+    if grabbed is None:
+        grabbed = _grab_single_screen_rect(screen, capture_rect)
+
     if grabbed is not None:
+        if keep_full_image:
+            save_cropped_image(
+                grabbed,
+                prefix="capture",
+                run_id=run_id,
+                tag="capture_raw",
+                source="capture",
+            )
         return grabbed
 
     return _capture_with_external_tool(

@@ -185,6 +185,8 @@ def test_mask_window_hover_and_context_menu(app, monkeypatch, tmp_path):
 
 
 def test_tray_menu_layout_and_ocr_readiness(app, monkeypatch):
+    from screen_translate import __version__
+
     settings = Mock()
     settings.get.side_effect = lambda key, default=None: True if key == "ocr_onboarding_completed" else default
     controller = Mock(
@@ -207,7 +209,9 @@ def test_tray_menu_layout_and_ocr_readiness(app, monkeypatch):
         tray_menu = window._tray.contextMenu()
         assert tray_menu is not None
         top_labels = [act.text() for act in tray_menu.actions() if not act.isSeparator()]
+        assert not tray_menu.actions()[0].isEnabled()
         assert top_labels == [
+            f"Screen Translate v{__version__}",
             "Open Capture Window",
             "Capture Region",
             "View",

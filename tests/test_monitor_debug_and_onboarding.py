@@ -714,13 +714,14 @@ def test_custom_task_pipeline_runner_and_builder_ui(
         CustomActionsManagerDialog,
     )
 
-    # 1. Verify visual Pipeline Builder dialog: add steps, move, apply preset, serialize
+    # 1. Verify visual Pipeline Builder dialog starts empty (no starter preset loaded), add step, apply preset, serialize
     dlg = CustomActionEditorDialog(controller)
     mgr = CustomActionsManagerDialog(controller)
     try:
-        initial_steps = dlg.step_list.count()
+        assert dlg.step_list.count() == 0
+        assert dlg._ed_name.text() == ""
         dlg.add_step("delay")
-        assert dlg.step_list.count() == initial_steps + 1
+        assert dlg.step_list.count() == 1
         dlg._apply_preset(CUSTOM_TASK_PRESETS[0])
         res = dlg.result_action()
         assert res["name"] == CUSTOM_TASK_PRESETS[0]["name"]
@@ -1179,42 +1180,100 @@ def test_capture_window_live_monitoring_toggle_diff_and_dedup(controller, app, m
         win.set_show_live_indicator(True)
         assert controller.settings.get("capture_window_live_show_indicator") is True
 
-        # Frame content & diff helpers catch subtitle text additions while rejecting blank/uniform frames
+        # Frame content & diff helpers catch subtitle text additions while ignoring blank frames,
+        # minor grain/jitter, and global brightness/lighting shifts.
         blank = Image.new("RGB", (320, 100), (20, 20, 20))
         with_sub = Image.new("RGB", (320, 100), (20, 20, 20))
+        with_sub_jitter = Image.new("RGB", (320, 100), (38, 38, 38))
+        with_sub_bright = Image.new("RGB", (320, 100), (65, 65, 65))
         for x in range(40, 280):
             for y in range(40, 72):
-                with_sub.putpixel((x, y), (245, 245, 245))
+                with_sub.putpixel((x, y), (200, 200, 200))
+                with_sub_jitter.putpixel((x, y), (208, 208, 208))
+                with_sub_bright.putpixel((x, y), (245, 245, 245))
         sig_a = sc_mod.compute_frame_signature(blank)
         sig_b = sc_mod.compute_frame_signature(with_sub)
+        sig_b_jitter = sc_mod.compute_frame_signature(with_sub_jitter)
+        sig_b_bright = sc_mod.compute_frame_signature(with_sub_bright)
         assert sc_mod.frame_has_content(blank) is False
         assert sc_mod.frame_has_content(with_sub) is True
         assert sc_mod.frame_changed_percent(sig_a, sig_a) == pytest.approx(0.0)
-        assert sc_mod.frame_changed_percent(sig_a, sig_b) >= 3.0
+        assert sc_mod.frame_changed_percent(sig_b, sig_b_jitter) == pytest.approx(0.0)
+        assert sc_mod.frame_changed_percent(sig_b, sig_b_bright) == pytest.approx(0.0)
+        assert sc_mod.frame_changed_percent(sig_a, sig_b) >= 8.0
 
-        # Toggling Live mode ON starts monitoring without an immediate capture.
+        # Default sensitivity helpers & right-click Sensitivity presets
+        assert win.live_threshold_pct() == pytest.approx(8.0)
+        assert win.live_pixel_delta() == 34
+        win.set_live_sensitivity(12, 42)
+        assert controller.settings.get("capture_window_live_threshold_pct") == 12
+        assert controller.settings.get("capture_window_live_pixel_delta") == 42
+        win.set_live_sensitivity(8, 34)
+        menu = win._build_context_menu()
+        live_opts_action = next(
+            act for act in menu.actions() if act.text() == "Live Monitoring Options"
+        )
+        sens_action = next(
+            act for act in live_opts_action.menu().actions() if act.text() == "Sensitivity"
+        )
+        assert any("Very Low" in a.text() for a in sens_action.menu().actions())
+        menu.deleteLater()
+
+        # Toggling Live mode ON arms live mode; monitoring starts when Translate is pressed.
         spy_trigger = Mock()
         win.trigger_capture = spy_trigger  # type: ignore[method-assign]
         win._btn_live.click()
         app.processEvents()
+        assert win.is_live_armed() is True
+        assert win.is_live_monitoring() is False
+        assert not win._live_timer.isActive()
+        assert spy_trigger.call_count == 0
+        win._btn_capture_trigger.click()
+        app.processEvents()
         assert win.is_live_monitoring() is True
         assert win._live_timer.isActive()
         assert not win.grab().isNull()
-        assert spy_trigger.call_count == 0
+        assert spy_trigger.call_count == 1
+        spy_trigger.reset_mock()
 
-        # Simulate idle probe ticks: blank frames never trigger OCR; changed content frame triggers once
+        # Simulate idle probe ticks:
+        # - blank frames never trigger OCR
+        # - a 1-tick transient change [blank -> with_sub -> blank] is debounced and does not trigger
+        # - settled content across 2 ticks triggers once, and subsequent jitter/brightness-shifted ticks do not re-trigger
         win._hovered = False
         win._update_controls_visibility()
         win._live_job_in_flight = False
-        frames = iter([blank, blank, with_sub, blank])
+        frames = iter(
+            [
+                blank,
+                blank,
+                with_sub,
+                blank,
+                with_sub,
+                with_sub_jitter,
+                with_sub_bright,
+                with_sub,
+                blank,
+            ]
+        )
         monkeypatch.setattr(cw_mod, "capture_rect_image", lambda *_a, **_kw: next(frames))
-        win._on_live_tick()  # First frame establishes baseline without triggering.
+        win._on_live_tick()  # Baseline (blank)
         assert spy_trigger.call_count == 0
         win._on_live_tick()  # Blank still ignored
         assert spy_trigger.call_count == 0
-        win._on_live_tick()  # Changed to content frame (blank -> with_sub)
+        win._on_live_tick()  # 1-tick transient flicker -> pending confirmation only
+        assert spy_trigger.call_count == 0
+        win._on_live_tick()  # Reverts to blank -> transient ignored
+        assert spy_trigger.call_count == 0
+        win._on_live_tick()  # Changed to content frame (pending confirmation)
+        assert spy_trigger.call_count == 0
+        win._on_live_tick()  # 2nd consecutive content frame (with minor jitter) -> settled, triggers once
         assert spy_trigger.call_count == 1
         win._live_job_in_flight = False
+        win._on_live_tick()  # Global brightness shift sets baseline cleanly without re-triggering
+        assert spy_trigger.call_count == 1
+        win._on_live_tick()  # Same text after brightness settles does NOT trigger
+        assert spy_trigger.call_count == 1
         win._on_live_tick()  # Fading back to blank does NOT trigger OCR/query
         assert spy_trigger.call_count == 1
 
@@ -1256,5 +1315,401 @@ def test_capture_window_live_monitoring_toggle_diff_and_dedup(controller, app, m
         controller.capture_window = None
         win.close()
         win.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
+def test_capture_settings_live_sensitivity_preset_sync(controller, app):
+    from types import SimpleNamespace
+
+    from qfluentwidgets import ComboBox, SpinBox
+
+    from screen_translate.ui.pages.settings.capture import build_capture_page
+
+    page = build_capture_page(SimpleNamespace(controller=controller, s=controller.settings))
+    try:
+        sens_combo = page.findChild(ComboBox, "capture_window_live_sensitivity")
+        delta_spin = page.findChild(SpinBox, "capture_window_live_pixel_delta")
+        assert sens_combo is not None
+        assert delta_spin is not None
+        assert delta_spin.value() == 34
+
+        # Select Very Low preset (12%, 42)
+        sens_combo.setCurrentIndex(0)
+        assert controller.settings.get("capture_window_live_threshold_pct") == 12
+        assert controller.settings.get("capture_window_live_pixel_delta") == 42
+        assert delta_spin.value() == 42
+
+        # Manually change pixel tolerance -> switches preset combo to Custom
+        delta_spin.setValue(50)
+        assert controller.settings.get("capture_window_live_pixel_delta") == 50
+        assert sens_combo.currentText() == "Custom"
+    finally:
+        page.close()
+        page.deleteLater()
+        app.processEvents()
+
+
+def test_capture_window_excludes_from_capture_without_hide_flicker(controller, app, monkeypatch):
+    from unittest.mock import Mock
+
+    from PIL import Image
+    from PyQt6.QtGui import QPixmap
+
+    from screen_translate.ui.windows import capture_window as cw_mod
+    from screen_translate.ui.windows.capture_window import CaptureWindow
+
+    controller.capture_unavailable_reason = lambda *_a, **_kw: ""  # type: ignore[method-assign]
+    win = CaptureWindow(controller)
+    controller.capture_window = win
+    try:
+        win.resize(320, 140)
+        win.show()
+        app.processEvents()
+        win._hovered = False
+        win._update_controls_visibility()
+
+        content = Image.new("RGB", (320, 140), (20, 20, 20))
+        for x in range(40, 280):
+            for y in range(40, 90):
+                content.putpixel((x, y), (240, 240, 240))
+        monkeypatch.setattr(cw_mod, "capture_rect_image", lambda *_a, **_kw: content)
+        monkeypatch.setattr(controller, "run_ocr", Mock())
+        monkeypatch.setattr(controller, "run_lens_ocr", Mock())
+        monkeypatch.setattr(controller, "execute_snip_action", Mock())
+
+        # Pretend Lens result is currently visible (worst-case hide/show flicker trigger)
+        win._lens_translated_pixmap = QPixmap(320, 140)
+        assert win.has_lens_result() is True
+
+        hide_spy = Mock()
+        show_spy = Mock()
+        win.hide_for_internal_capture = hide_spy  # type: ignore[method-assign]
+        win._show_overlay_preserving_focus = show_spy  # type: ignore[method-assign]
+
+        # When OS compositor exclusion is active, neither live probes nor captures hide the window
+        win._excluded_from_capture = True
+        win._live_monitoring = True
+        win._on_live_tick()
+        CaptureWindow.trigger_capture(win, live=True)
+        hide_spy.assert_not_called()
+        show_spy.assert_not_called()
+
+        # When exclusion is unavailable (fallback), hide/show still runs cleanly
+        win._excluded_from_capture = False
+        win._on_live_tick()
+        assert hide_spy.call_count == 1
+        assert show_spy.call_count == 1
+        CaptureWindow.trigger_capture(win, live=True)
+        assert hide_spy.call_count == 2
+        assert show_spy.call_count == 2
+    finally:
+        win.set_live_monitoring(False)
+        win._live_timer.stop()
+        win._hover_leave_timer.stop()
+        controller.capture_window = None
+        win.close()
+        win.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
+def test_capture_exclusion_live_only_and_windows_only_setting(controller, app, monkeypatch):
+    from types import SimpleNamespace
+
+    from qfluentwidgets import SwitchSettingCard
+
+    from screen_translate.ui.pages.settings import capture as capture_settings_mod
+    from screen_translate.ui.windows import capture_window as cw_mod
+    from screen_translate.ui.windows.capture_window import CaptureWindow
+
+    controller.capture_unavailable_reason = lambda *_a, **_kw: ""  # type: ignore[method-assign]
+    recorded_calls: list[tuple[object, bool]] = []
+
+    def fake_set_exclude(widget, exclude=True):
+        recorded_calls.append((widget, exclude))
+        return bool(exclude)
+
+    monkeypatch.setattr(cw_mod, "_set_win32_exclude_from_capture", fake_set_exclude)
+
+    win = CaptureWindow(controller)
+    controller.capture_window = win
+    try:
+        win.show()
+        app.processEvents()
+        # With Live Monitoring OFF, exclusion is NOT active so ShareX/OBS can capture normally
+        assert any(w is win and excl is False for w, excl in recorded_calls)
+        assert win._excluded_from_capture is False
+
+        # Turning Live Monitoring ON enables capture exclusion when setting is enabled
+        recorded_calls.clear()
+        win.set_live_monitoring(True)
+        assert any(w is win and excl is True for w, excl in recorded_calls)
+        assert win._excluded_from_capture is True
+
+        # Turning the setting OFF disables exclusion immediately even while Live Monitoring is ON
+        recorded_calls.clear()
+        win.set_exclude_from_capture_enabled(False)
+        assert controller.settings.get("capture_window_exclude_from_capture") is False
+        assert any(w is win and excl is False for w, excl in recorded_calls)
+        assert win._excluded_from_capture is False
+
+        # Re-enabling setting re-applies exclusion while Live ON; turning Live OFF clears it
+        win.set_exclude_from_capture_enabled(True)
+        assert win._excluded_from_capture is True
+        win.set_live_monitoring(False)
+        assert win._excluded_from_capture is False
+    finally:
+        win.set_live_monitoring(False)
+        win._live_timer.stop()
+        win._hover_leave_timer.stop()
+        controller.capture_window = None
+        win.close()
+        win.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+    # Settings toggle appears on Windows and is omitted on non-Windows platforms
+    monkeypatch.setattr(capture_settings_mod.sys, "platform", "win32")
+    win_page = capture_settings_mod.build_capture_page(
+        SimpleNamespace(controller=controller, s=controller.settings)
+    )
+    try:
+        card = win_page.findChild(SwitchSettingCard, "capture_window_exclude_from_capture")
+        assert card is not None
+        assert card.isChecked() is True
+        card.setChecked(False)
+        assert controller.settings.get("capture_window_exclude_from_capture") is False
+    finally:
+        win_page.close()
+        win_page.deleteLater()
+        app.processEvents()
+
+    monkeypatch.setattr(capture_settings_mod.sys, "platform", "linux")
+    linux_page = capture_settings_mod.build_capture_page(
+        SimpleNamespace(controller=controller, s=controller.settings)
+    )
+    try:
+        assert linux_page.findChild(SwitchSettingCard, "capture_window_exclude_from_capture") is None
+    finally:
+        linux_page.close()
+        linux_page.deleteLater()
+        app.processEvents()
+
+
+def test_capture_live_button_indicator_settings_wrap_and_save_ocr_images(
+    controller, app, monkeypatch, tmp_path
+):
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    from PIL import Image
+    from PyQt6.QtCore import QPoint, QRect
+    from PyQt6.QtGui import QIcon
+    from qfluentwidgets import PushButton
+
+    from screen_translate.core import ocr_images as ocr_img_mod
+    from screen_translate.ui import screen_capture as sc_mod
+    from screen_translate.ui.widgets import (
+        SettingsCardGroup,
+        WidgetSettingCard,
+        make_switch_setting_card,
+    )
+    from screen_translate.ui.windows.capture_window import CaptureWindow
+
+    # 1. CaptureWindow trigger button preserves Fluent QSS and arms -> "Live · Stop" -> stops
+    controller.capture_unavailable_reason = lambda *_a, **_kw: ""  # type: ignore[method-assign]
+    win = CaptureWindow(controller)
+    controller.capture_window = win
+    try:
+        assert win._btn_capture_trigger.text() == "Translate"
+        assert len(win._btn_capture_trigger.styleSheet()) > 1000
+        win._btn_live.click()
+        app.processEvents()
+        assert win.is_live_armed() is True
+        assert win.is_live_monitoring() is False
+        assert win._btn_capture_trigger.text() == "Translate"
+        win.set_live_monitoring(True)
+        assert win._btn_capture_trigger.text() == "Live · Stop"
+        assert len(win._btn_capture_trigger.styleSheet()) > 1000
+        assert "#22c55e" in win._btn_capture_trigger.styleSheet() or "34, 197, 94" in win._btn_capture_trigger.styleSheet()
+        win._btn_capture_trigger.click()
+        assert win.is_live_monitoring() is False
+        assert win._btn_capture_trigger.text() == "Translate"
+        assert len(win._btn_capture_trigger.styleSheet()) > 1000
+    finally:
+        win.set_live_monitoring(False)
+        win._live_timer.stop()
+        win._hover_leave_timer.stop()
+        controller.capture_window = None
+        win.close()
+        win.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+    # 2. Setting cards wrap long descriptions without squeezing titles, centering text, or clipping vertically
+    group = SettingsCardGroup("App")
+    sw_card = make_switch_setting_card(
+        icon=QIcon(),
+        title="Check for updates on startup",
+        content="This is a very long setting description " * 6,
+        checked=True,
+        on_changed=lambda _v: None,
+        parent=group,
+    )
+    w_card = WidgetSettingCard(
+        QIcon(),
+        "Widget setting",
+        "Another very long description that should wrap cleanly inside the card " * 4,
+        PushButton("Action"),
+        parent=group,
+    )
+    group.addSettingCards([sw_card, w_card])
+    group.resize(640, 400)
+    group.show()
+    app.processEvents()
+    try:
+        for card in (sw_card, w_card):
+            assert card.contentLabel.wordWrap() is True
+            assert card._text_container.maximumWidth() <= 560
+            assert card.maximumHeight() > 70
+            assert card.width() <= 640
+            assert (
+                card.titleLabel.width()
+                >= card.titleLabel.fontMetrics().horizontalAdvance(card.titleLabel.text())
+            )
+            assert card.contentLabel.height() >= card.contentLabel.heightForWidth(
+                card.contentLabel.width()
+            )
+            assert (
+                card.height()
+                >= card.titleLabel.height() + card.contentLabel.height() + 16
+            )
+            assert card.titleLabel.mapTo(card, QPoint(0, 0)).x() == 48
+            assert card.contentLabel.mapTo(card, QPoint(0, 0)).x() == 48
+        assert sw_card.switchButton.geometry().right() <= sw_card.width()
+
+        # Verify flush-left alignment and max text width on wide (1000px) cards too
+        group.resize(1000, 400)
+        app.processEvents()
+        for card in (sw_card, w_card):
+            assert card.titleLabel.mapTo(card, QPoint(0, 0)).x() == 48
+            assert card.contentLabel.mapTo(card, QPoint(0, 0)).x() == 48
+            assert card.contentLabel.width() <= 560
+        assert sw_card.switchButton.geometry().right() <= sw_card.width()
+    finally:
+        group.close()
+        group.deleteLater()
+        app.processEvents()
+
+    # 3. capture_rect_image honors keep_full_image=True on Qt grabs
+    monkeypatch.setattr(ocr_img_mod, "OCR_IMAGE_MANIFEST_PATH", tmp_path / "ocr_images.json")
+    monkeypatch.setattr(sc_mod, "captured_dir", lambda: tmp_path / "captured")
+    fake_screen = Mock()
+    fake_screen.geometry.return_value = QRect(0, 0, 800, 600)
+    monkeypatch.setattr(sc_mod.QGuiApplication, "screens", lambda: [fake_screen])
+    monkeypatch.setattr(
+        sc_mod,
+        "_grab_single_screen_rect",
+        lambda _scr, _rect: Image.new("RGB", (120, 60), (40, 80, 120)),
+    )
+
+    img_off = sc_mod.capture_rect_image(
+        QRect(0, 0, 120, 60), fake_screen, keep_full_image=False, backend="Auto", run_id="run_off"
+    )
+    assert img_off is not None
+    assert ocr_img_mod.load_ocr_image_manifest() == []
+
+    img_on = sc_mod.capture_rect_image(
+        QRect(0, 0, 120, 60), fake_screen, keep_full_image=True, backend="Auto", run_id="run_on"
+    )
+    assert img_on is not None
+    records = ocr_img_mod.load_ocr_image_manifest()
+    assert len(records) == 1
+    assert records[0].run_id == "run_on"
+    assert records[0].tag == "capture_raw"
+    assert Path(records[0].path).is_file()
+
+
+def test_detached_window_customization_resize_and_topmost_above_capture(
+    controller, app
+):
+    from unittest.mock import Mock
+
+    from PyQt6.QtCore import QEvent
+
+    from screen_translate.ui.windows.capture_window import CaptureWindow
+    from screen_translate.ui.windows.floating_text_window import DetachedWindow
+
+    qw = DetachedWindow(controller, "q")
+    rw = DetachedWindow(controller, "res")
+    controller.query_window = qw
+    controller.result_window = rw
+    cap = CaptureWindow(controller)
+    controller.capture_window = cap
+    try:
+        # 1. Resize + set_text preserves user dimensions and persists geometry
+        rw.show()
+        qw.show()
+        app.processEvents()
+        rw.resize(480, 210)
+        app.processEvents()
+        rw.set_text("Short line")
+        app.processEvents()
+        assert rw.width() == 480
+        assert rw.height() == 210
+        assert controller.settings.get("ex_resw_geometry", "").endswith(",480,210")
+
+        # 2. Hover controls bar + size grip + border/opacity customization
+        rw._hovered = True
+        rw._update_controls_visibility()
+        app.processEvents()
+        assert rw._controls_bar.isVisible()
+        assert rw._size_grip.isVisible()
+
+        rw.set_overlay_opacity(0.45)
+        assert abs(rw.overlay_opacity() - 0.45) < 1e-6
+        assert abs(float(controller.settings.get("tb_ex_res_bg_opacity")) - 0.45) < 1e-6
+
+        rw.set_show_border(False)
+        assert rw.show_border() is False
+        rw.set_show_border(True)
+        rw.set_border_color("#FF5500")
+        rw.set_border_width(3)
+        assert rw.border_color() == "#FF5500"
+        assert rw.border_width() == 3
+        rw.set_show_controls_on_hover(False)
+        assert rw.show_controls_on_hover() is False
+        assert not rw._controls_bar.isVisible()
+
+        # Context menu contains new Border and hover controls options
+        menu = qw._build_context_menu()
+        labels = [a.text() for a in menu.actions() if a.text()]
+        assert "Border" in labels
+        assert "Show Controls on Hover" in labels
+        menu.deleteLater()
+
+        # 3. Paint succeeds cleanly with border on/off and custom opacity
+        assert not rw.grab().isNull()
+
+        # 4. Showing/raising CaptureWindow re-raises visible DetachedWindows above it
+        rw.raise_topmost = Mock()  # type: ignore[method-assign]
+        qw.raise_topmost = Mock()  # type: ignore[method-assign]
+        cap._show_overlay_preserving_focus(activate=False)
+        app.processEvents()
+        assert rw.raise_topmost.called
+        assert qw.raise_topmost.called
+    finally:
+        cap._live_timer.stop()
+        cap._hover_leave_timer.stop()
+        cap.close()
+        cap.deleteLater()
+        qw.close()
+        qw.deleteLater()
+        rw.close()
+        rw.deleteLater()
+        controller.capture_window = None
+        controller.query_window = None
+        controller.result_window = None
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         app.processEvents()

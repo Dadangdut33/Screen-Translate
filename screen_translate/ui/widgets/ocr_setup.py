@@ -379,9 +379,10 @@ class OCRRecommendationDialog(QDialog):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        scroll.enableTransparentBackground()
 
         content = QWidget(scroll)
+        content.setObjectName("OCRRecommendationContent")
+        content.setStyleSheet("QWidget#OCRRecommendationContent { background: transparent; }")
         cvl = QVBoxLayout(content)
         cvl.setContentsMargins(0, 0, 8, 8)
         cvl.setSpacing(14)
@@ -453,6 +454,7 @@ class OCRRecommendationDialog(QDialog):
 
         cvl.addStretch(1)
         scroll.setWidget(content)
+        scroll.enableTransparentBackground()
         layout.addWidget(scroll, 1)
 
         footer = QHBoxLayout()

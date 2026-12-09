@@ -74,13 +74,6 @@ class CustomActionEditorDialog(QDialog):
             for s in (normalize_step(item) for item in (self._initial.get("steps") or []))
             if s is not None
         ]
-        if not self._steps:
-            self._steps = [
-                default_step("capture"),
-                default_step("ocr"),
-                default_step("translate"),
-                default_step("copy_text"),
-            ]
         self._building_inspector = False
 
         self.setWindowTitle("Edit Custom Task" if custom_action else "New Custom Task")
@@ -111,7 +104,7 @@ class CustomActionEditorDialog(QDialog):
         )
         self._ed_name = LineEdit(self)
         self._ed_name.setPlaceholderText("Custom task name (e.g. Silent Grab Translation)")
-        self._ed_name.setText(str(self._initial.get("name", "")))
+        self._ed_name.setText(str(self._initial.get("name", "")) if custom_action is not None else "")
         self._ed_desc = LineEdit(self)
         self._ed_desc.setPlaceholderText("Optional description…")
         self._ed_desc.setText(str(self._initial.get("description", "")))

@@ -11,6 +11,7 @@ from loguru import logger
 _THIRD_PARTY_LOGGERS = (
     "urllib3",
     "urllib3.connectionpool",
+    "deepl",
     "httpx",
     "httpcore",
     "hpack",

@@ -411,6 +411,7 @@ class SnipOverlay(QWidget):
         self._cancel_all()
         QApplication.processEvents()
 
+        captured_from_pixmap = pil_image is not None
         if pil_image is None:
             pil_image = capture_rect_image(
                 capture_rect,
@@ -420,6 +421,18 @@ class SnipOverlay(QWidget):
                 run_id=run_id,
             )
         if pil_image:
+            if (
+                captured_from_pixmap
+                and bool(self.controller.settings.get("keep_image", True))
+                and action not in {"copy_image", "save_image"}
+            ):
+                save_cropped_image(
+                    pil_image,
+                    prefix="snip_capture",
+                    run_id=run_id,
+                    tag="snip_raw",
+                    source="snip-overlay",
+                )
             if bool(self.controller.settings.get("save_cropped_image", False)) and action not in {"copy_image", "save_image"}:
                 save_cropped_image(
                     pil_image,

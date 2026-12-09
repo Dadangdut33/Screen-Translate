@@ -560,7 +560,7 @@ class HotkeyBindingsEditor(QWidget):
         shortcut_layout.setSpacing(4)
         edit = LineEdit(shortcut_wrap)
         edit.setText(str(entry.get("shortcut", "")))
-        edit.setPlaceholderText("None (e.g. ctrl+alt+t)")
+        edit.setPlaceholderText("None (e.g. shift+alt+t)")
         edit.editingFinished.connect(self._commit)
         recorder = ShortcutRecorderButton(shortcut_wrap)
         recorder.recorded.connect(

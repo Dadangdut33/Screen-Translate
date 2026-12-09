@@ -1,4 +1,4 @@
-QWidget#HistoryPage, QWidget#LogPage, QWidget#AboutPage {
+QWidget#HistoryPage, QWidget#LogPage, QWidget#AboutPage, QDialog {
     background-color: rgb(249, 249, 249);
     color: rgb(32, 32, 32);
 }
@@ -18,7 +18,12 @@ QWidget#LogPage QLabel,
 QWidget#AboutPage QLabel,
 QWidget#HistoryPage BodyLabel,
 QWidget#LogPage BodyLabel,
-QWidget#AboutPage BodyLabel {
+QWidget#AboutPage BodyLabel,
+QDialog QLabel,
+QDialog BodyLabel,
+QDialog SubtitleLabel,
+QDialog StrongBodyLabel,
+QDialog CaptionLabel {
     color: rgb(32, 32, 32);
 }
 
@@ -53,4 +58,14 @@ QWidget#HistoryPage TableWidget,
 TableWidget {
     border: 1px solid rgba(0, 0, 0, 0.14);
     border-radius: 8px;
+}
+
+QDialog TableWidget {
+    background-color: rgba(255, 255, 255, 0.92);
+    color: rgb(32, 32, 32);
+}
+
+QDialog QScrollArea,
+QDialog QScrollArea > QWidget > QWidget {
+    background: transparent;
 }

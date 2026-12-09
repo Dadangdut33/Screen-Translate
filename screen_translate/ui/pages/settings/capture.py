@@ -15,6 +15,7 @@ from screen_translate.ui.widgets import (
     load_qta_icon,
     make_switch_setting_card,
 )
+from screen_translate.ui.windows.capture_window import LIVE_SENSITIVITY_PRESETS
 
 from .common import bind_combo, bind_combo_with_callback
 from .hotkey_task_dialog import SnipMenuEditorDialog
@@ -45,7 +46,9 @@ def _make_opacity_percent_spin(
     spin = SpinBox()
     spin.setRange(min_pct, max_pct)
     spin.setSuffix("%")
-    spin.setValue(max(min_pct, min(max_pct, round(float(dialog.s.get(key, default)) * 100))))
+    spin.setValue(
+        max(min_pct, min(max_pct, round(float(dialog.s.get(key, default)) * 100)))
+    )
 
     def _on_changed(val: int) -> None:
         dialog.s.set(key, round(val / 100.0, 2))
@@ -55,7 +58,9 @@ def _make_opacity_percent_spin(
     return spin
 
 
-def _make_color_picker_button(dialog: Any, key: str, default_hex: str, title: str) -> PushButton:
+def _make_color_picker_button(
+    dialog: Any, key: str, default_hex: str, title: str
+) -> PushButton:
     btn = PushButton(str(dialog.s.get(key, default_hex)))
     btn.setIcon(load_qta_icon("mdi6.palette-outline"))
 
@@ -94,7 +99,9 @@ def _build_snip_default_action_combo(dialog: Any) -> ComboBox:
     idx = combo.findData(saved)
     combo.setCurrentIndex(max(0, idx))
     combo.currentIndexChanged.connect(
-        lambda _i: dialog.s.set("snip_default_action", str(combo.currentData() or "translate"))
+        lambda _i: dialog.s.set(
+            "snip_default_action", str(combo.currentData() or "translate")
+        )
     )
     return combo
 
@@ -124,7 +131,9 @@ def build_capture_page(dialog: Any) -> QWidget:
     open_monitor_debug = PushButton("Open Monitor Debug…")
     open_monitor_debug.setIcon(load_qta_icon("mdi6.monitor-dashboard"))
     open_monitor_debug.clicked.connect(
-        lambda: dialog.open_page("Monitor Debug") if hasattr(dialog, "open_page") else None
+        lambda: (
+            dialog.open_page("Monitor Debug") if hasattr(dialog, "open_page") else None
+        )
     )
     grp_mode.addSettingCard(
         WidgetSettingCard(
@@ -212,7 +221,9 @@ def build_capture_page(dialog: Any) -> QWidget:
                 icon=load_qta_icon("mdi6.cursor-default-click-outline"),
                 title="Show capture window buttons on hover",
                 content="Reveal the action toolbar and resize handle when hovering. Turn off to keep the overlay minimal and use right-click instead.",
-                checked=bool(dialog.s.get("capture_window_show_controls_on_hover", True)),
+                checked=bool(
+                    dialog.s.get("capture_window_show_controls_on_hover", True)
+                ),
                 on_changed=lambda value: (
                     dialog.s.set("capture_window_show_controls_on_hover", value),
                     refresh_capture_window_ui(dialog),
@@ -223,21 +234,27 @@ def build_capture_page(dialog: Any) -> QWidget:
                 load_qta_icon("mdi6.opacity"),
                 "Idle fill opacity",
                 "Subtle background opacity when the mouse is not over the capture window.",
-                _make_opacity_percent_spin(dialog, "capture_window_idle_opacity", 0.08, 0, 100),
+                _make_opacity_percent_spin(
+                    dialog, "capture_window_idle_opacity", 0.08, 0, 100
+                ),
                 grp_overlay,
             ),
             WidgetSettingCard(
                 load_qta_icon("mdi6.brightness-6"),
                 "Hover fill opacity",
                 "Background opacity while hovering over the capture window.",
-                _make_opacity_percent_spin(dialog, "capture_window_hover_opacity", 0.35, 0, 100),
+                _make_opacity_percent_spin(
+                    dialog, "capture_window_hover_opacity", 0.35, 0, 100
+                ),
                 grp_overlay,
             ),
             WidgetSettingCard(
                 load_qta_icon("mdi6.border-all-variant"),
                 "Border opacity",
                 "Visibility of the capture boundary border so you can always see the exact capture region.",
-                _make_opacity_percent_spin(dialog, "capture_window_border_opacity", 0.85, 0, 100),
+                _make_opacity_percent_spin(
+                    dialog, "capture_window_border_opacity", 0.85, 0, 100
+                ),
                 grp_overlay,
             ),
             WidgetSettingCard(
@@ -290,7 +307,9 @@ def build_capture_page(dialog: Any) -> QWidget:
     ):
         live_output_combo.addItem(label, userData=mode_id)
     saved_live_mode = str(dialog.s.get("capture_window_live_output_mode", "translate"))
-    live_output_combo.setCurrentIndex(max(0, live_output_combo.findData(saved_live_mode)))
+    live_output_combo.setCurrentIndex(
+        max(0, live_output_combo.findData(saved_live_mode))
+    )
     live_output_combo.currentIndexChanged.connect(
         lambda _i: (
             dialog.s.set(
@@ -301,52 +320,138 @@ def build_capture_page(dialog: Any) -> QWidget:
         )
     )
 
-    live_threshold_spin = SpinBox()
-    live_threshold_spin.setRange(1, 30)
-    live_threshold_spin.setSuffix("%")
-    live_threshold_spin.setValue(
-        max(1, min(30, int(dialog.s.get("capture_window_live_threshold_pct", 3))))
+    saved_threshold = max(
+        1, min(50, int(dialog.s.get("capture_window_live_threshold_pct", 8)))
     )
-    live_threshold_spin.valueChanged.connect(
-        lambda val: dialog.s.set("capture_window_live_threshold_pct", int(val))
+    saved_pixel_delta = max(
+        8, min(80, int(dialog.s.get("capture_window_live_pixel_delta", 34)))
     )
 
-    grp_live.addSettingCards(
-        [
-            make_switch_setting_card(
-                icon=load_qta_icon("mdi6.circle-slice-8"),
-                title="Show live indicator",
-                content="Display a subtle dot indicator inside the capture window while Live Monitoring is active.",
-                checked=bool(dialog.s.get("capture_window_live_show_indicator", True)),
-                on_changed=lambda value: (
-                    dialog.s.set("capture_window_live_show_indicator", value),
-                    refresh_capture_window_ui(dialog),
-                ),
-                parent=grp_live,
+    live_sensitivity_combo = ComboBox()
+    live_sensitivity_combo.setObjectName("capture_window_live_sensitivity")
+    for key, label, pct, delta in LIVE_SENSITIVITY_PRESETS:
+        live_sensitivity_combo.addItem(label, userData=(key, pct, delta))
+    live_sensitivity_combo.addItem("Custom", userData=("custom", 0, 0))
+
+    live_threshold_spin = SpinBox()
+    live_threshold_spin.setRange(1, 50)
+    live_threshold_spin.setSuffix("%")
+    live_threshold_spin.setValue(saved_threshold)
+
+    live_pixel_delta_spin = SpinBox()
+    live_pixel_delta_spin.setObjectName("capture_window_live_pixel_delta")
+    live_pixel_delta_spin.setRange(8, 80)
+    live_pixel_delta_spin.setValue(saved_pixel_delta)
+
+    def _sync_sensitivity_combo() -> None:
+        cur_pct = live_threshold_spin.value()
+        cur_delta = live_pixel_delta_spin.value()
+        target_idx = live_sensitivity_combo.count() - 1
+        for idx in range(live_sensitivity_combo.count()):
+            data = live_sensitivity_combo.itemData(idx)
+            if (
+                isinstance(data, tuple)
+                and data[0] != "custom"
+                and data[1] == cur_pct
+                and data[2] == cur_delta
+            ):
+                target_idx = idx
+                break
+        live_sensitivity_combo.blockSignals(True)
+        live_sensitivity_combo.setCurrentIndex(target_idx)
+        live_sensitivity_combo.blockSignals(False)
+
+    def _on_sensitivity_preset_changed(_idx: int) -> None:
+        data = live_sensitivity_combo.currentData()
+        if not isinstance(data, tuple) or data[0] == "custom":
+            return
+        pct, delta = int(data[1]), int(data[2])
+        for spin, val in ((live_threshold_spin, pct), (live_pixel_delta_spin, delta)):
+            spin.blockSignals(True)
+            spin.setValue(val)
+            spin.blockSignals(False)
+        dialog.s.set("capture_window_live_threshold_pct", pct)
+        dialog.s.set("capture_window_live_pixel_delta", delta)
+
+    def _on_live_threshold_changed(val: int) -> None:
+        dialog.s.set("capture_window_live_threshold_pct", int(val))
+        _sync_sensitivity_combo()
+
+    def _on_live_pixel_delta_changed(val: int) -> None:
+        dialog.s.set("capture_window_live_pixel_delta", int(val))
+        _sync_sensitivity_combo()
+
+    _sync_sensitivity_combo()
+    live_sensitivity_combo.currentIndexChanged.connect(_on_sensitivity_preset_changed)
+    live_threshold_spin.valueChanged.connect(_on_live_threshold_changed)
+    live_pixel_delta_spin.valueChanged.connect(_on_live_pixel_delta_changed)
+
+    live_cards: list[QWidget] = [
+        make_switch_setting_card(
+            icon=load_qta_icon("mdi6.circle-slice-8"),
+            title="Show live indicator",
+            content="Display a subtle dot indicator inside the capture window while Live Monitoring is active.",
+            checked=bool(dialog.s.get("capture_window_live_show_indicator", True)),
+            on_changed=lambda value: (
+                dialog.s.set("capture_window_live_show_indicator", value),
+                refresh_capture_window_ui(dialog),
             ),
-            WidgetSettingCard(
-                load_qta_icon("mdi6.radar"),
-                "Live output action",
-                "Choose whether Live Monitoring translates into windows, overlays Lens inside the capture frame, or copies OCR text only.",
-                live_output_combo,
-                grp_live,
+            parent=grp_live,
+        ),
+        WidgetSettingCard(
+            load_qta_icon("mdi6.radar"),
+            "Live output action",
+            "Choose whether Live Monitoring translates into windows, overlays Lens inside the capture frame, or copies OCR text only.",
+            live_output_combo,
+            grp_live,
+        ),
+        WidgetSettingCard(
+            load_qta_icon("mdi6.timer-outline"),
+            "Check interval",
+            "How frequently Live Monitoring inspects the capture region for visual changes.",
+            live_interval_spin,
+            grp_live,
+        ),
+        WidgetSettingCard(
+            load_qta_icon("mdi6.tune"),
+            "Live sensitivity",
+            "Quick sensitivity preset balancing noise/grain immunity against subtle text changes.",
+            live_sensitivity_combo,
+            grp_live,
+        ),
+        WidgetSettingCard(
+            load_qta_icon("mdi6.tune-variant"),
+            "Change threshold",
+            "Minimum percentage of changed pixels required to trigger a new OCR & translation pass.",
+            live_threshold_spin,
+            grp_live,
+        ),
+        WidgetSettingCard(
+            load_qta_icon("mdi6.blur"),
+            "Pixel noise tolerance",
+            "Minimum brightness change per pixel (0-255) before a pixel counts as changed. Higher values ignore game grain, bloom, and shimmer.",
+            live_pixel_delta_spin,
+            grp_live,
+        ),
+    ]
+    if sys.platform == "win32":
+        exclude_card = make_switch_setting_card(
+            icon=load_qta_icon("mdi6.eye-off-outline"),
+            title="Exclude capture window from screen capture",
+            content=(
+                "Prevents flicker during Live Monitoring on Windows 10/11. "
+                "Turn off to let ShareX, OBS Studio, or other recorders capture the overlay while Live Monitoring is active. Turning this off may cause flicker or visual artifacts in the capture window while Live Monitoring is active."
             ),
-            WidgetSettingCard(
-                load_qta_icon("mdi6.timer-outline"),
-                "Check interval",
-                "How frequently Live Monitoring inspects the capture region for visual changes.",
-                live_interval_spin,
-                grp_live,
+            checked=bool(dialog.s.get("capture_window_exclude_from_capture", True)),
+            on_changed=lambda value: (
+                dialog.s.set("capture_window_exclude_from_capture", value),
+                refresh_capture_window_ui(dialog),
             ),
-            WidgetSettingCard(
-                load_qta_icon("mdi6.tune-variant"),
-                "Change threshold",
-                "Minimum percentage of changed pixels required to trigger a new OCR & translation pass.",
-                live_threshold_spin,
-                grp_live,
-            ),
-        ]
-    )
+            parent=grp_live,
+        )
+        exclude_card.setObjectName("capture_window_exclude_from_capture")
+        live_cards.append(exclude_card)
+    grp_live.addSettingCards(live_cards)
     vl.addWidget(grp_live)
 
     grp_visibility = SettingsCardGroup("Window Visibility", w)

@@ -655,7 +655,7 @@ def test_mask_window_hotkey_and_ipc_toggle(app, monkeypatch, tmp_path):
     settings = SettingsManager()
     by_action = {b["action"]: b for b in hotkeys.default_hotkey_bindings()}
     assert "mask_toggle" in by_action
-    assert by_action["mask_toggle"]["shortcut"] == "ctrl+alt+m"
+    assert by_action["mask_toggle"]["shortcut"] == "shift+alt+m"
     assert by_action["mask_toggle"]["enabled"] is False
     assert hotkeys.HOTKEY_ACTION_CLI["mask_toggle"] == "mask-toggle"
 
@@ -670,7 +670,7 @@ def test_mask_window_hotkey_and_ipc_toggle(app, monkeypatch, tmp_path):
         app.processEvents()
         assert mask.isVisible()
 
-        assert ctrl.execute_task_binding({"action": "mask_toggle", "shortcut": "ctrl+alt+m", "enabled": True}) is True
+        assert ctrl.execute_task_binding({"action": "mask_toggle", "shortcut": "shift+alt+m", "enabled": True}) is True
         assert not mask.isVisible()
 
         hotkeys.dispatch_hotkey_action(ctrl, "mask_toggle")
@@ -689,7 +689,7 @@ def test_capture_live_monitoring_hotkey_and_ipc_toggle(app, monkeypatch, tmp_pat
     settings = SettingsManager()
     by_action = {b["action"]: b for b in hotkeys.default_hotkey_bindings()}
     assert "capture_live_toggle" in by_action
-    assert by_action["capture_live_toggle"]["shortcut"] == "ctrl+alt+l"
+    assert by_action["capture_live_toggle"]["shortcut"] == "shift+alt+l"
     assert by_action["capture_live_toggle"]["enabled"] is False
     assert hotkeys.HOTKEY_ACTION_CLI["capture_live_toggle"] == "capture-live-toggle"
 
@@ -708,7 +708,7 @@ def test_capture_live_monitoring_hotkey_and_ipc_toggle(app, monkeypatch, tmp_pat
 
         assert (
             ctrl.execute_task_binding(
-                {"action": "capture_live_toggle", "shortcut": "ctrl+alt+l", "enabled": True}
+                {"action": "capture_live_toggle", "shortcut": "shift+alt+l", "enabled": True}
             )
             is True
         )

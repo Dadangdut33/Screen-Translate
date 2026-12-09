@@ -38,19 +38,19 @@ def test_default_hotkey_bindings_prioritize_lens_qtranslate_and_vn_mode():
     defaults = hotkeys.default_hotkey_bindings()
     by_action = {b["action"]: b for b in defaults}
 
-    assert by_action["snip_lens"]["shortcut"] == "ctrl+alt+t"
+    assert by_action["snip_lens"]["shortcut"] == "shift+alt+t"
     assert by_action["snip_lens"]["enabled"] is True
 
-    assert by_action["snip"]["shortcut"] == "ctrl+alt+s"
+    assert by_action["snip"]["shortcut"] == "shift+alt+s"
     assert by_action["snip"]["enabled"] is True
 
-    assert by_action["quick_translate"]["shortcut"] == "ctrl+alt+q"
+    assert by_action["quick_translate"]["shortcut"] == "shift+alt+q"
     assert by_action["quick_translate"]["enabled"] is True
 
-    assert by_action["send_selection_to_main"]["shortcut"] == "ctrl+alt+w"
+    assert by_action["send_selection_to_main"]["shortcut"] == "shift+alt+w"
     assert by_action["send_selection_to_main"]["enabled"] is False
 
-    assert by_action["capture_toggle"]["shortcut"] == "ctrl+alt+c"
+    assert by_action["capture_toggle"]["shortcut"] == "shift+alt+c"
     assert by_action["capture_toggle"]["enabled"] is True
 
     vn = by_action["capture_lens"]
@@ -289,3 +289,215 @@ def test_ipc_quick_translate_and_send_selection_do_not_require_ocr(app, monkeypa
     app.processEvents()
     quick_mock.assert_called_once_with(text="Bonjour")
     send_mock.assert_called_once_with(text="Hallo")
+
+
+def test_quick_translate_reuses_previous_result_when_triggered_twice(app, monkeypatch, tmp_path):
+    from PyQt6.QtTest import QTest
+
+    from screen_translate.ui.controller import AppController
+    from screen_translate.ui.ocr_controller import OCRController
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
+    settings = SettingsManager()
+    settings.set("sourceLang", "en")
+    settings.set("targetLang", "es")
+    settings.set("save_history", False)
+
+    ctrl = AppController(settings)
+    google = _StubBackend("translators-google", prefix="G")
+    ctrl._backends = {"translators-google": google}
+    ctrl.active_backend_name = lambda: "translators-google"  # type: ignore[method-assign]
+    ctrl.available_backend_names = lambda: ["translators-google"]  # type: ignore[method-assign]
+    ctrl.normalize_backend_language_code = lambda _e, code: code  # type: ignore[method-assign]
+
+    try:
+        # Empty input without fallback_to_previous still reports No Selection
+        popup = ctrl._ensure_quick_translate_popup()
+        popup.show_for_text("", anchor_pos=QPoint(100, 100))
+        app.processEvents()
+        assert popup.lbl_status.text() == "No Selection"
+
+        # 1st translation caches the key & result
+        popup.show_for_text("Hello world", anchor_pos=QPoint(100, 100))
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        QTest.qWait(20)
+        app.processEvents()
+        assert popup.lbl_result.text() == "G[en->es]: Hello world"
+        assert len(google.calls) == 1
+
+        # 2nd show_for_text with identical text/engine/languages reuses cached result
+        popup.show_for_text("Hello world", anchor_pos=QPoint(120, 120))
+        app.processEvents()
+        assert popup.lbl_result.text() == "G[en->es]: Hello world"
+        assert not popup.lbl_status.isVisible()
+        assert len(google.calls) == 1
+
+        # Changing target language invalidates cache and triggers a fresh backend call
+        popup.show_for_text("Hello world", anchor_pos=QPoint(120, 120), target_lang="ja")
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        QTest.qWait(20)
+        app.processEvents()
+        assert popup.lbl_result.text() == "G[en->ja]: Hello world"
+        assert len(google.calls) == 2
+
+        # 2nd quick_translate_selection while popup is visible hides popup before grabbing
+        # and falls back to the cached previous translation if selection grab yields ""
+        observed_visible_during_grab: list[bool] = []
+
+        def _fake_grab(callback) -> None:
+            observed_visible_during_grab.append(popup.isVisible())
+            callback("")
+
+        ctrl._grab_selected_text_async = _fake_grab  # type: ignore[method-assign]
+        assert popup.isVisible()
+        ctrl.quick_translate_selection(anchor_pos=QPoint(140, 140))
+        app.processEvents()
+        assert observed_visible_during_grab == [False]
+        assert popup.isVisible()
+        assert popup.lbl_result.text() == "G[en->ja]: Hello world"
+        assert not popup.lbl_status.isVisible()
+    finally:
+        if ctrl.quick_translate_popup is not None:
+            ctrl.quick_translate_popup.close()
+        ctrl.ocr._closed = True
+        ctrl.deleteLater()
+        app.processEvents()
+
+
+def test_quick_translate_and_send_to_main_ignore_ocr_only_mode_and_persist_changes(
+    app, monkeypatch, tmp_path
+):
+    from PyQt6.QtTest import QTest
+
+    from screen_translate.ui.controller import AppController
+    from screen_translate.ui.ocr_controller import OCRController
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
+    settings = SettingsManager()
+    settings.set("sourceLang", "en")
+    settings.set("targetLang", "es")
+    settings.set("save_history", False)
+
+    ctrl = AppController(settings)
+    google = _StubBackend("translators-google", prefix="G")
+    deepl = _StubBackend("translators-deepl", prefix="D")
+    ctrl._backends = {
+        "translators-google": google,
+        "translators-deepl": deepl,
+    }
+    ctrl.normalize_backend_language_code = lambda _e, code: code  # type: ignore[method-assign]
+    warnings: list[tuple[str, str]] = []
+    ctrl._show_warning = lambda title, msg: warnings.append((title, msg))  # type: ignore[method-assign]
+
+    # Select DeepL first, then enable OCR-only mode
+    ctrl.set_active_backend("translators-deepl")
+    ctrl.set_translation_disabled(True)
+    assert ctrl.is_translation_disabled() is True
+    assert ctrl.active_backend_name() == "None"
+    assert settings.get("last_translation_engine") == "translators-deepl"
+    assert ctrl.preferred_translation_backend_name() == "translators-deepl"
+
+    try:
+        # 1. QuickTranslatePopup picks remembered engine (DeepL), not index 0 (Google)
+        popup = ctrl._ensure_quick_translate_popup()
+        popup.show_for_text("Hello world", anchor_pos=QPoint(100, 100))
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        QTest.qWait(20)
+        app.processEvents()
+
+        assert popup.cb_engine.currentData() == "translators-deepl"
+        assert popup.lbl_result.text() == "D[en->es]: Hello world"
+        assert ctrl.is_translation_disabled() is True
+
+        # 2. Language changes and swaps in QuickTranslatePopup persist to settings and stay saved
+        ja_tgt_idx = popup.cb_target.findData("ja")
+        assert ja_tgt_idx >= 0
+        popup.cb_target.setCurrentIndex(ja_tgt_idx)
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        QTest.qWait(20)
+        app.processEvents()
+
+        assert settings.get("targetLang") == "ja"
+        assert popup.lbl_result.text() == "D[en->ja]: Hello world"
+        assert ctrl.is_translation_disabled() is True
+
+        popup._swap_languages()
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        QTest.qWait(20)
+        app.processEvents()
+
+        assert settings.get("sourceLang") == "ja"
+        assert settings.get("targetLang") == "en"
+        assert popup.lbl_result.text() == "D[ja->en]: Hello world"
+
+        popup.close()
+        app.processEvents()
+
+        # Reopening popup without overrides preserves the saved languages
+        popup.show_for_text("Good morning", anchor_pos=QPoint(120, 120))
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        QTest.qWait(20)
+        app.processEvents()
+        assert popup.cb_source.currentData() == "ja"
+        assert popup.cb_target.currentData() == "en"
+        assert popup.lbl_result.text() == "D[ja->en]: Good morning"
+
+        # 3. Switching engine in QuickTranslatePopup updates last_translation_engine without disabling OCR-only mode
+        google_idx = popup.cb_engine.findData("translators-google")
+        assert google_idx >= 0
+        popup.cb_engine.setCurrentIndex(google_idx)
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        QTest.qWait(20)
+        app.processEvents()
+
+        assert settings.get("last_translation_engine") == "translators-google"
+        assert ctrl.is_translation_disabled() is True
+        assert ctrl.active_backend_name() == "None"
+        assert popup.lbl_result.text() == "G[ja->en]: Good morning"
+
+        # 4. send_selection_to_main_window translates using remembered engine even in OCR-only mode
+        ctrl.set_active_backend("translators-deepl")
+        ctrl.set_translation_disabled(True)
+        ctrl._last_translated_text = ""
+        completed: list[str] = []
+        ctrl.translation_completed.connect(completed.append)
+
+        assert ctrl.send_selection_to_main_window(text="Send me") is True
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        QTest.qWait(20)
+        app.processEvents()
+
+        assert warnings == []
+        assert completed == ["D[ja->en]: Send me"]
+        assert ctrl.is_translation_disabled() is True
+        assert ctrl.active_backend_name() == "None"
+
+        # 5. open_translation_in_main_window persists languages & last_translation_engine while preserving OCR-only mode
+        ctrl.open_translation_in_main_window(
+            "Hello",
+            "Hola",
+            source_lang="en",
+            target_lang="es",
+            engine="translators-google",
+        )
+        assert settings.get("sourceLang") == "en"
+        assert settings.get("targetLang") == "es"
+        assert settings.get("last_translation_engine") == "translators-google"
+        assert ctrl.is_translation_disabled() is True
+        assert ctrl.active_backend_name() == "None"
+    finally:
+        if ctrl.quick_translate_popup is not None:
+            ctrl.quick_translate_popup.close()
+        ctrl.ocr._closed = True
+        ctrl.deleteLater()
+        app.processEvents()

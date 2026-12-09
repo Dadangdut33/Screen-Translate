@@ -52,8 +52,17 @@ def test_clean_lookup_word_and_normalize_lang():
     morning = "皆さんおはようございます"
     seg_minasan = segment_word_at_index(morning, 0)
     assert seg_minasan is not None and seg_minasan == ("皆さん", 0, 3)
-    seg_ohayou = segment_word_at_index(morning, 4)
-    assert seg_ohayou is not None and seg_ohayou == ("おはよう", 3, 7)
+    for idx in range(3, len(morning)):
+        seg_ohayou = segment_word_at_index(morning, idx)
+        assert seg_ohayou == ("おはようございます", 3, 12)
+
+    # Inflected verb and progressive forms merge into one clickable span with base lookup form
+    ate = segment_word_at_index("食べました", 0)
+    assert ate == ("食べる", 0, 5)
+    assert dict_mod._tokenize_line_cached("食べました")[0][0] == "食べました"
+    watching = segment_word_at_index("見ています", 2)
+    assert watching == ("見る", 0, 5)
+    assert dict_mod._tokenize_line_cached("見ています")[0][0] == "見ています"
 
     # Chinese sentence via BudouX
     zh = "今天天气很好"
@@ -190,16 +199,68 @@ def test_dictionary_text_edit_hover_underline_and_click_modes(app):
         Qt.MouseButton.NoButton,
         Qt.KeyboardModifier.NoModifier,
     )
+    # Quick click without holding does NOT trigger dictionary lookup
     editor.mousePressEvent(press_ev)
+    assert editor._hold_timer.isActive()
+    editor.mouseReleaseEvent(rel_ev)
+    assert not editor._hold_timer.isActive()
+    assert clicked == []
+
+    # Click-and-hold animates progress, paints cleanly, and emits word_clicked once held
+    editor.mousePressEvent(press_ev)
+    QTest.qWait(120)
+    app.processEvents()
+    assert 0.0 < editor._hold_progress < 1.0
+    assert not editor.grab().isNull()
+    QTest.qWait(340)
+    app.processEvents()
     editor.mouseReleaseEvent(rel_ev)
     assert clicked == ["Hello"]
 
-    # Hover mode OFF -> plain click does NOT emit, Ctrl+Click DOES emit
+    # Highlighting/blocking a custom span and click-holding inside it looks up the blocked text
+    sel_cur = editor.textCursor()
+    sel_cur.setPosition(3)
+    sel_cur.setPosition(8, sel_cur.MoveMode.KeepAnchor)  # "lo wo"
+    editor.setTextCursor(sel_cur)
+    sel_check_cur = editor.textCursor()
+    sel_check_cur.setPosition(5)
+    sel_pt = editor.cursorRect(sel_check_cur).center()
+    sel_global_pt = editor.viewport().mapToGlobal(sel_pt)
+    sel_press = QMouseEvent(
+        QMouseEvent.Type.MouseButtonPress,
+        QPointF(sel_pt),
+        QPointF(sel_global_pt),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    sel_rel = QMouseEvent(
+        QMouseEvent.Type.MouseButtonRelease,
+        QPointF(sel_pt),
+        QPointF(sel_global_pt),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    editor.mousePressEvent(sel_press)
+    assert editor._hold_preserved_selection is True
+    assert editor.textCursor().selectedText() == "lo wo"
+    QTest.qWait(440)
+    app.processEvents()
+    editor.mouseReleaseEvent(sel_rel)
+    assert clicked == ["Hello", "lo wo"]
+    sel_clear = editor.textCursor()
+    sel_clear.clearSelection()
+    editor.setTextCursor(sel_clear)
+
+    # Hover mode OFF -> plain hold does NOT emit, Ctrl+Hold DOES emit
     editor.set_dictionary_hover_mode(False)
     assert len(editor.extraSelections()) == 0
     editor.mousePressEvent(press_ev)
+    QTest.qWait(440)
+    app.processEvents()
     editor.mouseReleaseEvent(rel_ev)
-    assert clicked == ["Hello"]
+    assert clicked == ["Hello", "lo wo"]
 
     ctrl_press = QMouseEvent(
         QMouseEvent.Type.MouseButtonPress,
@@ -218,8 +279,10 @@ def test_dictionary_text_edit_hover_underline_and_click_modes(app):
         Qt.KeyboardModifier.ControlModifier,
     )
     editor.mousePressEvent(ctrl_press)
+    QTest.qWait(440)
+    app.processEvents()
     editor.mouseReleaseEvent(ctrl_rel)
-    assert clicked == ["Hello", "Hello"]
+    assert clicked == ["Hello", "lo wo", "Hello"]
 
     editor.close()
     editor.deleteLater()
@@ -258,4 +321,205 @@ def test_dictionary_popup_displays_entries(app, monkeypatch):
     finally:
         popup.close()
         popup.deleteLater()
+        app.processEvents()
+
+
+def test_native_wiktionary_lookup_and_popup_translate_toggle(app, monkeypatch):
+    clear_dictionary_cache()
+
+    def fake_get(url: str, **kwargs):
+        resp = Mock()
+        params = kwargs.get("params") or {}
+        if "id.wiktionary.org/w/api.php" in url and params.get("page") == "makan":
+            resp.ok = True
+            resp.json.return_value = {
+                "parse": {
+                    "title": "makan",
+                    "text": {
+                        "*": (
+                            "<ol><li>memasukkan makanan ke dalam mulut<ul><li>Ia sedang makan.</li></ul></li></ol>"
+                            "<ol class='references'><li>↑ Catatan kaki</li></ol>"
+                        )
+                    },
+                }
+            }
+            return resp
+        if "freedictionaryapi.com/api/v1/entries/id/langka" in url:
+            resp.ok = True
+            resp.json.return_value = {
+                "word": "langka",
+                "entries": [
+                    {
+                        "language": {"code": "id", "name": "Indonesian"},
+                        "partOfSpeech": "adjective",
+                        "senses": [{"definition": "rare, scarce"}],
+                    }
+                ],
+            }
+            return resp
+        resp.ok = False
+        return resp
+
+    monkeypatch.setattr(dict_mod.requests, "get", Mock(side_effect=fake_get))
+
+    # Native lookup hits id.wiktionary.org and skips <ol class='references'>
+    native_entries = lookup_dictionary("makan", "id", definition_lang="native")
+    assert len(native_entries) == 1
+    assert native_entries[0].language == "ID"
+    assert native_entries[0].source_name == "Wiktionary (ID)"
+    assert [s.definition for s in native_entries[0].senses] == [
+        "memasukkan makanan ke dalam mulut"
+    ]
+
+    # Missing native entry falls back gracefully to FreeDictionaryAPI
+    fallback_entries = lookup_dictionary("langka", "id", definition_lang="native")
+    assert len(fallback_entries) == 1
+    assert fallback_entries[0].senses[0].definition == "rare, scarce"
+
+    # DictionaryPopup Translate button translates on demand, caches, and toggles back
+    monkeypatch.setattr(
+        "screen_translate.ui.windows.dictionary_popup.lookup_dictionary",
+        lambda *_a, **_kw: native_entries,
+    )
+
+    class _StubTranslator:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, str]] = []
+
+        def translate(self, text: str, src: str, tgt: str) -> str:
+            self.calls.append((text, src, tgt))
+            return "put food into the mouth"
+
+    translator = _StubTranslator()
+    ctrl = SimpleNamespace(
+        settings=SimpleNamespace(
+            get=lambda k, d=None: (
+                "native"
+                if k == "dictionary_definition_lang"
+                else ("en" if k == "targetLang" else d)
+            )
+        ),
+        _backends={"translators-google": translator},
+        active_backend_name=lambda: "translators-google",
+        available_backend_names=lambda: ["translators-google"],
+        normalize_backend_language_code=lambda _e, code: code,
+    )
+
+    popup = DictionaryPopup(ctrl)
+    try:
+        popup.lookup("makan", language="id", anchor_pos=QPoint(100, 100))
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        QTest.qWait(20)
+        app.processEvents()
+
+        assert popup.btn_translate.isEnabled()
+        assert popup.btn_translate.metaObject().className() == "ToggleToolButton"
+        assert popup.cb_translate_lang.isEnabled()
+        assert popup.cb_translate_lang.currentData() == "en"
+        assert not popup._showing_translated
+        def_labels = [
+            lbl.text()
+            for lbl in popup._body.findChildren(type(popup.lbl_word))
+            if lbl.objectName() == "DictDefText"
+        ]
+        assert def_labels == ["1. memasukkan makanan ke dalam mulut"]
+
+        # Click Translate -> translates off the GUI thread & renders translated text
+        popup.btn_translate.click()
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        QTest.qWait(20)
+        app.processEvents()
+        assert len(translator.calls) == 1
+        assert popup._showing_translated is True
+        assert "Translated" in popup.lbl_subtitle.text()
+        def_labels_tr = [
+            lbl.text()
+            for lbl in popup._body.findChildren(type(popup.lbl_word))
+            if lbl.objectName() == "DictDefText"
+        ]
+        assert def_labels_tr == ["1. put food into the mouth"]
+
+        # Toggle off -> back to original without backend call
+        popup.btn_translate.click()
+        app.processEvents()
+        assert popup._showing_translated is False
+        def_labels_orig = [
+            lbl.text()
+            for lbl in popup._body.findChildren(type(popup.lbl_word))
+            if lbl.objectName() == "DictDefText"
+        ]
+        assert def_labels_orig == ["1. memasukkan makanan ke dalam mulut"]
+
+        # Toggle back on -> reuses cached translation without second backend call
+        popup.btn_translate.click()
+        app.processEvents()
+        assert popup._showing_translated is True
+        assert len(translator.calls) == 1
+
+        # Changing popup target language while active re-translates to the new language
+        ja_idx = popup.cb_translate_lang.findData("ja")
+        assert ja_idx >= 0
+        popup.cb_translate_lang.setCurrentIndex(ja_idx)
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        QTest.qWait(20)
+        app.processEvents()
+        assert len(translator.calls) == 2
+        assert translator.calls[-1][2] == "ja"
+        assert "JA" in popup.lbl_subtitle.text()
+    finally:
+        popup.close()
+        popup.deleteLater()
+        app.processEvents()
+
+
+def test_dictionary_settings_have_dedicated_page(app, monkeypatch, tmp_path):
+    from qfluentwidgets import SettingCard
+
+    from screen_translate.config import settings as settings_module
+    from screen_translate.config.settings import SettingsManager
+    from screen_translate.ui.controller import AppController
+    from screen_translate.ui.ocr_controller import OCRController
+    from screen_translate.ui.pages.settings_page import SettingsPage
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
+
+    ctrl = AppController(SettingsManager())
+    page = SettingsPage(ctrl)
+    try:
+        general_widget = page._pages.widget(0)
+        general_titles = {
+            c.titleLabel.text() for c in general_widget.findChildren(SettingCard)
+        }
+        assert "Use native Wiktionary ({lang}.wiktionary.org)" not in general_titles
+        assert "Default dictionary translation language" not in general_titles
+
+        page.open_page("Dictionary")
+        app.processEvents()
+        dict_widget = page._pages.currentWidget()
+        dict_cards = {
+            c.titleLabel.text(): c for c in dict_widget.findChildren(SettingCard)
+        }
+        assert "Dictionary hover mode" in dict_cards
+        assert "Use native Wiktionary ({lang}.wiktionary.org)" in dict_cards
+        assert "Default dictionary translation language" in dict_cards
+
+        native_card = dict_cards["Use native Wiktionary ({lang}.wiktionary.org)"]
+        native_card.switchButton.setChecked(False)
+        assert ctrl.settings.get("dictionary_definition_lang") == "english"
+
+        target_card = dict_cards["Default dictionary translation language"]
+        combo = target_card.controlWidget
+        idx_id = combo.findData("id")
+        assert idx_id >= 0
+        combo.setCurrentIndex(idx_id)
+        assert ctrl.settings.get("dictionary_translate_target") == "id"
+    finally:
+        page.close()
+        page.deleteLater()
+        ctrl.ocr._closed = True
+        ctrl.deleteLater()
         app.processEvents()

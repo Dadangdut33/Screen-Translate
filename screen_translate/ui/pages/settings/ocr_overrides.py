@@ -18,6 +18,7 @@ from PyQt6.QtCore import (
     pyqtSignal,
     pyqtSlot,
 )
+from PyQt6.QtGui import QPainter
 from PyQt6.QtWidgets import (
     QHeaderView,
     QStyledItemDelegate,
@@ -26,7 +27,15 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import BodyLabel, CheckBox, ComboBox, LineEdit, TableWidget
+from qfluentwidgets import (
+    BodyLabel,
+    CheckBox,
+    ComboBox,
+    LineEdit,
+    TableWidget,
+    isDarkTheme,
+    setCustomStyleSheet,
+)
 
 from screen_translate.core.ocr.catalog import (
     NEURAL_ENGINES,
@@ -288,11 +297,31 @@ class _OverrideDelegate(QStyledItemDelegate):
         super().__init__(dialog)
         self.dialog = dialog
         self.codes: list[str] = []
+        self._editing_index: QPersistentModelIndex | None = None
+
+    def paint(
+        self,
+        painter: QPainter | None,
+        option: QStyleOptionViewItem,
+        index: QModelIndex | QPersistentModelIndex,
+    ) -> None:
+        if (
+            self._editing_index is not None
+            and self._editing_index.isValid()
+            and index == self._editing_index
+        ):
+            return
+        super().paint(painter, option, index)
 
     def createEditor(
         self, parent: QWidget | None, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex,
     ) -> ComboBox:
         editor = ComboBox(parent)
+        self._editing_index = QPersistentModelIndex(index)
+        bg = "#2b2b2b" if isDarkTheme() else "#ffffff"
+        qss = f"ComboBox {{ background-color: {bg}; }}"
+        editor.setAutoFillBackground(True)
+        setCustomStyleSheet(editor, qss, qss)
         code = self.dialog._tbl_ocr_overrides.item(index.row(), 0).data(Qt.ItemDataRole.UserRole)
         editor.setProperty("overrideContext", (
             self.dialog._override_ocr_engine, self.dialog._cb_override_backend.currentText(), str(code),
@@ -306,7 +335,17 @@ class _OverrideDelegate(QStyledItemDelegate):
         editor.blockSignals(False)
         editor.setUpdatesEnabled(True)
         editor.currentIndexChanged.connect(lambda _index: self.commitData.emit(editor))
+        self.dialog._tbl_ocr_overrides.viewport().update()
         return editor
+
+    def destroyEditor(
+        self,
+        editor: QWidget | None,
+        index: QModelIndex | QPersistentModelIndex,
+    ) -> None:
+        self._editing_index = None
+        super().destroyEditor(editor, index)
+        self.dialog._tbl_ocr_overrides.viewport().update()
 
     def setEditorData(self, editor: Any, index: QModelIndex | QPersistentModelIndex) -> None:
         editor.blockSignals(True)
@@ -389,9 +428,10 @@ def build_ocr_overrides_page(dialog: SettingsPage) -> QWidget:
     layout.addWidget(dialog._override_ocr_sections)
     group, form = dialog._group_form("OCR language overrides")
     description = BodyLabel(
-        "Mappings are independent for each OCR engine and translation provider. "
-        "An explicit override takes priority over automatic language matching. "
-        "Neural model keys can be mapped before downloading; download their models in OCR settings."
+        "Each OCR engine and translation provider has its own language mappings. "
+        "Setting an override here takes priority over automatic language matching. "
+        "For PaddleOCR and EasyOCR, you can assign a language key in advance even if its model "
+        "isn't downloaded yet — just make sure to download the model in Settings → OCR before capturing."
     )
     description.setWordWrap(True)
     form.addRow(description)
@@ -416,6 +456,7 @@ def build_ocr_overrides_page(dialog: SettingsPage) -> QWidget:
     table.setMinimumHeight(400)
     table.setColumnCount(4)
     table.verticalHeader().setVisible(False)
+    table.verticalHeader().setDefaultSectionSize(38)
     table.setSortingEnabled(True)
     header = table.horizontalHeader()
     header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)

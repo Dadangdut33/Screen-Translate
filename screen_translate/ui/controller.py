@@ -748,6 +748,18 @@ class AppController(QObject):
         """Return True when translation is disabled (OCR-only mode)."""
         return self._active_backend_name == "None"
 
+    def preferred_translation_backend_name(self) -> str:
+        """Return the active translation engine, or the remembered engine when OCR-only mode is enabled."""
+        if self._active_backend_name and self._active_backend_name != "None":
+            return self._active_backend_name
+        remembered = str(self.settings.get("last_translation_engine", "")).strip()
+        if remembered and remembered != "None" and (not self._backends or remembered in self._backends):
+            return remembered
+        for name in self._backends:
+            if name != "None":
+                return name
+        return ""
+
     def set_translation_disabled(self, disabled: bool) -> None:
         """Toggle OCR-only (no translation) mode while remembering the last engine."""
         if disabled:
@@ -1706,19 +1718,36 @@ class AppController(QObject):
     # Text-only translation (no OCR)
     # ------------------------------------------------------------------
 
-    def translate_text(self, text: str) -> None:
+    def translate_text(
+        self, text: str, *, allow_ocr_only_fallback: bool = False
+    ) -> None:
         """Translate typed text (no OCR) using the active backend.
 
         Args:
             text: Text entered by the user.
+            allow_ocr_only_fallback: When True and OCR-only mode (``"None"``) is
+                enabled, translate using :meth:`preferred_translation_backend_name`
+                without disabling OCR-only mode.
         """
         if not text.strip():
             return
         if self._active_backend_name == "None":
-            self._show_warning(
-                "No Engine Selected", "Please select a translation engine first."
-            )
-            return
+            if not allow_ocr_only_fallback:
+                self._show_warning(
+                    "No Engine Selected", "Please select a translation engine first."
+                )
+                return
+            fallback_engine = self.preferred_translation_backend_name()
+            if not fallback_engine:
+                self._show_warning(
+                    "No Engine Selected", "Please select a translation engine first."
+                )
+                return
+            ctx = dict(self._active_task_context) if self._active_task_context else {}
+            if not (ctx.get("override_languages") and str(ctx.get("translation_engine", "")).strip()):
+                ctx["override_languages"] = True
+                ctx["translation_engine"] = fallback_engine
+                self._active_task_context = ctx
         self._pending_history_query = text
         self.run_translation(text)
 
@@ -1864,9 +1893,26 @@ class AppController(QObject):
                 task_context=ctx,
             ):
                 self.result_window.setVisible(bool(translated_text.strip()) or default_show)
+            self.raise_detached_windows()
         finally:
             self._active_task_context = None
             self._task_hid_main_window = False
+
+    def raise_detached_windows(self) -> None:
+        """Keep visible Query and Result windows stacked above the Capture window."""
+        for win in (self.query_window, self.result_window):
+            if win is None:
+                continue
+            try:
+                if win.isVisible() and (
+                    not hasattr(win, "is_always_on_top") or win.is_always_on_top()
+                ):
+                    if hasattr(win, "raise_topmost"):
+                        win.raise_topmost(activate=False)
+                    else:
+                        win.raise_()
+            except RuntimeError:
+                pass
 
     def grab_latest_result_to_clipboard(self) -> str:
         """Copy the latest translated result to the clipboard without running OCR."""
@@ -1971,6 +2017,11 @@ class AppController(QObject):
             else None
         )
 
+        was_popup_visible = bool(
+            self.quick_translate_popup is not None
+            and self.quick_translate_popup.isVisible()
+        )
+
         def _show(captured: str) -> None:
             popup = self._ensure_quick_translate_popup()
             popup.show_for_text(
@@ -1979,11 +2030,16 @@ class AppController(QObject):
                 source_lang=src_override,
                 target_lang=tgt_override,
                 engine=eng_override,
+                fallback_to_previous=was_popup_visible,
             )
 
         if text is not None:
             _show(text)
             return True
+
+        if was_popup_visible and self.quick_translate_popup is not None:
+            self.quick_translate_popup.hide()
+            QApplication.processEvents()
 
         self._grab_selected_text_async(_show)
         return True
@@ -2007,7 +2063,7 @@ class AppController(QObject):
             if cleaned:
                 if task_context and task_context.get("override_languages"):
                     self._active_task_context = dict(task_context)
-                self.translate_text(cleaned)
+                self.translate_text(cleaned, allow_ocr_only_fallback=True)
 
         if text is not None:
             _deliver(text)
@@ -2037,7 +2093,10 @@ class AppController(QObject):
             self.settings.set("targetLang", target_lang)
             state_changed = True
         if engine and (engine == "None" or engine in self._backends):
-            self.set_active_backend(engine)
+            if engine != "None" and self.is_translation_disabled():
+                self.settings.set("last_translation_engine", engine)
+            else:
+                self.set_active_backend(engine)
             state_changed = True
 
         mw = self.main_window
@@ -2057,7 +2116,7 @@ class AppController(QObject):
             self._last_translated_text = res_clean
         elif src_clean:
             # Only trigger a translation if we don't already have a result.
-            self.translate_text(src_clean)
+            self.translate_text(src_clean, allow_ocr_only_fallback=True)
 
     def run_custom_task(
         self,

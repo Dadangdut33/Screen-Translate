@@ -32,7 +32,9 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 from qfluentwidgets import (
+    ComboBox,
     HyperlinkLabel,
+    ToggleToolButton,
     TransparentToolButton,
     isDarkTheme,
     qconfig,
@@ -40,11 +42,13 @@ from qfluentwidgets import (
 
 from screen_translate.core.dictionary import (
     DictionaryEntry,
+    DictionarySense,
     lookup_dictionary,
     wiktionary_search_url,
 )
+from screen_translate.core.translation.base import TranslationBackend
 from screen_translate.core.translation.proxy import build_translation_proxies
-from screen_translate.ui.widgets.icons import load_qta_icon
+from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
 
 if TYPE_CHECKING:
     from screen_translate.ui.controller import AppController
@@ -65,12 +69,15 @@ class _DictLookupWorker(QRunnable):
         request_id: int,
         word: str,
         language: str,
+        *,
+        definition_lang: str = "native",
         proxies: dict[str, str] | None = None,
     ) -> None:
         super().__init__()
         self.request_id = request_id
         self.word = word
         self.language = language
+        self.definition_lang = definition_lang
         self.proxies = proxies
         self.signals = _DictLookupSignals()
         self.setAutoDelete(True)
@@ -78,8 +85,98 @@ class _DictLookupWorker(QRunnable):
     @pyqtSlot()
     def run(self) -> None:
         try:
-            entries = lookup_dictionary(self.word, self.language, proxies=self.proxies)
+            entries = lookup_dictionary(
+                self.word,
+                self.language,
+                definition_lang=self.definition_lang,
+                proxies=self.proxies,
+            )
             self.signals.finished.emit(self.request_id, entries)
+        except Exception as exc:
+            self.signals.error.emit(self.request_id, str(exc))
+
+
+class _DictTranslateSignals(QObject):
+    finished = pyqtSignal(int, object)
+    error = pyqtSignal(int, str)
+
+
+class _DictTranslateWorker(QRunnable):
+    """Translate displayed dictionary sense definitions off the GUI thread."""
+
+    def __init__(
+        self,
+        request_id: int,
+        backend: TranslationBackend,
+        entries: list[DictionaryEntry],
+        source_lang: str,
+        target_lang: str,
+    ) -> None:
+        super().__init__()
+        self.request_id = request_id
+        self.backend = backend
+        self.entries = entries
+        self.source_lang = source_lang
+        self.target_lang = target_lang
+        self.signals = _DictTranslateSignals()
+        self.setAutoDelete(True)
+
+    @pyqtSlot()
+    def run(self) -> None:
+        try:
+            defs = [s.definition for entry in self.entries for s in entry.senses]
+            if not defs:
+                self.signals.finished.emit(self.request_id, list(self.entries))
+                return
+
+            translated_defs: list[str] = []
+            if len(defs) == 1:
+                res = str(
+                    self.backend.translate(defs[0], self.source_lang, self.target_lang)
+                ).strip()
+                translated_defs = [res or defs[0]]
+            else:
+                batch_raw = str(
+                    self.backend.translate(
+                        "\n".join(defs), self.source_lang, self.target_lang
+                    )
+                )
+                lines = [ln.strip() for ln in batch_raw.split("\n")]
+                if len(lines) == len(defs) and all(lines):
+                    translated_defs = lines
+                else:
+                    for item in defs:
+                        one = str(
+                            self.backend.translate(
+                                item, self.source_lang, self.target_lang
+                            )
+                        ).strip()
+                        translated_defs.append(one or item)
+
+            it = iter(translated_defs)
+            cloned: list[DictionaryEntry] = []
+            for entry in self.entries:
+                new_senses = [
+                    DictionarySense(
+                        definition=next(it, s.definition),
+                        examples=list(s.examples),
+                        synonyms=list(s.synonyms),
+                    )
+                    for s in entry.senses
+                ]
+                cloned.append(
+                    DictionaryEntry(
+                        word=entry.word,
+                        language=entry.language,
+                        part_of_speech=entry.part_of_speech,
+                        phonetic=entry.phonetic,
+                        senses=new_senses,
+                        synonyms=list(entry.synonyms),
+                        source_name=entry.source_name,
+                        source_url=entry.source_url,
+                    )
+                )
+            self.signals.finished.emit(self.request_id, cloned)
         except Exception as exc:
             self.signals.error.emit(self.request_id, str(exc))
 
@@ -102,14 +199,20 @@ class DictionaryPopup(QWidget):
         self._drag_pos: QPoint | None = None
         self._pinned = False
         self._request_id = 0
+        self._translate_req_id = 0
         self._current_word = ""
+        self._current_lang = "auto"
         self._current_url = ""
         self._entries: list[DictionaryEntry] = []
+        self._translated_entries: list[DictionaryEntry] | None = None
+        self._showing_translated = False
+        self._syncing_lang_combo = False
+        self._last_setting_target: str | None = None
 
         self.setObjectName("DictionaryPopup")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setMinimumSize(360, 170)
-        self.resize(470, 320)
+        self.setMinimumSize(400, 170)
+        self.resize(500, 320)
 
         self._build_ui()
         self._apply_theme_styles()
@@ -162,6 +265,23 @@ class DictionaryPopup(QWidget):
         title_col.addLayout(title_row)
         title_col.addWidget(self.lbl_subtitle)
 
+        self.cb_translate_lang = ComboBox(self._header)
+        self.cb_translate_lang.setFixedHeight(28)
+        self.cb_translate_lang.setMinimumWidth(78)
+        self.cb_translate_lang.setMaximumWidth(96)
+        self.cb_translate_lang.setMaxVisibleItems(10)
+        self.cb_translate_lang.setToolTip("Target language for translating definitions")
+        self.cb_translate_lang.currentIndexChanged.connect(
+            self._on_translate_lang_changed
+        )
+
+        self.btn_translate = ToggleToolButton(self._header)
+        self.btn_translate.setFixedSize(28, 28)
+        self.btn_translate.setIconSize(QSize(15, 15))
+        self.btn_translate.setToolTip("Translate definitions into your target language")
+        self.btn_translate.setEnabled(False)
+        self.btn_translate.clicked.connect(self._on_translate_clicked)
+
         self.btn_pin = TransparentToolButton(self._header)
         self.btn_pin.setCheckable(True)
         self.btn_pin.setFixedSize(28, 28)
@@ -192,6 +312,8 @@ class DictionaryPopup(QWidget):
         self.btn_close.clicked.connect(self.hide)
 
         header_layout.addLayout(title_col, 1)
+        header_layout.addWidget(self.cb_translate_lang)
+        header_layout.addWidget(self.btn_translate)
         header_layout.addWidget(self.btn_pin)
         header_layout.addWidget(self.btn_open_web)
         header_layout.addWidget(self.btn_copy)
@@ -229,9 +351,16 @@ class DictionaryPopup(QWidget):
         grip_row.addWidget(self._size_grip)
         card_layout.addLayout(grip_row)
 
+        self._populate_translate_languages()
         self._refresh_icons()
 
     def _refresh_icons(self) -> None:
+        if hasattr(self, "btn_translate"):
+            self.btn_translate.setIcon(
+                load_primary_qta_icon("mdi6.translate")
+                if self._showing_translated
+                else load_qta_icon("mdi6.translate")
+            )
         self.btn_pin.setIcon(load_qta_icon("mdi6.pin" if self._pinned else "mdi6.pin-outline"))
         self.btn_open_web.setIcon(load_qta_icon("mdi6.open-in-new"))
         self.btn_copy.setIcon(load_qta_icon("mdi6.content-copy"))
@@ -348,8 +477,26 @@ class DictionaryPopup(QWidget):
         if not cleaned:
             return
         self._current_word = cleaned
-        self._current_url = wiktionary_search_url(cleaned)
+        self._current_lang = language
+        def_lang = "english"
+        if hasattr(self.controller, "settings"):
+            def_lang = str(
+                self.controller.settings.get("dictionary_definition_lang", "native")
+                or "native"
+            )
+        self._current_url = wiktionary_search_url(
+            cleaned, language if def_lang == "native" else "en"
+        )
         self._entries = []
+        self._translated_entries = None
+        self._showing_translated = False
+        self._translate_req_id += 1
+        self.btn_translate.blockSignals(True)
+        self.btn_translate.setChecked(False)
+        self.btn_translate.setEnabled(False)
+        self.btn_translate.blockSignals(False)
+        self._populate_translate_languages()
+        self._refresh_icons()
 
         self.lbl_word.setText(cleaned)
         self.lbl_phonetic.hide()
@@ -372,7 +519,13 @@ class DictionaryPopup(QWidget):
             proxies = build_translation_proxies(self.controller.settings) or None
 
         self._request_id += 1
-        worker = _DictLookupWorker(self._request_id, cleaned, language, proxies=proxies)
+        worker = _DictLookupWorker(
+            self._request_id,
+            cleaned,
+            language,
+            definition_lang=def_lang,
+            proxies=proxies,
+        )
         worker.signals.finished.connect(self._on_lookup_finished)
         worker.signals.error.connect(self._on_lookup_error)
         QThreadPool.globalInstance().start(worker)
@@ -384,6 +537,8 @@ class DictionaryPopup(QWidget):
                 continue
             w = item.widget()
             if w is not None:
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
 
     @pyqtSlot(int, object)
@@ -396,6 +551,31 @@ class DictionaryPopup(QWidget):
             else []
         )
         self._entries = entries
+        self._translated_entries = None
+        self._showing_translated = False
+        self._render_entries(entries)
+
+        backend_info = self._resolve_translation_backend()
+        can_translate = bool(entries and backend_info is not None)
+        self.btn_translate.blockSignals(True)
+        self.btn_translate.setChecked(False)
+        self.btn_translate.setEnabled(can_translate)
+        if can_translate and backend_info is not None:
+            _name, _backend, tgt = backend_info
+            self.btn_translate.setToolTip(
+                f"Translate definitions into {tgt.upper()}"
+            )
+        else:
+            self.btn_translate.setToolTip("Translate definitions into target language")
+        self.btn_translate.blockSignals(False)
+        self._refresh_icons()
+
+    def _render_entries(
+        self,
+        entries: list[DictionaryEntry],
+        *,
+        subtitle_suffix: str = "",
+    ) -> None:
         self._clear_body()
 
         if not entries:
@@ -421,9 +601,10 @@ class DictionaryPopup(QWidget):
             self.lbl_phonetic.show()
         else:
             self.lbl_phonetic.hide()
-        self.lbl_subtitle.setText(
+        base_sub = (
             f"{first.language} · {first.source_name}" if first.source_name else first.language
         )
+        self.lbl_subtitle.setText(f"{base_sub}{subtitle_suffix}")
         if first.source_url:
             self._current_url = first.source_url
 
@@ -493,6 +674,221 @@ class DictionaryPopup(QWidget):
 
         self._body_layout.addStretch(1)
 
+    def _default_translate_target(self) -> str:
+        if hasattr(self.controller, "settings"):
+            explicit = str(
+                self.controller.settings.get("dictionary_translate_target", "") or ""
+            ).strip()
+            if explicit:
+                return explicit
+            tgt = str(self.controller.settings.get("targetLang", "en") or "").strip()
+            if tgt:
+                return tgt
+        return "en"
+
+    def _populate_translate_languages(self) -> None:
+        default_tgt = self._default_translate_target()
+        prev_choice = (
+            str(self.cb_translate_lang.currentData() or "").strip()
+            if self.cb_translate_lang.count() > 0
+            and self._last_setting_target == default_tgt
+            else default_tgt
+        )
+        self._last_setting_target = default_tgt
+
+        langs: list[str] = []
+        info = self._resolve_translation_backend()
+        if info is not None and hasattr(info[1], "available_languages"):
+            try:
+                langs = [
+                    str(c).strip()
+                    for c in info[1].available_languages()
+                    if str(c).strip() and str(c).strip().lower() != "auto"
+                ]
+            except Exception:
+                langs = []
+        if not langs:
+            langs = [
+                "en",
+                "id",
+                "ja",
+                "zh-CN",
+                "zh-TW",
+                "ko",
+                "es",
+                "fr",
+                "de",
+                "ru",
+                "pt",
+                "it",
+                "nl",
+                "ar",
+                "th",
+                "vi",
+                "tr",
+                "pl",
+            ]
+        target_code = prev_choice or default_tgt or "en"
+        if not any(code.lower() == target_code.lower() for code in langs):
+            langs.insert(0, target_code)
+
+        self._syncing_lang_combo = True
+        try:
+            self.cb_translate_lang.clear()
+            for code in langs:
+                self.cb_translate_lang.addItem(code.upper(), userData=code)
+            idx = self.cb_translate_lang.findData(target_code)
+            if idx < 0:
+                lower = target_code.lower()
+                for i in range(self.cb_translate_lang.count()):
+                    if str(self.cb_translate_lang.itemData(i) or "").lower() == lower:
+                        idx = i
+                        break
+            if idx >= 0:
+                self.cb_translate_lang.setCurrentIndex(idx)
+            self.cb_translate_lang.setEnabled(info is not None)
+        finally:
+            self._syncing_lang_combo = False
+
+    def _on_translate_lang_changed(self, _index: int) -> None:
+        if self._syncing_lang_combo:
+            return
+        self._translated_entries = None
+        info = self._resolve_translation_backend()
+        if info is not None:
+            self.btn_translate.setToolTip(
+                f"Translate definitions into {info[2].upper()}"
+            )
+        if self._showing_translated and self._entries:
+            self._showing_translated = False
+            self._on_translate_clicked()
+
+    def _resolve_translation_backend(
+        self,
+    ) -> tuple[str, TranslationBackend, str] | None:
+        backends = getattr(self.controller, "_backends", None)
+        if not isinstance(backends, dict) or not backends:
+            return None
+        active = (
+            self.controller.active_backend_name()
+            if hasattr(self.controller, "active_backend_name")
+            else str(self.controller.settings.get("engine", ""))
+        )
+        backend = backends.get(active)
+        eng_name = active
+        if backend is None or eng_name == "None":
+            for k, b in backends.items():
+                if k != "None" and b is not None:
+                    eng_name, backend = k, b
+                    break
+        if backend is None:
+            return None
+        combo_tgt = (
+            str(self.cb_translate_lang.currentData() or "").strip()
+            if hasattr(self, "cb_translate_lang")
+            else ""
+        )
+        tgt_raw = combo_tgt or self._default_translate_target()
+        return (eng_name, backend, tgt_raw)
+
+    def _on_translate_clicked(self) -> None:
+        if not self._entries:
+            self.btn_translate.setChecked(False)
+            return
+
+        if self._showing_translated:
+            self._showing_translated = False
+            self.btn_translate.blockSignals(True)
+            self.btn_translate.setChecked(False)
+            self.btn_translate.blockSignals(False)
+            self._refresh_icons()
+            self._render_entries(self._entries)
+            return
+
+        info = self._resolve_translation_backend()
+        if info is None:
+            self.btn_translate.setChecked(False)
+            return
+        eng_name, backend, tgt_raw = info
+
+        if self._translated_entries is not None:
+            self._showing_translated = True
+            self.btn_translate.blockSignals(True)
+            self.btn_translate.setChecked(True)
+            self.btn_translate.blockSignals(False)
+            self._refresh_icons()
+            self._render_entries(
+                self._translated_entries,
+                subtitle_suffix=f" · Translated → {tgt_raw.upper()}",
+            )
+            return
+
+        src_norm = (
+            self.controller.normalize_backend_language_code(eng_name, "auto")
+            if hasattr(self.controller, "normalize_backend_language_code")
+            else "auto"
+        )
+        tgt_norm = (
+            self.controller.normalize_backend_language_code(eng_name, tgt_raw)
+            if hasattr(self.controller, "normalize_backend_language_code")
+            else tgt_raw
+        )
+
+        self._translate_req_id += 1
+        req_id = self._translate_req_id
+        self.btn_translate.setEnabled(False)
+        self.lbl_subtitle.setText(f"Translating definitions to {tgt_raw.upper()}…")
+        worker = _DictTranslateWorker(
+            req_id,
+            backend,
+            list(self._entries),
+            src_norm,
+            tgt_norm,
+        )
+        worker.signals.finished.connect(self._on_translate_finished)
+        worker.signals.error.connect(self._on_translate_error)
+        QThreadPool.globalInstance().start(worker)
+
+    @pyqtSlot(int, object)
+    def _on_translate_finished(self, request_id: int, entries_obj: object) -> None:
+        if request_id != self._translate_req_id:
+            return
+        self.btn_translate.setEnabled(True)
+        translated: list[DictionaryEntry] = (
+            [e for e in entries_obj if isinstance(e, DictionaryEntry)]
+            if isinstance(entries_obj, list)
+            else []
+        )
+        if not translated:
+            self.btn_translate.setChecked(False)
+            self._showing_translated = False
+            self._refresh_icons()
+            self._render_entries(self._entries)
+            return
+
+        self._translated_entries = translated
+        self._showing_translated = True
+        self.btn_translate.blockSignals(True)
+        self.btn_translate.setChecked(True)
+        self.btn_translate.blockSignals(False)
+        self._refresh_icons()
+        info = self._resolve_translation_backend()
+        tgt_label = info[2].upper() if info is not None else "TARGET"
+        self._render_entries(
+            translated,
+            subtitle_suffix=f" · Translated → {tgt_label}",
+        )
+
+    @pyqtSlot(int, str)
+    def _on_translate_error(self, request_id: int, _error: str) -> None:
+        if request_id != self._translate_req_id:
+            return
+        self.btn_translate.setEnabled(True)
+        self.btn_translate.setChecked(False)
+        self._showing_translated = False
+        self._refresh_icons()
+        self._render_entries(self._entries, subtitle_suffix=" · Translation failed")
+
     @pyqtSlot(int, str)
     def _on_lookup_error(self, request_id: int, error: str) -> None:
         if request_id != self._request_id:
@@ -518,11 +914,16 @@ class DictionaryPopup(QWidget):
             QDesktopServices.openUrl(QUrl(self._current_url))
 
     def _copy_definitions(self) -> None:
-        if not self._entries:
+        displayed = (
+            self._translated_entries
+            if self._showing_translated and self._translated_entries
+            else self._entries
+        )
+        if not displayed:
             text = self._current_word
         else:
             lines: list[str] = []
-            for entry in self._entries:
+            for entry in displayed:
                 header = entry.word
                 if entry.phonetic:
                     header += f" ({entry.phonetic})"

@@ -8,12 +8,12 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import QProcess, QUrl, Qt
-from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtCore import QProcess, Qt, QUrl
+from PyQt6.QtGui import QBrush, QColor, QDesktopServices
 from PyQt6.QtWidgets import (
     QFileDialog,
-    QHeaderView,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QProgressBar,
     QTableWidgetItem,
@@ -25,6 +25,7 @@ from qfluentwidgets import (
     LineEdit,
     PushButton,
     TableWidget,
+    themeColor,
 )
 
 from screen_translate.core.translation.argos_backend import (
@@ -49,26 +50,21 @@ if TYPE_CHECKING:
     from screen_translate.ui.pages.settings_page import SettingsPage
 
 
-def collect_argos_info(dialog: "SettingsPage") -> dict[str, object]:
-    """Collect Argos Translate informational data off the UI thread."""
-    import argostranslate.settings as argos_settings
+def _collect_installed_pairs(installed_languages: object | None = None) -> tuple[list[object], set[tuple[str, str]]]:
+    """Return ``(installed_languages, installed_pairs)`` from argostranslate."""
     import argostranslate.translate as argos_translate
 
-    argos_translate.get_installed_languages.cache_clear()
-    installed_languages = argos_translate.get_installed_languages()
-    installed_count = len(installed_languages)
-    configured_dir = configure_argos_package_dir(
-        str(dialog.s.get("argos_package_dir", ""))
-    )
-    package_dir = str(getattr(argos_settings, "package_data_dir", configured_dir))
-    size_bytes = argos_package_dir_size(str(dialog.s.get("argos_package_dir", "")))
+    if installed_languages is None:
+        argos_translate.get_installed_languages.cache_clear()
+        installed_languages = argos_translate.get_installed_languages()
 
+    langs = list(installed_languages) if isinstance(installed_languages, (list, tuple, set)) else []
     installed_pairs: set[tuple[str, str]] = set()
-    for source in installed_languages:
+    for source in langs:
         src_code = str(getattr(source, "code", "")).strip()
         if not src_code:
             continue
-        for target in installed_languages:
+        for target in langs:
             tgt_code = str(getattr(target, "code", "")).strip()
             if not tgt_code or src_code == tgt_code:
                 continue
@@ -78,6 +74,20 @@ def collect_argos_info(dialog: "SettingsPage") -> dict[str, object]:
                 translation = None
             if translation is not None:
                 installed_pairs.add((src_code, tgt_code))
+    return langs, installed_pairs
+
+
+def collect_argos_info(dialog: SettingsPage) -> dict[str, object]:
+    """Collect Argos Translate informational data off the UI thread."""
+    import argostranslate.settings as argos_settings
+
+    configured_dir = configure_argos_package_dir(
+        str(dialog.s.get("argos_package_dir", ""))
+    )
+    installed_languages, installed_pairs = _collect_installed_pairs()
+    installed_count = len(installed_languages)
+    package_dir = str(getattr(argos_settings, "package_data_dir", configured_dir))
+    size_bytes = argos_package_dir_size(str(dialog.s.get("argos_package_dir", "")))
 
     return {
         "installed_count": installed_count,
@@ -88,7 +98,7 @@ def collect_argos_info(dialog: "SettingsPage") -> dict[str, object]:
     }
 
 
-def apply_argos_info(dialog: "SettingsPage", payload: dict[str, object]) -> None:
+def apply_argos_info(dialog: SettingsPage, payload: dict[str, object]) -> None:
     """Apply Argos Translate informational data on the UI thread."""
     installed_count = int(payload.get("installed_count", 0))
     configured_dir = str(payload.get("configured_dir", ""))
@@ -112,24 +122,28 @@ def apply_argos_info(dialog: "SettingsPage", payload: dict[str, object]) -> None
     refresh_argos_table_install_state(dialog)
 
 
-def collect_argos_package_index(dialog: "SettingsPage") -> dict[str, object]:
+def collect_argos_package_index(dialog: SettingsPage) -> dict[str, object]:
     """Collect Argos package-index data off the UI thread."""
     configure_argos_package_dir(str(dialog.s.get("argos_package_dir", "")))
     import argostranslate.package as argos_package
 
     argos_package.update_package_index()
     available_packages = argos_package.get_available_packages()
+    _langs, installed_pairs = _collect_installed_pairs()
     return {
         "available_packages": available_packages,
         "count": len(available_packages),
+        "installed_pairs": installed_pairs,
     }
 
 
-def apply_argos_package_index(dialog: "SettingsPage", payload: dict[str, object]) -> None:
+def apply_argos_package_index(dialog: SettingsPage, payload: dict[str, object]) -> None:
     """Apply Argos package-index data on the UI thread."""
     available_packages = payload.get("available_packages", [])
     if not isinstance(available_packages, list):
         available_packages = []
+    if isinstance(payload.get("installed_pairs"), set):
+        dialog._argos_installed_pairs = payload["installed_pairs"]
     dialog._argos_packages = available_packages
     dialog._lbl_argos_index_status.setText(
         f"Available online pack pairs: {int(payload.get('count', len(available_packages)))}"
@@ -137,7 +151,7 @@ def apply_argos_package_index(dialog: "SettingsPage", payload: dict[str, object]
     rebuild_argos_packages_table(dialog)
 
 
-def refresh_argos_info(dialog: "SettingsPage") -> None:
+def refresh_argos_info(dialog: SettingsPage) -> None:
     """Refresh Argos Translate informational labels."""
     try:
         import argostranslate.settings as argos_settings
@@ -172,33 +186,16 @@ def refresh_argos_info(dialog: "SettingsPage") -> None:
             dialog._lbl_argos_installed_codes.setText("Unavailable")
 
 
-def refresh_argos_installed_set(dialog: "SettingsPage") -> None:
+def refresh_argos_installed_set(dialog: SettingsPage) -> None:
     """Cache installed Argos translation pairs for table state."""
     dialog._argos_installed_pairs = set()
     try:
-        import argostranslate.translate as argos_translate
-
-        argos_translate.get_installed_languages.cache_clear()
-        installed_languages = argos_translate.get_installed_languages()
-        for source in installed_languages:
-            src_code = str(getattr(source, "code", "")).strip()
-            if not src_code:
-                continue
-            for target in installed_languages:
-                tgt_code = str(getattr(target, "code", "")).strip()
-                if not tgt_code or src_code == tgt_code:
-                    continue
-                try:
-                    translation = source.get_translation(target)
-                except Exception:
-                    translation = None
-                if translation is not None:
-                    dialog._argos_installed_pairs.add((src_code, tgt_code))
+        _langs, dialog._argos_installed_pairs = _collect_installed_pairs()
     except Exception:
         return
 
 
-def refresh_argos_package_index(dialog: "SettingsPage") -> None:
+def refresh_argos_package_index(dialog: SettingsPage) -> None:
     """Refresh the Argos package index and rebuild the table."""
     try:
         configure_argos_package_dir(str(dialog.s.get("argos_package_dir", "")))
@@ -218,7 +215,7 @@ def refresh_argos_package_index(dialog: "SettingsPage") -> None:
         )
 
 
-def open_argos_dir(dialog: "SettingsPage") -> None:
+def open_argos_dir(dialog: SettingsPage) -> None:
     """Open the Argos package directory in the desktop file manager."""
     try:
         import argostranslate.settings as argos_settings
@@ -232,7 +229,7 @@ def open_argos_dir(dialog: "SettingsPage") -> None:
         )
 
 
-def apply_argos_dir_change(dialog: "SettingsPage", raw_value: str) -> None:
+def apply_argos_dir_change(dialog: SettingsPage, raw_value: str) -> None:
     """Persist a new Argos package directory and move existing content if needed."""
     old_dir = argos_install_dir(dialog)
     new_dir = configure_argos_package_dir(raw_value)
@@ -280,11 +277,11 @@ def apply_argos_dir_change(dialog: "SettingsPage", raw_value: str) -> None:
         from .libre import refresh_libre_local_info
 
         refresh_libre_local_info(dialog)
-    refresh_argos_info(dialog)
+    refresh_argos_info(dialog) if dialog.controller is None else _trigger_argos_info_refresh(dialog)
     refresh_translation_runtime(dialog)
 
 
-def browse_argos_dir(dialog: "SettingsPage") -> None:
+def browse_argos_dir(dialog: SettingsPage) -> None:
     """Choose the Argos package directory."""
     current = str(argos_install_dir(dialog))
     chosen = QFileDialog.getExistingDirectory(
@@ -296,7 +293,7 @@ def browse_argos_dir(dialog: "SettingsPage") -> None:
 
 
 def set_argos_busy(
-    dialog: "SettingsPage", busy: bool, status_text: str = ""
+    dialog: SettingsPage, busy: bool, status_text: str = ""
 ) -> None:
     """Update the Argos install UI busy state."""
     for widget_name in (
@@ -326,7 +323,7 @@ def set_progress(bar: QProgressBar | None, value: int, maximum: int) -> None:
     bar.setValue(value)
 
 
-def handle_argos_process_output(dialog: "SettingsPage") -> None:
+def handle_argos_process_output(dialog: SettingsPage) -> None:
     """Parse progress markers from the Argos install subprocess."""
     process: QProcess | None = getattr(dialog, "_argos_install_process", None)
     if process is None:
@@ -351,7 +348,7 @@ def handle_argos_process_output(dialog: "SettingsPage") -> None:
 
 
 def finish_argos_install(
-    dialog: "SettingsPage", exit_code: int, exit_status: QProcess.ExitStatus
+    dialog: SettingsPage, exit_code: int, exit_status: QProcess.ExitStatus
 ) -> None:
     """Handle completion of the Argos pack-install subprocess."""
     process: QProcess | None = getattr(dialog, "_argos_install_process", None)
@@ -379,8 +376,8 @@ def finish_argos_install(
         getattr(dialog, "_argos_progress_total", 0) or 1,
     )
     set_argos_busy(dialog, False, "Argos pack installed successfully.")
-    refresh_argos_info(dialog)
-    refresh_argos_package_index(dialog)
+    _trigger_argos_info_refresh(dialog)
+    _trigger_argos_index_refresh(dialog)
     if dialog.controller.local_libretranslate_enabled():
         dialog.controller.stop_local_libretranslate_server()
         from .libre import refresh_libre_local_info
@@ -391,7 +388,7 @@ def finish_argos_install(
 
 
 def start_argos_install(
-    dialog: "SettingsPage", pairs: list[tuple[str, str]]
+    dialog: SettingsPage, pairs: list[tuple[str, str]]
 ) -> None:
     """Install one or more Argos language packs via subprocess."""
     if not pairs:
@@ -437,7 +434,7 @@ def start_argos_install(
     process.start(command[0], command[1:])
 
 
-def cancel_argos_install(dialog: "SettingsPage") -> None:
+def cancel_argos_install(dialog: SettingsPage) -> None:
     """Cancel the active Argos package install process."""
     process: QProcess | None = getattr(dialog, "_argos_install_process", None)
     if process is None:
@@ -450,13 +447,13 @@ def cancel_argos_install(dialog: "SettingsPage") -> None:
 
 
 def install_argos_table_pack(
-    dialog: "SettingsPage", from_code: str, to_code: str
+    dialog: SettingsPage, from_code: str, to_code: str
 ) -> None:
     """Install a specific Argos language pack from the packages table."""
     start_argos_install(dialog, [(from_code, to_code)])
 
 
-def install_all_argos_packs(dialog: "SettingsPage") -> None:
+def install_all_argos_packs(dialog: SettingsPage) -> None:
     """Install every Argos language pack shown in the package table."""
     packages = getattr(dialog, "_argos_packages", [])
     installed_pairs = getattr(dialog, "_argos_installed_pairs", set())
@@ -476,28 +473,31 @@ def install_all_argos_packs(dialog: "SettingsPage") -> None:
     start_argos_install(dialog, pairs)
 
 
-def refresh_argos_table_install_state(dialog: "SettingsPage") -> None:
-    """Refresh installed-state labels and button states in the Argos packages table."""
+def refresh_argos_table_install_state(dialog: SettingsPage) -> None:
+    """Refresh installed-state labels and action cell styling in the Argos packages table."""
     table: TableWidget | None = getattr(dialog, "_tbl_argos_packs", None)
     if table is None:
         return
     installed_pairs = getattr(dialog, "_argos_installed_pairs", set())
+    accent = themeColor()
+    disabled_brush = QBrush(QColor(128, 128, 128))
+    accent_brush = QBrush(accent)
     for row in range(table.rowCount()):
         source_item = table.item(row, 0)
         target_item = table.item(row, 1)
         status_item = table.item(row, 2)
-        action_widget = table.cellWidget(row, 3)
-        if source_item is None or target_item is None or status_item is None:
+        action_item = table.item(row, 3)
+        if source_item is None or target_item is None or status_item is None or action_item is None:
             continue
         pair = (source_item.text(), target_item.text())
         installed = pair in installed_pairs
         status_item.setText("Installed" if installed else "Available")
-        if isinstance(action_widget, PushButton):
-            action_widget.setEnabled(not installed)
-            action_widget.setText("Installed" if installed else "Install")
+        action_item.setText("Installed" if installed else "Install")
+        action_item.setForeground(disabled_brush if installed else accent_brush)
+        action_item.setData(Qt.ItemDataRole.UserRole, not installed)
 
 
-def filter_argos_packages_table(dialog: "SettingsPage", text: str = "") -> None:
+def filter_argos_packages_table(dialog: SettingsPage, text: str = "") -> None:
     """Filter visible Argos pack rows by language code or status."""
     table: TableWidget | None = getattr(dialog, "_tbl_argos_packs", None)
     if table is None:
@@ -518,13 +518,29 @@ def filter_argos_packages_table(dialog: "SettingsPage", text: str = "") -> None:
         table.setUpdatesEnabled(was_updates_enabled)
 
 
-def rebuild_argos_packages_table(dialog: "SettingsPage") -> None:
-    """Rebuild the Argos language-packs table from the loaded package index."""
+def _on_argos_table_cell_clicked(dialog: SettingsPage, row: int, column: int) -> None:
+    """Handle clicks on the lightweight Install cell in column 3."""
+    if column != 3:
+        return
+    table: TableWidget | None = getattr(dialog, "_tbl_argos_packs", None)
+    if table is None:
+        return
+    src_item = table.item(row, 0)
+    tgt_item = table.item(row, 1)
+    act_item = table.item(row, 3)
+    if src_item is None or tgt_item is None or act_item is None:
+        return
+    if not bool(act_item.data(Qt.ItemDataRole.UserRole)):
+        return
+    install_argos_table_pack(dialog, src_item.text(), tgt_item.text())
+
+
+def rebuild_argos_packages_table(dialog: SettingsPage) -> None:
+    """Rebuild the Argos language-packs table cleanly with lightweight items."""
     table: TableWidget | None = getattr(dialog, "_tbl_argos_packs", None)
     if table is None:
         return
     packages = getattr(dialog, "_argos_packages", [])
-    refresh_argos_installed_set(dialog)
 
     sorting = table.isSortingEnabled()
     table.setUpdatesEnabled(False)
@@ -537,13 +553,9 @@ def rebuild_argos_packages_table(dialog: "SettingsPage") -> None:
             table.setItem(row, 0, QTableWidgetItem(from_code))
             table.setItem(row, 1, QTableWidgetItem(to_code))
             table.setItem(row, 2, QTableWidgetItem(""))
-            action_btn = PushButton("Install")
-            action_btn.clicked.connect(
-                lambda _checked=False, src=from_code, tgt=to_code: install_argos_table_pack(
-                    dialog, src, tgt
-                )
-            )
-            table.setCellWidget(row, 3, action_btn)
+            action_item = QTableWidgetItem("Install")
+            action_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            table.setItem(row, 3, action_item)
 
         refresh_argos_table_install_state(dialog)
         search_widget = getattr(dialog, "_le_argos_search", None)
@@ -554,20 +566,20 @@ def rebuild_argos_packages_table(dialog: "SettingsPage") -> None:
         table.setUpdatesEnabled(True)
 
 
-def _trigger_argos_info_refresh(dialog: "SettingsPage") -> None:
+def _trigger_argos_info_refresh(dialog: SettingsPage) -> None:
     from screen_translate.ui.pages.settings.translation import _start_translation_section_load
 
     _start_translation_section_load(dialog, "argos_info", lambda: collect_argos_info(dialog))
 
 
-def _trigger_argos_index_refresh(dialog: "SettingsPage") -> None:
+def _trigger_argos_index_refresh(dialog: SettingsPage) -> None:
     from screen_translate.ui.pages.settings.translation import _start_translation_section_load
 
     dialog._lbl_argos_index_status.setText("Refreshing package index…")
     _start_translation_section_load(dialog, "argos_index", lambda: collect_argos_package_index(dialog))
 
 
-def build_argos_section(dialog: "SettingsPage") -> QWidget:
+def build_argos_section(dialog: SettingsPage) -> QWidget:
     """Build the Argos Translate settings section."""
     page = QWidget()
     layout = QVBoxLayout(page)
@@ -671,6 +683,7 @@ def build_argos_section(dialog: "SettingsPage") -> QWidget:
     dialog._tbl_argos_packs = TableWidget()
     dialog._tbl_argos_packs.setBorderVisible(True)
     dialog._tbl_argos_packs.setBorderRadius(8)
+    dialog._tbl_argos_packs.setEditTriggers(TableWidget.EditTrigger.NoEditTriggers)
     dialog._tbl_argos_packs.setRowCount(0)
     dialog._tbl_argos_packs.setColumnCount(4)
     dialog._tbl_argos_packs.setHorizontalHeaderLabels(
@@ -683,6 +696,9 @@ def build_argos_section(dialog: "SettingsPage") -> QWidget:
     header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
     header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
     dialog._tbl_argos_packs.setMinimumHeight(440)
+    dialog._tbl_argos_packs.cellClicked.connect(
+        lambda row, col: _on_argos_table_cell_clicked(dialog, row, col)
+    )
     layout.addWidget(grp_argos_manage)
     layout.addWidget(dialog._tbl_argos_packs, 1)
     return page

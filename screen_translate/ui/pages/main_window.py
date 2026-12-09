@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
 import pycountry
-from PyQt6.QtCore import QObject, QPoint, QRectF, QRunnable, QSize, Qt, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import (
+    QObject,
+    QPoint,
+    QRectF,
+    QRunnable,
+    QSize,
+    Qt,
+    QTimer,
+    pyqtSignal,
+    pyqtSlot,
+)
 from PyQt6.QtGui import QCloseEvent, QColor, QIcon, QPainter, QResizeEvent, QShowEvent
 from PyQt6.QtWidgets import (
     QHBoxLayout,
@@ -97,7 +108,7 @@ def _cached_pycountry_language_name(code: str) -> str:
         ) or pycountry.languages.get(alpha_3=normalized.lower())
         if language is not None:
             return str(language.name)
-    except (KeyError, AttributeError):
+    except KeyError, AttributeError:
         pass
 
     return code
@@ -150,9 +161,39 @@ class _LanguageLoadWorker(QRunnable):
                 )
             else:
                 targets = [lang for lang in langs if lang not in {"auto", "Auto"}]
-            self.signals.finished.emit(self.request_id, langs, targets, self.target_only)
+            self.signals.finished.emit(
+                self.request_id, langs, targets, self.target_only
+            )
         except Exception as exc:
             self.signals.error.emit(self.request_id, str(exc))
+
+
+class _DeepLQuotaSignals(QObject):
+    """Signals emitted by background DeepL quota lookups."""
+
+    finished = pyqtSignal(dict)
+    error = pyqtSignal(str)
+
+
+class _DeepLQuotaWorker(QRunnable):
+    """Fetch DeepL quota off the UI thread."""
+
+    def __init__(self, backend: object) -> None:
+        super().__init__()
+        self.backend = backend
+        self.signals = _DeepLQuotaSignals()
+        self.setAutoDelete(True)
+
+    @pyqtSlot()
+    def run(self) -> None:
+        try:
+            getter = getattr(self.backend, "get_usage_info", None)
+            if not callable(getter):
+                raise RuntimeError("DeepL backend does not support usage lookup.")
+            usage = getter()
+            self.signals.finished.emit(dict(usage))
+        except Exception as exc:
+            self.signals.error.emit(str(exc) or type(exc).__name__)
 
 
 class _WorkspaceSplitterHandle(QSplitterHandle):
@@ -283,6 +324,15 @@ class MainWindow(FluentWindow):
         self._capture_nav_items: list[QWidget] = []
         self._lang_request_id = 0
         self._lang_loading = False
+        self._deepl_quota_in_flight = False
+        self._deepl_quota_refresh_pending = False
+        self._deepl_quota_last_fetch = 0.0
+        self._active_deepl_quota_worker: _DeepLQuotaWorker | None = None
+        self._deepl_quota_refresh_timer = QTimer(self)
+        self._deepl_quota_refresh_timer.setSingleShot(True)
+        self._deepl_quota_refresh_timer.timeout.connect(
+            lambda: self._refresh_deepl_quota(force=True)
+        )
 
         self.setWindowTitle(f"{_APP_NAME} v{__version__}")
         self.setMinimumSize(QSize(700, 300))
@@ -316,7 +366,7 @@ class MainWindow(FluentWindow):
                     width_text, height_text = saved.lower().split(sep, 1)
                     width = max(700, int(width_text.strip()))
                     height = max(300, int(height_text.strip()))
-            except (ValueError, TypeError):
+            except ValueError, TypeError:
                 logger.warning("Invalid main_window_size setting: %r", raw_saved)
         was_applying_saved_size = self._applying_saved_size
         self._applying_saved_size = True
@@ -328,8 +378,11 @@ class MainWindow(FluentWindow):
     def _persist_window_size(self) -> None:
         """Persist the current main window size when enabled."""
         if (
-            self._applying_saved_size or not self.isVisible()
-            or self.isMaximized() or self.isMinimized() or self.isFullScreen()
+            self._applying_saved_size
+            or not self.isVisible()
+            or self.isMaximized()
+            or self.isMinimized()
+            or self.isFullScreen()
         ):
             return
         if not bool(self.controller.settings.get("save_main_window_size", True)):
@@ -373,6 +426,10 @@ class MainWindow(FluentWindow):
         status_layout = QHBoxLayout(status_host)
         status_layout.setContentsMargins(16, 0, 16, 6)
         status_layout.setSpacing(10)
+        self._lbl_deepl_quota = QLabel("", status_host)
+        self._lbl_deepl_quota.setObjectName("MainDeepLQuotaLabel")
+        self._lbl_deepl_quota.setVisible(False)
+        status_layout.addWidget(self._lbl_deepl_quota)
         status_layout.addStretch(1)
         self._progress_label = QLabel("Working...", status_host)
         self._progress_label.setVisible(False)
@@ -381,8 +438,7 @@ class MainWindow(FluentWindow):
         self.progress.setVisible(False)
         self.progress.setFixedWidth(180)
         self.progress.setFixedHeight(8)
-        self.progress.setStyleSheet(
-            """
+        self.progress.setStyleSheet("""
             IndeterminateProgressBar {
                 background-color: rgba(255, 255, 255, 0.10);
                 border: 1px solid rgba(255, 255, 255, 0.08);
@@ -392,8 +448,7 @@ class MainWindow(FluentWindow):
                 background-color: #2de2ff;
                 border-radius: 4px;
             }
-            """
-        )
+            """)
         status_layout.addWidget(self.progress)
         content_layout.addWidget(status_host)
 
@@ -669,7 +724,9 @@ class MainWindow(FluentWindow):
         """Turn an auxiliary widget into a Fluent stacked page."""
         widget.setParent(None)
         widget.setWindowFlags(Qt.WindowType.Widget)
-        scroll_page = self._wrap_scroll_page(widget, horizontal_scroll=horizontal_scroll)
+        scroll_page = self._wrap_scroll_page(
+            widget, horizontal_scroll=horizontal_scroll
+        )
         scroll_page.setObjectName(route_key)
         self._add_sub_interface(scroll_page, icon, text, position=position)
         return scroll_page
@@ -723,7 +780,9 @@ class MainWindow(FluentWindow):
         horizontal_scroll: bool = False,
     ) -> _PageScrollArea:
         """Wrap a page widget in a Fluent scroll area."""
-        return _PageScrollArea(widget, self.stackedWidget, horizontal_scroll=horizontal_scroll)
+        return _PageScrollArea(
+            widget, self.stackedWidget, horizontal_scroll=horizontal_scroll
+        )
 
     def _show_stack_page(self, page: QWidget, route_key: str) -> None:
         """Show a stacked page and sync the Fluent navigation indicator."""
@@ -737,6 +796,10 @@ class MainWindow(FluentWindow):
         self._tray.setToolTip(f"{_APP_NAME} v{__version__}")
 
         tray_menu = QMenu()
+        header_action = tray_menu.addAction(f"{_APP_NAME} v{__version__}")
+        if header_action is not None:
+            header_action.setEnabled(False)
+        tray_menu.addSeparator()
         self._tray_capture_action = tray_menu.addAction(
             "Open Capture Window", self._open_capture_window
         )
@@ -761,8 +824,8 @@ class MainWindow(FluentWindow):
             view_sub.addAction("Query Window", self._toggle_query_window)
             view_sub.addAction("Result Window", self._toggle_result_window)
             view_sub.addAction("Mask Window", self._toggle_mask_window)
-        tray_menu.addSeparator()
         tray_menu.addAction("Toggle Main Window", self._toggle_main_window)
+        tray_menu.addSeparator()
         tray_menu.addAction("Exit", self._quit_app)
 
         self._tray.setContextMenu(tray_menu)
@@ -834,6 +897,7 @@ class MainWindow(FluentWindow):
             not self.controller.translation_backends_ready()
         )
         self._refresh_lang_combos()
+        self._refresh_deepl_quota()
 
     def _refresh_lang_combos(self) -> None:
         """Update source/target language combos for the active backend asynchronously."""
@@ -866,7 +930,10 @@ class MainWindow(FluentWindow):
     def _language_backend(self) -> TranslationBackend | None:
         """Vision still needs language choices when typed translation is set to None."""
         backend = self.controller._backends.get(self.cb_engine.currentText())
-        if backend is None and self.controller.active_ocr_backend_name() == VISION_ENGINE:
+        if (
+            backend is None
+            and self.controller.active_ocr_backend_name() == VISION_ENGINE
+        ):
             from screen_translate.core.translation.openai_compatible_backend import (
                 OpenAICompatibleBackend,
                 OpenAICompatibleConfig,
@@ -959,8 +1026,12 @@ class MainWindow(FluentWindow):
         self, languages: list[str], backend_name: str
     ) -> set[str]:
         """Return the set of translation language codes incompatible with current OCR settings."""
-        return {code for code in languages
-                if self.controller.resolve_ocr_language_for_backend(backend_name, code) is None}
+        return {
+            code
+            for code in languages
+            if self.controller.resolve_ocr_language_for_backend(backend_name, code)
+            is None
+        }
 
     def _base_language_label(self, code: str, backend_name: str | None = None) -> str:
         """Return the human-friendly label for a language code without compatibility suffixes."""
@@ -1045,7 +1116,9 @@ class MainWindow(FluentWindow):
             or "Select an area and show translated text overlaid directly on the image"
         )
         self.cb_ocr.setToolTip(disabled_reason or "OCR engine")
-        self.btn_ocr_setup.setToolTip(f"Set up OCR\n{disabled_reason}" if disabled_reason else "Set up OCR")
+        self.btn_ocr_setup.setToolTip(
+            f"Set up OCR\n{disabled_reason}" if disabled_reason else "Set up OCR"
+        )
         for name in ("_tray_snip_action", "_tray_capture_action"):
             action = getattr(self, name, None)
             if action is not None:
@@ -1060,8 +1133,11 @@ class MainWindow(FluentWindow):
         active = self.controller.active_ocr_backend_name()
         previous = getattr(self, "_language_ocr_engine", active)
         self._language_ocr_engine = active
-        if (previous != active and VISION_ENGINE in {previous, active}
-                and self.controller._backends.get(self.cb_engine.currentText()) is None):
+        if (
+            previous != active
+            and VISION_ENGINE in {previous, active}
+            and self.controller._backends.get(self.cb_engine.currentText()) is None
+        ):
             self._refresh_lang_combos()
         selectable_fn = getattr(self.controller.ocr, "selectable_engines", None)
         selectable_raw = selectable_fn() if callable(selectable_fn) else None
@@ -1099,7 +1175,12 @@ class MainWindow(FluentWindow):
                         continue
                     prev_text = self.cb_source.itemText(index)
                     label = prev_text.removesuffix(_OCR_INCOMPATIBLE_SUFFIX)
-                    if self.controller.resolve_ocr_language_for_backend(backend_name, code) is None:
+                    if (
+                        self.controller.resolve_ocr_language_for_backend(
+                            backend_name, code
+                        )
+                        is None
+                    ):
                         label += _OCR_INCOMPATIBLE_SUFFIX
                     if label != prev_text:
                         self.cb_source.setItemText(index, label)
@@ -1135,7 +1216,11 @@ class MainWindow(FluentWindow):
 
     def _maybe_show_ocr_onboarding(self) -> None:
         """Check persistent completion on the first visible launch (including tray startup)."""
-        if self.isVisible() and not self._is_quitting and not self.controller.settings.get("ocr_onboarding_completed", False):
+        if (
+            self.isVisible()
+            and not self._is_quitting
+            and not self.controller.settings.get("ocr_onboarding_completed", False)
+        ):
             self._show_ocr_setup()
 
     def _find_language_index(self, combo: SuggestionComboBox, code: str) -> int:
@@ -1209,13 +1294,16 @@ class MainWindow(FluentWindow):
             return
         self.controller.set_active_backend(name)
         self._refresh_lang_combos()
+        self._refresh_deepl_quota()
         if self.controller.capture_window is not None:
             self.controller.capture_window.refresh_appearance()
 
     def _refresh_no_translation_icon(self, no_translation: bool) -> None:
         icon_name = "mdi6.translate-off"
         self.chk_no_translation.setIcon(
-            load_primary_qta_icon(icon_name) if no_translation else load_qta_icon(icon_name)
+            load_primary_qta_icon(icon_name)
+            if no_translation
+            else load_qta_icon(icon_name)
         )
         self.chk_no_translation.setToolTip(
             "OCR Only (No Translation): ON (click to re-enable translation)"
@@ -1239,8 +1327,108 @@ class MainWindow(FluentWindow):
             not self.controller.translation_backends_ready()
         )
         self._refresh_lang_combos()
+        self._refresh_deepl_quota()
         if self.controller.capture_window is not None:
             self.controller.capture_window.refresh_appearance()
+
+    def _apply_deepl_quota_label(self, usage: dict[str, object]) -> None:
+        """Render formatted DeepL quota summary into the main window status bar."""
+        from screen_translate.core.translation.deepl_official_backend import (
+            format_deepl_quota_short,
+        )
+
+        compact, detailed, severity = format_deepl_quota_short(usage)
+        if severity == "error":
+            self._lbl_deepl_quota.setStyleSheet("color: #ef4444; font-weight: 600;")
+        elif severity == "warning":
+            self._lbl_deepl_quota.setStyleSheet("color: #f59e0b; font-weight: 600;")
+        else:
+            self._lbl_deepl_quota.setStyleSheet("")
+        self._lbl_deepl_quota.setText(compact)
+        self._lbl_deepl_quota.setToolTip(detailed)
+        self._lbl_deepl_quota.setVisible(True)
+
+    def _schedule_deepl_quota_refresh(self, delay_ms: int = 800) -> None:
+        """Schedule a single-shot DeepL quota refresh after translation usage."""
+        if (
+            not self.chk_no_translation.isChecked()
+            and self.cb_engine.currentText().strip() == "DeepL (official)"
+        ):
+            self._deepl_quota_refresh_timer.start(max(0, delay_ms))
+
+    def _refresh_deepl_quota(self, *, force: bool = False) -> None:
+        """Update the DeepL quota status indicator when DeepL (official) is active."""
+        if (
+            self.chk_no_translation.isChecked()
+            or self.cb_engine.currentText().strip() != "DeepL (official)"
+        ):
+            self._lbl_deepl_quota.setVisible(False)
+            return
+
+        backend = self.controller._backends.get("DeepL (official)")
+        if backend is None or not getattr(backend, "_api_key", ""):
+            self._lbl_deepl_quota.setVisible(False)
+            return
+
+        cached = getattr(backend, "_last_usage", None)
+        if isinstance(cached, dict):
+            self._apply_deepl_quota_label(cached)
+
+        if self._deepl_quota_in_flight:
+            if force:
+                self._deepl_quota_refresh_pending = True
+            return
+        if (
+            not force
+            and isinstance(cached, dict)
+            and (time.monotonic() - self._deepl_quota_last_fetch) < 10.0
+        ):
+            return
+
+        pool = getattr(self.controller, "_pool", None)
+        if pool is None or not callable(getattr(backend, "get_usage_info", None)):
+            return
+
+        self._deepl_quota_in_flight = True
+        self._deepl_quota_refresh_pending = False
+        worker = _DeepLQuotaWorker(backend)
+        self._active_deepl_quota_worker = worker
+
+        def _finish_pending() -> None:
+            if self._deepl_quota_refresh_pending:
+                self._deepl_quota_refresh_pending = False
+                QTimer.singleShot(0, lambda: self._refresh_deepl_quota(force=True))
+
+        def _on_done(usage: dict[str, object]) -> None:
+            try:
+                self._deepl_quota_in_flight = False
+                self._active_deepl_quota_worker = None
+                self._deepl_quota_last_fetch = time.monotonic()
+                if (
+                    self.chk_no_translation.isChecked()
+                    or self.cb_engine.currentText().strip() != "DeepL (official)"
+                ):
+                    self._lbl_deepl_quota.setVisible(False)
+                    self._deepl_quota_refresh_pending = False
+                    return
+                self._apply_deepl_quota_label(usage)
+                _finish_pending()
+            except RuntimeError:
+                return
+
+        def _on_err(_err: str) -> None:
+            try:
+                self._deepl_quota_in_flight = False
+                self._active_deepl_quota_worker = None
+                if getattr(backend, "_last_usage", None) is None:
+                    self._lbl_deepl_quota.setVisible(False)
+                _finish_pending()
+            except RuntimeError:
+                return
+
+        worker.signals.finished.connect(_on_done)
+        worker.signals.error.connect(_on_err)
+        pool.start(worker)
 
     @pyqtSlot(int)
     def _on_source_changed(self, _: int) -> None:
@@ -1249,10 +1437,14 @@ class MainWindow(FluentWindow):
         backend = self._language_backend()
         if backend is not None and hasattr(backend, "available_target_languages"):
             selected_source = self.cb_source.currentData()
-            source_code = selected_source if isinstance(selected_source, str) else "auto"
+            source_code = (
+                selected_source if isinstance(selected_source, str) else "auto"
+            )
             self._lang_request_id += 1
             request_id = self._lang_request_id
-            worker = _LanguageLoadWorker(request_id, backend, source_code, target_only=True)
+            worker = _LanguageLoadWorker(
+                request_id, backend, source_code, target_only=True
+            )
             worker.signals.finished.connect(self._on_languages_loaded)
             worker.signals.error.connect(self._on_languages_load_error)
             self._set_languages_loading(True)
@@ -1326,15 +1518,25 @@ class MainWindow(FluentWindow):
 
     @pyqtSlot(str, QPoint)
     def _on_query_word_clicked(self, word: str, global_pos: QPoint) -> None:
-        lang = str(self.cb_source.currentData() or self.controller.settings.get("sourceLang", "auto"))
+        lang = str(
+            self.cb_source.currentData()
+            or self.controller.settings.get("sourceLang", "auto")
+        )
         if hasattr(self.controller, "lookup_dictionary_word"):
-            self.controller.lookup_dictionary_word(word, language=lang, anchor_pos=global_pos)
+            self.controller.lookup_dictionary_word(
+                word, language=lang, anchor_pos=global_pos
+            )
 
     @pyqtSlot(str, QPoint)
     def _on_result_word_clicked(self, word: str, global_pos: QPoint) -> None:
-        lang = str(self.cb_target.currentData() or self.controller.settings.get("targetLang", "en"))
+        lang = str(
+            self.cb_target.currentData()
+            or self.controller.settings.get("targetLang", "en")
+        )
         if hasattr(self.controller, "lookup_dictionary_word"):
-            self.controller.lookup_dictionary_word(word, language=lang, anchor_pos=global_pos)
+            self.controller.lookup_dictionary_word(
+                word, language=lang, anchor_pos=global_pos
+            )
 
     @pyqtSlot()
     def _clear_text(self) -> None:
@@ -1358,9 +1560,13 @@ class MainWindow(FluentWindow):
         """Reflect backend-loading state in the main translation controls."""
         no_trans = self.chk_no_translation.isChecked()
         self.cb_engine.setEnabled(not loading and not no_trans)
-        languages_blocked = loading and self.controller.active_ocr_backend_name() != VISION_ENGINE
+        languages_blocked = (
+            loading and self.controller.active_ocr_backend_name() != VISION_ENGINE
+        )
         self.cb_source.setEnabled(
-            not languages_blocked and not self._lang_loading and self.cb_source.count() > 0
+            not languages_blocked
+            and not self._lang_loading
+            and self.cb_source.count() > 0
         )
         self.cb_target.setEnabled(
             not languages_blocked
@@ -1369,7 +1575,9 @@ class MainWindow(FluentWindow):
             and self.cb_target.count() > 0
         )
         self.btn_swap.setEnabled(not no_trans)
-        self.btn_translate.setEnabled(not loading and not self._lang_loading and not no_trans)
+        self.btn_translate.setEnabled(
+            not loading and not self._lang_loading and not no_trans
+        )
         if loading:
             self._progress_label.setText("Loading backends…")
             self._progress_label.setVisible(True)
@@ -1386,7 +1594,10 @@ class MainWindow(FluentWindow):
         self._lang_loading = loading
         no_trans = self.chk_no_translation.isChecked()
         backends_loading = not self.controller.translation_backends_ready()
-        languages_blocked = backends_loading and self.controller.active_ocr_backend_name() != VISION_ENGINE
+        languages_blocked = (
+            backends_loading
+            and self.controller.active_ocr_backend_name() != VISION_ENGINE
+        )
         self.cb_source.setEnabled(
             not loading and not languages_blocked and self.cb_source.count() > 0
         )
@@ -1397,7 +1608,9 @@ class MainWindow(FluentWindow):
             and self.cb_target.count() > 0
         )
         self.btn_swap.setEnabled(not no_trans)
-        self.btn_translate.setEnabled(not loading and not backends_loading and not no_trans)
+        self.btn_translate.setEnabled(
+            not loading and not backends_loading and not no_trans
+        )
         if loading:
             self._progress_label.setText("Loading languages…")
             self._progress_label.setVisible(True)
@@ -1510,9 +1723,15 @@ class MainWindow(FluentWindow):
         # Restore hidden windows according to task visibility overrides or global defaults
         if self.controller.should_restore_main_after_capture():
             self.show_and_raise()
-        if self.controller.query_window and self.controller.should_show_query_after_capture():
+        if (
+            self.controller.query_window
+            and self.controller.should_show_query_after_capture()
+        ):
             self.controller.query_window.setVisible(bool(text.strip()))
-        if self.controller.result_window and self.controller.should_show_result_after_capture():
+        if (
+            self.controller.result_window
+            and self.controller.should_show_result_after_capture()
+        ):
             self.controller.result_window.setVisible(True)
 
     @pyqtSlot(str)
@@ -1522,6 +1741,7 @@ class MainWindow(FluentWindow):
             self.tb_result.setPlainText(text)
             if self.controller.result_window:
                 self.controller.result_window.set_text(text)
+        self._schedule_deepl_quota_refresh()
 
     @pyqtSlot(str, str)
     def _on_lens_completed(self, original_text: str, translated_text: str) -> None:
@@ -1533,6 +1753,8 @@ class MainWindow(FluentWindow):
                 self.tb_result.setPlainText(translated_text)
             else:
                 self.tb_result.clear()
+        if translated_text:
+            self._schedule_deepl_quota_refresh()
 
     # ------------------------------------------------------------------
     # Navigation helpers
@@ -1550,7 +1772,9 @@ class MainWindow(FluentWindow):
         """Open Settings -> OCR directly instead of relaunching the full onboarding wizard."""
         self._open_settings()
         if self.controller.settings_page is not None:
-            self.controller.settings_page.open_ocr_setup(self.controller.active_ocr_backend_name())
+            self.controller.settings_page.open_ocr_setup(
+                self.controller.active_ocr_backend_name()
+            )
 
     def _open_history(self) -> None:
         if self.controller.history_window and self._history_page is not None:
@@ -1694,9 +1918,8 @@ class MainWindow(FluentWindow):
     def _hide_to_tray(self) -> None:
         """Minimise to tray (optionally show notification once)."""
         self.hide()
-        if (
-            not self._notified_hidden
-            and bool(self.controller.settings.get("notify_on_minimize_to_tray", True))
+        if not self._notified_hidden and bool(
+            self.controller.settings.get("notify_on_minimize_to_tray", True)
         ):
             self._tray.showMessage(
                 _APP_NAME,
@@ -1749,6 +1972,7 @@ class MainWindow(FluentWindow):
     def closeEvent(self, event: QCloseEvent) -> None:  # type: ignore[override]
         """Hide to tray instead of closing."""
         if self._is_quitting:
+            self._deepl_quota_refresh_timer.stop()
             self._persist_window_size()
             event.accept()
             return

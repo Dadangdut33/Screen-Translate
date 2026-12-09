@@ -62,3 +62,54 @@ def test_openai_settings_route_saves_and_reloads(app, monkeypatch, tmp_path, the
     finally:
         page.deleteLater()
         app.processEvents()
+
+
+def test_argos_packages_table_lightweight_items_and_background_pairs(app, monkeypatch, tmp_path):
+    from screen_translate.config import settings as settings_module
+    from screen_translate.ui.pages.settings.translation_sections import argos as argos_mod
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    settings = SettingsManager()
+    controller = Mock(main_window=None)
+
+    def group_form(title):
+        group = QGroupBox(title)
+        return group, QFormLayout(group)
+
+    dialog = SimpleNamespace(s=settings, controller=controller, _group_form=group_form)
+    page = argos_mod.build_argos_section(dialog)
+    try:
+        refresh_spy = Mock()
+        monkeypatch.setattr(argos_mod, "refresh_argos_installed_set", refresh_spy)
+        install_spy = Mock()
+        monkeypatch.setattr(argos_mod, "install_argos_table_pack", install_spy)
+
+        fake_packs = [
+            SimpleNamespace(from_code="en", to_code="ja" if i == 0 else f"l{i}")
+            for i in range(150)
+        ]
+        argos_mod.apply_argos_package_index(
+            dialog,
+            {
+                "available_packages": fake_packs,
+                "count": len(fake_packs),
+                "installed_pairs": {("en", "l1")},
+            },
+        )
+        # Must not perform blocking argostranslate scan on GUI thread
+        refresh_spy.assert_not_called()
+        assert dialog._tbl_argos_packs.rowCount() == 150
+        # Lightweight QTableWidgetItems instead of 150 PushButton cellWidgets
+        assert dialog._tbl_argos_packs.cellWidget(0, 3) is None
+        assert dialog._tbl_argos_packs.item(0, 3).text() == "Install"
+        assert dialog._tbl_argos_packs.item(1, 3).text() == "Installed"
+
+        # Clicking installed row does not install; clicking Install row calls install_argos_table_pack
+        dialog._tbl_argos_packs.cellClicked.emit(1, 3)
+        install_spy.assert_not_called()
+        dialog._tbl_argos_packs.cellClicked.emit(0, 3)
+        install_spy.assert_called_once_with(dialog, "en", "ja")
+    finally:
+        page.close()
+        page.deleteLater()
+        app.processEvents()
