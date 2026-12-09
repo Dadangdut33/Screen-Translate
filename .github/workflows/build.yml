@@ -30,18 +30,13 @@ jobs:
           name: python-package
           path: dist/*
 
-  build:
-    # Run on tag push, workflow_dispatch, OR commit message contains [ci build]
+  linux:
+    name: build-linux
     if: |
       github.event_name == 'workflow_dispatch' ||
       startsWith(github.ref, 'refs/tags/v') ||
       contains(github.event.head_commit.message, '[ci build]')
-
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
@@ -72,43 +67,21 @@ jobs:
             --add-data "screen_translate/core/ocr/runtime_worker.py:screen_translate/core/ocr" \
             screen_translate/__main__.py
 
-      - name: Archive executable bundle with a unique platform name
+      - name: Archive executable bundle
         shell: python
         run: |
           import os
           import shutil
           from pathlib import Path
-          system = os.environ['RUNNER_OS']
-          arch = os.environ['RUNNER_ARCH']
-          target = {'Windows': 'screen-translate', 'macOS': 'screen-translate.app', 'Linux': 'screen-translate'}[system]
-          staging = Path('release-content')
+
+          arch = os.environ["RUNNER_ARCH"]
+          staging = Path("release-content")
           staging.mkdir()
-          source = Path('dist') / target
-          if source.is_dir():
-              shutil.copytree(source, staging / target, symlinks=True)
-          else:
-              shutil.copy2(source, staging / target)
-          Path('release').mkdir()
-          shutil.make_archive(f'release/screen-translate-{system}-{arch}', 'zip' if system == 'Windows' else 'gztar', staging)
-
-      - name: Build Windows Installer (Inno Setup)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ver = python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']['version'])"
-          iscc "/DAppVersion=$ver" packaging/windows/screen_translate.iss
-
-      - name: Build macOS DMG Installer
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          mkdir -p dmg-staging
-          cp -R dist/screen-translate.app dmg-staging/
-          ln -s /Applications dmg-staging/Applications
-          hdiutil create -volname "Screen Translate" -srcfolder dmg-staging -ov -format UDZO "release/screen-translate-macOS-${RUNNER_ARCH}.dmg"
+          shutil.copytree(Path("dist") / "screen-translate", staging / "screen-translate", symlinks=True)
+          Path("release").mkdir()
+          shutil.make_archive(f"release/screen-translate-Linux-{arch}", "gztar", staging)
 
       - name: Build Linux .deb Installer
-        if: runner.os == 'Linux'
         shell: bash
         run: |
           VER=$(python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']['version'])")
@@ -139,17 +112,145 @@ jobs:
           Maintainer: Dadangdut33
           Description: Screen Translate desktop OCR and translation app
           EOF
-          dpkg-deb --build "${PKG_DIR}" "release/screen-translate-Linux-${RUNNER_ARCH}.deb"
+          dpkg-deb --root-owner-group -Zgzip --build "${PKG_DIR}" "release/screen-translate-Linux-${RUNNER_ARCH}.deb"
 
-      - name: Upload executable and installer artifacts
+      - name: Upload Linux artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: screen-translate-${{ matrix.os }}
+          name: screen-translate-linux
+          path: release/*
+
+  windows:
+    name: build-windows
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.ref, 'refs/tags/v') ||
+      contains(github.event.head_commit.message, '[ci build]')
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . --group dev
+
+      - name: Build portable directory bundle (PyInstaller --onedir)
+        shell: bash
+        env:
+          PYTHON_JIT: "1"
+        run: |
+          pyinstaller \
+            --onedir \
+            --windowed \
+            --name screen-translate \
+            --add-data "pyproject.toml:." \
+            --add-data "screen_translate/assets:screen_translate/assets" \
+            --add-data "screen_translate/ui/qss:screen_translate/ui/qss" \
+            --add-data "screen_translate/core/ocr/runtime_worker.py:screen_translate/core/ocr" \
+            screen_translate/__main__.py
+
+      - name: Archive executable bundle
+        shell: python
+        run: |
+          import os
+          import shutil
+          from pathlib import Path
+
+          arch = os.environ["RUNNER_ARCH"]
+          staging = Path("release-content")
+          staging.mkdir()
+          shutil.copytree(Path("dist") / "screen-translate", staging / "screen-translate", symlinks=True)
+          Path("release").mkdir()
+          shutil.make_archive(f"release/screen-translate-Windows-{arch}", "zip", staging)
+
+      - name: Build Windows Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $ver = python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']['version'])"
+          iscc "/DAppVersion=$ver" packaging/windows/screen_translate.iss
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: screen-translate-windows
+          path: release/*
+
+  macos:
+    name: build-macos
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.ref, 'refs/tags/v') ||
+      contains(github.event.head_commit.message, '[ci build]')
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . --group dev
+
+      - name: Build portable directory bundle (PyInstaller --onedir)
+        shell: bash
+        env:
+          PYTHON_JIT: "1"
+        run: |
+          pyinstaller \
+            --onedir \
+            --windowed \
+            --name screen-translate \
+            --add-data "pyproject.toml:." \
+            --add-data "screen_translate/assets:screen_translate/assets" \
+            --add-data "screen_translate/ui/qss:screen_translate/ui/qss" \
+            --add-data "screen_translate/core/ocr/runtime_worker.py:screen_translate/core/ocr" \
+            screen_translate/__main__.py
+
+      - name: Archive executable bundle
+        shell: python
+        run: |
+          import os
+          import shutil
+          from pathlib import Path
+
+          arch = os.environ["RUNNER_ARCH"]
+          staging = Path("release-content")
+          staging.mkdir()
+          shutil.copytree(Path("dist") / "screen-translate.app", staging / "screen-translate.app", symlinks=True)
+          Path("release").mkdir()
+          shutil.make_archive(f"release/screen-translate-macOS-{arch}", "gztar", staging)
+
+      - name: Build macOS DMG Installer
+        shell: bash
+        run: |
+          mkdir -p dmg-staging
+          cp -R dist/screen-translate.app dmg-staging/
+          ln -s /Applications dmg-staging/Applications
+          hdiutil create -volname "Screen Translate" -srcfolder dmg-staging -ov -format UDZO "release/screen-translate-macOS-${RUNNER_ARCH}.dmg"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: screen-translate-macos
           path: release/*
 
   release:
     name: Create Draft GitHub Release
-    needs: [build, package]
+    needs: [package, linux, windows, macos]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
 
