@@ -243,6 +243,20 @@ def test_capture_window_inline_engine_language_and_util_buttons(app, monkeypatch
         assert settings.get("targetLang") == "en"
 
         # Toggle OCR Only mode: disables target language, swap, and engine while keeping source enabled
+        from PyQt6.QtCore import Qt
+
+        from screen_translate.ui.widgets.suggestion_combo import SuggestionComboBox
+
+        assert isinstance(win.cb_source, SuggestionComboBox)
+        assert isinstance(win.cb_target, SuggestionComboBox)
+        assert win.cb_source.completer() is not None
+        assert win.cb_source.completer().filterMode() == Qt.MatchFlag.MatchContains
+        # Searchable typing commits language selection and updates settings
+        win.cb_source.setText("Spanish")
+        win.cb_source._onReturnPressed()
+        assert win.cb_source.currentData() == "es"
+        assert settings.get("sourceLang") == "es"
+
         win.chk_no_translation.setChecked(True)
         assert active["name"] == "None"
         assert not win.cb_target.isEnabled()

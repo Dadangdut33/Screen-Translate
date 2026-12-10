@@ -34,6 +34,7 @@ from screen_translate.ui.hotkeys import (
 )
 from screen_translate.ui.screen_capture import capture_rect_image, pixmap_to_pil, save_cropped_image
 from screen_translate.ui.widgets.icons import load_colored_qta_icon, load_qta_icon
+from screen_translate.ui.widgets.suggestion_combo import SuggestionComboBox
 
 if TYPE_CHECKING:
     from screen_translate.ui.controller import AppController
@@ -85,8 +86,8 @@ class _SnipActionBar(QFrame):
         self._ocr_picker_label: str = "OCR Engine"
         self._ocr_picker_show_text: bool = False
         self.cb_ocr_engine: ComboBox | None = None
-        self.cb_source_lang: ComboBox | None = None
-        self.cb_target_lang: ComboBox | None = None
+        self.cb_source_lang: SuggestionComboBox | None = None
+        self.cb_target_lang: SuggestionComboBox | None = None
         self.btn_ocr_picker: QWidget | None = None
         self.btn_swap_languages: QWidget | None = None
         self.btn_translate: QWidget | None = None
@@ -250,15 +251,21 @@ class _SnipActionBar(QFrame):
             is_src = action == "source_lang_picker"
             choices = src_list if is_src else tgt_list
 
-            cb = ComboBox(row_parent)
+            cb = SuggestionComboBox(row_parent)
             cb.setObjectName("snip_menu_source_combo" if is_src else "snip_menu_target_combo")
             cb.setMinimumWidth(90)
             cb.setMaximumWidth(155)
             cb.setFixedHeight(26)
             cb.setMaxVisibleItems(10)
-            cb.setToolTip(label or ("Source language" if is_src else "Target language"))
+            cb.setPlaceholderText("Source" if is_src else "Target")
+            cb.setToolTip(
+                f"{label} (type to search)"
+                if label
+                else ("Source language (type to search)" if is_src else "Target language (type to search)")
+            )
             for code, disp in choices:
                 cb.addItem(disp, userData=code)
+            cb.refresh_completer()
 
             cur_val = ""
             if tctx_lang_on and task_context is not None:
@@ -273,16 +280,22 @@ class _SnipActionBar(QFrame):
             idx = cb.findData(cur_val)
             if idx < 0 and cur_val:
                 cb.addItem(cur_val, userData=cur_val)
+                cb.refresh_completer()
                 idx = cb.count() - 1
             cb.setCurrentIndex(max(0, idx))
             key_name = "source_lang" if is_src else "target_lang"
-            cb.currentIndexChanged.connect(
-                lambda _i, c=cb, k=key_name: self._dropdown_overrides.__setitem__(
-                    k, str(c.currentData() or "").strip()
-                )
-            )
+
+            def _commit_dropdown(_i: int, c: SuggestionComboBox = cb, k: str = key_name) -> None:
+                self._dropdown_overrides[k] = str(c.currentData() or "").strip()
+
+            cb.currentIndexChanged.connect(_commit_dropdown)
+            cb.committed.connect(_commit_dropdown)
             self._apply_button_color_qss(
-                cb, bg_hex, text_hex, dark=dark, widget_classes="ComboBox"
+                cb,
+                bg_hex,
+                text_hex,
+                dark=dark,
+                widget_classes="EditableComboBox, ComboBox",
             )
             if is_src:
                 self.cb_source_lang = cb

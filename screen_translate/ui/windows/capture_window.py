@@ -79,6 +79,7 @@ from screen_translate.ui.widgets.icons import (
     load_primary_qta_icon,
     load_qta_icon,
 )
+from screen_translate.ui.widgets.suggestion_combo import SuggestionComboBox
 from screen_translate.ui.windows.quick_translate_popup import _friendly_engine_name
 
 if TYPE_CHECKING:
@@ -504,13 +505,15 @@ class CaptureWindow(QWidget):
         lang_row.setContentsMargins(0, 0, 0, 0)
         lang_row.setSpacing(5)
 
-        self.cb_source = ComboBox(self._controls_bar)
+        self.cb_source = SuggestionComboBox(self._controls_bar)
         self.cb_source.setMinimumWidth(90)
         self.cb_source.setMaximumWidth(155)
         self.cb_source.setFixedHeight(26)
         self.cb_source.setMaxVisibleItems(10)
-        self.cb_source.setToolTip("Source language")
+        self.cb_source.setPlaceholderText("Source")
+        self.cb_source.setToolTip("Source language (type to search)")
         self.cb_source.currentIndexChanged.connect(self._on_source_lang_changed)
+        self.cb_source.committed.connect(self._on_source_lang_changed)
 
         self._btn_swap = TransparentToolButton(self._controls_bar)
         self._btn_swap.setFixedSize(26, 26)
@@ -518,13 +521,15 @@ class CaptureWindow(QWidget):
         self._btn_swap.setToolTip("Swap source and target languages")
         self._btn_swap.clicked.connect(self._swap_languages)
 
-        self.cb_target = ComboBox(self._controls_bar)
+        self.cb_target = SuggestionComboBox(self._controls_bar)
         self.cb_target.setMinimumWidth(90)
         self.cb_target.setMaximumWidth(155)
         self.cb_target.setFixedHeight(26)
         self.cb_target.setMaxVisibleItems(10)
-        self.cb_target.setToolTip("Target language")
+        self.cb_target.setPlaceholderText("Target")
+        self.cb_target.setToolTip("Target language (type to search)")
         self.cb_target.currentIndexChanged.connect(self._on_target_lang_changed)
+        self.cb_target.committed.connect(self._on_target_lang_changed)
 
         self._vsep_lang = QFrame(self._controls_bar)
         self._vsep_lang.setObjectName("CaptureVSep")
@@ -673,7 +678,7 @@ class CaptureWindow(QWidget):
             mw.show_and_raise()
 
     @staticmethod
-    def _find_lang_index(combo: ComboBox, code: str) -> int:
+    def _find_lang_index(combo: ComboBox | SuggestionComboBox, code: str) -> int:
         idx = combo.findData(code)
         if idx >= 0:
             return idx
@@ -994,6 +999,7 @@ class CaptureWindow(QWidget):
                 code, backend=backend, backend_name=engine_name, mark_ocr_compat=True
             )
             self.cb_source.addItem(label, userData=code)
+        self.cb_source.refresh_completer()
         src_idx = self._find_lang_index(self.cb_source, src_code)
         if src_idx < 0 and self.cb_source.count() > 0:
             src_idx = 0
@@ -1007,6 +1013,7 @@ class CaptureWindow(QWidget):
                 code, backend=backend, backend_name=engine_name, mark_ocr_compat=False
             )
             self.cb_target.addItem(label, userData=code)
+        self.cb_target.refresh_completer()
         tgt_idx = self._find_lang_index(self.cb_target, tgt_code)
         if tgt_idx < 0 and self.cb_target.count() > 0:
             tgt_idx = 0
@@ -1419,6 +1426,10 @@ class CaptureWindow(QWidget):
         for cb in (self.cb_source, self.cb_target, self.cb_ocr, self.cb_engine):
             menu = getattr(cb, "dropMenu", None)
             if menu is not None and menu.isVisible():
+                return True
+            if hasattr(cb, "_is_completer_popup_open") and cb._is_completer_popup_open():
+                return True
+            if cb.hasFocus() and isinstance(cb, SuggestionComboBox):
                 return True
         return False
 

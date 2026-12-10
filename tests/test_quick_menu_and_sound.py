@@ -58,12 +58,23 @@ def test_quick_menu_2row_layout_and_row2_dropdown_overrides(app, monkeypatch, tm
         assert overlay.action_bar.btn_lens.parent() is overlay.action_bar._row2_widget
 
         # Select specific dropdown values -> test swap languages -> merged into task_context
+        from screen_translate.ui.widgets.suggestion_combo import SuggestionComboBox
+
         cb_ocr = overlay.action_bar.cb_ocr_engine
         cb_src = overlay.action_bar.cb_source_lang
         cb_tgt = overlay.action_bar.cb_target_lang
+        assert isinstance(cb_src, SuggestionComboBox)
+        assert isinstance(cb_tgt, SuggestionComboBox)
+        assert cb_src.completer() is not None and cb_tgt.completer() is not None
         cb_ocr.setCurrentIndex(cb_ocr.findData("PaddleOCR"))
-        cb_src.setCurrentIndex(cb_src.findData("ja"))
-        cb_tgt.setCurrentIndex(cb_tgt.findData("id"))
+        # Typing into the searchable Quick Menu combo commits selection and updates overrides
+        cb_src.setText("Japanese")
+        cb_src._onReturnPressed()
+        assert cb_src.currentData() == "ja"
+        assert overlay.action_bar._dropdown_overrides["source_lang"] == "ja"
+        cb_tgt.setText("Indonesian")
+        cb_tgt._onReturnPressed()
+        assert cb_tgt.currentData() == "id"
 
         # Clicking Swap flips From (ja) and To (id)
         overlay.action_bar.btn_swap_languages.click()
