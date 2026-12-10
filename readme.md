@@ -1,7 +1,7 @@
 <!-- markdownlint-disable MD029 MD041 MD036 MD056 MD033 -->
 
 <p align="center">
-    <img src="https://raw.github.com/Dadangdut33/Screen-Translate/main/assets/logo.png" width="250px" alt="Screen Translate Logo">
+    <img src="https://raw.github.com/Dadangdut33/Screen-Translate/master/assets/logo.png" width="250px" alt="Screen Translate Logo">
 </p>
 
 <h1 align="center"> Screen Translate - An Easy to Use OCR Translator </h1>

@@ -145,17 +145,25 @@ def generate_release_notes(
         )
 
     sums_lines = [f"{item['sha256']}  {item['name']}" for item in staged]
-    (assets_root / "SHA256SUMS").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+    (assets_root / "SHA256SUMS").write_text(
+        "\n".join(sums_lines) + "\n", encoding="utf-8"
+    )
 
     prev_tag = _previous_tag(tag)
-    commit_range = f"{prev_tag}..{tag}" if prev_tag and prev_tag != tag else "HEAD~20..HEAD"
+    commit_range = (
+        f"{prev_tag}..{tag}" if prev_tag and prev_tag != tag else "HEAD~20..HEAD"
+    )
     raw_commits = _git("log", "--no-merges", "--format=%s", commit_range)
     commits = [
         ln
         for ln in raw_commits.splitlines()
         if ln.strip() and not re.match(r"^bump version to\s", ln.strip(), re.IGNORECASE)
     ]
-    changelog = "\n".join(_commit_bullet(c) for c in commits) if commits else "- No changelog entries were found."
+    changelog = (
+        "\n".join(_commit_bullet(c) for c in commits)
+        if commits
+        else "- No changelog entries were found."
+    )
 
     lines: list[str] = [
         f"# Release {tag}",
@@ -166,7 +174,7 @@ def generate_release_notes(
         "",
         f"## Downloads — {tag}",
         "",
-        f"> Built automatically via [GitHub Actions](https://github.com/{repository}/blob/main/.github/workflows/build.yml).",
+        f"> Built automatically via [GitHub Actions](https://github.com/{repository}/blob/master/.github/workflows/build.yml).",
         "",
         "[![Download Screen Translate](https://a.fsdn.com/con/app/sf-download-button)](https://sourceforge.net/projects/screen-translate/files/latest/download)",
         "",
@@ -223,11 +231,15 @@ def generate_release_notes(
         for item in sorted(items, key=lambda x: str(x["name"])):
             fname = str(item["name"])
             dl_url = f"https://github.com/{repository}/releases/download/{quote(tag)}/{quote(fname)}"
-            lines.append(f"| [{fname}]({dl_url}) | {_human_size(int(item['size']))} | `{item['sha256']}` |")
+            lines.append(
+                f"| [{fname}]({dl_url}) | {_human_size(int(item['size']))} | `{item['sha256']}` |"
+            )
         lines.append("")
 
     if prev_tag and prev_tag != tag:
-        lines.append(f"**Full Changelog**: https://github.com/{repository}/compare/{prev_tag}...{tag}")
+        lines.append(
+            f"**Full Changelog**: https://github.com/{repository}/compare/{prev_tag}...{tag}"
+        )
         lines.append("")
 
     notes_path.write_text("\n".join(lines), encoding="utf-8")
@@ -242,7 +254,9 @@ def main(argv: list[str]) -> int:
         )
         return 1
     _, tag, repository, artifacts_dir, output_dir = argv
-    notes_path = generate_release_notes(tag, repository, Path(artifacts_dir), Path(output_dir))
+    notes_path = generate_release_notes(
+        tag, repository, Path(artifacts_dir), Path(output_dir)
+    )
     print(f"Generated draft release notes at {notes_path}")
     return 0
 
