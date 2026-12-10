@@ -49,12 +49,15 @@ from screen_translate.ui.hotkeys import (
     SNIP_BUTTON_COLOR_PRESETS,
     SNIP_FG_COLOR_PRESETS,
     SNIP_MENU_ACTIONS,
+    SNIP_MENU_CONTROL_IDS,
+    SNIP_MENU_MAX_ROWS,
     binding_task_settings,
     default_icon_for_action,
     default_task_settings,
     normalize_binding,
     normalize_ipc_name,
     normalize_snip_menu_item,
+    normalize_snip_menu_row,
     normalize_task_settings,
     populate_grouped_hotkey_action_combo,
     populate_grouped_snip_action_combo,
@@ -289,9 +292,9 @@ class HotkeyTaskDialog(QDialog):
             self._chk_show_text.setChecked(bool(self._binding.get("show_text", True)))
 
             self._cb_menu_row = ComboBox(page)
-            self._cb_menu_row.addItem("Row 1", userData=1)
-            self._cb_menu_row.addItem("Row 2", userData=2)
-            row_val = 2 if str(self._binding.get("row", 1)).strip() == "2" else 1
+            for r_num in range(1, SNIP_MENU_MAX_ROWS + 1):
+                self._cb_menu_row.addItem(f"Row {r_num}", userData=r_num)
+            row_val = normalize_snip_menu_row(self._binding.get("row", 1))
             self._cb_menu_row.setCurrentIndex(max(0, self._cb_menu_row.findData(row_val)))
 
             form.addRow("Action:", self._cb_menu_action)
@@ -860,7 +863,9 @@ class HotkeyTaskDialog(QDialog):
             if self._cb_menu_action is not None
             else ""
         )
-        supports_workflow = not (self._for_menu_item and menu_action in {"reselect", "cancel"})
+        supports_workflow = not (
+            self._for_menu_item and menu_action in ({"reselect", "cancel"} | SNIP_MENU_CONTROL_IDS)
+        )
         self._chk_override_after.setEnabled(supports_workflow)
         after_on = supports_workflow and self._chk_override_after.isChecked()
         self._after_box.setEnabled(after_on)
@@ -1037,9 +1042,9 @@ class HotkeyTaskDialog(QDialog):
                 else bool(self._binding.get("show_text", True))
             ),
             "row": (
-                int(self._cb_menu_row.currentData() or 1)
+                normalize_snip_menu_row(self._cb_menu_row.currentData())
                 if self._cb_menu_row is not None
-                else (2 if str(self._binding.get("row", 1)).strip() == "2" else 1)
+                else normalize_snip_menu_row(self._binding.get("row", 1))
             ),
             "enabled": bool(self._binding.get("enabled", True)),
             "button_color": self._button_color,

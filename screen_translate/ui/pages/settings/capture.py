@@ -233,6 +233,16 @@ def build_capture_page(dialog: Any) -> QWidget:
                 ),
                 parent=grp_overlay,
             ),
+            make_switch_setting_card(
+                icon=load_qta_icon("mdi6.mouse-off"),
+                title="Click-through (pass clicks through)",
+                content="Pass mouse clicks through the capture frame to windows underneath while keeping the floating action bar clickable.",
+                checked=bool(dialog.s.get("capture_window_click_through", False)),
+                on_changed=lambda value: _set_capture_bool(
+                    dialog, "capture_window_click_through", value
+                ),
+                parent=grp_overlay,
+            ),
             WidgetSettingCard(
                 load_qta_icon("mdi6.opacity"),
                 "Idle fill opacity",

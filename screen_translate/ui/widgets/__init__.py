@@ -1,5 +1,12 @@
 """Reusable UI widgets."""
 
+from .changelog_dialog import (
+    ChangelogDialog,
+    load_changelog_text,
+    mark_changelog_seen,
+    parse_changelog_sections,
+    should_show_update_changelog,
+)
 from .dictionary_text_edit import DictionaryTextEdit
 from .icon_picker import IconPickerButton, IconPickerDialog, IconPickerToolButton
 from .icons import load_colored_qta_icon, load_qta_icon
@@ -19,6 +26,7 @@ from .setting_cards import (
 from .suggestion_combo import SuggestionComboBox
 
 __all__ = [
+    "ChangelogDialog",
     "DictionaryTextEdit",
     "IconPickerButton",
     "IconPickerDialog",
@@ -31,8 +39,12 @@ __all__ = [
     "SettingsCardGroup",
     "SuggestionComboBox",
     "WidgetSettingCard",
+    "load_changelog_text",
     "load_colored_qta_icon",
     "load_qta_icon",
     "make_row_widget",
     "make_switch_setting_card",
+    "mark_changelog_seen",
+    "parse_changelog_sections",
+    "should_show_update_changelog",
 ]

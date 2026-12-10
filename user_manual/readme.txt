@@ -8,4 +8,4 @@ Readme File
 
 # Changelog
 
-https://github.com/Dadangdut33/Screen-Translate/blob/master/user_manual/Changelog.txt
+https://github.com/Dadangdut33/Screen-Translate/blob/master/screen_translate/assets/Changelog.txt

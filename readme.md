@@ -421,7 +421,7 @@ Project guidance for coding agents lives in [AGENTS.md](AGENTS.md), with imports
   - **Windows**: [Inno Setup](https://jrsoftware.org/isdl.php) script at [`packaging/windows/screen_translate.iss`](packaging/windows/screen_translate.iss).
   - **macOS / Linux**: `.dmg` and `.deb` packaging steps are defined in [`.github/workflows/build.yml`](.github/workflows/build.yml).
 - **Bumping version & changelog**:
-  Use [`scripts/bump_version.py`](scripts/bump_version.py) to update `pyproject.toml`, `version.txt`, `packaging/windows/screen_translate.iss`, `user_manual/Changelog.txt`, and `uv.lock` together:
+  Use [`scripts/bump_version.py`](scripts/bump_version.py) to update `pyproject.toml`, `version.txt`, `packaging/windows/screen_translate.iss`, `screen_translate/assets/Changelog.txt`, and `uv.lock` together:
   ```bash
   uv run python scripts/bump_version.py patch --dry-run          # Preview next patch bump
   uv run python scripts/bump_version.py patch --title "Bug Fixes"
@@ -445,5 +445,5 @@ Also feel free to contribute to the project by submitting a pull request — whe
 
 # Other
 
-- **Changelog**: See [Changelog](user_manual/Changelog.txt) for version-by-version release notes.
+- **Changelog**: See [Changelog](screen_translate/assets/Changelog.txt) for version-by-version release notes.
 - Check out my other similar project called [Speech Translate](https://github.com/Dadangdut33/Speech-Translate/) — a real-time speech transcription and translation app powered by OpenAI's Whisper model.

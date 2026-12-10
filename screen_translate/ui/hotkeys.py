@@ -237,7 +237,8 @@ def populate_grouped_snip_action_combo(
 
     combo.clear()
     groups: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
-        ("Built-in Actions", SNIP_MENU_ACTIONS),
+        ("Built-in Actions", _BUILTIN_SNIP_ACTIONS),
+        ("Quick Controls", SNIP_MENU_CONTROLS),
     )
     for group_title, entries in groups:
         combo.addItem(f"— {group_title} —", userData=None)
@@ -293,10 +294,24 @@ AFTER_CAPTURE_ACTIONS: tuple[tuple[str, str], ...] = (
     ("save_image", "Save Image…"),
 )
 
-SNIP_MENU_ACTIONS: tuple[tuple[str, str], ...] = (
+_BUILTIN_SNIP_ACTIONS: tuple[tuple[str, str], ...] = (
     *AFTER_CAPTURE_ACTIONS,
     ("reselect", "Reselect area"),
     ("cancel", "Cancel"),
+)
+
+SNIP_MENU_CONTROLS: tuple[tuple[str, str], ...] = (
+    ("source_lang_picker", "Language From (Dropdown)"),
+    ("swap_languages", "Switch Languages (From ↔ To)"),
+    ("target_lang_picker", "Language To (Dropdown)"),
+    ("ocr_engine_picker", "OCR Engine (Picker)"),
+)
+
+SNIP_MENU_CONTROL_IDS: set[str] = {aid for aid, _label in SNIP_MENU_CONTROLS}
+
+SNIP_MENU_ACTIONS: tuple[tuple[str, str], ...] = (
+    *_BUILTIN_SNIP_ACTIONS,
+    *SNIP_MENU_CONTROLS,
 )
 
 DEFAULT_ACTION_ICONS: dict[str, str] = {
@@ -329,6 +344,10 @@ DEFAULT_ACTION_ICONS: dict[str, str] = {
     "save_image": "mdi6.content-save-outline",
     "reselect": "mdi6.selection-drag",
     "cancel": "mdi6.close",
+    "source_lang_picker": "mdi6.translate",
+    "swap_languages": "mdi6.swap-horizontal",
+    "target_lang_picker": "mdi6.translate",
+    "ocr_engine_picker": "mdi6.text-recognition",
 }
 
 TRI_STATE_VALUES: tuple[str, ...] = ("default", "yes", "no")
@@ -756,6 +775,18 @@ def resolve_snip_item_colors(
     return bg_hex, icon_hex, text_hex
 
 
+SNIP_MENU_MAX_ROWS = 7
+
+
+def normalize_snip_menu_row(raw: object) -> int:
+    """Normalize a Quick Menu row number into ``1..SNIP_MENU_MAX_ROWS``."""
+    try:
+        val = int(str(raw if raw is not None else 1).strip())
+    except (TypeError, ValueError):
+        return 1
+    return max(1, min(SNIP_MENU_MAX_ROWS, val))
+
+
 def normalize_snip_menu_item(entry: dict[str, Any]) -> dict[str, Any] | None:
     """Validate and normalize one snip quick-menu item."""
     action = str(entry.get("action", "")).strip()
@@ -766,7 +797,7 @@ def normalize_snip_menu_item(entry: dict[str, Any]) -> dict[str, Any] | None:
     if not label:
         label = action_label(action)
     icon = str(entry.get("icon", "") or "").strip() or default_icon_for_action(action)
-    row_val = 2 if str(entry.get("row", 1)).strip() == "2" else 1
+    row_val = normalize_snip_menu_row(entry.get("row", 1))
     item: dict[str, Any] = {
         "id": item_id,
         "label": label,

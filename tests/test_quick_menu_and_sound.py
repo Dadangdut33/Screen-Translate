@@ -21,16 +21,15 @@ from screen_translate.ui.pages.settings_page import SettingsPage
 
 
 def test_quick_menu_2row_layout_and_row2_dropdown_overrides(app, monkeypatch, tmp_path):
+    from qfluentwidgets import PushButton, TransparentToolButton
+
     monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
     monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
     settings = SettingsManager()
     settings.set("snip_menu_max_rows", 2)
-    settings.set("snip_menu_show_ocr_dropdown", True)
-    settings.set("snip_menu_show_source_lang_dropdown", True)
-    settings.set("snip_menu_show_target_lang_dropdown", True)
 
     items = hotkeys.load_snip_menu_items(settings)
-    items[1]["row"] = 2  # Place lens on Row 2 alongside dropdowns
+    items[1]["row"] = 2  # Place lens on Row 2 alongside quick controls
     hotkeys.save_snip_menu_items(settings, items)
 
     ctrl = AppController(settings)
@@ -47,19 +46,29 @@ def test_quick_menu_2row_layout_and_row2_dropdown_overrides(app, monkeypatch, tm
     try:
         overlay.action_bar.rebuild_actions()
         assert overlay.action_bar._row2_widget.isHidden() is False
+        assert overlay.action_bar._hsep.isHidden() is False
         assert overlay.action_bar.cb_ocr_engine is not None
+        assert overlay.action_bar.btn_ocr_picker is not None
+        assert isinstance(overlay.action_bar.btn_ocr_picker, TransparentToolButton)
         assert overlay.action_bar.cb_source_lang is not None
         assert overlay.action_bar.cb_target_lang is not None
+        assert overlay.action_bar.btn_swap_languages is not None
+        assert isinstance(overlay.action_bar.btn_swap_languages, TransparentToolButton)
         assert overlay.action_bar.btn_lens is not None
         assert overlay.action_bar.btn_lens.parent() is overlay.action_bar._row2_widget
 
-        # Select specific dropdown values -> merged into task_context when clicking action
+        # Select specific dropdown values -> test swap languages -> merged into task_context
         cb_ocr = overlay.action_bar.cb_ocr_engine
         cb_src = overlay.action_bar.cb_source_lang
         cb_tgt = overlay.action_bar.cb_target_lang
         cb_ocr.setCurrentIndex(cb_ocr.findData("PaddleOCR"))
         cb_src.setCurrentIndex(cb_src.findData("ja"))
         cb_tgt.setCurrentIndex(cb_tgt.findData("id"))
+
+        # Clicking Swap flips From (ja) and To (id)
+        overlay.action_bar.btn_swap_languages.click()
+        assert cb_src.currentData() == "id"
+        assert cb_tgt.currentData() == "ja"
 
         from PyQt6.QtCore import QPoint
 
@@ -71,15 +80,42 @@ def test_quick_menu_2row_layout_and_row2_dropdown_overrides(app, monkeypatch, tm
         assert ctx is not None
         assert ctx["override_languages"] is True
         assert ctx["ocr_engine"] == "PaddleOCR"
-        assert ctx["source_lang"] == "ja"
-        assert ctx["target_lang"] == "id"
+        assert ctx["source_lang"] == "id"
+        assert ctx["target_lang"] == "ja"
 
-        # Switching to 1 row hides Row 2 widget and dropdowns
-        settings.set("snip_menu_max_rows", 1)
+        # Enabling show_text on Row 2 controls switches them to labeled buttons / labeled pickers
+        custom_items = hotkeys.load_snip_menu_items(settings)
+        for entry in custom_items:
+            if entry["action"] in {"swap_languages", "ocr_engine_picker", "source_lang_picker"}:
+                entry["show_text"] = True
+        hotkeys.save_snip_menu_items(settings, custom_items)
+        overlay.action_bar.rebuild_actions()
+        assert isinstance(overlay.action_bar.btn_swap_languages, PushButton)
+        assert isinstance(overlay.action_bar.btn_ocr_picker, PushButton)
+
+        # Assigning an item to Row 7 renders it dynamically in row 7
+        row7_items = hotkeys.load_snip_menu_items(settings)
+        row7_items[2]["row"] = 7
+        hotkeys.save_snip_menu_items(settings, row7_items)
+        overlay.action_bar.rebuild_actions()
+        assert overlay.action_bar._row_widgets[7].isHidden() is False
+        assert overlay.action_bar._row_widgets[3].isHidden() is True
+        assert overlay.action_bar.btn_grab_result is not None
+        assert overlay.action_bar.btn_grab_result.parent() is overlay.action_bar._row_widgets[7]
+
+        # Moving all enabled items to Row 1 dynamically collapses extra rows and dividers
+        single_row_items = [
+            {**entry, "row": 1}
+            for entry in hotkeys.load_snip_menu_items(settings)
+            if entry["action"] not in {"source_lang_picker", "swap_languages", "target_lang_picker", "ocr_engine_picker", "lens"}
+        ]
+        hotkeys.save_snip_menu_items(settings, single_row_items)
         overlay.action_bar.rebuild_actions()
         assert overlay.action_bar._row2_widget.isHidden() is True
+        assert overlay.action_bar._hsep.isHidden() is True
+        assert overlay.action_bar._row_widgets[7].isHidden() is True
         assert overlay.action_bar.cb_ocr_engine is None
-        assert overlay.action_bar.btn_lens.parent() is overlay.action_bar._row1_widget
+        assert overlay.action_bar.btn_lens is None
     finally:
         overlay.cancel()
         overlay.deleteLater()
@@ -235,3 +271,173 @@ def test_controller_plays_sound_on_actions_and_respects_live_suppression(app, mo
         ctrl.deleteLater()
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         app.processEvents()
+
+
+def test_changelog_modal_once_after_update_and_general_button(app, monkeypatch, tmp_path):
+    from screen_translate.ui.pages.settings import general as general_settings
+    from screen_translate.ui.widgets import (
+        ChangelogDialog,
+        load_changelog_text,
+        mark_changelog_seen,
+        parse_changelog_sections,
+        should_show_update_changelog,
+    )
+
+    raw_text = load_changelog_text()
+    sections = parse_changelog_sections(raw_text)
+    assert sections and sections[0][0].startswith("V3.0.")
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    settings = SettingsManager()
+
+    # Fresh install -> silently records current version without competing with onboarding
+    assert should_show_update_changelog(settings, "3.0.1") is False
+    assert settings.get("last_seen_changelog_version") == "3.0.1"
+
+    # Existing user upgrading (seen version differs or empty with onboarding already completed)
+    settings.set("ocr_onboarding_completed", True)
+    settings.set("last_seen_changelog_version", "3.0.0")
+    assert should_show_update_changelog(settings, "3.0.1") is True
+    mark_changelog_seen(settings, "3.0.1")
+    assert should_show_update_changelog(settings, "3.0.1") is False
+
+    # Upgraded legacy install (empty last_seen, onboarding done) -> shows once
+    settings.set("last_seen_changelog_version", "")
+    assert should_show_update_changelog(settings, "3.0.1") is True
+    mark_changelog_seen(settings, "3.0.1")
+    assert should_show_update_changelog(settings, "3.0.1") is False
+
+    dlg = ChangelogDialog(updated_mode=True, current_version="3.0.1")
+    try:
+        assert "3.0.1" in dlg.windowTitle()
+        assert "V3.0.1" in dlg.browser.toPlainText()
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+
+    mock_dialog = Mock()
+    monkeypatch.setattr(general_settings, "ChangelogDialog", lambda *a, **kw: mock_dialog)
+    dialog_ns = SimpleNamespace(
+        s=settings,
+        controller=SimpleNamespace(settings=settings, main_window=None, reopen_onboarding=Mock()),
+    )
+    gen_page = general_settings.build_general_page(dialog_ns)
+    try:
+        from qfluentwidgets import PushButton
+
+        btn = gen_page.findChild(PushButton, "btn_view_changelog_general")
+        assert btn is not None
+        btn.click()
+        mock_dialog.exec.assert_called_once()
+    finally:
+        gen_page.deleteLater()
+        app.processEvents()
+
+
+def test_onboarding_ready_page_includes_sound_feedback_switch(app, monkeypatch, tmp_path):
+    from screen_translate.ui.windows.ocr_onboarding import OCROnboardingWindow
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
+    ctrl = AppController(SettingsManager())
+    win = OCROnboardingWindow(ctrl)
+    try:
+        win._open_ready_page()
+        app.processEvents()
+        assert win._sw_sound_feedback.isChecked() is True
+        win._sw_sound_feedback.setChecked(False)
+        assert ctrl.settings.get("sound_feedback_enabled") is False
+        win._sw_sound_feedback.setChecked(True)
+        assert ctrl.settings.get("sound_feedback_enabled") is True
+    finally:
+        win.close()
+        win.deleteLater()
+        ctrl.ocr._closed = True
+        ctrl.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
+def test_default_quick_menu_row2_order_and_capture_click_through_and_table_hover(app, monkeypatch, tmp_path):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QHBoxLayout, QWidget
+    from qfluentwidgets import LineEdit, TableWidget
+
+    from screen_translate.ui.theme.utils import install_table_cell_hover_fix
+    from screen_translate.ui.windows.capture_window import CaptureWindow
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
+    settings = SettingsManager()
+
+    # 1. Verify default Quick Menu Row 1 & Row 2 item placement and order
+    defaults = hotkeys.load_snip_menu_items(settings)
+    row1 = [e["action"] for e in defaults if e["row"] == 1]
+    row2 = [e["action"] for e in defaults if e["row"] == 2]
+    assert row1 == ["translate", "lens", "grab_result", "ocr_only"]
+    assert row2 == [
+        "ocr_engine_picker",
+        "source_lang_picker",
+        "swap_languages",
+        "target_lang_picker",
+        "copy_image",
+        "save_image",
+        "reselect",
+        "cancel",
+    ]
+
+    # 2. Verify CaptureWindow click-through toggle and floating controls bar visibility
+    ctrl = AppController(settings)
+    cap = CaptureWindow(ctrl)
+    try:
+        cap.show()
+        app.processEvents()
+        assert cap.is_click_through() is False
+        assert cap.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents) is False
+
+        cap.set_click_through(True)
+        app.processEvents()
+        assert settings.get("capture_window_click_through") is True
+        assert cap.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents) is True
+        assert cap._btn_click_through.isChecked() is True
+        assert cap._controls_bar.isHidden() is False
+        assert cap._size_grip.isHidden() is True
+
+        cap.set_click_through(False)
+        app.processEvents()
+        assert settings.get("capture_window_click_through") is False
+        assert cap.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents) is False
+    finally:
+        cap.close()
+        cap.deleteLater()
+        ctrl.ocr._closed = True
+        ctrl.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+    # 3. Verify install_table_cell_hover_fix sets hoverRow when hovering an embedded LineEdit
+    install_table_cell_hover_fix()
+    tbl = TableWidget()
+    try:
+        tbl.setRowCount(2)
+        tbl.setColumnCount(1)
+        tbl.setRowHeight(0, 40)
+        tbl.setRowHeight(1, 40)
+        wrap = QWidget(tbl)
+        hl = QHBoxLayout(wrap)
+        hl.setContentsMargins(2, 2, 2, 2)
+        edit = LineEdit(wrap)
+        hl.addWidget(edit)
+        tbl.setCellWidget(1, 0, wrap)
+        tbl.resize(300, 140)
+        tbl.show()
+        app.processEvents()
+
+        QApplication.sendEvent(edit, QEvent(QEvent.Type.Enter))
+        assert tbl.delegate.hoverRow == 1
+    finally:
+        tbl.close()
+        tbl.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+

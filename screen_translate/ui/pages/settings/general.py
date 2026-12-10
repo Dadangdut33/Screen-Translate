@@ -33,6 +33,7 @@ from screen_translate.ui.pages.settings.translation_sections.shared import (
     paths_equivalent,
 )
 from screen_translate.ui.widgets import (
+    ChangelogDialog,
     SettingsCardGroup,
     WidgetSettingCard,
     load_qta_icon,
@@ -83,6 +84,21 @@ def build_general_page(dialog: Any) -> QWidget:
             "Setup & onboarding wizard",
             "Reopen the guided setup wizard to pick an OCR engine and configure keybinds.",
             redo_onboarding,
+            grp_app,
+        )
+    )
+    view_changelog = PushButton("View Changelog…")
+    view_changelog.setObjectName("btn_view_changelog_general")
+    view_changelog.setIcon(load_qta_icon("mdi6.text-box-outline"))
+    view_changelog.clicked.connect(
+        lambda: ChangelogDialog(w.window(), updated_mode=False).exec()
+    )
+    grp_app.addSettingCard(
+        WidgetSettingCard(
+            load_qta_icon("mdi6.text-box-outline"),
+            "Changelog",
+            "View recent release notes and version history from Changelog.txt.",
+            view_changelog,
             grp_app,
         )
     )

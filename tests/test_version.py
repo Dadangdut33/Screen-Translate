@@ -39,7 +39,7 @@ def test_bump_version_resolve_and_update_files(tmp_path) -> None:
     iss_path = tmp_path / "packaging" / "windows" / "screen_translate.iss"
     iss_path.parent.mkdir(parents=True)
     iss_path.write_text('#ifndef AppVersion\n  #define AppVersion "3.0.1"\n#endif\n', encoding="utf-8")
-    changelog_path = tmp_path / "user_manual" / "Changelog.txt"
+    changelog_path = tmp_path / "screen_translate" / "assets" / "Changelog.txt"
     changelog_path.parent.mkdir(parents=True)
     changelog_path.write_text(
         "# Changelog\nLatest V3.0.1\n\n[V3.0.1 Old]\n- Old note\n",

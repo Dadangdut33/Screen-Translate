@@ -6,7 +6,7 @@ import copy
 from typing import Any
 
 from PyQt6.QtCore import QEvent, QObject, QSize, Qt
-from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PyQt6.QtGui import QColor, QIcon, QMouseEvent, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QColorDialog,
@@ -21,13 +21,11 @@ from PyQt6.QtWidgets import (
 )
 from qfluentwidgets import (
     BodyLabel,
-    CardWidget,
     CheckBox,
     ComboBox,
     LineEdit,
     PrimaryPushButton,
     PushButton,
-    StrongBodyLabel,
     TableWidget,
     ToolButton,
     isDarkTheme,
@@ -35,15 +33,17 @@ from qfluentwidgets import (
     themeColor,
 )
 
-from screen_translate.config.settings import DEFAULTS
 from screen_translate.ui.hotkeys import (
     SNIP_BUTTON_COLOR_PRESETS,
     SNIP_FG_COLOR_PRESETS,
+    SNIP_MENU_CONTROL_IDS,
+    SNIP_MENU_MAX_ROWS,
     color_choice_label,
     default_icon_for_action,
     default_snip_menu_items,
     load_snip_menu_items,
     normalize_snip_menu_item,
+    normalize_snip_menu_row,
     populate_grouped_snip_action_combo,
     resolve_snip_item_colors,
     save_snip_menu_items,
@@ -277,6 +277,76 @@ class SnipMenuItemAddDialog(HotkeyTaskDialog):
         return self.result_menu_item()
 
 
+class _RowDragHandle(QLabel):
+    """Drag grabber handle cell widget for reordering Quick Menu rows."""
+
+    def __init__(self, editor: SnipMenuEditorWidget, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._editor = editor
+        self._drag_start_row: int | None = None
+        self._last_hover_row: int | None = None
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setFixedSize(26, 34)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setToolTip("Drag to reorder position")
+        self.setPixmap(load_qta_icon("mdi6.drag-vertical").pixmap(16, 16))
+
+    def _current_row(self) -> int | None:
+        table = self._editor.table
+        for row in range(table.rowCount()):
+            if table.cellWidget(row, 0) is self:
+                return row
+        return None
+
+    def _target_row_for_event(self, event: QMouseEvent) -> int | None:
+        table = self._editor.table
+        vp = table.viewport()
+        vp_pos = vp.mapFromGlobal(event.globalPosition().toPoint())
+        row = table.rowAt(vp_pos.y())
+        if 0 <= row < table.rowCount():
+            return row
+        if vp_pos.y() < 0 and table.rowCount() > 0:
+            return 0
+        if vp_pos.y() >= vp.height() and table.rowCount() > 0:
+            return table.rowCount() - 1
+        return self._last_hover_row
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton:
+            row = self._current_row()
+            if row is not None:
+                self._drag_start_row = row
+                self._last_hover_row = row
+                self._editor.table.selectRow(row)
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if self._drag_start_row is not None:
+            target = self._target_row_for_event(event)
+            if target is not None and target != self._last_hover_row:
+                self._last_hover_row = target
+                self._editor.table.selectRow(target)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if self._drag_start_row is not None and event.button() == Qt.MouseButton.LeftButton:
+            src_row = self._drag_start_row
+            target = self._target_row_for_event(event)
+            self._drag_start_row = None
+            self._last_hover_row = None
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            if target is not None and target != src_row:
+                self._editor.move_row(src_row, target)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
 class SnipMenuEditorWidget(QWidget):
     """Customizable Snip Quick Task Menu editor."""
 
@@ -303,48 +373,11 @@ class SnipMenuEditorWidget(QWidget):
         layout.setSpacing(10)
 
         hint = BodyLabel(
-            "Customize the buttons shown after selecting a snip area: toggle visibility, assign rows (max 2), add Row 2 dropdowns, rename labels, pick custom icons, or attach workflow overrides.",
+            "Customize Quick Menu actions and controls: drag the handle to reorder, toggle visibility, assign rows (1-7), rename labels, pick custom icons, or attach workflow overrides.",
             self,
         )
         hint.setWordWrap(True)
         layout.addWidget(hint)
-
-        layout_card = CardWidget(self)
-        card_vl = QVBoxLayout(layout_card)
-        card_vl.setContentsMargins(12, 10, 12, 10)
-        card_vl.setSpacing(6)
-
-        row_top = QHBoxLayout()
-        row_top.setSpacing(8)
-        row_top.addWidget(StrongBodyLabel("Quick Menu Rows:", layout_card))
-        self.cb_max_rows = ComboBox(layout_card)
-        self.cb_max_rows.setObjectName("snip_menu_max_rows_combo")
-        self.cb_max_rows.addItem("1 Row", userData=1)
-        self.cb_max_rows.addItem("2 Rows (Max)", userData=2)
-        self.cb_max_rows.currentIndexChanged.connect(self._on_layout_options_changed)
-        row_top.addWidget(self.cb_max_rows)
-        row_top.addStretch(1)
-        card_vl.addLayout(row_top)
-
-        row_dd = QHBoxLayout()
-        row_dd.setSpacing(12)
-        row_dd.addWidget(BodyLabel("Row 2 Dropdowns:", layout_card))
-        self.chk_show_ocr_dropdown = CheckBox("OCR Engine", layout_card)
-        self.chk_show_ocr_dropdown.setObjectName("snip_menu_chk_ocr_dropdown")
-        self.chk_show_source_dropdown = CheckBox("Language From", layout_card)
-        self.chk_show_source_dropdown.setObjectName("snip_menu_chk_source_dropdown")
-        self.chk_show_target_dropdown = CheckBox("Language To", layout_card)
-        self.chk_show_target_dropdown.setObjectName("snip_menu_chk_target_dropdown")
-        for chk in (
-            self.chk_show_ocr_dropdown,
-            self.chk_show_source_dropdown,
-            self.chk_show_target_dropdown,
-        ):
-            chk.toggled.connect(self._on_layout_options_changed)
-            row_dd.addWidget(chk)
-        row_dd.addStretch(1)
-        card_vl.addLayout(row_dd)
-        layout.addWidget(layout_card)
 
         toolbar = QHBoxLayout()
         toolbar.setContentsMargins(0, 0, 0, 0)
@@ -404,9 +437,9 @@ class SnipMenuEditorWidget(QWidget):
         self.table.setObjectName("snip_menu_editor_table")
         self.table.setBorderVisible(True)
         self.table.setBorderRadius(8)
-        self.table.setColumnCount(9)
+        self.table.setColumnCount(10)
         self.table.setHorizontalHeaderLabels(
-            ["On", "Icon", "Label", "Action", "Row", "Text", "Colors", "Workflow", ""]
+            ["", "On", "Icon", "Label", "Action", "Row", "Text", "Colors", "Workflow", ""]
         )
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(TableWidget.SelectionBehavior.SelectRows)
@@ -415,19 +448,21 @@ class SnipMenuEditorWidget(QWidget):
         self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         header = self.table.horizontalHeader()
         header.setStretchLastSection(False)
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(1, 56)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(0, 30)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(2, 56)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(7, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(8, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.setColumnWidth(2, 160)
-        self.table.setColumnWidth(3, 210)
-        self.table.setMinimumHeight(300)
+        header.setSectionResizeMode(9, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setColumnWidth(3, 150)
+        self.table.setColumnWidth(4, 210)
+        self.table.setMinimumHeight(320)
         self.table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.table.itemSelectionChanged.connect(self._sync_toolbar_buttons)
         self.table.cellDoubleClicked.connect(lambda row, _col: self.edit_item_at(row))
@@ -461,73 +496,21 @@ class SnipMenuEditorWidget(QWidget):
         viewport_w = self.table.viewport().width()
         if viewport_w <= 0:
             return
-        fixed_cols = sum(self.table.columnWidth(c) for c in (0, 1, 4, 5, 6, 7, 8))
-        min_label = 160
+        fixed_cols = sum(self.table.columnWidth(c) for c in (0, 1, 2, 5, 6, 7, 8, 9))
+        min_label = 150
         min_action = 210
         remaining = viewport_w - fixed_cols
         if remaining <= min_label + min_action:
-            self.table.setColumnWidth(2, min_label)
-            self.table.setColumnWidth(3, min_action)
+            self.table.setColumnWidth(3, min_label)
+            self.table.setColumnWidth(4, min_action)
         else:
             extra = remaining - (min_label + min_action)
             label_extra = extra // 2
             action_extra = extra - label_extra
-            self.table.setColumnWidth(2, min_label + label_extra)
-            self.table.setColumnWidth(3, min_action + action_extra)
-
-    def _load_layout_options_from_settings(self) -> None:
-        self._loading = True
-        try:
-            max_rows = 2 if int(self.s.get("snip_menu_max_rows", 2)) >= 2 else 1
-            idx = self.cb_max_rows.findData(max_rows)
-            self.cb_max_rows.setCurrentIndex(max(0, idx))
-            self.chk_show_ocr_dropdown.setChecked(
-                bool(self.s.get("snip_menu_show_ocr_dropdown", True))
-            )
-            self.chk_show_source_dropdown.setChecked(
-                bool(self.s.get("snip_menu_show_source_lang_dropdown", True))
-            )
-            self.chk_show_target_dropdown.setChecked(
-                bool(self.s.get("snip_menu_show_target_lang_dropdown", True))
-            )
-        finally:
-            self._loading = False
-        self._sync_row2_controls_enabled()
-
-    def _sync_row2_controls_enabled(self) -> None:
-        allow_row2 = int(self.cb_max_rows.currentData() or 2) >= 2
-        for chk in (
-            self.chk_show_ocr_dropdown,
-            self.chk_show_source_dropdown,
-            self.chk_show_target_dropdown,
-        ):
-            chk.setEnabled(allow_row2)
-        for row in range(self.table.rowCount()):
-            cb_row = self.table.cellWidget(row, 4)
-            if isinstance(cb_row, ComboBox):
-                cb_row.setEnabled(allow_row2)
-
-    def _on_layout_options_changed(self, *_args: object) -> None:
-        self._sync_row2_controls_enabled()
-        if self._loading or not self._auto_save:
-            return
-        self._save_layout_options()
-
-    def _save_layout_options(self) -> None:
-        max_rows = 2 if int(self.cb_max_rows.currentData() or 2) >= 2 else 1
-        self.s.set("snip_menu_max_rows", max_rows)
-        self.s.set("snip_menu_show_ocr_dropdown", self.chk_show_ocr_dropdown.isChecked())
-        self.s.set(
-            "snip_menu_show_source_lang_dropdown",
-            self.chk_show_source_dropdown.isChecked(),
-        )
-        self.s.set(
-            "snip_menu_show_target_lang_dropdown",
-            self.chk_show_target_dropdown.isChecked(),
-        )
+            self.table.setColumnWidth(3, min_label + label_extra)
+            self.table.setColumnWidth(4, min_action + action_extra)
 
     def reload_from_settings(self, *, select_row: int = 0) -> None:
-        self._load_layout_options_from_settings()
         self._items = load_snip_menu_items(self.s)
         self._populate_table(select_row=select_row)
 
@@ -542,7 +525,6 @@ class SnipMenuEditorWidget(QWidget):
         finally:
             self._loading = False
         self._sync_toolbar_buttons()
-        self._sync_row2_controls_enabled()
         self._update_column_widths()
 
     def _sync_toolbar_buttons(self) -> None:
@@ -559,6 +541,9 @@ class SnipMenuEditorWidget(QWidget):
         self.table.insertRow(row)
         self.table.setRowHeight(row, 46)
 
+        handle = _RowDragHandle(self, self.table)
+        self.table.setCellWidget(row, 0, handle)
+
         chk_wrap = QWidget(self.table)
         chk_l = QHBoxLayout(chk_wrap)
         chk_l.setContentsMargins(8, 0, 8, 0)
@@ -566,7 +551,7 @@ class SnipMenuEditorWidget(QWidget):
         chk_on.setChecked(bool(entry.get("enabled", True)))
         chk_on.toggled.connect(lambda _v: self._commit_if_auto())
         chk_l.addWidget(chk_on)
-        self.table.setCellWidget(row, 0, chk_wrap)
+        self.table.setCellWidget(row, 1, chk_wrap)
 
         action = str(entry.get("action", "translate"))
         icon_wrap = QWidget(self.table)
@@ -580,14 +565,14 @@ class SnipMenuEditorWidget(QWidget):
         )
         icon_btn.icon_changed.connect(lambda _icon: self._commit_if_auto())
         icon_l.addWidget(icon_btn)
-        self.table.setCellWidget(row, 1, icon_wrap)
+        self.table.setCellWidget(row, 2, icon_wrap)
 
         label_wrap = QWidget(self.table)
         label_l = QHBoxLayout(label_wrap)
         label_l.setContentsMargins(4, 2, 4, 2)
         label_l.setSpacing(4)
         ed_label = LineEdit(label_wrap)
-        ed_label.setMinimumWidth(110)
+        ed_label.setMinimumWidth(100)
         ed_label.setText(str(entry.get("label", "")))
         ed_label.editingFinished.connect(self._commit_if_auto)
         btn_edit_inline = ToolButton(load_qta_icon("mdi6.pencil-outline"), label_wrap)
@@ -598,21 +583,20 @@ class SnipMenuEditorWidget(QWidget):
         )
         label_l.addWidget(ed_label, 1)
         label_l.addWidget(btn_edit_inline)
-        self.table.setCellWidget(row, 2, label_wrap)
+        self.table.setCellWidget(row, 3, label_wrap)
 
         cb_act = ComboBox(self.table)
         cb_act.setMinimumWidth(150)
         populate_grouped_snip_action_combo(cb_act, self.s, action, with_icons=False)
-        self.table.setCellWidget(row, 3, cb_act)
+        self.table.setCellWidget(row, 4, cb_act)
 
         cb_row = ComboBox(self.table)
-        cb_row.addItem("Row 1", userData=1)
-        cb_row.addItem("Row 2", userData=2)
-        row_val = 2 if str(entry.get("row", 1)).strip() == "2" else 1
+        for r_num in range(1, SNIP_MENU_MAX_ROWS + 1):
+            cb_row.addItem(f"Row {r_num}", userData=r_num)
+        row_val = normalize_snip_menu_row(entry.get("row", 1))
         cb_row.setCurrentIndex(max(0, cb_row.findData(row_val)))
-        cb_row.setEnabled(int(self.cb_max_rows.currentData() or 2) >= 2)
         cb_row.currentIndexChanged.connect(lambda _i: self._commit_if_auto())
-        self.table.setCellWidget(row, 4, cb_row)
+        self.table.setCellWidget(row, 5, cb_row)
 
         txt_wrap = QWidget(self.table)
         txt_l = QHBoxLayout(txt_wrap)
@@ -621,7 +605,7 @@ class SnipMenuEditorWidget(QWidget):
         chk_txt.setChecked(bool(entry.get("show_text", True)))
         chk_txt.toggled.connect(lambda _v: self._commit_if_auto())
         txt_l.addWidget(chk_txt)
-        self.table.setCellWidget(row, 5, txt_wrap)
+        self.table.setCellWidget(row, 6, txt_wrap)
 
         btn_colors = PushButton(self.table)
         btn_colors.setProperty("buttonColor", str(entry.get("button_color", "auto") or "auto"))
@@ -633,13 +617,13 @@ class SnipMenuEditorWidget(QWidget):
                 b, lbl, act_c, ib
             )
         )
-        self.table.setCellWidget(row, 6, btn_colors)
+        self.table.setCellWidget(row, 7, btn_colors)
 
         btn_wf = PushButton(
             "Custom*" if entry.get("task_settings") else "Overrides…",
             self.table,
         )
-        btn_wf.setEnabled(action not in {"reselect", "cancel"})
+        btn_wf.setEnabled(action not in ({"reselect", "cancel"} | SNIP_MENU_CONTROL_IDS))
         btn_wf.setProperty("taskSettings", copy.deepcopy(entry.get("task_settings", {})))
         btn_wf.clicked.connect(
             lambda _c=False, b=btn_wf: self._edit_item_by_workflow_widget(b)
@@ -647,7 +631,7 @@ class SnipMenuEditorWidget(QWidget):
         cb_act.currentIndexChanged.connect(
             lambda _i, ib=icon_btn, b=btn_wf, c=cb_act: self._on_action_changed(ib, b, c)
         )
-        self.table.setCellWidget(row, 7, btn_wf)
+        self.table.setCellWidget(row, 8, btn_wf)
 
         remove_btn = ToolButton(load_qta_icon("mdi6.delete-outline"), self.table)
         remove_btn.setToolTip("Remove quick menu item")
@@ -655,7 +639,7 @@ class SnipMenuEditorWidget(QWidget):
         remove_btn.clicked.connect(
             lambda _checked=False, btn=remove_btn: self._remove_row_by_widget(btn)
         )
-        self.table.setCellWidget(row, 8, remove_btn)
+        self.table.setCellWidget(row, 9, remove_btn)
 
     def _refresh_color_button(self, btn: PushButton, *, is_primary: bool = False) -> None:
         btn_color = str(btn.property("buttonColor") or "auto")
@@ -691,7 +675,7 @@ class SnipMenuEditorWidget(QWidget):
     ) -> None:
         row_idx = 0
         for r in range(self.table.rowCount()):
-            if self.table.cellWidget(r, 6) is btn_colors:
+            if self.table.cellWidget(r, 7) is btn_colors:
                 row_idx = r
                 break
         pseudo = {
@@ -719,7 +703,7 @@ class SnipMenuEditorWidget(QWidget):
     ) -> None:
         action = str(cb_act.currentData() or "translate")
         icon_btn.set_default_icon(default_icon_for_action(action))
-        btn_wf.setEnabled(action not in {"reselect", "cancel"})
+        btn_wf.setEnabled(action not in ({"reselect", "cancel"} | SNIP_MENU_CONTROL_IDS))
         self._commit_if_auto()
 
     def _edit_selected_item(self) -> None:
@@ -730,13 +714,13 @@ class SnipMenuEditorWidget(QWidget):
 
     def _edit_item_by_widget(self, label_wrap: QWidget) -> None:
         for row in range(self.table.rowCount()):
-            if self.table.cellWidget(row, 2) is label_wrap:
+            if self.table.cellWidget(row, 3) is label_wrap:
                 self.edit_item_at(row)
                 break
 
     def _edit_item_by_workflow_widget(self, btn_wf: QWidget) -> None:
         for row in range(self.table.rowCount()):
-            if self.table.cellWidget(row, 7) is btn_wf:
+            if self.table.cellWidget(row, 8) is btn_wf:
                 self.edit_item_at(row)
                 break
 
@@ -755,14 +739,14 @@ class SnipMenuEditorWidget(QWidget):
     def collect_items(self) -> list[dict[str, Any]]:
         collected: list[dict[str, Any]] = []
         for row in range(self.table.rowCount()):
-            chk_wrap = self.table.cellWidget(row, 0)
-            icon_wrap = self.table.cellWidget(row, 1)
-            label_wrap = self.table.cellWidget(row, 2)
-            cb_act = self.table.cellWidget(row, 3)
-            cb_row = self.table.cellWidget(row, 4)
-            txt_wrap = self.table.cellWidget(row, 5)
-            btn_colors = self.table.cellWidget(row, 6)
-            btn_wf = self.table.cellWidget(row, 7)
+            chk_wrap = self.table.cellWidget(row, 1)
+            icon_wrap = self.table.cellWidget(row, 2)
+            label_wrap = self.table.cellWidget(row, 3)
+            cb_act = self.table.cellWidget(row, 4)
+            cb_row = self.table.cellWidget(row, 5)
+            txt_wrap = self.table.cellWidget(row, 6)
+            btn_colors = self.table.cellWidget(row, 7)
+            btn_wf = self.table.cellWidget(row, 8)
             icon_btn = icon_wrap.findChild(IconPickerToolButton) if icon_wrap else None
             ed_label = label_wrap.findChild(LineEdit) if label_wrap else None
             if not (
@@ -779,7 +763,7 @@ class SnipMenuEditorWidget(QWidget):
             chk_on = chk_wrap.findChild(CheckBox)
             chk_txt = txt_wrap.findChild(CheckBox)
             action = str(cb_act.currentData() or "translate")
-            row_num = 2 if int(cb_row.currentData() or 1) == 2 else 1
+            row_num = normalize_snip_menu_row(cb_row.currentData())
             ts = btn_wf.property("taskSettings")
             raw = {
                 "id": f"item_{row}_{action}",
@@ -805,7 +789,6 @@ class SnipMenuEditorWidget(QWidget):
         self.save()
 
     def save(self) -> list[dict[str, Any]]:
-        self._save_layout_options()
         self._items = save_snip_menu_items(self.s, self.collect_items())
         return self._items
 
@@ -834,7 +817,7 @@ class SnipMenuEditorWidget(QWidget):
 
     def _remove_row_by_widget(self, button: QWidget) -> None:
         for row in range(self.table.rowCount()):
-            if self.table.cellWidget(row, 8) is button:
+            if self.table.cellWidget(row, 9) is button:
                 if not self._confirm_delete_row(row):
                     return
                 self._items.pop(row)
@@ -872,16 +855,24 @@ class SnipMenuEditorWidget(QWidget):
             self._populate_table(select_row=row + 1)
             self._commit_if_auto()
 
+    def move_row(self, from_row: int, to_row: int) -> bool:
+        """Move item from *from_row* to *to_row* (used by drag grabber and helpers)."""
+        self._items = self.collect_items()
+        if not (0 <= from_row < len(self._items)) or not (0 <= to_row < len(self._items)):
+            return False
+        if from_row == to_row:
+            return False
+        moved = self._items.pop(from_row)
+        self._items.insert(to_row, moved)
+        self._populate_table(select_row=to_row)
+        self._commit_if_auto()
+        return True
+
     def _move_selected(self, delta: int) -> None:
         row = self.table.currentRow()
         if row < 0:
             return
-        self._items = self.collect_items()
-        target = row + delta
-        if 0 <= row < len(self._items) and 0 <= target < len(self._items):
-            self._items[row], self._items[target] = self._items[target], self._items[row]
-            self._populate_table(select_row=target)
-            self._commit_if_auto()
+        self.move_row(row, row + delta)
 
     def _open_custom_actions_manager(self) -> None:
         dlg = CustomActionsManagerDialog(self.controller, self)
@@ -892,24 +883,9 @@ class SnipMenuEditorWidget(QWidget):
         if not confirm_reset_defaults(
             self,
             "Reset Quick Menu?",
-            "Restore all Snip Quick Task Menu items, layout options, labels, icons, and workflow overrides to defaults?",
+            "Restore all Snip Quick Task Menu items, labels, icons, and workflow overrides to defaults?",
         ):
             return
-        self._loading = True
-        try:
-            idx = self.cb_max_rows.findData(int(DEFAULTS["snip_menu_max_rows"]))
-            self.cb_max_rows.setCurrentIndex(max(0, idx))
-            self.chk_show_ocr_dropdown.setChecked(
-                bool(DEFAULTS["snip_menu_show_ocr_dropdown"])
-            )
-            self.chk_show_source_dropdown.setChecked(
-                bool(DEFAULTS["snip_menu_show_source_lang_dropdown"])
-            )
-            self.chk_show_target_dropdown.setChecked(
-                bool(DEFAULTS["snip_menu_show_target_lang_dropdown"])
-            )
-        finally:
-            self._loading = False
         self._items = default_snip_menu_items()
         self._populate_table(select_row=0)
         self._commit_if_auto()

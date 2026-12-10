@@ -251,6 +251,7 @@ class OCROnboardingWindow(QDialog):
         self._os_capture_page: QWidget | None = None
         self._shortcuts_page: QWidget | None = None
         self._ready_page: QWidget | None = None
+        self._sw_sound_feedback: SwitchButton | None = None
         self._current_step: int = 0
         self._shortcuts_return_step: int = 3
         self._text_only_mode: bool = False
@@ -955,6 +956,32 @@ class OCROnboardingWindow(QDialog):
             tc_vl.addWidget(self._theme_segment, 0, Qt.AlignmentFlag.AlignLeft)
             vl.addWidget(theme_card)
 
+            sound_card = CardWidget(content)
+            sc_snd_vl = QVBoxLayout(sound_card)
+            sc_snd_vl.setContentsMargins(14, 12, 14, 12)
+            sc_snd_vl.setSpacing(6)
+            snd_row = QHBoxLayout()
+            snd_col = QVBoxLayout()
+            snd_col.setSpacing(2)
+            snd_col.addWidget(StrongBodyLabel("Sound feedback", sound_card))
+            snd_col.addWidget(
+                CaptionLabel(
+                    "Play gentle audio cues for captures, OCR, translations, copies, and alerts. "
+                    "Customize per-action sounds anytime in Settings → Sound.",
+                    sound_card,
+                )
+            )
+            snd_row.addLayout(snd_col, 1)
+            self._sw_sound_feedback = SwitchButton(sound_card)
+            self._sw_sound_feedback.setObjectName("onboarding_sound_switch")
+            self._sw_sound_feedback.setChecked(bool(self.s.get("sound_feedback_enabled", True)))
+            self._sw_sound_feedback.checkedChanged.connect(
+                lambda v: self.s.set("sound_feedback_enabled", bool(v))
+            )
+            snd_row.addWidget(self._sw_sound_feedback)
+            sc_snd_vl.addLayout(snd_row)
+            vl.addWidget(sound_card)
+
             summary_card = CardWidget(content)
             sc_vl = QVBoxLayout(summary_card)
             sc_vl.setContentsMargins(14, 12, 14, 12)
@@ -991,6 +1018,10 @@ class OCROnboardingWindow(QDialog):
             self._ready_page = self._scroll_page(content)
             self.pages.addWidget(self._ready_page)
 
+        if self._sw_sound_feedback is not None:
+            self._sw_sound_feedback.blockSignals(True)
+            self._sw_sound_feedback.setChecked(bool(self.s.get("sound_feedback_enabled", True)))
+            self._sw_sound_feedback.blockSignals(False)
         self._refresh_ready_summary()
         self.pages.setCurrentWidget(self._ready_page)
         self._set_step_header(5)
@@ -1125,6 +1156,10 @@ class OCROnboardingWindow(QDialog):
         self.finish_button.setEnabled((self._text_only_mode or effective_ready is not None) and not busy)
         self.text_only_button.setEnabled(not busy)
         self._refresh_shortcut_notice()
+        if self._sw_sound_feedback is not None:
+            self._sw_sound_feedback.blockSignals(True)
+            self._sw_sound_feedback.setChecked(bool(self.s.get("sound_feedback_enabled", True)))
+            self._sw_sound_feedback.blockSignals(False)
         self._refresh_ready_summary()
 
     def _finish_with_ocr(self) -> None:

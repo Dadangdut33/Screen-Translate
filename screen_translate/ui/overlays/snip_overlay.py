@@ -6,14 +6,17 @@ import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from PyQt6.QtCore import QPoint, QRect, Qt
+from PyQt6.QtCore import QPoint, QRect, QSize, Qt
 from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 from qfluentwidgets import (
+    Action,
     ComboBox,
     PrimaryPushButton,
     PushButton,
+    RoundMenu,
     ToolButton,
+    TransparentToolButton,
     isDarkTheme,
     setCustomStyleSheet,
     themeColor,
@@ -22,9 +25,15 @@ from qfluentwidgets import (
 from screen_translate.core.ocr.catalog import OCR_ENGINES
 from screen_translate.core.ocr_images import new_ocr_run_id
 from screen_translate.core.sound import play_action_sound
-from screen_translate.ui.hotkeys import load_snip_menu_items, resolve_snip_item_colors
+from screen_translate.ui.hotkeys import (
+    SNIP_MENU_CONTROL_IDS,
+    SNIP_MENU_MAX_ROWS,
+    load_snip_menu_items,
+    normalize_snip_menu_row,
+    resolve_snip_item_colors,
+)
 from screen_translate.ui.screen_capture import capture_rect_image, pixmap_to_pil, save_cropped_image
-from screen_translate.ui.widgets.icons import load_colored_qta_icon
+from screen_translate.ui.widgets.icons import load_colored_qta_icon, load_qta_icon
 
 if TYPE_CHECKING:
     from screen_translate.ui.controller import AppController
@@ -49,21 +58,37 @@ class _SnipActionBar(QFrame):
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(6, 5, 6, 5)
         self._layout.setSpacing(4)
-        self._row1_widget = QWidget(self)
-        self._row1_layout = QHBoxLayout(self._row1_widget)
-        self._row1_layout.setContentsMargins(0, 0, 0, 0)
-        self._row1_layout.setSpacing(4)
-        self._row2_widget = QWidget(self)
-        self._row2_layout = QHBoxLayout(self._row2_widget)
-        self._row2_layout.setContentsMargins(0, 0, 0, 0)
-        self._row2_layout.setSpacing(6)
-        self._layout.addWidget(self._row1_widget)
-        self._layout.addWidget(self._row2_widget)
+        self._row_widgets: dict[int, QWidget] = {}
+        self._row_layouts: dict[int, QHBoxLayout] = {}
+        self._row_seps: dict[int, QFrame] = {}
+        for row_num in range(1, SNIP_MENU_MAX_ROWS + 1):
+            if row_num > 1:
+                sep = QFrame(self)
+                sep.setObjectName("SnipActionBarHSep")
+                sep.setFixedHeight(1)
+                self._layout.addWidget(sep)
+                self._row_seps[row_num] = sep
+            row_w = QWidget(self)
+            row_l = QHBoxLayout(row_w)
+            row_l.setContentsMargins(0, 0, 0, 0)
+            row_l.setSpacing(5 if row_num > 1 else 4)
+            self._layout.addWidget(row_w)
+            self._row_widgets[row_num] = row_w
+            self._row_layouts[row_num] = row_l
+        self._row1_widget = self._row_widgets[1]
+        self._row1_layout = self._row_layouts[1]
+        self._row2_widget = self._row_widgets[2]
+        self._row2_layout = self._row_layouts[2]
+        self._hsep = self._row_seps[2]
         self._action_buttons: dict[str, QWidget] = {}
         self._dropdown_overrides: dict[str, str] = {}
+        self._ocr_picker_label: str = "OCR Engine"
+        self._ocr_picker_show_text: bool = False
         self.cb_ocr_engine: ComboBox | None = None
         self.cb_source_lang: ComboBox | None = None
         self.cb_target_lang: ComboBox | None = None
+        self.btn_ocr_picker: QWidget | None = None
+        self.btn_swap_languages: QWidget | None = None
         self.btn_translate: QWidget | None = None
         self.btn_lens: QWidget | None = None
         self.btn_ocr: QWidget | None = None
@@ -83,6 +108,10 @@ class _SnipActionBar(QFrame):
                     border: 1px solid rgba(255, 255, 255, 48);
                     border-radius: 8px;
                 }
+                QFrame#SnipActionBarHSep {
+                    background-color: rgba(255, 255, 255, 28);
+                    border: none;
+                }
                 """
             )
         else:
@@ -92,6 +121,10 @@ class _SnipActionBar(QFrame):
                     background-color: rgba(248, 248, 250, 242);
                     border: 1px solid rgba(0, 0, 0, 36);
                     border-radius: 8px;
+                }
+                QFrame#SnipActionBarHSep {
+                    background-color: rgba(0, 0, 0, 24);
+                    border: none;
                 }
                 """
             )
@@ -118,40 +151,181 @@ class _SnipActionBar(QFrame):
                 chosen_eng = str(self.controller.settings.get("last_translation_engine", "") or "").strip()
         return backends.get(chosen_eng)
 
-    def _populate_row2_dropdowns(self, task_context: dict[str, Any] | None) -> None:
+    def _language_choices(
+        self, task_context: dict[str, Any] | None
+    ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
         from screen_translate.ui.pages.main_window import _cached_pycountry_language_name
 
-        settings = self.controller.settings
-        show_ocr = bool(settings.get("snip_menu_show_ocr_dropdown", True))
-        show_src = bool(settings.get("snip_menu_show_source_lang_dropdown", True))
-        show_tgt = bool(settings.get("snip_menu_show_target_lang_dropdown", True))
-        if not (show_ocr or show_src or show_tgt):
+        backend = self._active_language_backend(task_context)
+        langs: list[str] = []
+        if backend is not None and hasattr(backend, "available_languages"):
+            try:
+                langs = list(backend.available_languages())
+            except Exception:
+                langs = []
+        if not langs:
+            langs = ["auto", "en", "es", "fr", "de", "ja", "ko", "zh-CN", "zh-TW", "id", "ru", "ar", "pt", "it"]
+
+        def _lang_label(code: str) -> str:
+            if code.lower() == "auto":
+                return "Auto (auto)"
+            name = ""
+            fn = getattr(backend, "language_display_name", None)
+            if callable(fn):
+                try:
+                    name = str(fn(code)).strip()
+                except Exception:
+                    name = ""
+            if not name:
+                name = _cached_pycountry_language_name(code)
+            return f"{name} ({code})" if name and name.lower() != code.lower() else code
+
+        auto_items = [(c, _lang_label(c)) for c in langs if c.lower() == "auto"]
+        other_items = sorted(
+            ((c, _lang_label(c)) for c in langs if c.lower() != "auto"),
+            key=lambda pair: pair[1].casefold(),
+        )
+        return ([*auto_items, *other_items], list(other_items) or [*auto_items, *other_items])
+
+    @staticmethod
+    def _apply_button_color_qss(
+        widget: QWidget,
+        bg_hex: str | None,
+        text_hex: str | None,
+        *,
+        dark: bool,
+        widget_classes: str = "PushButton, PrimaryPushButton, ToolButton, TransparentToolButton",
+    ) -> None:
+        if bg_hex is None and text_hex is None:
             return
+        styles: list[str] = []
+        if bg_hex is not None:
+            base_c = QColor(bg_hex)
+            hover_c = base_c.lighter(115).name() if dark else base_c.darker(108).name()
+            pressed_c = base_c.darker(115).name()
+            border_c = "rgba(255, 255, 255, 40)" if dark else "rgba(0, 0, 0, 35)"
+            styles.append(
+                f"background-color: {bg_hex}; border: 1px solid {border_c}; border-radius: 6px;"
+            )
+            if text_hex is not None:
+                styles.append(f"color: {text_hex};")
+            qss = (
+                f"{widget_classes} {{ {' '.join(styles)} }} "
+                f"*:hover {{ background-color: {hover_c}; }} "
+                f"*:pressed {{ background-color: {pressed_c}; }}"
+            )
+        else:
+            qss = f"{widget_classes} {{ color: {text_hex}; }}"
+        setCustomStyleSheet(widget, qss, qss)
 
-        dark = isDarkTheme()
-        lbl_color = "#d4d4d8" if dark else "#3f3f46"
-        lbl_style = f"color: {lbl_color}; font-size: 11px; font-weight: 600;"
-
-        def _make_field(caption: str) -> tuple[QWidget, QHBoxLayout]:
-            wrap = QWidget(self._row2_widget)
-            hl = QHBoxLayout(wrap)
-            hl.setContentsMargins(0, 0, 0, 0)
-            hl.setSpacing(4)
-            lbl = QLabel(caption, wrap)
-            lbl.setStyleSheet(lbl_style)
-            hl.addWidget(lbl)
-            return wrap, hl
-
+    def _build_control_widget(
+        self,
+        entry: dict[str, Any],
+        row_parent: QWidget,
+        row_layout: QHBoxLayout,
+        task_context: dict[str, Any] | None,
+        lang_choices: list[tuple[list[tuple[str, str]], list[tuple[str, str]]]],
+        *,
+        dark: bool,
+        accent_hex: str,
+    ) -> QWidget | None:
+        action = str(entry.get("action", "")).strip()
+        label = str(entry.get("label", "") or action).strip()
+        show_text = bool(entry.get("show_text", False))
+        settings = self.controller.settings
         tctx_lang_on = bool(task_context and task_context.get("override_languages"))
+        bg_hex, icon_hex, text_hex = resolve_snip_item_colors(
+            entry,
+            is_dark=dark,
+            is_primary=False,
+            accent_hex=accent_hex,
+        )
+        icon = load_colored_qta_icon(str(entry.get("icon", "")), icon_hex)
 
-        if show_ocr:
-            wrap, hl = _make_field("OCR:")
-            cb_ocr = ComboBox(wrap)
+        if action in {"source_lang_picker", "target_lang_picker"}:
+            if not lang_choices:
+                src_list, tgt_list = self._language_choices(task_context)
+                lang_choices.append((src_list, tgt_list))
+            src_list, tgt_list = lang_choices[0]
+            is_src = action == "source_lang_picker"
+            choices = src_list if is_src else tgt_list
+
+            cb = ComboBox(row_parent)
+            cb.setObjectName("snip_menu_source_combo" if is_src else "snip_menu_target_combo")
+            cb.setMinimumWidth(90)
+            cb.setMaximumWidth(155)
+            cb.setFixedHeight(26)
+            cb.setMaxVisibleItems(10)
+            cb.setToolTip(label or ("Source language" if is_src else "Target language"))
+            for code, disp in choices:
+                cb.addItem(disp, userData=code)
+
+            cur_val = ""
+            if tctx_lang_on and task_context is not None:
+                cur_val = str(
+                    task_context.get("source_lang" if is_src else "target_lang", "") or ""
+                ).strip()
+            if not cur_val:
+                cur_val = str(
+                    settings.get("sourceLang" if is_src else "targetLang", "auto" if is_src else "en")
+                    or ("auto" if is_src else "en")
+                )
+            idx = cb.findData(cur_val)
+            if idx < 0 and cur_val:
+                cb.addItem(cur_val, userData=cur_val)
+                idx = cb.count() - 1
+            cb.setCurrentIndex(max(0, idx))
+            key_name = "source_lang" if is_src else "target_lang"
+            cb.currentIndexChanged.connect(
+                lambda _i, c=cb, k=key_name: self._dropdown_overrides.__setitem__(
+                    k, str(c.currentData() or "").strip()
+                )
+            )
+            self._apply_button_color_qss(
+                cb, bg_hex, text_hex, dark=dark, widget_classes="ComboBox"
+            )
+            if is_src:
+                self.cb_source_lang = cb
+            else:
+                self.cb_target_lang = cb
+
+            if show_text and label:
+                wrap = QWidget(row_parent)
+                hl = QHBoxLayout(wrap)
+                hl.setContentsMargins(0, 0, 0, 0)
+                hl.setSpacing(4)
+                lbl = QLabel(label, wrap)
+                lbl_fg = text_hex or ("#d4d4d8" if dark else "#3f3f46")
+                lbl.setStyleSheet(f"color: {lbl_fg}; font-size: 11px; font-weight: 600;")
+                hl.addWidget(lbl)
+                hl.addWidget(cb)
+                row_layout.addWidget(wrap)
+                return wrap
+
+            row_layout.addWidget(cb)
+            return cb
+
+        if action == "swap_languages":
+            if show_text and label:
+                btn_swap: QWidget = PushButton(label, row_parent)
+                btn_swap.setIcon(icon)  # type: ignore[attr-defined]
+                btn_swap.setFixedHeight(26)
+            else:
+                btn_swap = TransparentToolButton(icon, row_parent)
+                btn_swap.setFixedSize(26, 26)
+                btn_swap.setIconSize(QSize(14, 14))
+            btn_swap.setObjectName("snip_action_swap_languages")
+            btn_swap.setToolTip(label or "Switch source and target languages")
+            self._apply_button_color_qss(btn_swap, bg_hex, text_hex, dark=dark)
+            btn_swap.clicked.connect(self._swap_languages)  # type: ignore[attr-defined]
+            row_layout.addWidget(btn_swap)
+            self.btn_swap_languages = btn_swap
+            return btn_swap
+
+        if action == "ocr_engine_picker":
+            cb_ocr = ComboBox(row_parent)
             cb_ocr.setObjectName("snip_menu_ocr_combo")
             cb_ocr.setMaxVisibleItems(10)
-            cb_ocr.setMinimumWidth(115)
-            cb_ocr.setMaximumWidth(160)
-            cb_ocr.setToolTip("OCR Engine for this capture")
             ocr_ctrl = getattr(self.controller, "ocr", None)
             for eng in OCR_ENGINES:
                 if ocr_ctrl is not None and hasattr(ocr_ctrl, "is_ready") and not ocr_ctrl.is_ready(eng):
@@ -169,110 +343,88 @@ class _SnipActionBar(QFrame):
                     if hasattr(self.controller, "active_ocr_backend_name")
                     else str(settings.get("ocr_backend", "Tesseract") or "Tesseract")
                 )
-            idx = cb_ocr.findData(cur_ocr)
-            cb_ocr.setCurrentIndex(max(0, idx))
-            cb_ocr.currentIndexChanged.connect(
-                lambda _i, c=cb_ocr: self._dropdown_overrides.__setitem__(
-                    "ocr_engine", str(c.currentData() or "").strip()
-                )
-            )
-            hl.addWidget(cb_ocr)
-            self._row2_layout.addWidget(wrap)
+            cb_ocr.setCurrentIndex(max(0, cb_ocr.findData(cur_ocr)))
+            cb_ocr.hide()
             self.cb_ocr_engine = cb_ocr
+            self._ocr_picker_label = label or "OCR Engine"
+            self._ocr_picker_show_text = show_text
 
-        if show_src or show_tgt:
-            backend = self._active_language_backend(task_context)
-            langs: list[str] = []
-            if backend is not None and hasattr(backend, "available_languages"):
-                try:
-                    langs = list(backend.available_languages())
-                except Exception:
-                    langs = []
-            if not langs:
-                langs = ["auto", "en", "es", "fr", "de", "ja", "ko", "zh-CN", "zh-TW", "id", "ru", "ar", "pt", "it"]
+            if show_text:
+                btn_ocr: QWidget = PushButton(
+                    f"{self._ocr_picker_label}: {cb_ocr.currentText()}",
+                    row_parent,
+                )
+                btn_ocr.setIcon(icon)  # type: ignore[attr-defined]
+                btn_ocr.setFixedHeight(26)
+            else:
+                btn_ocr = TransparentToolButton(icon, row_parent)
+                btn_ocr.setFixedSize(28, 28)
+                btn_ocr.setIconSize(QSize(15, 15))
+            btn_ocr.setObjectName("snip_action_ocr_engine_picker")
+            btn_ocr.setToolTip(f"{self._ocr_picker_label}: {cb_ocr.currentText()}")
+            self._apply_button_color_qss(btn_ocr, bg_hex, text_hex, dark=dark)
+            self.btn_ocr_picker = btn_ocr
+            cb_ocr.currentIndexChanged.connect(self._on_ocr_combo_changed)
+            btn_ocr.clicked.connect(self._show_ocr_picker_menu)  # type: ignore[attr-defined]
+            row_layout.addWidget(btn_ocr)
+            return btn_ocr
 
-            def _lang_label(code: str) -> str:
-                if code.lower() == "auto":
-                    return "Auto (auto)"
-                name = ""
-                fn = getattr(backend, "language_display_name", None)
-                if callable(fn):
-                    try:
-                        name = str(fn(code)).strip()
-                    except Exception:
-                        name = ""
-                if not name:
-                    name = _cached_pycountry_language_name(code)
-                return f"{name} ({code})" if name and name.lower() != code.lower() else code
+        return None
 
-            auto_items = [c for c in langs if c.lower() == "auto"]
-            other_items = sorted(
-                (c for c in langs if c.lower() != "auto"),
-                key=lambda c: _lang_label(c).casefold(),
+    def _on_ocr_combo_changed(self, _index: int) -> None:
+        if self.cb_ocr_engine is None:
+            return
+        eng = str(self.cb_ocr_engine.currentData() or "").strip()
+        if eng:
+            self._dropdown_overrides["ocr_engine"] = eng
+        if self.btn_ocr_picker is not None:
+            cur_text = self.cb_ocr_engine.currentText()
+            self.btn_ocr_picker.setToolTip(f"{self._ocr_picker_label}: {cur_text}")
+            if self._ocr_picker_show_text and hasattr(self.btn_ocr_picker, "setText"):
+                self.btn_ocr_picker.setText(f"{self._ocr_picker_label}: {cur_text}")  # type: ignore[attr-defined]
+            self.adjustSize()
+
+    def _show_ocr_picker_menu(self) -> None:
+        if self.cb_ocr_engine is None or self.btn_ocr_picker is None or self.cb_ocr_engine.count() == 0:
+            return
+        menu = RoundMenu(parent=self)
+        menu.setMaxVisibleItems(10)
+        current_idx = self.cb_ocr_engine.currentIndex()
+        for i in range(self.cb_ocr_engine.count()):
+            text = self.cb_ocr_engine.itemText(i)
+            act = Action(
+                (
+                    load_qta_icon("mdi6.check")
+                    if i == current_idx
+                    else load_qta_icon("mdi6.text-recognition")
+                ),
+                text,
+                menu,
             )
-            sorted_src = [*auto_items, *other_items]
-            sorted_tgt = list(other_items) or list(sorted_src)
+            act.triggered.connect(lambda _c=False, idx=i: self.cb_ocr_engine.setCurrentIndex(idx))  # type: ignore[union-attr]
+            menu.addAction(act)
+        pos = self.btn_ocr_picker.mapToGlobal(QPoint(0, self.btn_ocr_picker.height()))
+        menu.exec(pos)
 
-            if show_src:
-                wrap, hl = _make_field("From:")
-                cb_src = ComboBox(wrap)
-                cb_src.setObjectName("snip_menu_source_combo")
-                cb_src.setMaxVisibleItems(10)
-                cb_src.setMinimumWidth(120)
-                cb_src.setMaximumWidth(175)
-                cb_src.setToolTip("Source language for this capture")
-                for code in sorted_src:
-                    cb_src.addItem(_lang_label(code), userData=code)
-                cur_src = (
-                    str(task_context.get("source_lang", "") or "").strip()
-                    if tctx_lang_on and task_context is not None
-                    else ""
-                ) or str(settings.get("sourceLang", "auto") or "auto")
-                idx = cb_src.findData(cur_src)
-                if idx < 0 and cur_src:
-                    cb_src.addItem(_lang_label(cur_src), userData=cur_src)
-                    idx = cb_src.count() - 1
-                cb_src.setCurrentIndex(max(0, idx))
-                cb_src.currentIndexChanged.connect(
-                    lambda _i, c=cb_src: self._dropdown_overrides.__setitem__(
-                        "source_lang", str(c.currentData() or "").strip()
-                    )
-                )
-                hl.addWidget(cb_src)
-                self._row2_layout.addWidget(wrap)
-                self.cb_source_lang = cb_src
-
-            if show_tgt:
-                wrap, hl = _make_field("To:")
-                cb_tgt = ComboBox(wrap)
-                cb_tgt.setObjectName("snip_menu_target_combo")
-                cb_tgt.setMaxVisibleItems(10)
-                cb_tgt.setMinimumWidth(120)
-                cb_tgt.setMaximumWidth(175)
-                cb_tgt.setToolTip("Target language for this capture")
-                for code in sorted_tgt:
-                    cb_tgt.addItem(_lang_label(code), userData=code)
-                cur_tgt = (
-                    str(task_context.get("target_lang", "") or "").strip()
-                    if tctx_lang_on and task_context is not None
-                    else ""
-                ) or str(settings.get("targetLang", "en") or "en")
-                idx = cb_tgt.findData(cur_tgt)
-                if idx < 0 and cur_tgt:
-                    cb_tgt.addItem(_lang_label(cur_tgt), userData=cur_tgt)
-                    idx = cb_tgt.count() - 1
-                cb_tgt.setCurrentIndex(max(0, idx))
-                cb_tgt.currentIndexChanged.connect(
-                    lambda _i, c=cb_tgt: self._dropdown_overrides.__setitem__(
-                        "target_lang", str(c.currentData() or "").strip()
-                    )
-                )
-                hl.addWidget(cb_tgt)
-                self._row2_layout.addWidget(wrap)
-                self.cb_target_lang = cb_tgt
+    def _swap_languages(self) -> None:
+        if self.cb_source_lang is None or self.cb_target_lang is None:
+            return
+        src = str(self.cb_source_lang.currentData() or "").strip()
+        tgt = str(self.cb_target_lang.currentData() or "").strip()
+        if not tgt:
+            return
+        new_src_idx = self.cb_source_lang.findData(tgt)
+        if new_src_idx >= 0:
+            self.cb_source_lang.setCurrentIndex(new_src_idx)
+            self._dropdown_overrides["source_lang"] = str(self.cb_source_lang.currentData() or tgt).strip()
+        if src and src.lower() != "auto":
+            new_tgt_idx = self.cb_target_lang.findData(src)
+            if new_tgt_idx >= 0:
+                self.cb_target_lang.setCurrentIndex(new_tgt_idx)
+                self._dropdown_overrides["target_lang"] = str(self.cb_target_lang.currentData() or src).strip()
 
     def current_dropdown_task_context(self) -> dict[str, Any] | None:
-        """Return a task_context override dict when the user picked Quick Menu dropdowns."""
+        """Return a task_context override dict when the user picked Quick Menu controls."""
         if not self._dropdown_overrides:
             return None
         ctx: dict[str, Any] = {"override_languages": True}
@@ -294,15 +446,19 @@ class _SnipActionBar(QFrame):
         self._on_action(action, merged_ov)
 
     def rebuild_actions(self, task_context: dict[str, Any] | None = None) -> None:
-        """Rebuild action bar rows and Row 2 dropdowns from settings."""
+        """Rebuild action bar rows and Quick Controls dynamically from ``snip_menu_items``."""
         self._apply_bar_theme()
-        self._clear_row_layout(self._row1_layout)
-        self._clear_row_layout(self._row2_layout)
+        for r_layout in self._row_layouts.values():
+            self._clear_row_layout(r_layout)
         self._action_buttons.clear()
         self._dropdown_overrides.clear()
+        if self.cb_ocr_engine is not None:
+            self.cb_ocr_engine.deleteLater()
         self.cb_ocr_engine = None
         self.cb_source_lang = None
         self.cb_target_lang = None
+        self.btn_ocr_picker = None
+        self.btn_swap_languages = None
         self.btn_translate = None
         self.btn_lens = None
         self.btn_ocr = None
@@ -314,15 +470,31 @@ class _SnipActionBar(QFrame):
 
         dark = isDarkTheme()
         accent_hex = themeColor().name()
-        max_rows = 2 if int(self.controller.settings.get("snip_menu_max_rows", 2)) >= 2 else 1
         items = [item for item in load_snip_menu_items(self.controller.settings) if item.get("enabled", True)]
+        lang_choices_cache: list[tuple[list[tuple[str, str]], list[tuple[str, str]]]] = []
+
         for idx, entry in enumerate(items):
             action = str(entry.get("action", "translate"))
+            item_row = normalize_snip_menu_row(entry.get("row", 1))
+            row_parent = self._row_widgets[item_row]
+            row_layout = self._row_layouts[item_row]
+
+            if action in SNIP_MENU_CONTROL_IDS:
+                ctrl_widget = self._build_control_widget(
+                    entry,
+                    row_parent,
+                    row_layout,
+                    task_context,
+                    lang_choices_cache,
+                    dark=dark,
+                    accent_hex=accent_hex,
+                )
+                if ctrl_widget is not None:
+                    self._action_buttons.setdefault(action, ctrl_widget)
+                continue
+
             label = str(entry.get("label", action))
             show_text = bool(entry.get("show_text", True))
-            item_row = 2 if (max_rows >= 2 and str(entry.get("row", 1)).strip() == "2") else 1
-            row_parent = self._row2_widget if item_row == 2 else self._row1_widget
-            row_layout = self._row2_layout if item_row == 2 else self._row1_layout
             task_overrides = entry.get("task_settings") if isinstance(entry.get("task_settings"), dict) else None
             is_primary = idx == 0 and str(entry.get("button_color", "auto")) in {"auto", "primary"}
             bg_hex, icon_hex, text_hex = resolve_snip_item_colors(
@@ -343,26 +515,7 @@ class _SnipActionBar(QFrame):
                 btn.setToolTip(label)
             if idx != 0 or not show_text:
                 btn.setToolTip(label)
-            if bg_hex is not None or text_hex is not None:
-                styles: list[str] = []
-                if bg_hex is not None:
-                    base_c = QColor(bg_hex)
-                    hover_c = base_c.lighter(115).name() if dark else base_c.darker(108).name()
-                    pressed_c = base_c.darker(115).name()
-                    border_c = "rgba(255, 255, 255, 40)" if dark else "rgba(0, 0, 0, 35)"
-                    styles.append(
-                        f"background-color: {bg_hex}; border: 1px solid {border_c}; border-radius: 6px;"
-                    )
-                    if text_hex is not None:
-                        styles.append(f"color: {text_hex};")
-                    qss = (
-                        f"PushButton, PrimaryPushButton, ToolButton {{ {' '.join(styles)} }} "
-                        f"PushButton:hover, PrimaryPushButton:hover, ToolButton:hover {{ background-color: {hover_c}; }} "
-                        f"PushButton:pressed, PrimaryPushButton:pressed, ToolButton:pressed {{ background-color: {pressed_c}; }}"
-                    )
-                else:
-                    qss = f"PushButton, PrimaryPushButton, ToolButton {{ color: {text_hex}; }}"
-                setCustomStyleSheet(btn, qss, qss)
+            self._apply_button_color_qss(btn, bg_hex, text_hex, dark=dark)
             btn.setObjectName(f"snip_action_{action}")
             btn.clicked.connect(  # type: ignore[attr-defined]
                 lambda _checked=False, act=action, ov=task_overrides: self._emit_action(act, ov)
@@ -370,14 +523,17 @@ class _SnipActionBar(QFrame):
             row_layout.addWidget(btn)
             self._action_buttons.setdefault(action, btn)
 
-        if max_rows >= 2:
-            self._populate_row2_dropdowns(task_context)
-
-        self._row1_widget.setVisible(self._row1_layout.count() > 0)
-        has_row2 = max_rows >= 2 and self._row2_layout.count() > 0
-        if has_row2:
-            self._row2_layout.addStretch(1)
-        self._row2_widget.setVisible(has_row2)
+        seen_non_empty = False
+        for row_num in range(1, SNIP_MENU_MAX_ROWS + 1):
+            r_layout = self._row_layouts[row_num]
+            has_items = r_layout.count() > 0
+            if row_num in self._row_seps:
+                self._row_seps[row_num].setVisible(has_items and seen_non_empty)
+            if has_items:
+                if seen_non_empty:
+                    r_layout.addStretch(1)
+                seen_non_empty = True
+            self._row_widgets[row_num].setVisible(has_items)
 
         self.btn_translate = self._action_buttons.get("translate")
         self.btn_lens = self._action_buttons.get("lens")

@@ -84,12 +84,12 @@ def collect_notes_since_last_tag(repo_root: Path) -> list[str]:
 
 
 def format_changelog(existing: str, version: str, title: str, notes: list[str]) -> str:
-    """Insert a new changelog section at the top of user_manual/Changelog.txt."""
+    """Insert a new changelog section at the top of screen_translate/assets/Changelog.txt."""
     updated = _replace_once(
         existing,
         _LATEST_HEADER_RE,
         f"Latest V{version}",
-        "user_manual/Changelog.txt",
+        "screen_translate/assets/Changelog.txt",
     )
     clean_notes = [note.lstrip("- ").strip() for note in notes if note.strip()] or [
         "Describe changes here"
@@ -133,7 +133,7 @@ def bump_version(
         "packaging/windows/screen_translate.iss",
     )
 
-    changelog_path = repo_root / "user_manual" / "Changelog.txt"
+    changelog_path = repo_root / "screen_translate" / "assets" / "Changelog.txt"
     changelog_text: str | None = None
     resolved_notes = notes if notes is not None else collect_notes_since_last_tag(repo_root)
     if update_changelog and changelog_path.is_file():
@@ -186,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--no-changelog",
         action="store_true",
-        help="Skip updating user_manual/Changelog.txt.",
+        help="Skip updating screen_translate/assets/Changelog.txt.",
     )
     parser.add_argument(
         "--no-lock",

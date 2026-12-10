@@ -52,7 +52,7 @@ from screen_translate.ui.pages import (
     OCRImagesPage,
 )
 from screen_translate.ui.pages.main_window import _APP_NAME
-from screen_translate.ui.theme.utils import load_icon
+from screen_translate.ui.theme.utils import install_table_cell_hover_fix, load_icon
 from screen_translate.ui.update_check import (
     UpdateCheckWorker,
     detect_git_install_info,
@@ -60,6 +60,11 @@ from screen_translate.ui.update_check import (
     is_update_available,
     releases_url,
     update_instructions,
+)
+from screen_translate.ui.widgets import (
+    ChangelogDialog,
+    mark_changelog_seen,
+    should_show_update_changelog,
 )
 from screen_translate.ui.windows import CaptureWindow, FloatingTextWindow, MaskWindow
 
@@ -253,6 +258,12 @@ def main() -> None:
             if pending_ipc_request is not None:
                 _schedule_cold_start_ipc(controller, pending_ipc_request, use_json=bool(args.json))
 
+            if not silent_start:
+                QTimer.singleShot(
+                    450,
+                    lambda: _maybe_show_update_changelog(settings, main_win),
+                )
+
             if bool(settings.get("checkUpdateOnStart", True)) and not silent_start:
                 QTimer.singleShot(
                     1200,
@@ -282,6 +293,7 @@ def _apply_default_combobox_max_visible_items(limit: int = 10) -> None:
 def _apply_theme(app: QApplication, settings: SettingsManager) -> None:
     """Apply the configured Fluent light/dark theme."""
     _apply_default_combobox_max_visible_items(10)
+    install_table_cell_hover_fix()
     theme_name = str(settings.get("theme", _DEFAULT_THEME)).title()
     use_fusion_base_style = bool(settings.get("use_fusion_base_style", False))
     if theme_name not in {"Dark", "Light"}:
@@ -357,6 +369,15 @@ def _show_startup_splash(
     splash.repaint()
     app.processEvents()
     return splash
+
+
+def _maybe_show_update_changelog(settings: SettingsManager, main_win: MainWindow) -> None:
+    """Open the Changelog modal once when running a newly updated version."""
+    if not should_show_update_changelog(settings, __version__):
+        return
+    mark_changelog_seen(settings, __version__)
+    dlg = ChangelogDialog(main_win, updated_mode=True, current_version=__version__)
+    dlg.exec()
 
 
 def _check_for_updates_on_startup(app: QApplication, main_win: MainWindow) -> None:

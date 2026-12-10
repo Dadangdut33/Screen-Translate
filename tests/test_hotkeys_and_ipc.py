@@ -321,8 +321,9 @@ def test_snip_menu_editor_customizes_and_persists_items(app, monkeypatch, tmp_pa
     dlg = SnipMenuEditorDialog(ctrl)
     try:
         initial = dlg.table.rowCount()
-        assert dlg.table.columnWidth(1) >= 56
-        icon_wrap = dlg.table.cellWidget(0, 1)
+        assert dlg.table.columnWidth(0) == 30
+        assert dlg.table.columnWidth(2) >= 56
+        icon_wrap = dlg.table.cellWidget(0, 2)
         icon_btn = icon_wrap.findChild(IconPickerToolButton)
         assert icon_btn is not None
         assert icon_btn.size() == QSize(34, 34)
@@ -360,39 +361,41 @@ def test_snip_menu_editor_customizes_and_persists_items(app, monkeypatch, tmp_pa
         assert ts["override_after_capture"] is True
 
         before = widget.table.rowCount()
-        assert widget.table.columnCount() == 9
+        assert widget.table.columnCount() == 10
         widget.resize(450, 420)
         widget.show()
         app.processEvents()
         assert widget.table.scrollDelagate.hScrollBar._isForceHidden is False
         assert widget.table.scrollDelagate.hScrollBar.maximum() > 0
 
-        widget.resize(1200, 420)
+        widget.resize(1300, 420)
         app.processEvents()
         assert widget.table.scrollDelagate.hScrollBar.maximum() == 0
 
-        # Assigning row 2 persists in snip_menu_items and layout toggles persist
-        row_combo = widget.table.cellWidget(0, 4)
-        row_combo.setCurrentIndex(row_combo.findData(2))
-        assert hotkeys.load_snip_menu_items(settings)[0]["row"] == 2
+        # Row 2 Quick Controls appear right inside the table and grabber reorder persists
+        assert any(item["action"] == "swap_languages" and item["row"] == 2 for item in hotkeys.load_snip_menu_items(settings))
+        first_action = hotkeys.load_snip_menu_items(settings)[0]["action"]
+        assert widget.move_row(0, 2) is True
+        assert hotkeys.load_snip_menu_items(settings)[2]["action"] == first_action
+        assert widget.move_row(2, 0) is True
+
+        # Assigning rows 1..7 persists cleanly and max-rows selector is removed
+        assert not hasattr(widget, "cb_max_rows")
+        row_combo = widget.table.cellWidget(0, 5)
+        assert row_combo.count() == 7
+        row_combo.setCurrentIndex(row_combo.findData(7))
+        assert hotkeys.load_snip_menu_items(settings)[0]["row"] == 7
         row_combo.setCurrentIndex(row_combo.findData(1))
-        widget.chk_show_ocr_dropdown.setChecked(False)
-        assert settings.get("snip_menu_show_ocr_dropdown") is False
-        widget.cb_max_rows.setCurrentIndex(widget.cb_max_rows.findData(1))
-        assert settings.get("snip_menu_max_rows") == 1
-        assert widget.chk_show_source_dropdown.isEnabled() is False
-        widget.cb_max_rows.setCurrentIndex(widget.cb_max_rows.findData(2))
-        widget.chk_show_ocr_dropdown.setChecked(True)
 
         widget._add_item()
         assert len(hotkeys.load_snip_menu_items(settings)) == before + 1
 
         # Inline delete confirmation: cancel keeps item, confirm removes it
         monkeypatch.setattr(snip_menu_settings, "confirm_action", Mock(return_value=False))
-        widget.table.cellWidget(before, 8).click()
+        widget.table.cellWidget(before, 9).click()
         assert len(hotkeys.load_snip_menu_items(settings)) == before + 1
         monkeypatch.setattr(snip_menu_settings, "confirm_action", Mock(return_value=True))
-        widget.table.cellWidget(before, 8).click()
+        widget.table.cellWidget(before, 9).click()
         assert len(hotkeys.load_snip_menu_items(settings)) == before
 
         # Duplicate confirmation: cancel keeps count, confirm duplicates row
@@ -403,7 +406,7 @@ def test_snip_menu_editor_customizes_and_persists_items(app, monkeypatch, tmp_pa
         monkeypatch.setattr(snip_menu_settings, "confirm_action", Mock(return_value=True))
         widget.btn_duplicate.click()
         assert len(hotkeys.load_snip_menu_items(settings)) == before + 1
-        widget.table.cellWidget(1, 8).click()
+        widget.table.cellWidget(1, 9).click()
         assert len(hotkeys.load_snip_menu_items(settings)) == before
 
         # Button / icon / text color dialog & adaptive contrast presets

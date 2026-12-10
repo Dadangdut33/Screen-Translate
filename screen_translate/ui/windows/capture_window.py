@@ -94,6 +94,42 @@ LIVE_SENSITIVITY_PRESETS: tuple[tuple[str, str, int, int], ...] = (
 
 _WDA_NONE = 0x00000000
 _WDA_EXCLUDEFROMCAPTURE = 0x00000011
+_GWL_EXSTYLE = -20
+_WS_EX_TRANSPARENT = 0x00000020
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOZORDER = 0x0004
+_SWP_NOACTIVATE = 0x0010
+_SWP_FRAMECHANGED = 0x0020
+
+
+def _set_win32_click_through(widget: QWidget, enabled: bool) -> bool:
+    """Toggle WS_EX_TRANSPARENT on *widget* on Windows without flickering."""
+    if sys.platform != "win32":
+        return False
+    if QGuiApplication.platformName() in {"offscreen", "minimal"}:
+        return False
+    try:
+        hwnd = int(widget.winId())
+        if not hwnd:
+            return False
+        user32 = ctypes.windll.user32
+        style = int(user32.GetWindowLongW(hwnd, _GWL_EXSTYLE))
+        new_style = (style | _WS_EX_TRANSPARENT) if enabled else (style & ~_WS_EX_TRANSPARENT)
+        if new_style != style:
+            user32.SetWindowLongW(hwnd, _GWL_EXSTYLE, new_style)
+            user32.SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_FRAMECHANGED,
+            )
+        return enabled
+    except Exception:
+        return False
 
 
 def _set_win32_exclude_from_capture(widget: QWidget, exclude: bool = True) -> bool:
@@ -409,6 +445,14 @@ class CaptureWindow(QWidget):
         )
         self._btn_dict_mode.toggled.connect(self._on_dict_mode_toggled)
         top_row.addWidget(self._btn_dict_mode)
+
+        self._btn_click_through = ToggleToolButton(self._controls_bar)
+        self._btn_click_through.setObjectName("capture_click_through_button")
+        self._btn_click_through.setFixedSize(28, 28)
+        self._btn_click_through.setIconSize(QSize(15, 15))
+        self._btn_click_through.setChecked(self.is_click_through())
+        self._btn_click_through.toggled.connect(self.set_click_through)
+        top_row.addWidget(self._btn_click_through)
 
         self._btn_open_main = TransparentToolButton(self._controls_bar)
         self._btn_open_main.setFixedSize(28, 28)
@@ -1064,6 +1108,17 @@ class CaptureWindow(QWidget):
             load_primary_qta_icon(icon_name) if enabled else load_qta_icon(icon_name)
         )
 
+    def _refresh_click_through_button_icon(self, enabled: bool) -> None:
+        icon_name = "mdi6.cursor-default-click-outline"
+        self._btn_click_through.setIcon(
+            load_primary_qta_icon(icon_name) if enabled else load_qta_icon(icon_name)
+        )
+        self._btn_click_through.setToolTip(
+            "Click-through: ON (clicks pass through the capture frame; toolbar stays clickable)"
+            if enabled
+            else "Click-through: OFF (click to pass mouse clicks through the capture frame)"
+        )
+
     def _hit_lens_word_at(self, local_pos: QPoint) -> Any:
         if not self.has_lens_result():
             return None
@@ -1106,6 +1161,7 @@ class CaptureWindow(QWidget):
         self._btn_lens_toggle_icon.setIcon(toggle_ico)
         self._btn_lens_clear.setIcon(load_qta_icon("mdi6.eraser"))
         self._refresh_dict_button_icon(self._btn_dict_mode.isChecked())
+        self._refresh_click_through_button_icon(self.is_click_through())
         self._refresh_ocr_only_button_icon(self.chk_no_translation.isChecked())
         self._btn_ocr_picker.setIcon(load_qta_icon("mdi6.text-recognition"))
         self._btn_engine_picker.setIcon(load_qta_icon("mdi6.translate"))
@@ -1201,10 +1257,11 @@ class CaptureWindow(QWidget):
         self._controls_bar.move(tx, ty)
 
     def _update_controls_visibility(self) -> None:
-        show_controls = (
-            self._hovered and self.show_controls_on_hover() and self.isVisible()
+        click_through = self.is_click_through()
+        show_controls = self.isVisible() and (
+            click_through or (self._hovered and self.show_controls_on_hover())
         )
-        self._size_grip.setVisible(show_controls)
+        self._size_grip.setVisible(show_controls and not click_through)
         has_lens = self.has_lens_result()
         self._btn_lens_clear.setVisible(has_lens)
         self._update_compact_buttons()
@@ -1258,7 +1315,9 @@ class CaptureWindow(QWidget):
 
     def showEvent(self, event: QShowEvent | None) -> None:  # type: ignore[override]
         super().showEvent(event)
+        self._apply_click_through()
         self._sync_capture_exclusion()
+        self._update_controls_visibility()
         if hasattr(self.controller, "raise_detached_windows"):
             self.controller.raise_detached_windows()
 
@@ -1325,6 +1384,13 @@ class CaptureWindow(QWidget):
         self._refresh_engine_and_languages()
         self._sync_live_buttons()
         self._sync_capture_exclusion()
+        if hasattr(self, "_btn_click_through"):
+            ct_enabled = self.is_click_through()
+            self._btn_click_through.blockSignals(True)
+            self._btn_click_through.setChecked(ct_enabled)
+            self._btn_click_through.blockSignals(False)
+            self._refresh_click_through_button_icon(ct_enabled)
+        self._apply_click_through()
         if (
             self._live_monitoring
             and self._live_timer.interval() != self.live_interval_ms()
@@ -1614,6 +1680,11 @@ class CaptureWindow(QWidget):
             act_hover_ctrl.setChecked(self.show_controls_on_hover())
             act_hover_ctrl.triggered.connect(self.set_show_controls_on_hover)
 
+        if (act_click_through := menu.addAction("Click-through (pass clicks through)")) is not None:
+            act_click_through.setCheckable(True)
+            act_click_through.setChecked(self.is_click_through())
+            act_click_through.triggered.connect(self.set_click_through)
+
         if (act_dict := menu.addAction("Dictionary Hover Mode")) is not None:
             act_dict.setCheckable(True)
             act_dict.setChecked(self._dictionary_hover_enabled())
@@ -1828,6 +1899,36 @@ class CaptureWindow(QWidget):
             "capture_window_live_show_indicator", bool(enabled)
         )
         self.update()
+
+    def is_click_through(self) -> bool:
+        """Return whether the capture frame passes mouse clicks through to windows behind it."""
+        return bool(self.controller.settings.get("capture_window_click_through", False))
+
+    def set_click_through(self, enabled: bool) -> None:
+        """Persist and apply mouse click-through for the Capture Window frame."""
+        flag = bool(enabled)
+        self.controller.settings.set("capture_window_click_through", flag)
+        if hasattr(self, "_btn_click_through"):
+            self._btn_click_through.blockSignals(True)
+            self._btn_click_through.setChecked(flag)
+            self._btn_click_through.blockSignals(False)
+            self._refresh_click_through_button_icon(flag)
+        self._apply_click_through()
+        self._update_controls_visibility()
+        self.update()
+
+    def _apply_click_through(self) -> None:
+        enabled = self.is_click_through()
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, enabled)
+        if sys.platform == "win32":
+            _set_win32_click_through(self, enabled)
+            return
+        cur_flag = bool(self.windowFlags() & Qt.WindowType.WindowTransparentForInput)
+        if cur_flag != enabled:
+            was_visible = self.isVisible()
+            self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, enabled)
+            if was_visible:
+                self.show()
 
     def exclude_from_capture_enabled(self) -> bool:
         """Return whether Capture Window excludes itself from OS screen captures during live mode."""
