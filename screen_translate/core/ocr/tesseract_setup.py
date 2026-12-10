@@ -19,7 +19,13 @@ import pycountry
 import requests
 
 from .base import OCRError
-from .catalog import default_ocr_directory, write_cached_versions
+from .catalog import (
+    TESSDATA_CONTENTS_API_URL,
+    default_ocr_directory,
+    read_cached_languages,
+    write_cached_languages,
+    write_cached_versions,
+)
 from .process import run_command
 
 Progress = Callable[[str], None]
@@ -199,6 +205,55 @@ def tesseract_language_label(code: str) -> str:
     return f"{name} (Vertical)" if code.endswith("_vert") else name
 
 
+def available_tessdata_languages() -> list[str]:
+    """Return cached dynamic ``tessdata_fast`` language codes when present, else offline seed."""
+    cached, _groups, _fresh = read_cached_languages("Tesseract", max_age_seconds=None)
+    return sorted(cached) if cached else list(TESSDATA_LANGUAGE_CODES)
+
+
+def parse_tessdata_github_contents(items: object) -> list[str]:
+    """Extract sorted ``*.traineddata`` stems from a GitHub repository contents payload."""
+    if not isinstance(items, list):
+        return []
+    codes: set[str] = set()
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name", "")).strip()
+        if not name.endswith(".traineddata") or name == "osd.traineddata":
+            continue
+        stem = name[: -len(".traineddata")]
+        if _VALID_LANG_RE.match(stem):
+            codes.add(stem)
+    return sorted(codes)
+
+
+def fetch_available_tessdata_languages(cancel: threading.Event | None = None) -> list[str]:
+    """Fetch available ``.traineddata`` packs from ``tessdata_fast`` on GitHub and cache them."""
+    if cancel is not None and cancel.is_set():
+        raise OCRError("Tesseract language refresh cancelled.")
+    try:
+        response = requests.get(
+            TESSDATA_CONTENTS_API_URL,
+            timeout=10,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "Screen-Translate",
+            },
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise OCRError(f"Could not fetch Tesseract language packs from GitHub: {exc}") from None
+    if cancel is not None and cancel.is_set():
+        raise OCRError("Tesseract language refresh cancelled.")
+    codes = parse_tessdata_github_contents(payload)
+    if not codes:
+        raise OCRError("No Tesseract language packs found in upstream tessdata_fast repository.")
+    write_cached_languages("Tesseract", codes)
+    return codes
+
+
 def installed_app_tessdata_languages(directory: Path | str | None = None) -> list[str]:
     """Return sorted language codes available in the app-managed tessdata folder."""
     target = _resolve_tessdata_dir(directory)
@@ -230,7 +285,7 @@ def download_tessdata_language(
 ) -> Path:
     """Download a single ``.traineddata`` file from ``tessdata_fast``."""
     code = language.strip()
-    if code not in TESSDATA_LANGUAGE_CODES or not _VALID_LANG_RE.match(code):
+    if not code or not _VALID_LANG_RE.match(code):
         raise OCRError(f"Unsupported Tesseract language pack: {language}")
 
     target_dir = _resolve_tessdata_dir(directory)
@@ -292,9 +347,10 @@ def download_all_tessdata_languages(
     """Download all supported ``tessdata_fast`` language packs that are not yet cached."""
     target_dir = _resolve_tessdata_dir(directory)
     existing = set(installed_app_tessdata_languages(target_dir))
-    total = len(TESSDATA_LANGUAGE_CODES)
+    available = available_tessdata_languages()
+    total = len(available)
     downloaded = 0
-    for idx, code in enumerate(TESSDATA_LANGUAGE_CODES, start=1):
+    for idx, code in enumerate(available, start=1):
         if cancel.is_set():
             raise OCRError("Tesseract language download cancelled.")
         if code in existing:
@@ -360,7 +416,7 @@ def delete_app_tessdata(directory: Path | str | None = None) -> None:
 def delete_app_tessdata_language(language: str, directory: Path | str | None = None) -> None:
     """Delete one language pack only from a marked app-managed tessdata directory."""
     code = language.strip()
-    if code not in TESSDATA_LANGUAGE_CODES or not _VALID_LANG_RE.match(code):
+    if not code or not _VALID_LANG_RE.match(code):
         raise OCRError(f"Unsupported Tesseract language pack: {language}")
     target_dir = _resolve_tessdata_dir(directory).resolve()
     marker = target_dir / ".screen-translate-tessdata"

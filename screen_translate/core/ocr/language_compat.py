@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import pycountry
+
 if TYPE_CHECKING:
     from screen_translate.core.ocr.base import OCRBackend
     from screen_translate.core.translation.base import TranslationBackend
@@ -68,6 +70,20 @@ def resolve_tesseract_language_code(
         mapped = _TESSERACT_LANGUAGE_ALIASES.get(key)
         if mapped and mapped in installed_languages:
             return mapped
+
+    # Dynamically map any ISO 639-1/2 code to an installed Tesseract ISO 639-3 pack.
+    base_code = normalized.replace("_", "-").split("-", 1)[0].lower()
+    if base_code and base_code != "auto":
+        lang_obj = (
+            pycountry.languages.get(alpha_2=base_code)
+            or pycountry.languages.get(alpha_3=base_code)
+            or pycountry.languages.get(bibliographic=base_code)
+        )
+        if lang_obj is not None:
+            for attr in ("alpha_3", "bibliographic"):
+                candidate = getattr(lang_obj, attr, None)
+                if isinstance(candidate, str) and (matched := lowered_installed.get(candidate.lower())):
+                    return matched
 
     if normalized.lower() == "auto":
         if "eng" in installed_languages:
