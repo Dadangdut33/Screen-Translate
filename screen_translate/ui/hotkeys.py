@@ -75,6 +75,7 @@ def is_custom_action_id(action_id: str) -> bool:
 def normalize_custom_action(raw: dict[str, Any], index: int = 0) -> dict[str, Any]:
     """Normalize one user-defined multi-step Custom Task definition."""
     from screen_translate.core.custom_tasks import normalize_step
+    from screen_translate.core.sound import normalize_sound_override
 
     name = str(raw.get("name", "") or "").strip() or f"Custom Task {index + 1}"
     raw_id = str(raw.get("id", "") or "").strip()
@@ -91,13 +92,21 @@ def normalize_custom_action(raw: dict[str, Any], index: int = 0) -> dict[str, An
         else []
     )
 
-    return {
+    result: dict[str, Any] = {
         "id": raw_id,
         "name": name,
         "description": description,
         "icon": icon,
         "steps": steps,
     }
+    sound_ov = normalize_sound_override(raw.get("sound_override"))
+    if (
+        sound_ov.get("override_sound")
+        or sound_ov.get("sound_enabled") != "default"
+        or sound_ov.get("sound_file")
+    ):
+        result["sound_override"] = sound_ov
+    return result
 
 
 def load_custom_actions(settings: Any) -> list[dict[str, Any]]:
@@ -457,6 +466,9 @@ def default_task_settings(action: str = "snip") -> dict[str, Any]:
         "target_lang": "",
         "translation_engine": "",
         "ocr_engine": "",
+        "override_sound": False,
+        "sound_enabled": "default",
+        "sound_file": "",
     }
 
 
@@ -518,6 +530,9 @@ def normalize_task_settings(
         "target_lang": str(raw.get("target_lang", "") or "").strip(),
         "translation_engine": str(raw.get("translation_engine", "") or "").strip(),
         "ocr_engine": str(raw.get("ocr_engine", "") or "").strip(),
+        "override_sound": bool(raw.get("override_sound", base["override_sound"])),
+        "sound_enabled": _normalize_tri(raw.get("sound_enabled", base["sound_enabled"])),
+        "sound_file": str(raw.get("sound_file", "") or "").strip(),
     }
 
 
@@ -560,12 +575,13 @@ def binding_task_settings(entry: dict[str, Any]) -> dict[str, Any]:
 
 
 def has_custom_task_settings(entry: dict[str, Any]) -> bool:
-    """Return True when *entry* defines any custom workflow, visibility, or language overrides."""
+    """Return True when *entry* defines any custom workflow, visibility, sound, or language overrides."""
     ts = binding_task_settings(entry)
     return bool(
         ts.get("override_after_capture")
         or ts.get("override_visibility")
         or ts.get("override_languages")
+        or ts.get("override_sound")
         or str(entry.get("description", "") or "").strip()
         or str(entry.get("icon", "") or "").strip()
     )
@@ -750,11 +766,13 @@ def normalize_snip_menu_item(entry: dict[str, Any]) -> dict[str, Any] | None:
     if not label:
         label = action_label(action)
     icon = str(entry.get("icon", "") or "").strip() or default_icon_for_action(action)
+    row_val = 2 if str(entry.get("row", 1)).strip() == "2" else 1
     item: dict[str, Any] = {
         "id": item_id,
         "label": label,
         "action": action,
         "icon": icon,
+        "row": row_val,
         "show_text": bool(entry.get("show_text", True)),
         "enabled": bool(entry.get("enabled", True)),
     }
@@ -774,7 +792,7 @@ def normalize_snip_menu_item(entry: dict[str, Any]) -> dict[str, Any] | None:
     if text_color != "auto":
         item["text_color"] = text_color
     raw_ts = entry.get("task_settings")
-    if isinstance(raw_ts, dict) and action in _AFTER_CAPTURE_SET:
+    if isinstance(raw_ts, dict) and (action in _AFTER_CAPTURE_SET or is_custom_action_id(action)):
         compact_ts = _compact_task_settings(raw_ts, "snip")
         if compact_ts:
             item["task_settings"] = compact_ts

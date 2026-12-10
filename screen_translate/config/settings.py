@@ -113,6 +113,10 @@ DEFAULTS: dict[str, Any] = {
     "uv_directory": "",
     "saved_images_directory": "",
     "use_fusion_base_style": False,
+    # Sound feedback
+    "sound_feedback_enabled": True,
+    "sound_feedback_volume": 80,
+    "sound_feedback_actions": {},
     # Logging
     "keep_log": True,
     "log_level": "DEBUG",
@@ -136,6 +140,10 @@ DEFAULTS: dict[str, Any] = {
     "capture_backend": "Auto",
     "snip_show_action_menu": True,
     "snip_default_action": "translate",
+    "snip_menu_max_rows": 2,
+    "snip_menu_show_ocr_dropdown": True,
+    "snip_menu_show_source_lang_dropdown": True,
+    "snip_menu_show_target_lang_dropdown": True,
     "snip_menu_items": [
         {
             "id": "translate",
@@ -144,6 +152,7 @@ DEFAULTS: dict[str, Any] = {
             "icon": "mdi6.translate",
             "show_text": True,
             "enabled": True,
+            "row": 1,
         },
         {
             "id": "lens",
@@ -152,6 +161,7 @@ DEFAULTS: dict[str, Any] = {
             "icon": "mdi6.google-lens",
             "show_text": True,
             "enabled": True,
+            "row": 1,
         },
         {
             "id": "grab_result",
@@ -160,6 +170,7 @@ DEFAULTS: dict[str, Any] = {
             "icon": "mdi6.clipboard-text-outline",
             "show_text": True,
             "enabled": True,
+            "row": 1,
         },
         {
             "id": "ocr_only",
@@ -168,6 +179,7 @@ DEFAULTS: dict[str, Any] = {
             "icon": "mdi6.text-recognition",
             "show_text": True,
             "enabled": True,
+            "row": 1,
         },
         {
             "id": "copy_image",
@@ -176,6 +188,7 @@ DEFAULTS: dict[str, Any] = {
             "icon": "mdi6.content-copy",
             "show_text": False,
             "enabled": True,
+            "row": 1,
         },
         {
             "id": "save_image",
@@ -184,6 +197,7 @@ DEFAULTS: dict[str, Any] = {
             "icon": "mdi6.content-save-outline",
             "show_text": False,
             "enabled": True,
+            "row": 1,
         },
         {
             "id": "reselect",
@@ -192,6 +206,7 @@ DEFAULTS: dict[str, Any] = {
             "icon": "mdi6.selection-drag",
             "show_text": False,
             "enabled": True,
+            "row": 1,
         },
         {
             "id": "cancel",
@@ -200,6 +215,7 @@ DEFAULTS: dict[str, Any] = {
             "icon": "mdi6.close",
             "show_text": False,
             "enabled": True,
+            "row": 1,
         },
     ],
     "suppress_missing_capture_file_errors": True,

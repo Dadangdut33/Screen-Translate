@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from pathlib import Path
 from typing import Any
 
 from PyQt6.QtCore import QSize
@@ -11,6 +12,7 @@ from PyQt6.QtWidgets import (
     QApplication,
     QColorDialog,
     QDialog,
+    QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QListWidget,
@@ -35,6 +37,12 @@ from qfluentwidgets import (
 )
 
 from screen_translate.core.ocr.catalog import OCR_ENGINES
+from screen_translate.core.sound import (
+    BUILTIN_SOUND_MAP,
+    BUILTIN_SOUNDS,
+    play_sound_preview,
+    sound_display_label,
+)
 from screen_translate.ui.hotkeys import (
     AFTER_CAPTURE_ACTIONS,
     HOTKEY_ACTION_CLI,
@@ -114,6 +122,7 @@ class HotkeyTaskDialog(QDialog):
 
         self._cb_action: ComboBox | None = None
         self._cb_menu_action: ComboBox | None = None
+        self._cb_menu_row: ComboBox | None = None
         self._ed_desc: LineEdit | None = None
         self._ed_menu_label: LineEdit | None = None
         self._chk_show_text: CheckBox | None = None
@@ -154,6 +163,7 @@ class HotkeyTaskDialog(QDialog):
             self._build_colors_page()
         self._build_visibility_page()
         self._build_language_page()
+        self._build_sound_page()
 
         self._nav.currentRowChanged.connect(self._stack.setCurrentIndex)
         self._nav.setCurrentRow(0)
@@ -278,9 +288,16 @@ class HotkeyTaskDialog(QDialog):
             self._chk_show_text = CheckBox("Show text label next to icon", page)
             self._chk_show_text.setChecked(bool(self._binding.get("show_text", True)))
 
+            self._cb_menu_row = ComboBox(page)
+            self._cb_menu_row.addItem("Row 1", userData=1)
+            self._cb_menu_row.addItem("Row 2", userData=2)
+            row_val = 2 if str(self._binding.get("row", 1)).strip() == "2" else 1
+            self._cb_menu_row.setCurrentIndex(max(0, self._cb_menu_row.findData(row_val)))
+
             form.addRow("Action:", self._cb_menu_action)
             form.addRow("Label:", self._ed_menu_label)
             form.addRow("Icon:", self._btn_icon)
+            form.addRow("Row:", self._cb_menu_row)
             form.addRow("", self._chk_show_text)
             vl.addLayout(form)
 
@@ -651,6 +668,97 @@ class HotkeyTaskDialog(QDialog):
         vl.addStretch(1)
         self._add_page("OCR & Translation", "mdi6.translate", page)
 
+    def _build_sound_page(self) -> None:
+        page = QWidget(self)
+        vl = QVBoxLayout(page)
+        vl.setContentsMargins(6, 4, 6, 4)
+        vl.setSpacing(12)
+        vl.addWidget(SubtitleLabel("Sound Feedback Override", page))
+
+        hint = BodyLabel(
+            "Override global sound feedback rules for this task: force sound on, mute it, or pick a custom sound.",
+            page,
+        )
+        hint.setWordWrap(True)
+        vl.addWidget(hint)
+
+        self._chk_override_sound = CheckBox("Override global sound feedback settings", page)
+        self._chk_override_sound.setChecked(
+            bool(self._task_settings.get("override_sound", False))
+        )
+        self._chk_override_sound.toggled.connect(self._sync_override_states)
+        vl.addWidget(self._chk_override_sound)
+
+        self._sound_box = QWidget(page)
+        form = QFormLayout(self._sound_box)
+        form.setContentsMargins(16, 4, 0, 4)
+        form.setSpacing(8)
+
+        self._tri_sound_enabled = _make_tri_combo(
+            str(self._task_settings.get("sound_enabled", "default")),
+            self._sound_box,
+        )
+
+        sound_row = QHBoxLayout()
+        sound_row.setContentsMargins(0, 0, 0, 0)
+        sound_row.setSpacing(6)
+        self._cb_sound_file = ComboBox(self._sound_box)
+        self._cb_sound_file.setMaxVisibleItems(10)
+        self._cb_sound_file.addItem("Use action default", userData="")
+        for sid, slabel, _rel in BUILTIN_SOUNDS:
+            self._cb_sound_file.addItem(slabel, userData=sid)
+        cur_sound = str(self._task_settings.get("sound_file", "") or "").strip()
+        s_idx = self._cb_sound_file.findData(cur_sound)
+        if s_idx < 0 and cur_sound:
+            self._cb_sound_file.addItem(
+                f"Custom: {sound_display_label(cur_sound)}", userData=cur_sound
+            )
+            s_idx = self._cb_sound_file.count() - 1
+        self._cb_sound_file.setCurrentIndex(max(0, s_idx))
+
+        btn_browse = PushButton("Browse…", self._sound_box)
+        btn_browse.clicked.connect(self._browse_task_sound)
+        btn_test = ToolButton(load_qta_icon("mdi6.play-outline"), self._sound_box)
+        btn_test.setToolTip("Preview selected sound")
+        btn_test.clicked.connect(self._preview_task_sound)
+
+        sound_row.addWidget(self._cb_sound_file, 1)
+        sound_row.addWidget(btn_browse)
+        sound_row.addWidget(btn_test)
+
+        form.addRow("Play sound:", self._tri_sound_enabled)
+        form.addRow("Sound effect:", sound_row)
+        vl.addWidget(self._sound_box)
+        vl.addStretch(1)
+        self._add_page("Sound", "mdi6.volume-high", page)
+
+    def _browse_task_sound(self) -> None:
+        cur = str(self._cb_sound_file.currentData() or "").strip()
+        start_dir = str(Path(cur).parent) if cur and cur not in BUILTIN_SOUND_MAP else ""
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Choose Sound File (.wav)",
+            start_dir,
+            "WAV Audio (*.wav)",
+        )
+        if not chosen:
+            return
+        idx = self._cb_sound_file.findData(chosen)
+        if idx < 0:
+            self._cb_sound_file.addItem(
+                f"Custom: {sound_display_label(chosen)}", userData=chosen
+            )
+            idx = self._cb_sound_file.count() - 1
+        self._cb_sound_file.setCurrentIndex(max(0, idx))
+
+    def _preview_task_sound(self) -> None:
+        spec = str(self._cb_sound_file.currentData() or "").strip() or "soft_chime"
+        try:
+            vol = int(self.controller.settings.get("sound_feedback_volume", 80))
+        except Exception:
+            vol = 80
+        play_sound_preview(spec, vol)
+
     def _populate_language_override_combos(
         self,
         *,
@@ -767,6 +875,8 @@ class HotkeyTaskDialog(QDialog):
         self._lang_box.setEnabled(lang_on)
         no_trans_override = str(self._cb_trans_engine.currentData() or "") == "None"
         self._cb_target.setEnabled(lang_on and not no_trans_override)
+        self._chk_override_sound.setEnabled(supports_workflow)
+        self._sound_box.setEnabled(supports_workflow and self._chk_override_sound.isChecked())
 
     def _reset_task_defaults(self) -> None:
         if not confirm_reset_defaults(
@@ -805,6 +915,9 @@ class HotkeyTaskDialog(QDialog):
             combo.setCurrentIndex(0)
         self._chk_override_vis.setChecked(False)
         self._chk_override_lang.setChecked(False)
+        self._chk_override_sound.setChecked(False)
+        self._tri_sound_enabled.setCurrentIndex(0)
+        self._cb_sound_file.setCurrentIndex(0)
         self._cb_ocr_engine.setCurrentIndex(0)
         self._cb_trans_engine.setCurrentIndex(0)
         self._cb_source.setCurrentIndex(0)
@@ -815,6 +928,8 @@ class HotkeyTaskDialog(QDialog):
                 self._ed_ipc.clear()
             self._btn_icon.set_icon_name(default_icon_for_action(action))
         elif self._for_menu_item:
+            if self._cb_menu_row is not None:
+                self._cb_menu_row.setCurrentIndex(0)
             self._button_color = "auto"
             self._icon_color = "auto"
             self._text_color = "auto"
@@ -873,6 +988,9 @@ class HotkeyTaskDialog(QDialog):
                 "translation_engine": str(self._cb_trans_engine.currentData() or ""),
                 "source_lang": str(self._cb_source.currentData() or "").strip(),
                 "target_lang": str(self._cb_target.currentData() or "").strip(),
+                "override_sound": self._chk_override_sound.isChecked(),
+                "sound_enabled": str(self._tri_sound_enabled.currentData() or "default"),
+                "sound_file": str(self._cb_sound_file.currentData() or "").strip(),
             },
             action,
         )
@@ -917,6 +1035,11 @@ class HotkeyTaskDialog(QDialog):
                 self._chk_show_text.isChecked()
                 if self._chk_show_text is not None
                 else bool(self._binding.get("show_text", True))
+            ),
+            "row": (
+                int(self._cb_menu_row.currentData() or 1)
+                if self._cb_menu_row is not None
+                else (2 if str(self._binding.get("row", 1)).strip() == "2" else 1)
             ),
             "enabled": bool(self._binding.get("enabled", True)),
             "button_color": self._button_color,

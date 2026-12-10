@@ -41,6 +41,7 @@ from screen_translate.core.ocr_images import (
     list_ocr_images_for_run,
     new_ocr_run_id,
 )
+from screen_translate.core.sound import play_action_sound
 from screen_translate.core.translation.argos_backend import (
     argos_package_dir_from_setting,
     load_argos_backend,
@@ -1095,6 +1096,7 @@ class AppController(QObject):
             return
         self._last_unavail_notice = (cleaned, now)
         logger.warning("%s: %s", title, cleaned)
+        play_action_sound(self.settings, "error", task_context=self._active_task_context)
         self.ocr_unavailable_notified.emit(title, cleaned)
 
         from PyQt6.QtCore import Qt
@@ -1364,6 +1366,7 @@ class AppController(QObject):
 
     @pyqtSlot(object)
     def _on_lens_blocks_translated(self, translations_obj: object) -> None:
+        is_live = self._is_live_context()
         translations = list(translations_obj) if isinstance(translations_obj, list) else []
         image = self._pending_lens_image
         blocks = self._pending_lens_blocks
@@ -1403,6 +1406,8 @@ class AppController(QObject):
 
         self._pending_history_query = ""
         self._pending_ocr_run_id = ""
+        if not is_live:
+            play_action_sound(self.settings, "lens_complete", task_context=self._active_task_context)
         self.lens_completed.emit(full_original, full_translated)
         self._finalize_post_task_visibility(kind="lens", original_text=full_original, translated_text=full_translated)
         self.status_idle.emit()
@@ -1453,6 +1458,8 @@ class AppController(QObject):
         if self.ocr_images_page is not None:
             self.ocr_images_page.refresh_gallery()
         self._pending_ocr_run_id = ""
+        if not is_live:
+            play_action_sound(self.settings, "lens_complete", task_context=self._active_task_context)
         self.lens_completed.emit("", result.full_text)
         self._finalize_post_task_visibility(kind="lens", original_text="", translated_text=result.full_text)
         self.status_idle.emit()
@@ -1539,6 +1546,8 @@ class AppController(QObject):
                 self.history_window._load()
         if self.ocr_images_page is not None:
             self.ocr_images_page.refresh_gallery()
+        if not is_live:
+            play_action_sound(self.settings, "translate_complete", task_context=self._active_task_context)
         self.ocr_completed.emit("")  # There is no separate transcription in direct-image mode.
         self.translation_completed.emit(result.text)
         if is_live:
@@ -1587,6 +1596,9 @@ class AppController(QObject):
         is_grab_result = self._pending_ocr_grab_result
         self._pending_ocr_translate = True
 
+        if not is_live:
+            play_action_sound(self.settings, "ocr_complete", task_context=self._active_task_context)
+
         if not is_grab_result:
             self.ocr_completed.emit(text)
         self.status_idle.emit()
@@ -1610,6 +1622,8 @@ class AppController(QObject):
     @pyqtSlot(str)
     def _on_ocr_error(self, error: str) -> None:
         is_live = self._is_live_context()
+        if not is_live:
+            play_action_sound(self.settings, "error", task_context=self._active_task_context)
         self._pending_ocr_run_id = ""
         self._pending_ocr_translate = True
         self._pending_ocr_grab_result = False
@@ -1766,6 +1780,9 @@ class AppController(QObject):
         self._pending_history_query = ""
         self._pending_ocr_run_id = ""
 
+        if not self._is_live_context():
+            play_action_sound(self.settings, "translate_complete", task_context=self._active_task_context)
+
         if is_grab_result:
             self._finalize_post_task_visibility(kind="grab_result", original_text=query_text, translated_text=result)
         else:
@@ -1783,6 +1800,8 @@ class AppController(QObject):
         """
         is_live = self._is_live_context()
         logger.error("Translation failed: %s", error)
+        if not is_live:
+            play_action_sound(self.settings, "error", task_context=self._active_task_context)
         self.translation_failed.emit(error)
         self.status_idle.emit()
         self._pending_history_query = ""
@@ -2002,6 +2021,7 @@ class AppController(QObject):
             text = self.result_window._text.strip()
         if text:
             pyperclip.copy(text)
+            play_action_sound(self.settings, "copy", task_context=self._active_task_context)
         return text
 
     def _ensure_quick_translate_popup(self) -> QuickTranslatePopup:
@@ -2111,6 +2131,7 @@ class AppController(QObject):
                 engine=eng_override,
                 fallback_to_previous=was_popup_visible,
             )
+            play_action_sound(self.settings, "quick_translate", task_context=task_context)
 
         if text is not None:
             _show(text)
@@ -2203,6 +2224,7 @@ class AppController(QObject):
         *,
         initial_image: Any = None,
         anchor_rect: QRect | None = None,
+        task_context: dict[str, Any] | None = None,
     ) -> bool:
         """Execute a multi-step Custom Task pipeline asynchronously."""
         from screen_translate.core.custom_tasks import CustomTaskRunner
@@ -2212,6 +2234,7 @@ class AppController(QObject):
             task_def,
             initial_image=initial_image,
             anchor_rect=anchor_rect,
+            task_context=task_context,
             parent=self,
         )
         self._active_custom_runners.append(runner)
@@ -2245,6 +2268,7 @@ class AppController(QObject):
         if action == "show_main":
             if self.main_window is not None:
                 self.main_window.show_and_raise()
+                play_action_sound(self.settings, "window_toggle", task_context=task_settings)
                 return True
             return False
 
@@ -2254,6 +2278,7 @@ class AppController(QObject):
                     self.main_window.hide()
                 else:
                     self.main_window.show_and_raise()
+                play_action_sound(self.settings, "window_toggle", task_context=task_settings)
                 return True
             return False
 
@@ -2265,6 +2290,7 @@ class AppController(QObject):
                     self.capture_window.refresh_appearance()
                     self.capture_window.show()
                     self.capture_window.raise_()
+                play_action_sound(self.settings, "window_toggle", task_context=task_settings)
                 return True
             return False
 
@@ -2284,8 +2310,10 @@ class AppController(QObject):
             if self.capture_window.is_live_monitoring():
                 if requested_mode is not None and self.capture_window.live_output_mode() != requested_mode:
                     self.capture_window.set_live_output_mode(requested_mode)
+                    play_action_sound(self.settings, "window_toggle", task_context=task_settings)
                     return True
                 self.capture_window.set_live_monitoring(False)
+                play_action_sound(self.settings, "window_toggle", task_context=task_settings)
                 return True
 
             if reason := self.capture_unavailable_reason():
@@ -2298,6 +2326,8 @@ class AppController(QObject):
                 self.capture_window.show()
                 self.capture_window.raise_()
             self.capture_window.set_live_monitoring(True)
+            if self.capture_window.is_live_monitoring():
+                play_action_sound(self.settings, "window_toggle", task_context=task_settings)
             return self.capture_window.is_live_monitoring()
 
         if action == "capture_live_mode_toggle":
@@ -2307,6 +2337,7 @@ class AppController(QObject):
                 self.capture_window.set_live_output_mode(next_mode)
             else:
                 self.settings.set("capture_window_live_output_mode", next_mode)
+            play_action_sound(self.settings, "window_toggle", task_context=task_settings)
             return True
 
         if action == "mask_toggle":
@@ -2316,6 +2347,7 @@ class AppController(QObject):
                 else:
                     self.mask_window.refresh_from_settings()
                     self.mask_window.show_and_raise()
+                play_action_sound(self.settings, "window_toggle", task_context=task_settings)
                 return True
             return False
 
@@ -2423,6 +2455,8 @@ class AppController(QObject):
             self._task_hid_main_window = False
             return False
 
+        play_action_sound(self.settings, "capture", task_context=task_context)
+
         if direct_mode == "menu":
             self._show_native_snip_action_menu(pil_image, run_id, anchor_rect=rect, task_context=task_context)
         else:
@@ -2463,6 +2497,8 @@ class AppController(QObject):
                 self.notify_capture_unavailable(reason)
                 return False
         if self.capture_window is not None:
+            if not (task_context and task_context.get("live_monitoring")):
+                play_action_sound(self.settings, "capture", task_context=task_context)
             self.capture_window.trigger_capture(
                 lens=lens,
                 after_action=after_action,
@@ -2489,7 +2525,7 @@ class AppController(QObject):
             custom = find_custom_action(self.settings, action)
             if custom is None:
                 return
-            self.run_custom_task(custom, initial_image=pil_image, anchor_rect=anchor_rect)
+            self.run_custom_task(custom, initial_image=pil_image, anchor_rect=anchor_rect, task_context=ctx)
             return
         self._active_task_context = ctx
 
@@ -2512,6 +2548,7 @@ class AppController(QObject):
             self.run_ocr(pil_image, run_id=run_id, translate=False, task_context=ctx)
         elif action == "copy_image":
             self.copy_image_to_clipboard(pil_image)
+            play_action_sound(self.settings, "copy", task_context=ctx)
             self._finalize_post_task_visibility(kind="copy_image", original_text="", translated_text="")
         elif action == "save_image":
             self.save_snip_image_dialog(pil_image)
@@ -2540,6 +2577,7 @@ class AppController(QObject):
         )
         if path:
             pil_image.save(path)
+            play_action_sound(self.settings, "save_image", task_context=self._active_task_context)
 
     @staticmethod
     def merge_task_contexts(
@@ -2567,8 +2605,21 @@ class AppController(QObject):
                 ):
                     merged[k] = item_ctx.get(k, merged.get(k))
             if item_ctx.get("override_languages"):
-                for k in ("override_languages", "source_lang", "target_lang", "translation_engine", "ocr_engine"):
-                    merged[k] = item_ctx.get(k, merged.get(k))
+                merged["override_languages"] = True
+                for k in ("source_lang", "target_lang", "translation_engine", "ocr_engine"):
+                    val = str(item_ctx.get(k, "") or "").strip()
+                    if val:
+                        merged[k] = val
+                    elif k not in merged:
+                        merged[k] = ""
+            if item_ctx.get("override_sound"):
+                merged["override_sound"] = True
+                mode = str(item_ctx.get("sound_enabled", "default") or "default").strip().lower()
+                if mode != "default" or "sound_enabled" not in merged:
+                    merged["sound_enabled"] = mode
+                sf = str(item_ctx.get("sound_file", "") or "").strip()
+                if sf or "sound_file" not in merged:
+                    merged["sound_file"] = sf
         return merged
 
     def _show_native_snip_action_menu(

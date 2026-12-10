@@ -43,7 +43,7 @@ where = ["."]
 include = ["screen_translate*"]
 
 [tool.setuptools.package-data]
-screen_translate = ["assets/*", "ui/qss/*/*.qss"]
+screen_translate = ["assets/*", "assets/sounds/*", "ui/qss/*/*.qss"]
 
 [tool.ruff]
 line-length = 120

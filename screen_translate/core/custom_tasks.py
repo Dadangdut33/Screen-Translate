@@ -18,6 +18,12 @@ from PyQt6.QtWidgets import QApplication
 from screen_translate.core.history import append_history
 from screen_translate.core.ocr.base import OCRTextBlock
 from screen_translate.core.ocr_images import new_ocr_run_id
+from screen_translate.core.sound import (
+    normalize_sound_override,
+    play_action_sound,
+    play_sound_preview,
+    sound_display_label,
+)
 
 if TYPE_CHECKING:
     from screen_translate.ui.controller import AppController
@@ -66,6 +72,7 @@ STEP_GROUPS: tuple[tuple[str, tuple[tuple[str, str, str], ...]], ...] = (
             ("update_windows", "Update App Windows", "mdi6.application-edit-outline"),
             ("save_history", "Save to History", "mdi6.history"),
             ("notify", "Show Notification", "mdi6.bell-outline"),
+            ("play_sound", "Play Sound Feedback", "mdi6.volume-high"),
             ("run_command", "Run External Command", "mdi6.console"),
         ),
     ),
@@ -184,6 +191,8 @@ def default_step(step_type: str) -> dict[str, Any]:
         return {"type": "save_history"}
     if step_type == "notify":
         return {"type": "notify", "title": "Task Complete", "message": "{translated}"}
+    if step_type == "play_sound":
+        return {"type": "play_sound", "sound": ""}
     if step_type == "run_command":
         return {"type": "run_command", "command": ""}
     return {"type": "delay", "ms": 100}
@@ -230,6 +239,8 @@ def normalize_step(raw: dict[str, Any]) -> dict[str, Any] | None:
     elif step_type == "notify":
         step["title"] = str(raw.get("title", "Task Complete") or "Task Complete").strip()
         step["message"] = str(raw.get("message", "") or "").strip()
+    elif step_type == "play_sound":
+        step["sound"] = str(raw.get("sound", "") or "").strip()
     elif step_type == "run_command":
         step["command"] = str(raw.get("command", "") or "").strip()
     return step
@@ -274,6 +285,9 @@ def step_summary(step: dict[str, Any]) -> str:
     if st == "notify":
         title = str(step.get("title", "Task Complete")).strip()
         return f"{label}: {title}"
+    if st == "play_sound":
+        snd = str(step.get("sound", "")).strip()
+        return f"{label}: {sound_display_label(snd, default_sound_id='custom_task')}"
     if st == "run_command":
         cmd = str(step.get("command", "")).strip()
         return f"{label}: {cmd[:40]}" if cmd else f"{label}: (no command set)"
@@ -291,6 +305,7 @@ class TaskExecutionContext:
     image: Any = None
     anchor_rect: QRect | None = None
     from_capture_window: bool = False
+    task_context: dict[str, Any] | None = None
     ocr_text: str = ""
     ocr_blocks: list[OCRTextBlock] = field(default_factory=list)
     translated_text: str = ""
@@ -334,6 +349,7 @@ class CustomTaskRunner(QObject):
         *,
         initial_image: Any = None,
         anchor_rect: QRect | None = None,
+        task_context: dict[str, Any] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -347,19 +363,42 @@ class CustomTaskRunner(QObject):
         self.ctx = TaskExecutionContext(
             image=initial_image,
             anchor_rect=QRect(anchor_rect) if anchor_rect is not None else None,
+            task_context=dict(task_context) if task_context is not None else None,
         )
         self._active_workers: list[_FuncRunnable] = []
+
+    def _effective_sound_context(self) -> dict[str, Any] | None:
+        task_ov = normalize_sound_override(self.task_def.get("sound_override"))
+        base = task_ov if task_ov.get("override_sound") else None
+        tctx = self.ctx.task_context
+        if tctx and tctx.get("override_sound"):
+            merged = dict(base or {})
+            merged["override_sound"] = True
+            mode = str(tctx.get("sound_enabled", "default") or "default").strip().lower()
+            if mode != "default" or "sound_enabled" not in merged:
+                merged["sound_enabled"] = mode
+            sf = str(tctx.get("sound_file", "") or "").strip()
+            if sf or "sound_file" not in merged:
+                merged["sound_file"] = sf
+            return merged
+        return base
+
+    def _finish_task(self, ok: bool, message: str) -> None:
+        settings = getattr(self.controller, "settings", None)
+        action_key = "custom_task" if ok else "error"
+        play_action_sound(settings, action_key, task_context=self._effective_sound_context())
+        self.finished.emit(ok, message)
 
     def start(self) -> None:
         """Begin executing step 0."""
         if not self._steps:
-            self.finished.emit(True, "Task has no steps.")
+            self._finish_task(True, "Task has no steps.")
             return
         self._run_next()
 
     def _run_next(self) -> None:
         if self._index >= len(self._steps):
-            self.finished.emit(True, "")
+            self._finish_task(True, "")
             return
         step = self._steps[self._index]
         self._index += 1
@@ -427,6 +466,11 @@ class CustomTaskRunner(QObject):
                 self._run_next()
                 return
 
+            if step_type == "play_sound":
+                self._exec_play_sound(step)
+                self._run_next()
+                return
+
             if step_type == "run_command":
                 self._exec_run_command(step)
                 return
@@ -434,7 +478,7 @@ class CustomTaskRunner(QObject):
             self._run_next()
         except Exception as exc:
             logger.exception("Custom task step %s failed: %s", step_type, exc)
-            self.finished.emit(False, str(exc))
+            self._finish_task(False, str(exc))
 
     # ------------------------------------------------------------------
     # Step implementations
@@ -558,8 +602,19 @@ class CustomTaskRunner(QObject):
             return
 
         c = self.controller
-        engine = str(step.get("engine", "")).strip() or c.active_ocr_backend_name()
-        source_lang = str(step.get("source_lang", "")).strip() or str(c.settings.get("sourceLang", "auto"))
+        tctx = self.ctx.task_context
+        tctx_ocr = (
+            str(tctx.get("ocr_engine", "")).strip()
+            if tctx and tctx.get("override_languages")
+            else ""
+        )
+        tctx_src = (
+            str(tctx.get("source_lang", "")).strip()
+            if tctx and tctx.get("override_languages")
+            else ""
+        )
+        engine = str(step.get("engine", "")).strip() or tctx_ocr or c.active_ocr_backend_name()
+        source_lang = str(step.get("source_lang", "")).strip() or tctx_src or str(c.settings.get("sourceLang", "auto"))
         use_lens = bool(step.get("lens", False))
         backend_name = c.active_backend_name()
         normalized = c.normalize_backend_language_code(backend_name, source_lang)
@@ -591,7 +646,7 @@ class CustomTaskRunner(QObject):
             self._run_next()
 
         def _on_fail(err: str) -> None:
-            self.finished.emit(False, f"OCR failed: {err}")
+            self._finish_task(False, f"OCR failed: {err}")
 
         worker.signals.done.connect(_on_done)
         worker.signals.failed.connect(_on_fail)
@@ -599,13 +654,34 @@ class CustomTaskRunner(QObject):
 
     def _exec_translate_step(self, step: dict[str, Any]) -> None:
         c = self.controller
-        backend_name = str(step.get("engine", "")).strip() or c.active_backend_name()
+        tctx = self.ctx.task_context
+        tctx_eng = (
+            str(tctx.get("translation_engine", "")).strip()
+            if tctx and tctx.get("override_languages")
+            else ""
+        )
+        tctx_src = (
+            str(tctx.get("source_lang", "")).strip()
+            if tctx and tctx.get("override_languages")
+            else ""
+        )
+        tctx_tgt = (
+            str(tctx.get("target_lang", "")).strip()
+            if tctx and tctx.get("override_languages")
+            else ""
+        )
+        backend_name = str(step.get("engine", "")).strip() or tctx_eng or c.active_backend_name()
         backend = c._backends.get(backend_name)
         if backend is None:
             self._run_next()
             return
-        source_lang = str(step.get("source_lang", "")).strip() or self.ctx.source_lang_used or str(c.settings.get("sourceLang", "auto"))
-        target_lang = str(step.get("target_lang", "")).strip() or str(c.settings.get("targetLang", "en"))
+        source_lang = (
+            str(step.get("source_lang", "")).strip()
+            or tctx_src
+            or self.ctx.source_lang_used
+            or str(c.settings.get("sourceLang", "auto"))
+        )
+        target_lang = str(step.get("target_lang", "")).strip() or tctx_tgt or str(c.settings.get("targetLang", "en"))
         self.ctx.translation_engine_used = backend_name
         self.ctx.source_lang_used = source_lang
         self.ctx.target_lang_used = target_lang
@@ -638,7 +714,7 @@ class CustomTaskRunner(QObject):
             self._run_next()
 
         def _on_fail(err: str) -> None:
-            self.finished.emit(False, f"Translation failed: {err}")
+            self._finish_task(False, f"Translation failed: {err}")
 
         worker.signals.done.connect(_on_done)
         worker.signals.failed.connect(_on_fail)
@@ -720,6 +796,22 @@ class CustomTaskRunner(QObject):
                 parent=self.controller.main_window,
                 position=InfoBarPosition.TOP_RIGHT,
                 duration=2800,
+            )
+
+    def _exec_play_sound(self, step: dict[str, Any]) -> None:
+        settings = getattr(self.controller, "settings", None)
+        explicit = str(step.get("sound", "") or "").strip()
+        if explicit:
+            try:
+                vol = int(settings.get("sound_feedback_volume", 80)) if settings is not None else 80
+            except Exception:
+                vol = 80
+            play_sound_preview(explicit, vol, fallback_sound_id="custom_task")
+        else:
+            play_action_sound(
+                settings,
+                "custom_task",
+                task_context=self._effective_sound_context(),
             )
 
     def _exec_run_command(self, step: dict[str, Any]) -> None:

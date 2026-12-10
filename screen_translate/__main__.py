@@ -55,8 +55,9 @@ from screen_translate.ui.pages.main_window import _APP_NAME
 from screen_translate.ui.theme.utils import load_icon
 from screen_translate.ui.update_check import (
     UpdateCheckWorker,
+    detect_git_install_info,
     detect_install_method,
-    is_newer_version,
+    is_update_available,
     releases_url,
     update_instructions,
 )
@@ -365,9 +366,15 @@ def _check_for_updates_on_startup(app: QApplication, main_win: MainWindow) -> No
     def _cleanup() -> None:
         app.setProperty("_startup_update_worker", None)
 
-    def _on_finished(latest_version: str, release_url: str, release_title: str) -> None:
+    def _on_finished(
+        latest_version: str,
+        release_url: str,
+        release_title: str,
+        assets: object = None,
+    ) -> None:
         _cleanup()
-        if not is_newer_version(latest_version, __version__):
+        asset_list = list(assets) if isinstance(assets, list) else None
+        if not is_update_available(latest_version, __version__, assets=asset_list):
             logger.debug("Startup update check: app is up to date")
             return
 
@@ -385,21 +392,27 @@ def _check_for_updates_on_startup(app: QApplication, main_win: MainWindow) -> No
                 8000,
             )
 
+        git_info = detect_git_install_info()
+        headline = (
+            f"A newer commit is available: {latest_version}"
+            if latest_version.startswith("commit-")
+            else f"A newer version is available: {latest_version}"
+        )
         message = (
-            f"A newer version is available: {latest_version}"
+            headline
             + (f" ({release_title})" if release_title else "")
             + "\n\nDetected install method:\n"
             + detect_install_method()
             + "\n\nHow to update:\n"
-            + update_instructions()
-            + f"\n\nRelease page:\n{release_url or releases_url()}"
+            + update_instructions(git_info)
+            + f"\n\nTarget page:\n{release_url or releases_url()}"
         )
         dialog = Dialog(
             "Update Available",
             message,
             main_win,
         )
-        dialog.yesButton.setText("Open Release Page")
+        dialog.yesButton.setText("Open Release Page" if git_info is None else "Open Commit Page")
         dialog.cancelButton.setText("Later")
         if dialog.exec():
             QDesktopServices.openUrl(QUrl(release_url or releases_url()))
@@ -408,7 +421,7 @@ def _check_for_updates_on_startup(app: QApplication, main_win: MainWindow) -> No
         _cleanup()
         logger.debug("Startup update check failed: %s", error)
 
-    worker.signals.finished.connect(_on_finished)
+    worker.signals.finished_with_assets.connect(_on_finished)
     worker.signals.error.connect(_on_error)
     app.setProperty("_startup_update_worker", worker)
     QThreadPool.globalInstance().start(worker)

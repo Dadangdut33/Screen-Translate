@@ -35,6 +35,7 @@ from screen_translate.ui.pages.settings import (
     build_ocr_page,
     build_proxy_page,
     build_snip_menu_page,
+    build_sound_page,
     build_translation_page,
 )
 from screen_translate.ui.pages.settings.common import CurrentPageStackedWidget, configure_form_layout
@@ -108,6 +109,7 @@ _SETTINGS_NAV_ICONS: dict[str, str] = {
     "Dictionary": "mdi6.book-open-variant",
     "Hotkeys": "mdi6.keyboard-outline",
     "Quick Menu": "mdi6.menu",
+    "Sound": "mdi6.volume-high",
     "Appearance": "mdi6.palette-outline",
     "Backup & Import": "mdi6.database-export-outline",
     "Monitor Debug": "mdi6.monitor-dashboard",
@@ -229,6 +231,7 @@ class SettingsPage(QWidget):
             ("Dictionary", build_dictionary_page(self)),
             ("Hotkeys", lambda: build_hotkeys_page(self)),
             ("Quick Menu", lambda: build_snip_menu_page(self)),
+            ("Sound", lambda: build_sound_page(self)),
             ("Appearance", lambda: build_appearance_page(self)),
             ("Backup & Import", lambda: build_backup_page(self)),
             ("Monitor Debug", lambda: build_monitor_debug_page(self)),

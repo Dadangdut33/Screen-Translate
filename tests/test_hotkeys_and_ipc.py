@@ -258,6 +258,9 @@ def test_hotkey_duplicate_and_task_workflow_dialog(app, monkeypatch, tmp_path):
             dlg._tri_hide_mw.setCurrentIndex(dlg._tri_hide_mw.findData("yes"))
             dlg._tri_show_qw.setCurrentIndex(dlg._tri_show_qw.findData("no"))
             dlg._tri_show_rw.setCurrentIndex(dlg._tri_show_rw.findData("yes"))
+            dlg._chk_override_sound.setChecked(True)
+            dlg._tri_sound_enabled.setCurrentIndex(dlg._tri_sound_enabled.findData("no"))
+            dlg._cb_sound_file.setCurrentIndex(dlg._cb_sound_file.findData("soft_chime"))
             edited = dlg.result_binding()
         finally:
             dlg.close()
@@ -271,6 +274,9 @@ def test_hotkey_duplicate_and_task_workflow_dialog(app, monkeypatch, tmp_path):
         assert edited["task_settings"]["hide_main_on_capture"] == "yes"
         assert edited["task_settings"]["show_query_after"] == "no"
         assert edited["task_settings"]["show_result_after"] == "yes"
+        assert edited["task_settings"]["override_sound"] is True
+        assert edited["task_settings"]["sound_enabled"] == "no"
+        assert edited["task_settings"]["sound_file"] == "soft_chime"
 
         bindings[1] = edited
         hotkeys.save_hotkey_bindings(settings, bindings)
@@ -278,6 +284,9 @@ def test_hotkey_duplicate_and_task_workflow_dialog(app, monkeypatch, tmp_path):
         assert reloaded[1]["description"] == "Silent Grab Result"
         assert reloaded[1]["ipc_name"] == "silent-grab"
         assert reloaded[1]["task_settings"]["show_result_after"] == "yes"
+        assert reloaded[1]["task_settings"]["override_sound"] is True
+        assert reloaded[1]["task_settings"]["sound_enabled"] == "no"
+        assert reloaded[1]["task_settings"]["sound_file"] == "soft_chime"
 
         # Table shows Action column, IPC Name column, and enables horizontal scroll when narrow
         editor.reload_from_settings()
@@ -351,26 +360,39 @@ def test_snip_menu_editor_customizes_and_persists_items(app, monkeypatch, tmp_pa
         assert ts["override_after_capture"] is True
 
         before = widget.table.rowCount()
-        assert widget.table.columnCount() == 8
+        assert widget.table.columnCount() == 9
         widget.resize(450, 420)
         widget.show()
         app.processEvents()
         assert widget.table.scrollDelagate.hScrollBar._isForceHidden is False
         assert widget.table.scrollDelagate.hScrollBar.maximum() > 0
 
-        widget.resize(1100, 420)
+        widget.resize(1200, 420)
         app.processEvents()
         assert widget.table.scrollDelagate.hScrollBar.maximum() == 0
+
+        # Assigning row 2 persists in snip_menu_items and layout toggles persist
+        row_combo = widget.table.cellWidget(0, 4)
+        row_combo.setCurrentIndex(row_combo.findData(2))
+        assert hotkeys.load_snip_menu_items(settings)[0]["row"] == 2
+        row_combo.setCurrentIndex(row_combo.findData(1))
+        widget.chk_show_ocr_dropdown.setChecked(False)
+        assert settings.get("snip_menu_show_ocr_dropdown") is False
+        widget.cb_max_rows.setCurrentIndex(widget.cb_max_rows.findData(1))
+        assert settings.get("snip_menu_max_rows") == 1
+        assert widget.chk_show_source_dropdown.isEnabled() is False
+        widget.cb_max_rows.setCurrentIndex(widget.cb_max_rows.findData(2))
+        widget.chk_show_ocr_dropdown.setChecked(True)
 
         widget._add_item()
         assert len(hotkeys.load_snip_menu_items(settings)) == before + 1
 
         # Inline delete confirmation: cancel keeps item, confirm removes it
         monkeypatch.setattr(snip_menu_settings, "confirm_action", Mock(return_value=False))
-        widget.table.cellWidget(before, 7).click()
+        widget.table.cellWidget(before, 8).click()
         assert len(hotkeys.load_snip_menu_items(settings)) == before + 1
         monkeypatch.setattr(snip_menu_settings, "confirm_action", Mock(return_value=True))
-        widget.table.cellWidget(before, 7).click()
+        widget.table.cellWidget(before, 8).click()
         assert len(hotkeys.load_snip_menu_items(settings)) == before
 
         # Duplicate confirmation: cancel keeps count, confirm duplicates row
@@ -381,7 +403,7 @@ def test_snip_menu_editor_customizes_and_persists_items(app, monkeypatch, tmp_pa
         monkeypatch.setattr(snip_menu_settings, "confirm_action", Mock(return_value=True))
         widget.btn_duplicate.click()
         assert len(hotkeys.load_snip_menu_items(settings)) == before + 1
-        widget.table.cellWidget(1, 7).click()
+        widget.table.cellWidget(1, 8).click()
         assert len(hotkeys.load_snip_menu_items(settings)) == before
 
         # Button / icon / text color dialog & adaptive contrast presets

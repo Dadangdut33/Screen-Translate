@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from pathlib import Path
 from typing import Any
 
 from PyQt6.QtCore import QPoint
@@ -45,6 +46,13 @@ from screen_translate.core.custom_tasks import (
     step_summary,
 )
 from screen_translate.core.ocr.catalog import OCR_ENGINES
+from screen_translate.core.sound import (
+    BUILTIN_SOUND_MAP,
+    BUILTIN_SOUNDS,
+    normalize_sound_override,
+    play_sound_preview,
+    sound_display_label,
+)
 from screen_translate.ui.hotkeys import (
     load_custom_actions,
     normalize_custom_action,
@@ -112,6 +120,55 @@ class CustomActionEditorDialog(QDialog):
         meta_row.addWidget(self._ed_name, 2)
         meta_row.addWidget(self._ed_desc, 2)
         root.addLayout(meta_row)
+
+        # Sound feedback override row
+        sound_ov = normalize_sound_override(self._initial.get("sound_override"))
+        sound_row = QHBoxLayout()
+        sound_row.setSpacing(8)
+        sound_row.addWidget(BodyLabel("Sound feedback:", self))
+        self._cb_sound_mode = ComboBox(self)
+        self._cb_sound_mode.addItem("Use global default", userData="default")
+        self._cb_sound_mode.addItem("Force play on complete", userData="yes")
+        self._cb_sound_mode.addItem("Mute for this task", userData="no")
+        init_mode = (
+            sound_ov["sound_enabled"] if sound_ov["override_sound"] else "default"
+        )
+        self._cb_sound_mode.setCurrentIndex(
+            max(0, self._cb_sound_mode.findData(init_mode))
+        )
+        self._cb_sound_mode.currentIndexChanged.connect(self._sync_sound_override_row)
+
+        self._cb_sound_file = ComboBox(self)
+        self._cb_sound_file.setMaxVisibleItems(10)
+        self._cb_sound_file.addItem("Default (Custom Task)", userData="")
+        for sid, slabel, _rel in BUILTIN_SOUNDS:
+            self._cb_sound_file.addItem(slabel, userData=sid)
+        cur_snd = str(sound_ov.get("sound_file", "") or "").strip()
+        s_idx = self._cb_sound_file.findData(cur_snd)
+        if s_idx < 0 and cur_snd:
+            self._cb_sound_file.addItem(
+                f"Custom: {sound_display_label(cur_snd)}", userData=cur_snd
+            )
+            s_idx = self._cb_sound_file.count() - 1
+        self._cb_sound_file.setCurrentIndex(max(0, s_idx))
+
+        self._btn_sound_browse = PushButton("Browse…", self)
+        self._btn_sound_browse.clicked.connect(self._browse_task_sound)
+        self._btn_sound_test = ToolButton(load_qta_icon("mdi6.play-outline"), self)
+        self._btn_sound_test.setToolTip("Preview sound")
+        self._btn_sound_test.clicked.connect(
+            lambda _c=False: play_sound_preview(
+                str(self._cb_sound_file.currentData() or "crystal_ping"),
+                int(self.controller.settings.get("sound_feedback_volume", 80)),
+                fallback_sound_id="crystal_ping",
+            )
+        )
+        sound_row.addWidget(self._cb_sound_mode)
+        sound_row.addWidget(self._cb_sound_file, 1)
+        sound_row.addWidget(self._btn_sound_browse)
+        sound_row.addWidget(self._btn_sound_test)
+        root.addLayout(sound_row)
+        self._sync_sound_override_row()
 
         # 2-pane pipeline builder
         body = QHBoxLayout()
@@ -455,6 +512,58 @@ class CustomActionEditorDialog(QDialog):
             form.addRow("Message:", ed_msg)
             self._inspector_vl.addLayout(form)
 
+        elif st == "play_sound":
+            s_row = QHBoxLayout()
+            s_row.setContentsMargins(0, 0, 0, 0)
+            s_row.setSpacing(6)
+            cb_step_sound = ComboBox(self._inspector_card)
+            cb_step_sound.setMaxVisibleItems(10)
+            cb_step_sound.addItem("Default (Custom Task sound)", userData="")
+            for sid, slabel, _rel in BUILTIN_SOUNDS:
+                cb_step_sound.addItem(slabel, userData=sid)
+            cur_s = str(step.get("sound", "") or "").strip()
+            s_idx = cb_step_sound.findData(cur_s)
+            if s_idx < 0 and cur_s:
+                cb_step_sound.addItem(
+                    f"Custom: {sound_display_label(cur_s)}", userData=cur_s
+                )
+                s_idx = cb_step_sound.count() - 1
+            cb_step_sound.setCurrentIndex(max(0, s_idx))
+            cb_step_sound.currentIndexChanged.connect(
+                lambda _i: _set("sound", str(cb_step_sound.currentData() or "").strip())
+            )
+            btn_s_browse = PushButton("Browse…", self._inspector_card)
+
+            def _browse_step_sound() -> None:
+                cur = str(cb_step_sound.currentData() or "").strip()
+                start_dir = str(Path(cur).parent) if cur and cur not in BUILTIN_SOUND_MAP else ""
+                chosen, _ = QFileDialog.getOpenFileName(
+                    self, "Choose Sound File (.wav)", start_dir, "WAV Audio (*.wav)"
+                )
+                if chosen:
+                    idx = cb_step_sound.findData(chosen)
+                    if idx < 0:
+                        cb_step_sound.addItem(
+                            f"Custom: {sound_display_label(chosen)}", userData=chosen
+                        )
+                        idx = cb_step_sound.count() - 1
+                    cb_step_sound.setCurrentIndex(max(0, idx))
+
+            btn_s_test = ToolButton(load_qta_icon("mdi6.play-outline"), self._inspector_card)
+            btn_s_test.clicked.connect(
+                lambda _c=False: play_sound_preview(
+                    str(cb_step_sound.currentData() or "crystal_ping"),
+                    int(self.controller.settings.get("sound_feedback_volume", 80)),
+                    fallback_sound_id="crystal_ping",
+                )
+            )
+            btn_s_browse.clicked.connect(_browse_step_sound)
+            s_row.addWidget(cb_step_sound, 1)
+            s_row.addWidget(btn_s_browse)
+            s_row.addWidget(btn_s_test)
+            form.addRow("Sound effect:", s_row)
+            self._inspector_vl.addLayout(form)
+
         elif st == "run_command":
             ed_cmd = LineEdit(self._inspector_card)
             ed_cmd.setPlaceholderText('e.g. notify-send "Translated" "{translated}"')
@@ -481,11 +590,37 @@ class CustomActionEditorDialog(QDialog):
 
         self._inspector_vl.addStretch(1)
 
+    def _sync_sound_override_row(self) -> None:
+        mode = str(self._cb_sound_mode.currentData() or "default")
+        enable_picker = mode != "no"
+        self._cb_sound_file.setEnabled(enable_picker)
+        self._btn_sound_browse.setEnabled(enable_picker)
+        self._btn_sound_test.setEnabled(enable_picker)
+
+    def _browse_task_sound(self) -> None:
+        cur = str(self._cb_sound_file.currentData() or "").strip()
+        start_dir = str(Path(cur).parent) if cur and cur not in BUILTIN_SOUND_MAP else ""
+        chosen, _ = QFileDialog.getOpenFileName(
+            self, "Choose Sound File (.wav)", start_dir, "WAV Audio (*.wav)"
+        )
+        if not chosen:
+            return
+        idx = self._cb_sound_file.findData(chosen)
+        if idx < 0:
+            self._cb_sound_file.addItem(
+                f"Custom: {sound_display_label(chosen)}", userData=chosen
+            )
+            idx = self._cb_sound_file.count() - 1
+        self._cb_sound_file.setCurrentIndex(max(0, idx))
+
     def _test_run(self) -> None:
         if hasattr(self.controller, "run_custom_task"):
             self.controller.run_custom_task(self.result_action())
 
     def result_action(self) -> dict[str, Any]:
+        sound_mode = str(self._cb_sound_mode.currentData() or "default")
+        sound_file = str(self._cb_sound_file.currentData() or "").strip()
+        override_on = sound_mode != "default" or bool(sound_file)
         return normalize_custom_action(
             {
                 "id": self._initial["id"],
@@ -493,6 +628,11 @@ class CustomActionEditorDialog(QDialog):
                 "description": self._ed_desc.text().strip(),
                 "icon": self._btn_icon.icon_name() or "mdi6.star-outline",
                 "steps": copy.deepcopy(self._steps),
+                "sound_override": {
+                    "override_sound": override_on,
+                    "sound_enabled": sound_mode,
+                    "sound_file": sound_file,
+                },
             }
         )
 
