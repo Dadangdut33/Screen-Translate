@@ -166,7 +166,7 @@ def generate_release_notes(
     )
 
     lines: list[str] = [
-        f"# Release {tag}",
+        f"# {tag}",
         "",
         "## Changelog",
         "",
