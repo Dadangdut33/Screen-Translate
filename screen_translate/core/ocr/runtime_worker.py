@@ -46,11 +46,16 @@ class EngineSession:
             languages = [config["language"]]
             if languages != ["en"]:
                 languages.append("en")
+            easy_models = config.get("easyocr_models") or {}
+            detect_network = str(easy_models.get("detect_network") or "craft")
+            recog_network = str(easy_models.get("recog_network") or "standard")
             self.reader = easyocr.Reader(
                 languages,
                 gpu=False if config["device"] == "cpu" else config["device"],
                 model_storage_directory=str(root / "weights"),
                 user_network_directory=str(root / "user_network"),
+                detect_network=detect_network,
+                recog_network=recog_network,
                 download_enabled=download,
                 verbose=False,
             )

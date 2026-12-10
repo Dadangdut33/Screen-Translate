@@ -296,6 +296,7 @@ DEFAULTS: dict[str, Any] = {
     "easyocr_cpu_threads": 2,
     "easyocr_max_image_size": 1600,
     "easyocr_confidence": 0.3,
+    "easyocr_variant": "craft_standard",
     "easyocr_orientation": False,
     # OCR / Tesseract
     "tesseract_loc": "",

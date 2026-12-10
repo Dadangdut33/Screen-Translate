@@ -30,6 +30,11 @@ from PIL import Image
 
 from screen_translate.core.ocr.base import OCRError, OCRTextBlock
 from screen_translate.core.ocr.catalog import UNLIMITED_OCR_ENGINE, write_cached_versions
+from screen_translate.core.ocr.model_catalog import (
+    OCRModelSpec,
+    unlimited_model_specs_from_ids,
+    write_cached_engine_models,
+)
 from screen_translate.core.ocr.process import run_command
 from screen_translate.core.ocr.uv_runtime import (
     default_runtime_base_directory,
@@ -230,7 +235,18 @@ def fetch_unlimited_ocr_models(config: UnlimitedOCRConfig) -> list[str]:
         if mid not in seen:
             seen.add(mid)
             result.append(mid)
+    docs_base = config.base_url.strip() if config.mode == "server" else ""
+    specs = unlimited_model_specs_from_ids(result, docs_base_url=docs_base)
+    if specs:
+        write_cached_engine_models(UNLIMITED_OCR_ENGINE, specs)
     return result
+
+
+def fetch_unlimited_ocr_model_specs(config: UnlimitedOCRConfig) -> list[OCRModelSpec]:
+    """Fetch Unlimited OCR model IDs, persist the local cache, and return ``OCRModelSpec`` items."""
+    ids = fetch_unlimited_ocr_models(config)
+    docs_base = config.base_url.strip() if config.mode == "server" else ""
+    return unlimited_model_specs_from_ids(ids, docs_base_url=docs_base)
 
 
 def _venv_python(root: Path) -> Path:

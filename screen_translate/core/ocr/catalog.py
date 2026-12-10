@@ -6,10 +6,13 @@ See their upstream language catalogs, linked in readme.md.
 
 from __future__ import annotations
 
+import ast
 import json
+import re
 import sys
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,12 +37,397 @@ PADDLE_LANGUAGE_GROUPS = {
 }
 EASYOCR_LANGUAGES = "abq ady af ang ar as ava az be bg bgc bh bho bn bs ch_sim ch_tra che cs cy da dar de en es et fa fr ga gom hi hr hu id inh is it ja kbd kn ko ku la lbe lez lt lv mah mai mi mk mn mni mr ms mt ne new nl no oc pi pl pt ro rs_cyrillic rs_latin ru sa sck sk sl sq sv sw ta tab te th tjk tl tr ug uk ur uz vi".split()
 
+PADDLE_V6_DOCS_URL = "https://github.com/PaddlePaddle/PaddleOCR/blob/main/docs/version3.x/algorithm/PP-OCRv6/PP-OCRv6.en.md"
+PADDLE_PIPELINE_DOCS_URL = "https://paddlepaddle.github.io/PaddleOCR/main/en/version3.x/pipeline_usage/OCR.html"
+PADDLE_HF_MODEL_BASE_URL = "https://huggingface.co/PaddlePaddle/"
+PADDLE_HF_API_URL = "https://huggingface.co/api/models?author=PaddlePaddle&search=PP-OCR&limit=200"
+EASYOCR_CONFIG_RAW_URL = "https://raw.githubusercontent.com/JaidedAI/EasyOCR/master/easyocr/config.py"
+PADDLE_LANGS_RAW_URL = "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/paddleocr/_utils/langs.py"
+PADDLE_OCR_PIPELINE_RAW_URL = "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/paddleocr/_pipelines/ocr.py"
+TESSDATA_CONTENTS_API_URL = "https://api.github.com/repos/tesseract-ocr/tessdata_fast/contents"
+
+
+@dataclass(frozen=True)
+class PaddleModelSpec:
+    """Selectable PaddleOCR model profile with model names and documentation links."""
+
+    id: str
+    label: str
+    family: str
+    version: int
+    tier: str
+    summary: str
+    det_model: str
+    rec_model: str
+    docs_url: str
+    det_docs_url: str
+    rec_docs_url: str
+    lang_rec_models: tuple[tuple[str, str], ...] = ()
+    unified_multilingual: bool = False
+    custom: bool = False
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize model metadata to a JSON-compatible dictionary."""
+        return {
+            "id": self.id,
+            "label": self.label,
+            "family": self.family,
+            "version": self.version,
+            "tier": self.tier,
+            "summary": self.summary,
+            "det_model": self.det_model,
+            "rec_model": self.rec_model,
+            "docs_url": self.docs_url,
+            "det_docs_url": self.det_docs_url,
+            "rec_docs_url": self.rec_docs_url,
+            "lang_rec_models": [[lang, model] for lang, model in self.lang_rec_models],
+            "unified_multilingual": self.unified_multilingual,
+            "custom": self.custom,
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> PaddleModelSpec | None:
+        """Deserialize a cached or custom dictionary into a ``PaddleModelSpec`` if valid."""
+        if not isinstance(data, dict):
+            return None
+        spec_id = str(data.get("id", "")).strip()
+        label = str(data.get("label", "")).strip()
+        family = str(data.get("family", "")).strip()
+        det_model = str(data.get("det_model", "")).strip()
+        rec_model = str(data.get("rec_model", "")).strip()
+        if not (spec_id and label and family and det_model and rec_model):
+            return None
+        raw_ver = data.get("version", 5)
+        try:
+            version = int(raw_ver) if isinstance(raw_ver, (int, float, str)) else 5
+        except ValueError:
+            return None
+        raw_langs = data.get("lang_rec_models", ())
+        lang_pairs: list[tuple[str, str]] = []
+        if isinstance(raw_langs, (list, tuple)):
+            for pair in raw_langs:
+                if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                    lang_k, model_v = str(pair[0]).strip(), str(pair[1]).strip()
+                    if lang_k and model_v:
+                        lang_pairs.append((lang_k, model_v))
+        docs_url = str(data.get("docs_url", "")).strip() or f"{PADDLE_HF_MODEL_BASE_URL}{rec_model}"
+        det_docs_url = str(data.get("det_docs_url", "")).strip() or f"{PADDLE_HF_MODEL_BASE_URL}{det_model}"
+        rec_docs_url = str(data.get("rec_docs_url", "")).strip() or f"{PADDLE_HF_MODEL_BASE_URL}{rec_model}"
+        return cls(
+            id=spec_id,
+            label=label,
+            family=family,
+            version=version,
+            tier=str(data.get("tier", "")).strip() or "mobile",
+            summary=str(data.get("summary", "")).strip(),
+            det_model=det_model,
+            rec_model=rec_model,
+            docs_url=docs_url,
+            det_docs_url=det_docs_url,
+            rec_docs_url=rec_docs_url,
+            lang_rec_models=tuple(lang_pairs),
+            unified_multilingual=bool(data.get("unified_multilingual", False)),
+            custom=bool(data.get("custom", False)),
+        )
+
+
+# Minimal offline seed used strictly before the first Hub refresh when no cache exists yet.
+_OFFLINE_PADDLE_SEED: tuple[PaddleModelSpec, ...] = (
+    PaddleModelSpec(
+        id="mobile",
+        label="PP-OCRv5 Mobile",
+        family="PP-OCRv5",
+        version=5,
+        tier="mobile",
+        summary="",
+        det_model="PP-OCRv5_mobile_det",
+        rec_model="PP-OCRv5_mobile_rec",
+        docs_url=PADDLE_PIPELINE_DOCS_URL,
+        det_docs_url=f"{PADDLE_HF_MODEL_BASE_URL}PP-OCRv5_mobile_det",
+        rec_docs_url=f"{PADDLE_HF_MODEL_BASE_URL}PP-OCRv5_mobile_rec",
+    ),
+    PaddleModelSpec(
+        id="server",
+        label="PP-OCRv5 Server",
+        family="PP-OCRv5",
+        version=5,
+        tier="server",
+        summary="",
+        det_model="PP-OCRv5_server_det",
+        rec_model="PP-OCRv5_server_rec",
+        docs_url=PADDLE_PIPELINE_DOCS_URL,
+        det_docs_url=f"{PADDLE_HF_MODEL_BASE_URL}PP-OCRv5_server_det",
+        rec_docs_url=f"{PADDLE_HF_MODEL_BASE_URL}PP-OCRv5_server_rec",
+    ),
+)
+
+DEFAULT_PADDLE_OCR_MODELS: tuple[PaddleModelSpec, ...] = _OFFLINE_PADDLE_SEED
+PADDLE_OCR_MODELS: tuple[PaddleModelSpec, ...] = _OFFLINE_PADDLE_SEED
+_DEFAULT_PADDLE_BY_ID: dict[str, PaddleModelSpec] = {spec.id: spec for spec in _OFFLINE_PADDLE_SEED}
+PADDLE_OCR_MODEL_BY_ID: dict[str, PaddleModelSpec] = dict(_DEFAULT_PADDLE_BY_ID)
+_PADDLE_DET_RE = re.compile(r"^PP-OCRv(\d+)_([a-z0-9]+)_det$")
+_PADDLE_REC_RE = re.compile(r"^PP-OCRv(\d+)_([a-z0-9]+)_rec(?:_([a-z0-9_]+))?$")
+_PADDLE_LANG_REC_RE = re.compile(r"^([a-z_]+)_PP-OCRv(\d+)_([a-z0-9]+)_rec$")
+DEFAULT_VERSION_CACHE_TTL_SECONDS = 24 * 60 * 60
+_TIER_SORT_ORDER = {"small": 0, "mobile": 0, "medium": 1, "server": 1, "tiny": 2}
+_PADDLE_MODELS_CACHE_LOCK = threading.Lock()
+_PADDLE_CUSTOM_MODELS_LOCK = threading.Lock()
+_LANGUAGES_CACHE_LOCK = threading.Lock()
+
+
+def parse_paddle_hf_models(repo_ids: Iterable[str]) -> list[PaddleModelSpec]:
+    """Parse PaddlePaddle Hugging Face repository IDs into ordered ``PaddleModelSpec`` items."""
+    det_by_key: dict[tuple[int, str], str] = {}
+    rec_by_key: dict[tuple[int, str], list[tuple[str, str]]] = {}
+    lang_recs_by_ver: dict[int, dict[str, str]] = {}
+
+    for raw_id in repo_ids:
+        name = raw_id.strip().split("/", 1)[-1]
+        if not name or name.endswith(("_onnx", "_safetensors", "_seal_det")):
+            continue
+        if m_det := _PADDLE_DET_RE.match(name):
+            det_by_key[(int(m_det.group(1)), m_det.group(2))] = name
+        elif m_rec := _PADDLE_REC_RE.match(name):
+            ver, tier = int(m_rec.group(1)), m_rec.group(2)
+            suffix = m_rec.group(3) or ""
+            rec_by_key.setdefault((ver, tier), []).append((suffix, name))
+        elif m_lang := _PADDLE_LANG_REC_RE.match(name):
+            lang_key, ver = m_lang.group(1), int(m_lang.group(2))
+            lang_recs_by_ver.setdefault(ver, {})[lang_key] = name
+
+    discovered: dict[str, PaddleModelSpec] = {}
+    for (ver, tier), det_name in det_by_key.items():
+        rec_candidates = sorted(rec_by_key.get((ver, tier), []))
+        if not rec_candidates:
+            fallback_rec = next(
+                (rname for (rver, _rtier), recs in rec_by_key.items() if rver == ver for rsuf, rname in recs if not rsuf),
+                "",
+            )
+            if not fallback_rec:
+                continue
+            rec_candidates = [("", fallback_rec)]
+
+        discovered_lang_recs: dict[str, str] = {}
+        if ver == 4:
+            discovered_lang_recs.update(lang_recs_by_ver.get(3, {}))
+        discovered_lang_recs.update(lang_recs_by_ver.get(ver, {}))
+        lang_tuple = tuple(sorted(discovered_lang_recs.items()))
+
+        for suffix, rec_name in rec_candidates:
+            if ver == 5 and tier in {"mobile", "server"} and not suffix:
+                spec_id = tier
+            else:
+                spec_id = f"ppocrv{ver}_{tier}" + (f"_{suffix}" if suffix else "")
+            suffix_label = f" ({suffix.replace('_', ' ').title()})" if suffix else ""
+            if ver == 6:
+                docs_url = PADDLE_V6_DOCS_URL
+            elif ver in {3, 4, 5}:
+                docs_url = PADDLE_PIPELINE_DOCS_URL
+            else:
+                docs_url = f"{PADDLE_HF_MODEL_BASE_URL}{rec_name}"
+            discovered[spec_id] = PaddleModelSpec(
+                id=spec_id,
+                label=f"PP-OCRv{ver} {tier.title()}{suffix_label}",
+                family=f"PP-OCRv{ver}",
+                version=ver,
+                tier=f"{tier}_{suffix}" if suffix else tier,
+                summary="",
+                det_model=det_name,
+                rec_model=rec_name,
+                docs_url=docs_url,
+                det_docs_url=f"{PADDLE_HF_MODEL_BASE_URL}{det_name}",
+                rec_docs_url=f"{PADDLE_HF_MODEL_BASE_URL}{rec_name}",
+                lang_rec_models=() if ver >= 6 else lang_tuple,
+                unified_multilingual=ver >= 6,
+            )
+
+    return sorted(
+        discovered.values(),
+        key=lambda spec: (
+            -spec.version,
+            _TIER_SORT_ORDER.get(spec.tier, 4),
+            spec.id,
+        ),
+    )
+
+
+def paddle_models_cache_path() -> Path:
+    """Return the JSON file path caching fetched PaddleOCR model profiles."""
+    return default_ocr_directory() / "paddle_models_cache.json"
+
+
+def paddle_custom_models_path() -> Path:
+    """Return the JSON file path storing user-added custom PaddleOCR models."""
+    return default_ocr_directory() / "paddle_models_custom.json"
+
+
+def read_cached_paddle_models(
+    *,
+    max_age_seconds: float | None = DEFAULT_VERSION_CACHE_TTL_SECONDS,
+) -> tuple[list[PaddleModelSpec], bool, float]:
+    """Return ``(models, is_fresh, fetched_at)`` from the local PaddleOCR model cache."""
+    path = paddle_models_cache_path()
+    with _PADDLE_MODELS_CACHE_LOCK:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return [], False, 0.0
+    if not isinstance(payload, dict):
+        return [], False, 0.0
+    raw_models = payload.get("models", [])
+    models = (
+        [spec for item in raw_models if (spec := PaddleModelSpec.from_dict(item)) is not None]
+        if isinstance(raw_models, list)
+        else []
+    )
+    fetched_at_raw = payload.get("fetched_at", 0.0)
+    fetched_at = float(fetched_at_raw) if isinstance(fetched_at_raw, (int, float)) else 0.0
+    if not models or fetched_at <= 0.0:
+        return models, False, fetched_at
+    is_fresh = max_age_seconds is None or (time.time() - fetched_at) < max_age_seconds
+    return models, is_fresh, fetched_at
+
+
+def write_cached_paddle_models(models: list[PaddleModelSpec]) -> None:
+    """Persist fetched PaddleOCR model profiles atomically to the local cache file."""
+    path = paddle_models_cache_path()
+    with _PADDLE_MODELS_CACHE_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "fetched_at": time.time(),
+            "models": [spec.to_dict() for spec in models if not spec.custom],
+        }
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(path)
+
+
+def read_custom_paddle_models() -> list[PaddleModelSpec]:
+    """Load user-added custom PaddleOCR models from disk."""
+    path = paddle_custom_models_path()
+    with _PADDLE_CUSTOM_MODELS_LOCK:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+    raw_models = payload.get("models", []) if isinstance(payload, dict) else []
+    if not isinstance(raw_models, list):
+        return []
+    result: list[PaddleModelSpec] = []
+    for item in raw_models:
+        spec = PaddleModelSpec.from_dict(item)
+        if spec is None:
+            continue
+        if not spec.custom:
+            spec = PaddleModelSpec(
+                id=spec.id,
+                label=spec.label,
+                family=spec.family,
+                version=spec.version,
+                tier=spec.tier,
+                summary=spec.summary,
+                det_model=spec.det_model,
+                rec_model=spec.rec_model,
+                docs_url=spec.docs_url,
+                det_docs_url=spec.det_docs_url,
+                rec_docs_url=spec.rec_docs_url,
+                lang_rec_models=spec.lang_rec_models,
+                unified_multilingual=spec.unified_multilingual,
+                custom=True,
+            )
+        result.append(spec)
+    return result
+
+
+def write_custom_paddle_models(models: list[PaddleModelSpec]) -> None:
+    """Persist user-added custom PaddleOCR models atomically to disk."""
+    path = paddle_custom_models_path()
+    with _PADDLE_CUSTOM_MODELS_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "models": [{**spec.to_dict(), "custom": True} for spec in models],
+        }
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(path)
+
+
+def upsert_custom_paddle_model(spec: PaddleModelSpec) -> list[PaddleModelSpec]:
+    """Add or update a user custom PaddleOCR model and return the saved custom list."""
+    normalized = PaddleModelSpec(
+        id=spec.id.strip(),
+        label=spec.label.strip(),
+        family=spec.family.strip() or "Custom",
+        version=spec.version,
+        tier=spec.tier.strip() or "custom",
+        summary=spec.summary.strip(),
+        det_model=spec.det_model.strip(),
+        rec_model=spec.rec_model.strip(),
+        docs_url=spec.docs_url.strip() or f"{PADDLE_HF_MODEL_BASE_URL}{spec.rec_model.strip()}",
+        det_docs_url=spec.det_docs_url.strip() or f"{PADDLE_HF_MODEL_BASE_URL}{spec.det_model.strip()}",
+        rec_docs_url=spec.rec_docs_url.strip() or f"{PADDLE_HF_MODEL_BASE_URL}{spec.rec_model.strip()}",
+        lang_rec_models=spec.lang_rec_models,
+        unified_multilingual=spec.unified_multilingual,
+        custom=True,
+    )
+    existing = [m for m in read_custom_paddle_models() if m.id != normalized.id]
+    existing.append(normalized)
+    write_custom_paddle_models(existing)
+    return existing
+
+
+def delete_custom_paddle_model(model_id: str) -> list[PaddleModelSpec]:
+    """Remove a user custom PaddleOCR model by ID and return the updated custom list."""
+    updated = [m for m in read_custom_paddle_models() if m.id != model_id]
+    write_custom_paddle_models(updated)
+    return updated
+
+
+def merge_paddle_models(
+    hub_models: Iterable[PaddleModelSpec],
+    custom_models: Iterable[PaddleModelSpec],
+) -> list[PaddleModelSpec]:
+    """Combine user custom models with Hub models without letting refreshes overwrite custom entries."""
+    custom_list = list(custom_models)
+    custom_ids = {m.id for m in custom_list}
+    return [*custom_list, *(m for m in hub_models if m.id not in custom_ids)]
+
+
+def get_paddle_ocr_models() -> tuple[PaddleModelSpec, ...]:
+    """Return user custom models merged with cached Hub models (or the minimal offline seed)."""
+    cached, _fresh, _fetched_at = read_cached_paddle_models(max_age_seconds=None)
+    custom = read_custom_paddle_models()
+    base = cached if cached else list(_OFFLINE_PADDLE_SEED)
+    return tuple(merge_paddle_models(base, custom))
+
+
+def paddle_model_spec(variant: str) -> PaddleModelSpec:
+    """Return metadata and documentation links for a PaddleOCR model profile."""
+    for spec in get_paddle_ocr_models():
+        if spec.id == variant:
+            return spec
+    fallback_spec = _DEFAULT_PADDLE_BY_ID.get(variant)
+    if fallback_spec is None:
+        supported = ", ".join(s.id for s in get_paddle_ocr_models())
+        raise ValueError(f"Unsupported PaddleOCR model '{variant}'. Choose one of: {supported}.")
+    return fallback_spec
+
+
+def paddle_language_groups() -> dict[str, list[str]]:
+    """Return cached upstream PaddleOCR script groups, or offline fallback groups."""
+    _langs, cached_groups, _fresh = read_cached_languages("PaddleOCR", max_age_seconds=None)
+    return cached_groups if cached_groups else {k: list(v) for k, v in PADDLE_LANGUAGE_GROUPS.items()}
+
 
 def language_codes(engine: str) -> list[str]:
-    """Return supported model language keys; installed models are tracked separately."""
+    """Return supported model language keys (dynamic upstream cache when present, else offline seed)."""
     if engine == "EasyOCR":
-        return sorted(EASYOCR_LANGUAGES)
+        cached, _groups, _fresh = read_cached_languages("EasyOCR", max_age_seconds=None)
+        return sorted(cached) if cached else sorted(EASYOCR_LANGUAGES)
     if engine == "PaddleOCR":
+        cached, _groups, _fresh = read_cached_languages("PaddleOCR", max_age_seconds=None)
+        if cached:
+            return sorted(cached)
         return sorted(
             {"ch", "chinese_cht", "japan", "en", "korean", "th", "el", "te", "ta"}.union(
                 *(set(codes) for codes in PADDLE_LANGUAGE_GROUPS.values())
@@ -49,17 +437,47 @@ def language_codes(engine: str) -> list[str]:
 
 
 def paddle_model_names(language: str, variant: str = "mobile", orientation: bool = False) -> dict[str, str]:
-    """Choose explicit PP-OCRv5 model names so offline inference never downloads."""
-    if variant not in {"mobile", "server"}:
-        raise ValueError("PaddleOCR model size must be mobile or server.")
-    if language in {"ch", "chinese_cht", "japan"}:
-        recognition = f"PP-OCRv5_{variant}_rec"
-    elif language == "en":
-        recognition = "en_PP-OCRv5_mobile_rec"
+    """Choose explicit PaddleOCR model names for the selected profile so offline inference never downloads."""
+    spec = paddle_model_spec(variant)
+    groups = paddle_language_groups()
+    group = next((key for key, codes in groups.items() if language in codes), language)
+    lang_map = dict(spec.lang_rec_models)
+
+    if spec.custom and spec.unified_multilingual:
+        recognition = spec.rec_model
+    elif spec.unified_multilingual:
+        if language in {"ch", "chinese_cht", "en"} or group == "latin":
+            recognition = spec.rec_model
+        elif language == "japan":
+            recognition = "PP-OCRv5_mobile_rec" if spec.tier == "tiny" else spec.rec_model
+        elif language in lang_map:
+            recognition = lang_map[language]
+        elif group in lang_map:
+            recognition = lang_map[group]
+        else:
+            recognition = f"{group}_PP-OCRv5_mobile_rec"
+    elif spec.version == 5:
+        if language in {"ch", "chinese_cht", "japan"}:
+            recognition = spec.rec_model
+        elif language == "en":
+            recognition = lang_map.get("en", "en_PP-OCRv5_mobile_rec")
+        else:
+            recognition = lang_map.get(group, f"{group}_PP-OCRv5_mobile_rec")
     else:
-        group = next((key for key, codes in PADDLE_LANGUAGE_GROUPS.items() if language in codes), language)
-        recognition = f"{group}_PP-OCRv5_mobile_rec"
-    models = {"text_detection": f"PP-OCRv5_{variant}_det", "text_recognition": recognition}
+        if spec.id == "ppocrv4_server_doc" and language in {"ch", "en"}:
+            recognition = spec.rec_model
+        elif language == "ch":
+            recognition = spec.rec_model
+        elif language in lang_map:
+            recognition = lang_map[language]
+        elif group in lang_map:
+            recognition = lang_map[group]
+        elif language in {"chinese_cht", "japan"}:
+            recognition = "PP-OCRv5_server_rec" if "server" in spec.tier else "PP-OCRv5_mobile_rec"
+        else:
+            recognition = f"{group}_PP-OCRv5_mobile_rec"
+
+    models = {"text_detection": spec.det_model, "text_recognition": recognition}
     if orientation:
         models["textline_orientation"] = "PP-LCNet_x1_0_textline_ori"
     return models
@@ -106,7 +524,173 @@ def default_ocr_directory() -> Path:
     return user_data_path("screen-translate", "Dadangdut33") / "ocr"
 
 
-DEFAULT_VERSION_CACHE_TTL_SECONDS = 24 * 60 * 60
+def _extract_string_collection(node: ast.AST) -> list[str]:
+    """Extract literal strings from an AST list, set, tuple, or ``frozenset(...)`` call."""
+    target = node
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "frozenset"
+        and len(node.args) == 1
+    ):
+        target = node.args[0]
+    if not isinstance(target, (ast.List, ast.Set, ast.Tuple)):
+        return []
+    values: list[str] = []
+    for elt in target.elts:
+        if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value.strip():
+            values.append(elt.value.strip())
+    return values
+
+
+def parse_easyocr_config_languages(source: str) -> list[str]:
+    """Parse ``*_lang_list`` definitions from EasyOCR upstream ``config.py`` safely via AST."""
+    tree = ast.parse(source)
+    codes: set[str] = set()
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        for target in node.targets:
+            if (
+                isinstance(target, ast.Name)
+                and target.id.endswith("_lang_list")
+                and target.id != "all_lang_list"
+            ):
+                codes.update(_extract_string_collection(node.value))
+    return sorted(codes)
+
+
+def parse_paddle_upstream_languages(
+    langs_source: str,
+    ocr_pipeline_source: str = "",
+) -> tuple[list[str], dict[str, list[str]]]:
+    """Parse PaddleOCR upstream ``langs.py`` and ``SPECIFIC_LANGS`` into languages and ordered groups."""
+    raw_sets: dict[str, list[str]] = {}
+    tree = ast.parse(langs_source)
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        for target in node.targets:
+            if isinstance(target, ast.Name) and target.id in {
+                "ESLAV_LANGS",
+                "ARABIC_LANGS",
+                "CYRILLIC_LANGS",
+                "DEVANAGARI_LANGS",
+                "LATIN_LANGS",
+            }:
+                raw_sets[target.id] = _extract_string_collection(node.value)
+
+    specific_langs: set[str] = {"ch", "chinese_cht", "japan", "en", "korean", "th", "el", "te", "ta"}
+    if ocr_pipeline_source.strip():
+        pipe_tree = ast.parse(ocr_pipeline_source)
+        for pipe_node in ast.walk(pipe_tree):
+            if not isinstance(pipe_node, ast.Assign):
+                continue
+            for pipe_target in pipe_node.targets:
+                if isinstance(pipe_target, ast.Name) and pipe_target.id == "SPECIFIC_LANGS":
+                    extracted = _extract_string_collection(pipe_node.value)
+                    if extracted:
+                        specific_langs.update(extracted)
+
+    # Order groups so specific script families precede broader ones (eslav before cyrillic).
+    raw_group_order = (
+        ("eslav", raw_sets.get("ESLAV_LANGS", [])),
+        ("arabic", raw_sets.get("ARABIC_LANGS", [])),
+        ("cyrillic", raw_sets.get("CYRILLIC_LANGS", [])),
+        ("devanagari", raw_sets.get("DEVANAGARI_LANGS", [])),
+        ("latin", raw_sets.get("LATIN_LANGS", [])),
+    )
+    groups: dict[str, list[str]] = {}
+    seen_grouped: set[str] = set()
+    # Skip redundant full-name aliases ('french', 'german') when short ISO codes ('fr', 'de') exist.
+    redundant_aliases = {"french", "german"}
+    for group_name, raw_codes in raw_group_order:
+        filtered: list[str] = []
+        for code in sorted(set(raw_codes)):
+            if code in redundant_aliases and ("fr" in raw_codes or "de" in raw_codes):
+                continue
+            if code in seen_grouped:
+                continue
+            seen_grouped.add(code)
+            filtered.append(code)
+        if filtered:
+            groups[group_name] = filtered
+
+    all_languages = sorted(specific_langs.union(*(set(v) for v in groups.values())))
+    return all_languages, groups
+
+
+def languages_cache_path() -> Path:
+    """Return the JSON file path caching fetched upstream OCR language catalogs."""
+    return default_ocr_directory() / "ocr_languages_cache.json"
+
+
+def read_cached_languages(
+    engine: str,
+    *,
+    max_age_seconds: float | None = DEFAULT_VERSION_CACHE_TTL_SECONDS,
+) -> tuple[list[str], dict[str, list[str]], bool]:
+    """Return ``(languages, groups, is_fresh)`` from the local language catalog cache."""
+    path = languages_cache_path()
+    with _LANGUAGES_CACHE_LOCK:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return [], {}, False
+    if not isinstance(payload, dict):
+        return [], {}, False
+    entry = payload.get(engine)
+    if not isinstance(entry, dict):
+        return [], {}, False
+    raw_langs = entry.get("languages", [])
+    languages = (
+        [str(v).strip() for v in raw_langs if isinstance(v, str) and v.strip()]
+        if isinstance(raw_langs, list)
+        else []
+    )
+    raw_groups = entry.get("groups", {})
+    groups: dict[str, list[str]] = {}
+    if isinstance(raw_groups, dict):
+        for gk, gv in raw_groups.items():
+            if isinstance(gk, str) and isinstance(gv, list):
+                cleaned_gv = [str(c).strip() for c in gv if isinstance(c, str) and c.strip()]
+                if cleaned_gv:
+                    groups[gk] = cleaned_gv
+    fetched_at = entry.get("fetched_at")
+    if not isinstance(fetched_at, (int, float)):
+        return languages, groups, False
+    is_fresh = max_age_seconds is None or (time.time() - float(fetched_at)) < max_age_seconds
+    return languages, groups, bool(languages) and is_fresh
+
+
+def write_cached_languages(
+    engine: str,
+    languages: list[str],
+    groups: dict[str, list[str]] | None = None,
+) -> None:
+    """Persist fetched OCR language catalogs atomically to the local cache file."""
+    cleaned = sorted({str(v).strip() for v in languages if isinstance(v, str) and v.strip()})
+    path = languages_cache_path()
+    with _LANGUAGES_CACHE_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                payload = {}
+        except (OSError, ValueError):
+            payload = {}
+        entry: dict[str, object] = {
+            "fetched_at": time.time(),
+            "languages": cleaned,
+        }
+        if groups:
+            entry["groups"] = {k: sorted(set(v)) for k, v in groups.items() if v}
+        payload[engine] = entry
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        tmp.replace(path)
+
+
 _VERSION_CACHE_LOCK = threading.Lock()
 
 
@@ -205,7 +789,12 @@ class NeuralOCRConfig:
     def model_id(self, language: str) -> str:
         if language not in language_codes(self.engine):
             raise ValueError(f"Unsupported {self.engine} language: {language}")
-        suffix = f"-{self.variant}-{'rotated' if self.orientation else 'plain'}" if self.engine == "PaddleOCR" else ""
+        if self.engine == "PaddleOCR":
+            suffix = f"-{self.variant}-{'rotated' if self.orientation else 'plain'}"
+        elif self.engine == "EasyOCR" and self.variant not in {"", "mobile", "craft_standard"}:
+            suffix = f"-{self.variant}"
+        else:
+            suffix = ""
         # Device changes require a successful load on the new device before capture.
         device = self.device.replace(":", "_")
         if device not in {"cpu", "cuda", "mps", "gpu_0"}:

@@ -21,13 +21,25 @@ from PIL.Image import Image
 
 from .base import OCRBackend, OCRError, OCRTextBlock
 from .catalog import (
+    DEFAULT_PADDLE_OCR_MODELS,
+    EASYOCR_CONFIG_RAW_URL,
+    PADDLE_HF_API_URL,
+    PADDLE_LANGS_RAW_URL,
+    PADDLE_OCR_PIPELINE_RAW_URL,
     RUNTIME_PACKAGES,
     NeuralOCRConfig,
+    PaddleModelSpec,
     engine_key,
     language_codes,
     paddle_model_names,
+    parse_easyocr_config_languages,
+    parse_paddle_hf_models,
+    parse_paddle_upstream_languages,
+    write_cached_languages,
+    write_cached_paddle_models,
     write_cached_versions,
 )
+from .model_catalog import OCRModelSpec, easyocr_model_names, parse_easyocr_config_models, write_cached_engine_models
 from .process import ManagedProcess, run_command
 from .uv_runtime import (
     default_runtime_base_directory,
@@ -182,6 +194,108 @@ def fetch_available_neural_versions(engine: str, cancel: threading.Event | None 
     result = versions[:25]
     write_cached_versions(engine, result, result[0] if result else baseline)
     return result
+
+
+def fetch_paddle_ocr_models(cancel: threading.Event | None = None) -> list[PaddleModelSpec]:
+    """Fetch available official PaddleOCR model profiles from Hugging Face and update the local cache."""
+    if cancel is not None and cancel.is_set():
+        raise OCRError("OCR operation cancelled.")
+    try:
+        response = requests.get(
+            PADDLE_HF_API_URL,
+            timeout=10,
+            headers={"User-Agent": "Screen-Translate"},
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise OCRError(f"Could not fetch PaddleOCR models from Hugging Face: {exc}") from None
+
+    if cancel is not None and cancel.is_set():
+        raise OCRError("OCR operation cancelled.")
+
+    repo_ids = [
+        str(item.get("id", ""))
+        for item in payload
+        if isinstance(item, dict) and item.get("id")
+    ] if isinstance(payload, list) else []
+    models = parse_paddle_hf_models(repo_ids)
+    if models:
+        write_cached_paddle_models(models)
+        return models
+    return list(DEFAULT_PADDLE_OCR_MODELS)
+
+
+def fetch_easyocr_models(cancel: threading.Event | None = None) -> list[OCRModelSpec]:
+    """Fetch official EasyOCR detection and recognition models from upstream ``config.py`` and cache them."""
+    if cancel is not None and cancel.is_set():
+        raise OCRError("OCR operation cancelled.")
+    try:
+        response = requests.get(
+            EASYOCR_CONFIG_RAW_URL,
+            timeout=10,
+            headers={"User-Agent": "Screen-Translate"},
+        )
+        response.raise_for_status()
+        source = response.text
+    except requests.RequestException as exc:
+        raise OCRError(f"Could not fetch EasyOCR model catalog: {exc}") from None
+
+    if cancel is not None and cancel.is_set():
+        raise OCRError("OCR operation cancelled.")
+
+    models = parse_easyocr_config_models(source)
+    if not models:
+        raise OCRError("No EasyOCR models parsed from upstream config.")
+    write_cached_engine_models("EasyOCR", models)
+    return models
+
+
+def fetch_available_neural_languages(engine: str, cancel: threading.Event | None = None) -> list[str]:
+    """Fetch supported language keys for *engine* from its upstream repo and cache them."""
+    if cancel is not None and cancel.is_set():
+        raise OCRError("OCR operation cancelled.")
+    headers = {"User-Agent": "Screen-Translate"}
+    if engine == "EasyOCR":
+        try:
+            response = requests.get(EASYOCR_CONFIG_RAW_URL, timeout=10, headers=headers)
+            response.raise_for_status()
+            source = response.text
+        except requests.RequestException as exc:
+            raise OCRError(f"Could not fetch EasyOCR language list: {exc}") from None
+        if cancel is not None and cancel.is_set():
+            raise OCRError("OCR operation cancelled.")
+        langs = parse_easyocr_config_languages(source)
+        if not langs:
+            raise OCRError("No languages parsed from upstream EasyOCR config.")
+        write_cached_languages("EasyOCR", langs)
+        return langs
+
+    if engine == "PaddleOCR":
+        try:
+            langs_resp = requests.get(PADDLE_LANGS_RAW_URL, timeout=10, headers=headers)
+            langs_resp.raise_for_status()
+            langs_source = langs_resp.text
+        except requests.RequestException as exc:
+            raise OCRError(f"Could not fetch PaddleOCR language list: {exc}") from None
+        if cancel is not None and cancel.is_set():
+            raise OCRError("OCR operation cancelled.")
+        ocr_source = ""
+        try:
+            ocr_resp = requests.get(PADDLE_OCR_PIPELINE_RAW_URL, timeout=10, headers=headers)
+            if ocr_resp.ok:
+                ocr_source = ocr_resp.text
+        except requests.RequestException:
+            ocr_source = ""
+        if cancel is not None and cancel.is_set():
+            raise OCRError("OCR operation cancelled.")
+        langs, groups = parse_paddle_upstream_languages(langs_source, ocr_source)
+        if not langs:
+            raise OCRError("No languages parsed from upstream PaddleOCR catalog.")
+        write_cached_languages("PaddleOCR", langs, groups=groups)
+        return langs
+
+    raise OCRError(f"Unsupported neural OCR engine: {engine}")
 
 
 def check_neural_runtime_update(
@@ -498,6 +612,11 @@ class NeuralOCRBackend(OCRBackend):
         config["paddle_models"] = (
             paddle_model_names(language, self.config.variant, self.config.orientation)
             if self.name == "PaddleOCR"
+            else {}
+        )
+        config["easyocr_models"] = (
+            easyocr_model_names(self.config.variant)
+            if self.name == "EasyOCR"
             else {}
         )
         request = {"operation": operation, "config": config}
