@@ -30,6 +30,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "startup"; Description: "Run Screen Translate in the background at Windows startup"; GroupDescription: "Startup:"; Flags: unchecked
 
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\_internal\screen_translate-*.dist-info"
+
 [Files]
 Source: "..\..\dist\screen-translate\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 

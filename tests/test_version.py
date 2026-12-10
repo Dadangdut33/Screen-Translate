@@ -63,3 +63,19 @@ def test_bump_version_resolve_and_update_files(tmp_path) -> None:
     changelog = changelog_path.read_text(encoding="utf-8")
     assert "Latest V3.1.0" in changelog
     assert "[V3.1.0 Minor Release]\n- New feature\n- Bug fix\n\n[V3.0.1 Old]" in changelog
+
+
+def test_frozen_version_prefers_bundled_pyproject_over_stale_metadata(monkeypatch, tmp_path) -> None:
+    import screen_translate
+
+    meipass = tmp_path / "_internal"
+    meipass.mkdir()
+    (meipass / "pyproject.toml").write_text(
+        '[project]\nname = "screen-translate"\nversion = "3.1.0"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(screen_translate.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(screen_translate.sys, "_MEIPASS", str(meipass), raising=False)
+    monkeypatch.setattr(screen_translate, "version", lambda _name: "3.0.1")
+
+    assert screen_translate._resolve_version() == "3.1.0"

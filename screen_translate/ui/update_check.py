@@ -317,12 +317,34 @@ def update_instructions(git_info: GitInstallInfo | None = None) -> str:
     return "Click Upgrade Now or run `pip install -U <RELEASE_WHEEL_URL>` in the same Python environment."
 
 
+def _is_windows_installer_install() -> bool:
+    """Return True when running from an installed Windows build (e.g. Inno Setup)."""
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return False
+    try:
+        app_dir = Path(sys.executable).resolve().parent
+        return any(app_dir.glob("unins*.exe"))
+    except OSError:
+        return False
+
+
+def _is_archive_asset(name: str) -> bool:
+    low = name.lower()
+    return low.endswith((".zip", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar"))
+
+
+def _is_windows_installer_asset(name: str) -> bool:
+    low = name.lower()
+    return low.endswith((".exe", ".msi"))
+
+
 def select_release_asset(
     assets: Sequence[Mapping[str, Any]],
     install_method: str,
     *,
     platform_name: str | None = None,
     machine: str | None = None,
+    prefer_installer: bool | None = None,
 ) -> tuple[str, str] | None:
     """Pick the matching GitHub release asset ``(name, download_url)`` for *install_method*."""
     if not assets:
@@ -347,12 +369,28 @@ def select_release_asset(
             else ("x64", "amd64", "x86_64")
         )
         candidates = [a for a in assets if os_token in str(a["name"]).lower()]
-        for asset in candidates:
-            low = str(asset["name"]).lower()
-            if any(tok in low for tok in arch_tokens):
-                return str(asset["name"]), str(asset["download_url"])
-        if candidates:
-            return str(candidates[0]["name"]), str(candidates[0]["download_url"])
+        if not candidates:
+            return None
+        arch_matches = [
+            a for a in candidates if any(tok in str(a["name"]).lower() for tok in arch_tokens)
+        ]
+        pool = arch_matches or candidates
+
+        if plat == "win32":
+            want_installer = (
+                prefer_installer
+                if prefer_installer is not None
+                else _is_windows_installer_install()
+            )
+            installers = [a for a in pool if _is_windows_installer_asset(str(a["name"]))]
+            archives = [a for a in pool if str(a["name"]).lower().endswith(".zip")]
+            ordered = (installers + archives) if want_installer else (archives + installers)
+            chosen = ordered[0] if ordered else pool[0]
+            return str(chosen["name"]), str(chosen["download_url"])
+
+        archives = [a for a in pool if _is_archive_asset(str(a["name"]))]
+        chosen = archives[0] if archives else pool[0]
+        return str(chosen["name"]), str(chosen["download_url"])
     return None
 
 
@@ -364,6 +402,11 @@ def describe_upgrade_action(
     """Return a clear confirmation description of what Upgrade Now will execute."""
     if install_method == "Frozen executable":
         asset_name = asset[0] if asset else "platform archive"
+        if _is_windows_installer_asset(asset_name):
+            return (
+                f"Download {asset_name} ({latest_version}), close Screen Translate, "
+                "and launch the installer automatically."
+            )
         return (
             f"Download {asset_name} ({latest_version}), stage the new build, close Screen Translate, "
             "replace the current app bundle, and relaunch automatically."
@@ -483,20 +526,43 @@ class AppUpgradeWorker(QRunnable):
                         else:
                             self.signals.progress.emit(f"Downloading {asset_name}… {downloaded / (1024 * 1024):.1f} MB")
 
+        current_exe = Path(sys.executable).resolve()
+        pid = os.getpid()
+
+        if sys.platform == "win32" and asset_name.lower().endswith(".exe"):
+            script_path = staging_root / "run_installer.bat"
+            script = (
+                "@echo off\r\n"
+                ":wait\r\n"
+                f"tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\n"
+                "if not errorlevel 1 (timeout /t 1 /nobreak >NUL & goto wait)\r\n"
+                f"start /wait \"\" \"{archive_path}\"\r\n"
+                f"rmdir /S /Q \"{staging_root}\"\r\n"
+            )
+            script_path.write_text(script, encoding="utf-8")
+            self.signals.progress.emit(f"Launching installer {asset_name} and closing app…")
+            subprocess.Popen(
+                ["cmd.exe", "/c", str(script_path)],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | getattr(subprocess, "DETACHED_PROCESS", 0),
+                close_fds=True,
+            )
+            return
+
         self.signals.progress.emit("Extracting release archive…")
-        if asset_name.lower().endswith(".zip"):
+        lower_asset = asset_name.lower()
+        if lower_asset.endswith(".zip"):
             import zipfile
 
             with zipfile.ZipFile(archive_path, "r") as zf:
                 zf.extractall(extract_dir)
-        else:
+        elif lower_asset.endswith((".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar")):
             import tarfile
 
             with tarfile.open(archive_path, "r:*") as tf:
                 tf.extractall(extract_dir, filter="data")
-
-        current_exe = Path(sys.executable).resolve()
-        pid = os.getpid()
+        else:
+            raise RuntimeError(f"Unsupported release asset format: {asset_name}")
 
         if sys.platform == "win32":
             # Support both --onedir (screen-translate/screen-translate.exe) and legacy --onefile

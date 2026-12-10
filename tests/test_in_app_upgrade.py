@@ -27,6 +27,7 @@ def test_detect_install_method_covers_all_modes(monkeypatch):
 def test_select_release_asset_matches_install_method_and_os():
     assets = [
         {"name": "screen_translate-3.1.0-py3-none-any.whl", "download_url": "https://example.com/st.whl"},
+        {"name": "screen-translate-Windows-X64-Setup.exe", "download_url": "https://example.com/win-setup.exe"},
         {"name": "screen-translate-Windows-X64.zip", "download_url": "https://example.com/win.zip"},
         {"name": "screen-translate-macOS-ARM64.tar.gz", "download_url": "https://example.com/mac-arm.tar.gz"},
         {"name": "screen-translate-Linux-X64.tar.gz", "download_url": "https://example.com/linux.tar.gz"},
@@ -40,15 +41,81 @@ def test_select_release_asset_matches_install_method_and_os():
         "screen_translate-3.1.0-py3-none-any.whl",
         "https://example.com/st.whl",
     )
-    assert update_check.select_release_asset(
-        assets, "Frozen executable", platform_name="win32", machine="AMD64"
-    ) == ("screen-translate-Windows-X64.zip", "https://example.com/win.zip")
+    # Portable Windows build picks .zip even when -Setup.exe appears first in GitHub assets
+    win_zip = update_check.select_release_asset(
+        assets, "Frozen executable", platform_name="win32", machine="AMD64", prefer_installer=False
+    )
+    assert win_zip == ("screen-translate-Windows-X64.zip", "https://example.com/win.zip")
+    # Installed Windows build picks -Setup.exe
+    win_exe = update_check.select_release_asset(
+        assets, "Frozen executable", platform_name="win32", machine="AMD64", prefer_installer=True
+    )
+    assert win_exe == ("screen-translate-Windows-X64-Setup.exe", "https://example.com/win-setup.exe")
+    assert "installer" in update_check.describe_upgrade_action("Frozen executable", "3.1.0", win_exe).lower()
+    assert "replace" in update_check.describe_upgrade_action("Frozen executable", "3.1.0", win_zip).lower()
     assert update_check.select_release_asset(
         assets, "Frozen executable", platform_name="darwin", machine="arm64"
     ) == ("screen-translate-macOS-ARM64.tar.gz", "https://example.com/mac-arm.tar.gz")
     assert update_check.select_release_asset(
         assets, "Frozen executable", platform_name="linux", machine="x86_64"
     ) == ("screen-translate-Linux-X64.tar.gz", "https://example.com/linux.tar.gz")
+
+
+def test_windows_frozen_installer_and_zip_detection_and_launch(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    fake_exe = app_dir / "screen-translate.exe"
+    fake_exe.write_bytes(b"exe")
+
+    monkeypatch.setattr(update_check.sys, "platform", "win32")
+    monkeypatch.setattr(update_check.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(update_check.sys, "executable", str(fake_exe))
+
+    # No unins*.exe -> portable build
+    assert update_check._is_windows_installer_install() is False
+
+    # With Inno Setup unins000.exe -> installer build
+    (app_dir / "unins000.exe").write_bytes(b"unins")
+    assert update_check._is_windows_installer_install() is True
+
+    assets = [
+        {"name": "screen-translate-Windows-X64-Setup.exe", "download_url": "https://example.com/setup.exe"},
+        {"name": "screen-translate-Windows-X64.zip", "download_url": "https://example.com/app.zip"},
+    ]
+
+    class _FakeResp:
+        def __init__(self) -> None:
+            self.headers = {"content-length": "4"}
+
+        def raise_for_status(self) -> None:
+            pass
+
+        def iter_content(self, _size: int):
+            yield b"MZ\x90\x00"
+
+    monkeypatch.setattr(update_check.requests, "get", lambda *a, **kw: nullcontext(_FakeResp()))
+    spawned: list[tuple[list[str], str]] = []
+
+    def fake_popen(cmd, **_kw):
+        script_file = cmd[-1]
+        spawned.append((list(cmd), open(script_file, encoding="utf-8").read()))
+        return Mock()
+
+    monkeypatch.setattr(update_check.subprocess, "Popen", fake_popen)
+
+    worker = update_check.AppUpgradeWorker("v3.1.0", assets, install_method="Frozen executable")
+    outcomes: list[tuple[bool, str, bool]] = []
+    worker.signals.finished.connect(lambda ok, msg, ex: outcomes.append((ok, msg, ex)))
+    worker.run()
+
+    assert outcomes and outcomes[0][0] is True and outcomes[0][2] is True
+    assert len(spawned) == 1
+    cmd, bat_text = spawned[0]
+    assert cmd[:2] == ["cmd.exe", "/c"]
+    assert cmd[2].endswith("run_installer.bat")
+    assert "screen-translate-Windows-X64-Setup.exe" in bat_text
 
 
 def test_app_upgrade_worker_runs_pip_uv_pipx_and_guards_dirty_git(app, monkeypatch):
