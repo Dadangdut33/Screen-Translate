@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import math
+import os
+import sys
 from collections import defaultdict
 from collections.abc import Callable
 from datetime import datetime
@@ -34,6 +37,8 @@ from qfluentwidgets import (
     CaptionLabel,
     ComboBox,
     DropDownPushButton,
+    InfoBar,
+    InfoBarPosition,
     LineEdit,
     MessageBox,
     PushButton,
@@ -58,6 +63,57 @@ from screen_translate.core.ocr_images import (
 from screen_translate.ui.screen_capture import captured_dir
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.widgets.icons import load_qta_icon
+
+logger = logging.getLogger(__name__)
+
+
+def _open_local_path(target: str | Path, *, parent: QWidget | None = None) -> bool:
+    """Open a local image or folder reliably across OSes without transient ShellExecute URL errors."""
+    raw = str(target or "").strip()
+    if not raw:
+        return False
+    try:
+        path = Path(raw).expanduser()
+        if path.exists():
+            path = path.resolve()
+    except OSError as exc:
+        logger.warning("Invalid local path %r: %s", raw, exc)
+        path = Path(raw)
+
+    if not path.exists():
+        logger.warning("Cannot open missing local path: %s", path)
+        if parent is not None:
+            InfoBar.warning(
+                "Path Unavailable",
+                f"Could not find:\n{path}",
+                parent=parent,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=3500,
+            )
+        return False
+
+    if sys.platform == "win32":
+        startfile = getattr(os, "startfile", None)
+        if callable(startfile):
+            try:
+                startfile(str(path))
+                return True
+            except OSError as exc:
+                logger.warning("os.startfile failed for %s (%s); trying QDesktopServices", path, exc)
+
+    if QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+        return True
+
+    logger.warning("Could not open local path: %s", path)
+    if parent is not None:
+        InfoBar.warning(
+            "Could Not Open File",
+            f"Unable to open:\n{path}",
+            parent=parent,
+            position=InfoBarPosition.TOP_RIGHT,
+            duration=3500,
+        )
+    return False
 
 
 def _parse_created_at(value: str) -> datetime:
@@ -143,16 +199,14 @@ class _ImagePreviewDialog(QDialog):
         self._btn_open_ext = PushButton("Open Externally", self)
         self._btn_open_ext.setIcon(load_qta_icon("mdi6.open-in-new"))
         self._btn_open_ext.clicked.connect(
-            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self._path))
+            lambda: _open_local_path(self._path, parent=self)
         )
         footer.addWidget(self._btn_open_ext)
 
         self._btn_open_folder = PushButton("Open Folder", self)
         self._btn_open_folder.setIcon(load_qta_icon("mdi6.folder-open-outline"))
         self._btn_open_folder.clicked.connect(
-            lambda: QDesktopServices.openUrl(
-                QUrl.fromLocalFile(str(Path(self._path).parent))
-            )
+            lambda: _open_local_path(Path(self._path).parent, parent=self)
         )
         footer.addWidget(self._btn_open_folder)
 
@@ -435,12 +489,10 @@ class _ImageCard(QFrame):
         dlg.exec()
 
     def _open_image(self) -> None:
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.item["path"])))
+        _open_local_path(str(self.item["path"]), parent=self.window())
 
     def _open_folder(self) -> None:
-        QDesktopServices.openUrl(
-            QUrl.fromLocalFile(str(Path(self.item["path"]).parent))
-        )
+        _open_local_path(Path(str(self.item["path"])).parent, parent=self.window())
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
         if event.button() == Qt.MouseButton.LeftButton:
