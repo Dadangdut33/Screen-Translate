@@ -523,3 +523,109 @@ def test_dictionary_settings_have_dedicated_page(app, monkeypatch, tmp_path):
         ctrl.ocr._closed = True
         ctrl.deleteLater()
         app.processEvents()
+
+
+def test_capture_window_hold_to_dictionary_and_drag_cancel(app, monkeypatch, tmp_path):
+    from PIL import Image
+    from PyQt6.QtCore import QRect
+    from PyQt6.QtGui import QMouseEvent
+
+    from screen_translate.config import settings as settings_module
+    from screen_translate.config.settings import SettingsManager
+    from screen_translate.core.ocr.base import OCRTextBlock
+    from screen_translate.ui.controller import AppController
+    from screen_translate.ui.ocr_controller import OCRController
+    from screen_translate.ui.windows.capture_window import CaptureWindow
+    from screen_translate.ui.windows.lens_overlay import TranslatedBlock
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
+    ctrl = AppController(SettingsManager())
+    ctrl.settings.set("dictionary_hover_mode", True)
+
+    cap = CaptureWindow(ctrl)
+    cap._controls_bar.hide()
+    img = Image.new("RGB", (240, 120), (30, 30, 30))
+    blk = OCRTextBlock(20, 20, 140, 40, "Original")
+    win_rect = QRect(120, 120, 240, 120)
+    cap.show_lens_result(
+        img,
+        [TranslatedBlock(blk, "Hello world", (30, 30, 30), (246, 246, 246))],
+        original_text="Original",
+        translated_text="Hello world",
+        anchor_rect=win_rect,
+        activate=False,
+    )
+    app.processEvents()
+
+    lookups: list[tuple[str, QPoint | None]] = []
+    monkeypatch.setattr(
+        cap,
+        "_lookup_lens_word",
+        lambda word, global_pos=None: lookups.append((word, global_pos)),
+    )
+
+    try:
+        assert cap._lens_word_hits_translated, "Expected clickable word hits in Lens result"
+        hit = cap._lens_word_hits_translated[0]
+        hit_pt = QPoint(
+            round(hit.norm_rect.center().x() * cap.width()),
+            round(hit.norm_rect.center().y() * cap.height()),
+        )
+        global_pt = cap.mapToGlobal(hit_pt)
+
+        def _make_mouse(ev_type: QMouseEvent.Type, local_pt: QPoint, g_pt: QPoint) -> QMouseEvent:
+            btn = (
+                Qt.MouseButton.NoButton
+                if ev_type == QMouseEvent.Type.MouseMove
+                else Qt.MouseButton.LeftButton
+            )
+            buttons = (
+                Qt.MouseButton.NoButton
+                if ev_type == QMouseEvent.Type.MouseButtonRelease
+                else Qt.MouseButton.LeftButton
+            )
+            return QMouseEvent(
+                ev_type,
+                QPointF(local_pt),
+                QPointF(g_pt),
+                btn,
+                buttons,
+                Qt.KeyboardModifier.NoModifier,
+            )
+
+        # 1. Quick click + release does NOT trigger dictionary lookup
+        cap.mousePressEvent(_make_mouse(QMouseEvent.Type.MouseButtonPress, hit_pt, global_pt))
+        QTest.qWait(60)
+        cap.mouseReleaseEvent(_make_mouse(QMouseEvent.Type.MouseButtonRelease, hit_pt, global_pt))
+        app.processEvents()
+        assert lookups == []
+        assert cap._lens_hold_timer.isActive() is False
+
+        # 2. Holding past ~380ms triggers lookup once; subsequent release does not duplicate it
+        cap.mousePressEvent(_make_mouse(QMouseEvent.Type.MouseButtonPress, hit_pt, global_pt))
+        assert cap._lens_hold_timer.isActive() is True
+        QTest.qWait(cap._lens_hold_duration_ms + 70)
+        app.processEvents()
+        assert len(lookups) == 1
+        assert lookups[0][0] == hit.word
+        cap.mouseReleaseEvent(_make_mouse(QMouseEvent.Type.MouseButtonRelease, hit_pt, global_pt))
+        app.processEvents()
+        assert len(lookups) == 1
+
+        # 3. Dragging > 4px cancels the hold timer before lookup completes
+        lookups.clear()
+        cap.mousePressEvent(_make_mouse(QMouseEvent.Type.MouseButtonPress, hit_pt, global_pt))
+        drag_pt = hit_pt + QPoint(12, 0)
+        cap.mouseMoveEvent(_make_mouse(QMouseEvent.Type.MouseMove, drag_pt, global_pt + QPoint(12, 0)))
+        assert cap._lens_hold_timer.isActive() is False
+        QTest.qWait(cap._lens_hold_duration_ms + 60)
+        app.processEvents()
+        cap.mouseReleaseEvent(_make_mouse(QMouseEvent.Type.MouseButtonRelease, drag_pt, global_pt + QPoint(12, 0)))
+        assert lookups == []
+    finally:
+        cap.close()
+        cap.deleteLater()
+        ctrl.ocr._closed = True
+        ctrl.deleteLater()
+        app.processEvents()

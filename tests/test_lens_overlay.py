@@ -355,3 +355,73 @@ def test_custom_snip_menu_items_and_grab_result_visibility_workflow(app, monkeyp
         ctrl.ocr._closed = True
         ctrl.deleteLater()
         app.processEvents()
+
+
+def test_ocr_only_mode_does_not_open_result_window(app, monkeypatch, tmp_path):
+    from screen_translate.ui.windows.capture_window import CaptureWindow
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
+    ctrl = AppController(SettingsManager())
+    ctrl.settings.set("show_query_window_after_capture", True)
+    ctrl.settings.set("show_result_window_after_capture", True)
+    ctrl.set_active_backend("translators-google")
+
+    qw = DetachedWindow(ctrl, "q")
+    rw = DetachedWindow(ctrl, "res")
+    ctrl.query_window = qw
+    ctrl.result_window = rw
+    qw.hide()
+    rw.hide()
+
+    # Track what MainWindow._on_ocr_result checks when ocr_completed fires
+    observed_show_result_on_signal: list[bool] = []
+    ctrl.ocr_completed.connect(
+        lambda _txt: observed_show_result_on_signal.append(ctrl.should_show_result_after_capture())
+    )
+    cap = CaptureWindow(ctrl)
+    cap._controls_bar.hide()
+
+    try:
+        # 1. Explicit OCR-only run (translate=False) with an active translation engine:
+        #    Result Window must NOT open.
+        ctrl._pending_ocr_translate = False
+        ctrl._active_task_context = None
+        ctrl._on_ocr_done("Extracted OCR text")
+        app.processEvents()
+        assert observed_show_result_on_signal[-1] is False
+        assert ctrl.should_show_result_after_capture() is False
+        assert qw.isVisible() is True
+        assert qw._text == "Extracted OCR text"
+        assert rw.isVisible() is False
+
+        # 2. Capture & Translate action when Translation Engine is "None" (OCR-only):
+        #    Result Window must NOT open, and Live task context sets show_result_after="no".
+        qw.hide()
+        rw.hide()
+        ctrl.set_active_backend("None")
+        assert cap._live_task_context("translate")["show_result_after"] == "no"
+        ctrl._pending_ocr_translate = True
+        ctrl._active_task_context = None
+        ctrl._on_ocr_done("Text without translator")
+        app.processEvents()
+        assert observed_show_result_on_signal[-1] is False
+        assert qw.isVisible() is True
+        assert rw.isVisible() is False
+
+        # 3. Normal translate run still allows Result Window to show when translation runs.
+        ctrl.set_active_backend("translators-google")
+        assert cap._live_task_context("translate")["show_result_after"] == "yes"
+        monkeypatch.setattr(ctrl, "run_translation", lambda _text: None)
+        ctrl._pending_ocr_translate = True
+        ctrl._on_ocr_done("Bonjour")
+        app.processEvents()
+        assert observed_show_result_on_signal[-1] is True
+    finally:
+        cap.close()
+        cap.deleteLater()
+        qw.close()
+        rw.close()
+        ctrl.ocr._closed = True
+        ctrl.deleteLater()
+        app.processEvents()

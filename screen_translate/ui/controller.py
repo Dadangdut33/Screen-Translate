@@ -350,6 +350,7 @@ class AppController(QObject):
         self._pending_history_query: str = ""
         self._pending_ocr_run_id: str = ""
         self._pending_ocr_translate: bool = True
+        self._last_ocr_will_translate: bool = False
         self._pending_ocr_grab_result: bool = False
         self._active_task_context: dict[str, Any] | None = None
         self._task_hid_main_window: bool = False
@@ -1548,7 +1549,9 @@ class AppController(QObject):
             self.ocr_images_page.refresh_gallery()
         if not is_live:
             play_action_sound(self.settings, "translate_complete", task_context=self._active_task_context)
+        self._last_ocr_will_translate = True
         self.ocr_completed.emit("")  # There is no separate transcription in direct-image mode.
+        self._last_ocr_will_translate = False
         self.translation_completed.emit(result.text)
         if is_live:
             self._active_task_context = None
@@ -1591,10 +1594,12 @@ class AppController(QObject):
                 "No Text Detected", "No text was found in the selected region."
             )
 
+        was_ocr_only = not self._pending_ocr_translate
         effective_backend = self._task_translation_engine(self._active_task_context)
-        should_translate = self._pending_ocr_translate and effective_backend != "None"
+        should_translate = (not was_ocr_only) and effective_backend != "None"
         is_grab_result = self._pending_ocr_grab_result
         self._pending_ocr_translate = True
+        self._last_ocr_will_translate = bool(should_translate and cleaned)
 
         if not is_live:
             play_action_sound(self.settings, "ocr_complete", task_context=self._active_task_context)
@@ -1612,10 +1617,11 @@ class AppController(QObject):
         else:
             if not should_translate and text.strip():
                 pyperclip.copy(text)
-            if is_grab_result:
-                self._finalize_post_task_visibility(kind="grab_result", original_text=text, translated_text="")
-            elif not self._pending_ocr_translate:
-                self._finalize_post_task_visibility(kind="ocr_only", original_text=text, translated_text="")
+            self._finalize_post_task_visibility(
+                kind="grab_result" if is_grab_result else "ocr_only",
+                original_text=text,
+                translated_text="",
+            )
             self._pending_ocr_grab_result = False
             self._pending_ocr_run_id = ""
 
@@ -1626,6 +1632,7 @@ class AppController(QObject):
             play_action_sound(self.settings, "error", task_context=self._active_task_context)
         self._pending_ocr_run_id = ""
         self._pending_ocr_translate = True
+        self._last_ocr_will_translate = False
         self._pending_ocr_grab_result = False
         self._active_task_context = None
         self._task_hid_main_window = False
@@ -1919,7 +1926,8 @@ class AppController(QObject):
     def should_show_result_after_capture(self) -> bool:
         return self._resolve_visibility_flag(
             "show_result_after",
-            bool(self.settings.get("show_result_window_after_capture", True)),
+            self._last_ocr_will_translate
+            and bool(self.settings.get("show_result_window_after_capture", True)),
         )
 
     def _apply_pre_capture_visibility(self, task_context: dict[str, Any] | None = None) -> None:
@@ -1970,6 +1978,7 @@ class AppController(QObject):
                     self.result_window.set_text(translated_text)
 
             default_show = kind not in {"lens", "grab_result", "copy_image", "save_image"}
+            default_show_result = default_show and kind != "ocr_only"
             if self._resolve_visibility_flag(
                 "restore_main_after",
                 default_show and self._task_hid_main_window,
@@ -1987,14 +1996,15 @@ class AppController(QObject):
 
             if self.result_window is not None and self._resolve_visibility_flag(
                 "show_result_after",
-                default_show and bool(self.settings.get("show_result_window_after_capture", True)),
+                default_show_result and bool(self.settings.get("show_result_window_after_capture", True)),
                 task_context=ctx,
             ):
-                self.result_window.setVisible(bool(translated_text.strip()) or default_show)
+                self.result_window.setVisible(bool(translated_text.strip()) or default_show_result)
             self.raise_detached_windows()
         finally:
             self._active_task_context = None
             self._task_hid_main_window = False
+            self._last_ocr_will_translate = False
 
     def raise_detached_windows(self) -> None:
         """Keep visible Query and Result windows stacked above the Capture window."""

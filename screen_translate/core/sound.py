@@ -33,7 +33,7 @@ BUILTIN_SOUND_MAP: dict[str, tuple[str, str]] = {
 
 # Action keys, UI labels, descriptions, and default built-in sound IDs.
 SOUND_ACTIONS: tuple[tuple[str, str, str, str], ...] = (
-    ("capture", "Screen / Snip Capture", "Plays when a screen region or Capture Window snapshot is captured.", "shutter_soft"),
+    ("capture", "Screen / Snip Capture", "Plays when a screen region or Capture Window snapshot is captured.", "classic_beep"),
     ("ocr_complete", "OCR Complete", "Plays when text recognition finishes.", "soft_chime"),
     ("translate_complete", "Translation Complete", "Plays when text or capture translation finishes.", "success_chord"),
     ("lens_complete", "Lens Overlay Ready", "Plays when an interactive Lens overlay renders.", "success_chord"),

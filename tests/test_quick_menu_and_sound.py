@@ -139,6 +139,14 @@ def test_sound_resolution_global_per_action_and_task_overrides(monkeypatch, tmp_
     monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
     settings = SettingsManager()
 
+    # Default capture sound is beep.wav (classic_beep), while shutter_soft remains selectable
+    assert sound.DEFAULT_SOUND_BY_ACTION["capture"] == "classic_beep"
+    assert "shutter_soft" in sound.BUILTIN_SOUND_MAP
+    cap_play, cap_path, _ = sound.resolve_sound_for_action(settings, "capture")
+    assert cap_play is True and cap_path is not None and cap_path.name == "beep.wav"
+    assert sound.resolve_sound_path("shutter_soft") is not None
+    assert sound.resolve_sound_path("shutter_soft").name == "shutter_soft.wav"  # type: ignore[union-attr]
+
     # Default plays with volume 80
     should_play, path, vol = sound.resolve_sound_for_action(settings, "translate_complete")
     assert should_play is True
@@ -307,13 +315,23 @@ def test_changelog_modal_once_after_update_and_general_button(app, monkeypatch, 
     mark_changelog_seen(settings, "3.0.1")
     assert should_show_update_changelog(settings, "3.0.1") is False
 
-    dlg = ChangelogDialog(updated_mode=True, current_version="3.0.1")
-    try:
-        assert "3.0.1" in dlg.windowTitle()
-        assert "V3.0.1" in dlg.browser.toPlainText()
-    finally:
-        dlg.close()
-        dlg.deleteLater()
+    from qfluentwidgets import BodyLabel, Theme, setTheme
+
+    for theme in (Theme.DARK, Theme.LIGHT):
+        setTheme(theme, save=False)
+        dlg = ChangelogDialog(updated_mode=True, current_version="3.0.1")
+        try:
+            assert "3.0.1" in dlg.windowTitle()
+            assert len(dlg.timeline_cards) == len(sections)
+            assert "V3.0.1" in dlg.plain_text()
+            body_labels = dlg.findChildren(BodyLabel)
+            assert body_labels
+            assert any("<code " in lbl.text() for lbl in body_labels)
+            assert all("`" not in lbl.text() for lbl in body_labels)
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+            app.processEvents()
 
     mock_dialog = Mock()
     monkeypatch.setattr(general_settings, "ChangelogDialog", lambda *a, **kw: mock_dialog)

@@ -436,3 +436,58 @@ def test_commit_based_update_check_and_git_upgrade(app, monkeypatch):
         "git+https://github.com/Dadangdut33/Screen-Translate.git@master",
     ]
 
+
+def test_start_in_background_applies_only_to_system_startup(app, monkeypatch, tmp_path):
+    from pathlib import Path
+
+    from qfluentwidgets import SettingCard
+
+    from screen_translate.config import settings as settings_module
+    from screen_translate.config.settings import SettingsManager
+    from screen_translate.ui.pages.settings import general as general_settings
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    settings = SettingsManager()
+    settings.set("run_at_startup", False)
+    settings.set("start_in_background", True)
+
+    calls: list[tuple[bool, bool]] = []
+    monkeypatch.setattr(general_settings, "is_run_at_startup_enabled", lambda: False)
+    monkeypatch.setattr(
+        general_settings,
+        "set_run_at_startup",
+        lambda enabled, *, start_in_background=False: calls.append((enabled, start_in_background)),
+    )
+
+    dialog = SimpleNamespace(
+        s=settings,
+        controller=SimpleNamespace(settings=settings, main_window=None),
+    )
+    page = general_settings.build_general_page(dialog)
+    try:
+        cards = {c.titleLabel.text(): c for c in page.findChildren(SettingCard)}
+        startup_card = cards["Run at system startup"]
+        start_bg_card = cards["Start in background on system startup"]
+
+        # Disabled while 'Run at system startup' is off
+        assert start_bg_card.isEnabled() is False
+
+        # Enabling 'Run at system startup' enables 'Start in background on system startup'
+        # and passes the saved start_in_background=True to OS startup registration.
+        startup_card.switchButton.setChecked(True)
+        app.processEvents()
+        assert start_bg_card.isEnabled() is True
+        assert calls[-1] == (True, True)
+
+        # Manual startup must not check settings["start_in_background"]
+        main_src = Path("screen_translate/__main__.py").read_text(encoding="utf-8")
+        for line in main_src.splitlines():
+            if "silent_start =" in line:
+                assert "start_in_background" not in line
+                break
+        else:
+            raise AssertionError("Expected silent_start assignment in screen_translate/__main__.py")
+    finally:
+        page.deleteLater()
+        app.processEvents()
+

@@ -61,6 +61,7 @@ from qfluentwidgets import (
     isDarkTheme,
     qconfig,
     setCustomStyleSheet,
+    themeColor,
 )
 
 from screen_translate.core.ocr_images import new_ocr_run_id
@@ -191,7 +192,17 @@ class CaptureWindow(QWidget):
         self._lens_word_hits_original: list[Any] = []
         self._lens_hover_word_rect: QRectF | None = None
         self._press_global_pos: QPoint | None = None
-        self._press_lens_word: str = ""
+        self._lens_hold_duration_ms: int = 380
+        self._lens_hold_tick_ms: int = 16
+        self._lens_hold_word: str = ""
+        self._lens_hold_rect: QRectF | None = None
+        self._lens_hold_global_pos: QPoint | None = None
+        self._lens_hold_started_at: float = 0.0
+        self._lens_hold_progress: float = 0.0
+        self._lens_hold_triggered: bool = False
+        self._lens_hold_timer = QTimer(self)
+        self._lens_hold_timer.setInterval(self._lens_hold_tick_ms)
+        self._lens_hold_timer.timeout.connect(self._on_lens_hold_tick)
         self._live_monitoring: bool = False
         self._live_armed: bool = False
         self._live_last_probe_sig: bytes | None = None
@@ -621,8 +632,8 @@ class CaptureWindow(QWidget):
         self._lens_word_hits_original = compute_lens_word_hits(
             image.width, image.height, blocks, original=True
         )
+        self._cancel_lens_hold()
         self._lens_hover_word_rect = None
-        self._lens_translated_text = translated_text or original_text
         self._lens_showing_translated = True
         self._update_controls_visibility()
         self._show_overlay_preserving_focus(activate=activate)
@@ -1068,6 +1079,7 @@ class CaptureWindow(QWidget):
 
     def clear_lens_result(self) -> None:
         """Clear the embedded Lens overlay and return to transparent capture mode."""
+        self._cancel_lens_hold()
         self._lens_translated_pixmap = None
         self._lens_original_pixmap = None
         self._lens_translated_text = ""
@@ -1098,9 +1110,11 @@ class CaptureWindow(QWidget):
             self._btn_dict_mode.setChecked(flag)
             self._btn_dict_mode.blockSignals(False)
             self._refresh_dict_button_icon(flag)
-        if not flag and self._lens_hover_word_rect is not None:
-            self._lens_hover_word_rect = None
-            self.update()
+        if not flag:
+            self._cancel_lens_hold()
+            if self._lens_hover_word_rect is not None:
+                self._lens_hover_word_rect = None
+                self.update()
 
     def _refresh_dict_button_icon(self, enabled: bool) -> None:
         icon_name = "mdi6.book-open-page-variant-outline"
@@ -1347,6 +1361,7 @@ class CaptureWindow(QWidget):
             self._live_needs_probe_baseline = True
 
     def hideEvent(self, event: QHideEvent | None) -> None:  # type: ignore[override]
+        self._cancel_lens_hold()
         if hasattr(self, "_controls_bar"):
             self._controls_bar.hide()
         if getattr(self, "_live_monitoring", False) and not getattr(
@@ -1356,6 +1371,7 @@ class CaptureWindow(QWidget):
         super().hideEvent(event)
 
     def closeEvent(self, event: QCloseEvent | None) -> None:  # type: ignore[override]
+        self._cancel_lens_hold()
         self._hover_leave_timer.stop()
         if hasattr(self, "_live_timer"):
             self._live_timer.stop()
@@ -1420,6 +1436,7 @@ class CaptureWindow(QWidget):
         super().enterEvent(event)  # type: ignore[arg-type]
 
     def leaveEvent(self, event: QEvent) -> None:  # type: ignore[override]
+        self._cancel_lens_hold()
         if not self._menu_open and self._drag_pos is None:
             self._hover_leave_timer.start()
         super().leaveEvent(event)
@@ -1447,8 +1464,52 @@ class CaptureWindow(QWidget):
                 self._live_cooldown_until = time.monotonic() + 0.35
         self.update()
 
+    def _start_lens_hold(self, word: str, rect: QRectF, global_pos: QPoint) -> None:
+        self._lens_hold_word = word
+        self._lens_hold_rect = rect
+        self._lens_hold_global_pos = global_pos
+        self._lens_hold_started_at = time.monotonic()
+        self._lens_hold_progress = 0.0
+        self._lens_hold_triggered = False
+        self._lens_hold_timer.start()
+        self.update()
+
+    def _cancel_lens_hold(self, *, keep_triggered: bool = False) -> None:
+        was_active = self._lens_hold_rect is not None or self._lens_hold_progress > 0.0
+        if self._lens_hold_timer.isActive():
+            self._lens_hold_timer.stop()
+        self._lens_hold_word = ""
+        self._lens_hold_rect = None
+        self._lens_hold_global_pos = None
+        self._lens_hold_started_at = 0.0
+        self._lens_hold_progress = 0.0
+        if not keep_triggered:
+            self._lens_hold_triggered = False
+        if was_active:
+            self.update()
+
+    def _on_lens_hold_tick(self) -> None:
+        if not self._lens_hold_word or not self.has_lens_result():
+            self._cancel_lens_hold()
+            return
+        elapsed_ms = (time.monotonic() - self._lens_hold_started_at) * 1000.0
+        self._lens_hold_progress = min(
+            1.0, elapsed_ms / max(1.0, float(self._lens_hold_duration_ms))
+        )
+        if self._lens_hold_progress >= 1.0:
+            word = self._lens_hold_word
+            global_pos = self._lens_hold_global_pos
+            self._cancel_lens_hold(keep_triggered=True)
+            self._lens_hold_triggered = True
+            self._drag_pos = None
+            self._btn_drag.setCursor(Qt.CursorShape.OpenHandCursor)
+            self._lookup_lens_word(word, global_pos)
+            return
+        self.update()
+
     def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
         if event.button() == Qt.MouseButton.LeftButton:
+            self._cancel_lens_hold()
             self._press_global_pos = event.globalPosition().toPoint()
             dict_active = self._dictionary_hover_enabled() or bool(
                 event.modifiers() & Qt.KeyboardModifier.ControlModifier
@@ -1458,7 +1519,14 @@ class CaptureWindow(QWidget):
                 if dict_active
                 else None
             )
-            self._press_lens_word = hit.word if hit is not None else ""
+            if hit is not None:
+                px_rect = QRectF(
+                    hit.norm_rect.x() * self.width(),
+                    hit.norm_rect.y() * self.height(),
+                    hit.norm_rect.width() * self.width(),
+                    hit.norm_rect.height() * self.height(),
+                )
+                self._start_lens_hold(hit.word, px_rect, self._press_global_pos)
             self._drag_press(event)
             return
         super().mousePressEvent(event)
@@ -1472,7 +1540,7 @@ class CaptureWindow(QWidget):
                 ).manhattanLength()
                 > 4
             ):
-                self._press_lens_word = ""
+                self._cancel_lens_hold()
                 if self._lens_hover_word_rect is not None:
                     self._lens_hover_word_rect = None
                     self.update()
@@ -1516,19 +1584,16 @@ class CaptureWindow(QWidget):
         super().keyPressEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
-        word = self._press_lens_word
-        start_pos = self._press_global_pos
-        self._press_lens_word = ""
+        triggered = self._lens_hold_triggered
+        self._cancel_lens_hold()
         self._press_global_pos = None
+        if triggered:
+            self._drag_pos = None
+            self._btn_drag.setCursor(Qt.CursorShape.OpenHandCursor)
+            event.accept()
+            return
         if self._drag_pos is not None:
             self._drag_release(event)
-            if (
-                word
-                and start_pos is not None
-                and (event.globalPosition().toPoint() - start_pos).manhattanLength()
-                <= 4
-            ):
-                self._lookup_lens_word(word, event.globalPosition().toPoint())
             return
         super().mouseReleaseEvent(event)
 
@@ -1775,6 +1840,35 @@ class CaptureWindow(QWidget):
                     int(self._lens_hover_word_rect.right()),
                     int(y),
                 )
+            if self._lens_hold_rect is not None and self._lens_hold_progress > 0.0:
+                accent = QColor(themeColor())
+                track_color = QColor(accent)
+                track_color.setAlpha(38)
+                fill_color = QColor(accent)
+                fill_color.setAlpha(115)
+                bar_color = QColor(accent)
+                bar_color.setAlpha(235)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(track_color)
+                painter.drawRoundedRect(self._lens_hold_rect, 3.0, 3.0)
+                fill_w = self._lens_hold_rect.width() * self._lens_hold_progress
+                if fill_w > 0.0:
+                    fill_rect = QRectF(
+                        self._lens_hold_rect.left(),
+                        self._lens_hold_rect.top(),
+                        fill_w,
+                        self._lens_hold_rect.height(),
+                    )
+                    painter.setBrush(fill_color)
+                    painter.drawRoundedRect(fill_rect, 3.0, 3.0)
+                    bar_rect = QRectF(
+                        self._lens_hold_rect.left(),
+                        self._lens_hold_rect.bottom() - 2.0,
+                        fill_w,
+                        2.0,
+                    )
+                    painter.setBrush(bar_color)
+                    painter.drawRect(bar_rect)
         else:
             painter.setBrush(fill_color)
             painter.setPen(Qt.PenStyle.NoPen)
@@ -2246,8 +2340,12 @@ class CaptureWindow(QWidget):
         show_query = output_mode != "lens" and bool(
             self.controller.settings.get("show_query_window_after_capture", True)
         )
-        show_result = output_mode == "translate" and bool(
-            self.controller.settings.get("show_result_window_after_capture", True)
+        show_result = (
+            output_mode == "translate"
+            and not self.controller.is_translation_disabled()
+            and bool(
+                self.controller.settings.get("show_result_window_after_capture", True)
+            )
         )
         return {
             "live_monitoring": True,

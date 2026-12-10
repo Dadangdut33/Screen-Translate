@@ -172,8 +172,12 @@ def build_general_page(dialog: Any) -> QWidget:
     # ── System Integration (Startup, Background Launch, Desktop Entry) ──
     grp_sys = SettingsCardGroup("System Integration", w)
 
+    start_bg_card: Any = None
+
     def _on_startup_toggled(enabled: bool) -> None:
         dialog.s.set("run_at_startup", enabled)
+        if start_bg_card is not None:
+            start_bg_card.setEnabled(enabled)
         try:
             set_run_at_startup(
                 enabled,
@@ -214,16 +218,19 @@ def build_general_page(dialog: Any) -> QWidget:
             parent=grp_sys,
         )
     )
-    grp_sys.addSettingCard(
-        make_switch_setting_card(
-            icon=load_qta_icon("mdi6.tray-arrow-down"),
-            title="Start in background (system tray)",
-            content="Launch silently in the system tray without opening the main window on startup.",
-            checked=bool(dialog.s.get("start_in_background", False)),
-            on_changed=_on_start_bg_toggled,
-            parent=grp_sys,
-        )
+    start_bg_card = make_switch_setting_card(
+        icon=load_qta_icon("mdi6.tray-arrow-down"),
+        title="Start in background on system startup",
+        content=(
+            "When 'Run at system startup' is enabled, launch silently in the system tray "
+            "at OS login without opening the main window."
+        ),
+        checked=bool(dialog.s.get("start_in_background", False)),
+        on_changed=_on_start_bg_toggled,
+        parent=grp_sys,
     )
+    start_bg_card.setEnabled(startup_checked)
+    grp_sys.addSettingCard(start_bg_card)
 
     if is_cli_install():
         entry_installed = is_desktop_entry_installed()

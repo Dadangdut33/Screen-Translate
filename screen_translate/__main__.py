@@ -142,11 +142,7 @@ def main() -> None:
 
     logger.info("Screen Translate v%s starting", __version__)
 
-    silent_start = (
-        bool(args.silent)
-        or bool(settings.get("start_in_background", False))
-        or pending_ipc_request is not None
-    )
+    silent_start = bool(args.silent) or pending_ipc_request is not None
     splash: QSplashScreen | None = None
     if not silent_start:
         splash = _show_startup_splash(app, settings)
