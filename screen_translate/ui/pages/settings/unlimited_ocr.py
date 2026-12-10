@@ -4,14 +4,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from PyQt6.QtCore import QObject, QRunnable, QThreadPool, QUrl, pyqtSignal
+from PyQt6.QtCore import QTimer, QUrl
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
     CheckBox,
     ComboBox,
-    EditableComboBox,
     HyperlinkLabel,
     IndeterminateProgressBar,
     LineEdit,
@@ -24,9 +23,7 @@ from qfluentwidgets import (
 
 from screen_translate.core.ocr.catalog import UNLIMITED_OCR_ENGINE, read_cached_versions
 from screen_translate.core.ocr.unlimited_ocr import (
-    UNLIMITED_OCR_MODELS,
     UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS,
-    fetch_unlimited_ocr_models,
     read_unlimited_ocr_runtime_info,
     unlimited_ocr_runtime_directory,
     unlimited_ocr_runtime_ready,
@@ -34,32 +31,13 @@ from screen_translate.core.ocr.unlimited_ocr import (
 from screen_translate.core.ocr.uv_runtime import find_uv, uv_directory
 from screen_translate.ui.widgets import (
     InfoBannerCard,
+    OCRModelSelectorWidget,
     OCRSetupConsole,
     OCRSetupFlowBanner,
     OCRSystemRequirementsCard,
-    load_qta_icon,
 )
 
 from .common import confirm_action
-
-
-class _ModelFetchSignals(QObject):
-    finished = pyqtSignal(list)
-    failed = pyqtSignal(str)
-
-
-class _ModelFetchWorker(QRunnable):
-    def __init__(self, config: Any) -> None:
-        super().__init__()
-        self.config = config
-        self.signals = _ModelFetchSignals()
-
-    def run(self) -> None:
-        try:
-            models = fetch_unlimited_ocr_models(self.config)
-            self.signals.finished.emit(models)
-        except Exception as exc:
-            self.signals.failed.emit(str(exc))
 
 
 class UnlimitedOCRSettings(QWidget):
@@ -136,29 +114,21 @@ class UnlimitedOCRSettings(QWidget):
         form.addRow("Execution mode:", self.mode_combo)
         self.controls.append(self.mode_combo)
 
-        self.model_combo = EditableComboBox(conn_group)
-        self.model_combo.setObjectName("unlimited_ocr_model")
-        self.model_combo.addItems(list(UNLIMITED_OCR_MODELS))
-        self.model_combo.setText(str(dialog.s.get("unlimited_ocr_model", "baidu/Unlimited-OCR-2")))
-        self.model_combo.textChanged.connect(lambda v: self.save("model", v.strip()))
-        self.btn_fetch_models = PushButton("Fetch models", conn_group)
-        self.btn_fetch_models.setObjectName("unlimited_ocr_fetch_models")
-        self.btn_fetch_models.setIcon(load_qta_icon("mdi6.refresh"))
-        self.btn_fetch_models.setToolTip(
-            "Fetch available model IDs from your server (/v1/models) or Hugging Face (baidu/Unlimited-OCR)"
+        self.model_selector = OCRModelSelectorWidget(
+            UNLIMITED_OCR_ENGINE,
+            default_model_id="baidu/Unlimited-OCR-2",
+            parent=conn_group,
         )
-        self.btn_fetch_models.clicked.connect(self.fetch_models)
-        model_row = QHBoxLayout()
-        model_row.setContentsMargins(0, 0, 0, 0)
-        model_row.setSpacing(6)
-        model_row.addWidget(self.model_combo, 1)
-        model_row.addWidget(self.btn_fetch_models)
-        form.addRow("Model ID:", model_row)
-        self.controls.extend([self.model_combo, self.btn_fetch_models])
-
-        model_browse = HyperlinkLabel("Browse Baidu Unlimited-OCR model IDs on Hugging Face", conn_group)
-        model_browse.setUrl("https://huggingface.co/models?search=baidu/Unlimited-OCR")
-        form.addRow("", model_browse)
+        saved_model = str(dialog.s.get("unlimited_ocr_model", "baidu/Unlimited-OCR-2") or "baidu/Unlimited-OCR-2")
+        self.model_selector.select_id(saved_model)
+        self.model_selector.model_changed.connect(lambda v: self.save("model", v.strip()))
+        self.model_selector.refresh_requested.connect(self.fetch_models)
+        self.model_selector.catalog_updated.connect(lambda: self.save("model", self.model_selector.selected_id()))
+        self.model_combo = self.model_selector.combo
+        self.model_combo.setObjectName("unlimited_ocr_model")
+        self.btn_fetch_models = self.model_selector.refresh_button
+        form.addRow("Model ID:", self.model_selector)
+        self.controls.extend([self.model_combo, self.model_selector.add_button])
 
         # Server-only fields
         self.base_url = LineEdit(conn_group)
@@ -331,8 +301,25 @@ class UnlimitedOCRSettings(QWidget):
         self.service.operation_finished.connect(self.on_finished)
         if hasattr(self.service, "update_checked"):
             self.service.update_checked.connect(self.on_update_checked)
-        self._fetch_workers: list[_ModelFetchWorker] = []
+        if hasattr(self.service, "models_catalog_loaded"):
+            self.service.models_catalog_loaded.connect(self.on_models_catalog_loaded)
         self.refresh()
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        QTimer.singleShot(0, self._schedule_background_catalogs)
+
+    def _schedule_background_catalogs(self) -> None:
+        if not self.isVisible():
+            return
+        if hasattr(self.service, "ensure_models_loaded"):
+            self.service.ensure_models_loaded(UNLIMITED_OCR_ENGINE)
+
+    def on_models_catalog_loaded(self, engine: str, payload: object) -> None:
+        """Update the Unlimited OCR selector when cached/live models arrive."""
+        if engine != UNLIMITED_OCR_ENGINE:
+            return
+        self.model_selector.apply_catalog_payload(payload)
 
     def _populate_versions(self, versions: list[str], *, latest_version: str = "") -> None:
         selected = str(
@@ -382,34 +369,11 @@ class UnlimitedOCRSettings(QWidget):
         self.console.append_line(msg)
 
     def fetch_models(self) -> None:
-        """Fetch available Unlimited OCR model IDs off the GUI thread."""
+        """Fetch available Unlimited OCR model IDs off the GUI thread via ``OCRController``."""
         self.btn_fetch_models.setEnabled(False)
         self.message.setText("Fetching available Unlimited OCR model IDs…")
-        worker = _ModelFetchWorker(self.service.unlimited_ocr_config())
-        self._fetch_workers.append(worker)
-
-        def _on_done(models: list[str]) -> None:
-            if worker in self._fetch_workers:
-                self._fetch_workers.remove(worker)
-            current = self.model_combo.text().strip()
-            self.model_combo.blockSignals(True)
-            self.model_combo.clear()
-            self.model_combo.addItems(models)
-            if current:
-                self.model_combo.setText(current)
-            self.model_combo.blockSignals(False)
-            self.btn_fetch_models.setEnabled(not self.service.busy)
-            self.message.setText(f"Loaded {len(models)} Unlimited OCR model ID(s).")
-
-        def _on_fail(err: str) -> None:
-            if worker in self._fetch_workers:
-                self._fetch_workers.remove(worker)
-            self.btn_fetch_models.setEnabled(not self.service.busy)
-            self.message.setText(f"Could not fetch model IDs: {err}")
-
-        worker.signals.finished.connect(_on_done)
-        worker.signals.failed.connect(_on_fail)
-        QThreadPool.globalInstance().start(worker)
+        if hasattr(self.service, "ensure_models_loaded"):
+            self.service.ensure_models_loaded(UNLIMITED_OCR_ENGINE, force=True)
 
     def _on_mode_changed(self, _index: int) -> None:
         mode = str(self.mode_combo.currentData() or "server")
@@ -452,7 +416,7 @@ class UnlimitedOCRSettings(QWidget):
         self.service.install(UNLIMITED_OCR_ENGINE)
 
     def download_model(self) -> None:
-        self.save("model", self.model_combo.text().strip())
+        self.save("model", self.model_selector.selected_id())
         self.service.download_unlimited_ocr_model()
 
     def uninstall_runtime(self) -> None:
@@ -469,7 +433,7 @@ class UnlimitedOCRSettings(QWidget):
     def test_connection(self) -> None:
         self.save("base_url", self.base_url.text().strip())
         self.save("api_key", self.api_key.text().strip())
-        self.save("model", self.model_combo.text().strip())
+        self.save("model", self.model_selector.selected_id())
         self.service.test_unlimited_ocr()
 
     def cancel(self) -> None:
@@ -575,6 +539,7 @@ class UnlimitedOCRSettings(QWidget):
                 "done" if is_ready_all else "pending",
             )
         self.flow_banner.set_steps([step1, step2, step3])
+        self.model_selector.set_busy(busy)
         for control in self.controls:
             control.setEnabled(not busy)
 

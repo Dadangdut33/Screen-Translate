@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import sys
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import asdict
 from typing import Any
@@ -20,6 +21,7 @@ from PyQt6.QtCore import QObject, QRunnable, QThreadPool, pyqtSignal, pyqtSlot
 from screen_translate.config.settings import SettingsManager
 from screen_translate.core.ocr.base import OCRError, OCRTextBlock
 from screen_translate.core.ocr.catalog import (
+    DEFAULT_PADDLE_OCR_MODELS,
     NEURAL_ENGINES,
     OCR_ENGINES,
     UNLIMITED_OCR_ENGINE,
@@ -27,14 +29,27 @@ from screen_translate.core.ocr.catalog import (
     NeuralOCRConfig,
     engine_key,
     language_codes,
+    merge_paddle_models,
+    read_cached_languages,
+    read_cached_paddle_models,
     read_cached_versions,
+    read_custom_paddle_models,
     resolve_neural_language,
 )
 from screen_translate.core.ocr.language_compat import resolve_tesseract_language_code
+from screen_translate.core.ocr.model_catalog import (
+    get_engine_models,
+    merge_engine_models,
+    read_cached_engine_models,
+    read_custom_engine_models,
+)
 from screen_translate.core.ocr.neural import (
     NeuralOCRBackend,
     check_neural_runtime_update,
+    fetch_available_neural_languages,
     fetch_available_neural_versions,
+    fetch_easyocr_models,
+    fetch_paddle_ocr_models,
     install_runtime,
     installed_neural_runtime_device,
     installed_neural_runtime_version,
@@ -49,11 +64,13 @@ from screen_translate.core.ocr.tesseract import (
     find_tesseract_executable,
 )
 from screen_translate.core.ocr.tesseract_setup import (
+    available_tessdata_languages,
     check_tesseract_update,
     delete_app_tessdata,
     delete_app_tessdata_language,
     download_all_tessdata_languages,
     download_tessdata_language,
+    fetch_available_tessdata_languages,
     fetch_available_tesseract_versions,
     has_app_tessdata_cache,
     install_tesseract,
@@ -68,6 +85,7 @@ from screen_translate.core.ocr.unlimited_ocr import (
     close_unlimited_ocr_worker,
     download_unlimited_ocr_model,
     fetch_available_unlimited_ocr_versions,
+    fetch_unlimited_ocr_model_specs,
     install_unlimited_ocr_runtime,
     read_unlimited_ocr_runtime_info,
     uninstall_unlimited_ocr_runtime,
@@ -123,6 +141,8 @@ class OCRController(QObject):
     operation_finished = pyqtSignal(str, str, str)
     update_checked = pyqtSignal(str, object)
     versions_loaded = pyqtSignal(str, object)
+    models_catalog_loaded = pyqtSignal(str, object)
+    languages_catalog_loaded = pyqtSignal(str, object)
     recognized = pyqtSignal(str)
     blocks_recognized = pyqtSignal(object)
     image_translated = pyqtSignal(object)
@@ -189,7 +209,11 @@ class OCRController(QObject):
             cpu_threads=int(self.settings.get(f"{key}_cpu_threads", 2)),
             max_image_size=int(self.settings.get(f"{key}_max_image_size", 1600)),
             confidence=float(self.settings.get(f"{key}_confidence", 0.3)),
-            variant=str(self.settings.get("paddleocr_variant", "mobile")) if engine == "PaddleOCR" else "mobile",
+            variant=(
+                str(self.settings.get("paddleocr_variant", "mobile"))
+                if engine == "PaddleOCR"
+                else (str(self.settings.get("easyocr_variant", "craft_standard")) if engine == "EasyOCR" else "mobile")
+            ),
             orientation=bool(self.settings.get(f"{key}_orientation", False)),
             timeout=int(self.settings.get("ocr_timeout", 120)),
             runtime_directory=str(self.settings.get(f"{key}_runtime_directory", "")),
@@ -379,6 +403,41 @@ class OCRController(QObject):
             if not error and isinstance(result, dict):
                 self.versions_loaded.emit(engine, result)
             return
+        if action in {"paddle_models", "models"}:
+            if not error and isinstance(result, dict):
+                raw_models = result.get("models", [])
+                model_list = raw_models if isinstance(raw_models, list) else []
+                if engine == "PaddleOCR":
+                    merged: list[Any] = merge_paddle_models(model_list, read_custom_paddle_models())
+                else:
+                    merged = merge_engine_models(model_list, read_custom_engine_models(engine))
+                self.models_catalog_loaded.emit(engine, {**result, "models": merged})
+            else:
+                self.models_catalog_loaded.emit(
+                    engine,
+                    {
+                        "models": list(get_engine_models(engine)),
+                        "source": "error",
+                        "error": error or "Could not refresh models.",
+                        "refreshing": False,
+                    },
+                )
+            return
+        if action == "languages":
+            fallback = available_tessdata_languages() if engine == "Tesseract" else language_codes(engine)
+            if not error and isinstance(result, dict):
+                self.languages_catalog_loaded.emit(engine, result)
+            else:
+                self.languages_catalog_loaded.emit(
+                    engine,
+                    {
+                        "languages": fallback,
+                        "source": "error",
+                        "error": error or "Could not refresh languages.",
+                        "refreshing": False,
+                    },
+                )
+            return
         if action == "status":
             if engine in self._probe_again:
                 self._probe_again.discard(engine)
@@ -543,6 +602,116 @@ class OCRController(QObject):
         job = _Job(engine, "versions", fetch, threading.Event())
         job.signals.finished.connect(self._finished)
         self._jobs[(engine, "versions")] = job
+        pool = QThreadPool.globalInstance()
+        assert pool is not None
+        pool.start(job)
+
+    def ensure_paddle_models_loaded(self, *, force: bool = False) -> None:
+        """Backward-compatible wrapper around ``ensure_models_loaded('PaddleOCR')``."""
+        self.ensure_models_loaded("PaddleOCR", force=force)
+
+    def ensure_models_loaded(self, engine: str, *, force: bool = False) -> None:
+        """Emit cached/seed models merged with custom models, then refresh in background."""
+        if self._closed or engine not in {"PaddleOCR", "EasyOCR", UNLIMITED_OCR_ENGINE}:
+            return
+        if engine == "PaddleOCR":
+            p_cached, is_fresh, fetched_at = read_cached_paddle_models()
+            should_fetch = (not is_fresh) or force
+            merged: list[Any] = merge_paddle_models(
+                p_cached or list(DEFAULT_PADDLE_OCR_MODELS),
+                read_custom_paddle_models(),
+            )
+            self.models_catalog_loaded.emit(
+                "PaddleOCR",
+                {
+                    "models": merged,
+                    "source": "cache" if p_cached else "builtin",
+                    "fetched_at": fetched_at,
+                    "refreshing": should_fetch,
+                },
+            )
+            if not should_fetch or ("PaddleOCR", "models") in self._jobs:
+                return
+
+            def fetch_paddle(cancel: threading.Event, _progress: Progress) -> dict[str, object]:
+                fetched = fetch_paddle_ocr_models(cancel)
+                return {"models": fetched, "source": "live", "fetched_at": time.time(), "refreshing": False}
+
+            job = _Job("PaddleOCR", "models", fetch_paddle, threading.Event())
+        else:
+            e_cached, is_fresh, fetched_at = read_cached_engine_models(engine)
+            should_fetch = (not is_fresh) or force
+            fallback = list(get_engine_models(engine))
+            merged = merge_engine_models(
+                e_cached or [m for m in fallback if not m.custom],
+                read_custom_engine_models(engine),
+            )
+            self.models_catalog_loaded.emit(
+                engine,
+                {
+                    "models": merged,
+                    "source": "cache" if e_cached else "builtin",
+                    "fetched_at": fetched_at,
+                    "refreshing": should_fetch,
+                },
+            )
+            if not should_fetch or (engine, "models") in self._jobs:
+                return
+
+            if engine == "EasyOCR":
+                def fetch_other(cancel: threading.Event, _progress: Progress) -> dict[str, object]:
+                    fetched = fetch_easyocr_models(cancel)
+                    return {"models": fetched, "source": "live", "fetched_at": time.time(), "refreshing": False}
+            else:
+                u_config = self.unlimited_ocr_config()
+
+                def fetch_other(cancel: threading.Event, _progress: Progress) -> dict[str, object]:
+                    if cancel.is_set():
+                        raise OCRError("OCR operation cancelled.")
+                    fetched = fetch_unlimited_ocr_model_specs(u_config)
+                    return {"models": fetched, "source": "live", "fetched_at": time.time(), "refreshing": False}
+
+            job = _Job(engine, "models", fetch_other, threading.Event())
+
+        job.signals.finished.connect(self._finished)
+        self._jobs[(engine, "models")] = job
+        pool = QThreadPool.globalInstance()
+        assert pool is not None
+        pool.start(job)
+
+    def ensure_languages_loaded(self, engine: str, *, force: bool = False) -> None:
+        """Emit cached/seed OCR languages immediately and refresh from upstream in background."""
+        if self._closed or engine not in {"Tesseract", *NEURAL_ENGINES}:
+            return
+        cached, _groups, is_fresh = read_cached_languages(engine)
+        fallback = available_tessdata_languages() if engine == "Tesseract" else language_codes(engine)
+        should_fetch = (not is_fresh) or force
+        self.languages_catalog_loaded.emit(
+            engine,
+            {
+                "languages": cached or fallback,
+                "source": "cache" if cached else "builtin",
+                "refreshing": should_fetch,
+            },
+        )
+        if not should_fetch or (engine, "languages") in self._jobs:
+            return
+
+        def fetch(cancel: threading.Event, _progress: Progress) -> dict[str, object]:
+            fetched = (
+                fetch_available_tessdata_languages(cancel)
+                if engine == "Tesseract"
+                else fetch_available_neural_languages(engine, cancel)
+            )
+            return {
+                "languages": fetched,
+                "source": "live",
+                "refreshing": False,
+            }
+
+        job = _Job(engine, "languages", fetch, threading.Event())
+        job.signals.finished.connect(self._finished)
+        self._jobs[(engine, "languages")] = job
         pool = QThreadPool.globalInstance()
         assert pool is not None
         pool.start(job)
@@ -1078,6 +1247,8 @@ class OCRController(QObject):
         self._closed = True
         self._warmup_cancel.set()
         self.cancel()
+        for job in list(self._jobs.values()):
+            job.cancel.set()
 
         # Do not wait for subprocess teardown on the GUI thread.
         def release() -> None:

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pycountry
-from PyQt6.QtCore import Qt, QUrl
+from PyQt6.QtCore import Qt, QTimer, QUrl
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 from qfluentwidgets import (
+    BodyLabel,
     CheckBox,
     ComboBox,
     DoubleSpinBox,
@@ -40,7 +41,14 @@ from qfluentwidgets import (
 )
 
 from screen_translate.config.settings import DEFAULTS
-from screen_translate.core.ocr.catalog import RUNTIME_PACKAGES, engine_key, language_codes, read_cached_versions
+from screen_translate.core.ocr.catalog import (
+    RUNTIME_PACKAGES,
+    engine_key,
+    language_codes,
+    paddle_model_names,
+    read_cached_versions,
+)
+from screen_translate.core.ocr.model_catalog import OCRModelSpec, easyocr_model_names
 from screen_translate.core.ocr.neural import is_gpu_device, runtime_directory
 from screen_translate.core.ocr.uv_runtime import find_uv, uv_directory
 from screen_translate.ui.pages.settings.translation_sections.shared import (
@@ -51,6 +59,8 @@ from screen_translate.ui.pages.settings.translation_sections.shared import (
 )
 from screen_translate.ui.widgets import (
     InfoBannerCard,
+    OCRModelInfoCard,
+    OCRModelSelectorWidget,
     OCRSetupConsole,
     OCRSetupFlowBanner,
     OCRSystemRequirementsCard,
@@ -83,6 +93,7 @@ class NeuralOCRSettings(QWidget):
         self.dialog, self.engine, self.key = dialog, engine, engine_key(engine)
         self.service = dialog.controller.ocr
         self.controls: list[QWidget] = []
+        self._language_table_render_key: tuple[object, ...] | None = None
         self._checked_languages: set[str] = set()
         self._downloaded_languages: set[str] = set()
         layout = QVBoxLayout(self)
@@ -276,6 +287,32 @@ class NeuralOCRSettings(QWidget):
         self.models_step_hint.setStyleSheet("color: #f59e0b; font-weight: 600;")
         self.models_step_hint.hide()
         form.addRow(self.models_step_hint)
+        self._default_variant = "mobile" if engine == "PaddleOCR" else "craft_standard"
+        self.model_selector = OCRModelSelectorWidget(
+            engine,
+            default_model_id=self._default_variant,
+            resolved_names_fn=self._resolved_model_names,
+            parent=models_group,
+        )
+        saved_variant = str(dialog.s.get(f"{self.key}_variant", self._default_variant) or self._default_variant)
+        self.model_selector.select_id(saved_variant)
+        self.model_selector.model_changed.connect(lambda value: self.save("variant", value))
+        self.model_selector.refresh_requested.connect(self.refresh_models)
+        self.model_selector.catalog_updated.connect(self._on_selector_catalog_updated)
+
+        self.variant: ComboBox | None = self.model_selector.combo
+        self.variant.setObjectName(f"{self.key}_variant")
+        self.refresh_models_button: ToolButton | None = self.model_selector.refresh_button
+        self.add_model_button: ToolButton | None = self.model_selector.add_button
+        self.remove_model_button: ToolButton | None = self.model_selector.remove_button
+        self.variant_docs_button: PushButton | None = self.model_selector.docs_button
+        self.variant_card: OCRModelInfoCard | None = self.model_selector.card
+        self.variant_info: BodyLabel | None = self.model_selector.card.summary_label
+        self.variant_det_link: HyperlinkLabel | None = self.model_selector.card.det_link
+        self.variant_rec_link: HyperlinkLabel | None = self.model_selector.card.rec_link
+
+        form.addRow("OCR model:", self.model_selector)
+        self.controls.extend([self.variant, self.add_model_button])
         self.models_status = QLabel("Checking downloaded models…", models_group)
         self.models_status.setWordWrap(True)
         form.addRow("Downloaded:", self.models_status)
@@ -291,7 +328,12 @@ class NeuralOCRSettings(QWidget):
         search_layout.addWidget(self.language_search, 1)
         self.select_all_languages = PushButton("Select all", search_row)
         self.select_all_languages.clicked.connect(self._toggle_select_all_languages)
+        self.refresh_languages_button = ToolButton(load_qta_icon("mdi6.refresh"), search_row)
+        self.refresh_languages_button.setObjectName(f"{self.key}_refresh_languages")
+        self.refresh_languages_button.setToolTip("Refresh available languages from upstream")
+        self.refresh_languages_button.clicked.connect(self.refresh_languages)
         search_layout.addWidget(self.select_all_languages)
+        search_layout.addWidget(self.refresh_languages_button)
         form.addRow("Search:", search_row)
         self.language_table = QTableWidget(models_group)
         self.language_table.setObjectName(f"{self.key}_language_table")
@@ -396,14 +438,6 @@ class NeuralOCRSettings(QWidget):
         self.orientation.toggled.connect(lambda value: self.save("orientation", value))
         form.addRow(self.orientation)
         self.controls.append(self.orientation)
-        self.variant: ComboBox | None = None
-        if engine == "PaddleOCR":
-            self.variant = ComboBox()
-            self.variant.addItems(["mobile", "server"])
-            self.variant.setCurrentText(str(dialog.s.get("paddleocr_variant", "mobile")))
-            self.variant.currentTextChanged.connect(lambda value: self.save("variant", value))
-            form.addRow("PP-OCRv5 model size:", self.variant)
-            self.controls.append(self.variant)
         self.reset_performance = PushButton("Reset to defaults", tuning)
         self.reset_performance.setObjectName(f"{self.key}_reset_performance")
         self.reset_performance.clicked.connect(self.reset_performance_defaults)
@@ -417,12 +451,38 @@ class NeuralOCRSettings(QWidget):
         self.service.operation_finished.connect(self.on_finished)
         self.service.update_checked.connect(self.on_update_checked)
         self.service.versions_loaded.connect(self.on_versions_loaded)
+        self.service.models_catalog_loaded.connect(self.on_models_catalog_loaded)
+        self.service.languages_catalog_loaded.connect(self.on_languages_catalog_loaded)
         self.refresh()
         self.service.refresh(engine)
 
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
+        QTimer.singleShot(0, self._schedule_background_catalogs)
+
+    def _schedule_background_catalogs(self) -> None:
+        if not self.isVisible():
+            return
         self.service.ensure_versions_loaded(self.engine)
+        self.service.ensure_languages_loaded(self.engine)
+        if self.engine == "PaddleOCR":
+            self.service.ensure_paddle_models_loaded()
+        else:
+            self.service.ensure_models_loaded(self.engine)
+
+    def refresh_languages(self) -> None:
+        """Manually refresh available language keys for this OCR engine."""
+        self.refresh_languages_button.setEnabled(False)
+        self.service.ensure_languages_loaded(self.engine, force=True)
+
+    def on_languages_catalog_loaded(self, engine: str, payload: object) -> None:
+        """Refresh the language table when upstream language catalog updates arrive."""
+        if engine != self.engine or not isinstance(payload, dict):
+            return
+        refreshing = bool(payload.get("refreshing", False))
+        self.refresh_languages_button.setEnabled(not refreshing)
+        self._language_table_render_key = None
+        self._refresh_language_table()
 
     def on_versions_loaded(self, engine: str, payload: object) -> None:
         if engine != self.engine or not isinstance(payload, dict):
@@ -485,6 +545,59 @@ class NeuralOCRSettings(QWidget):
         if persist:
             self.save("device", normalized)
 
+    def _resolved_model_names(self, spec: OCRModelSpec) -> tuple[str, str]:
+        if self.engine == "PaddleOCR":
+            orientation = (
+                self.orientation.isChecked()
+                if hasattr(self, "orientation")
+                else bool(self.dialog.s.get("paddleocr_orientation", False))
+            )
+            sample_lang = str(self.dialog.s.get("paddleocr_language", "en") or "en")
+            try:
+                models = paddle_model_names(sample_lang, variant=spec.id, orientation=orientation)
+                return models["text_detection"], models["text_recognition"]
+            except ValueError:
+                return spec.primary_model, spec.secondary_model
+        easy_models = easyocr_model_names(spec.id)
+        return easy_models["detect_network"], easy_models["recog_network"]
+
+    def _on_selector_catalog_updated(self) -> None:
+        self.dialog.s.set(f"{self.key}_variant", self.selected_variant())
+        self.service.refresh(self.engine)
+        self.service.changed.emit()
+
+    def refresh_models(self) -> None:
+        """Manually refresh available OCR models from upstream."""
+        if self.refresh_models_button is not None:
+            self.refresh_models_button.setEnabled(False)
+        if self.engine == "PaddleOCR":
+            self.service.ensure_paddle_models_loaded(force=True)
+        else:
+            self.service.ensure_models_loaded(self.engine, force=True)
+
+    def refresh_paddle_models(self) -> None:
+        """Backward-compatible alias for ``refresh_models``."""
+        self.refresh_models()
+
+    def on_models_catalog_loaded(self, engine: str, payload: object) -> None:
+        """Update the model selector when cached or live catalog data arrives."""
+        if engine != self.engine:
+            return
+        self.model_selector.apply_catalog_payload(payload)
+
+    def selected_variant(self) -> str:
+        """Return the canonical variant identifier selected for this engine."""
+        return self.model_selector.selected_id()
+
+    def open_variant_docs(self, variant_id: str | None = None) -> None:
+        """Open documentation for the active or requested model."""
+        self.model_selector.open_docs(variant_id)
+
+    def _update_variant_info(self) -> None:
+        if hasattr(self, "model_selector"):
+            self.model_selector.set_busy(self.service.busy)
+            self.model_selector.update_card()
+
     def _on_version_changed(self, _index: int) -> None:
         selected = str(self.version.currentData() or "latest")
         self.dialog.s.set(f"{self.key}_runtime_version", selected)
@@ -512,7 +625,7 @@ class NeuralOCRSettings(QWidget):
             "orientation": DEFAULTS.get(f"{self.key}_orientation", False),
         }
         if self.variant is not None:
-            defaults["variant"] = DEFAULTS.get("paddleocr_variant", "mobile")
+            defaults["variant"] = DEFAULTS.get(f"{self.key}_variant", self._default_variant)
 
         widgets: list[QWidget] = [self.confidence, self.orientation, *self._perf_spins.values()]
         if self.variant is not None:
@@ -526,7 +639,9 @@ class NeuralOCRSettings(QWidget):
             self.confidence.setValue(float(defaults["confidence"]))  # type: ignore[arg-type]
             self.orientation.setChecked(bool(defaults["orientation"]))
             if self.variant is not None:
-                self.variant.setCurrentText(str(defaults["variant"]))
+                variant_idx = self.variant.findData(str(defaults["variant"]))
+                self.variant.setCurrentIndex(max(0, variant_idx))
+                self._update_variant_info()
             for key, value in defaults.items():
                 self.dialog.s.set(f"{self.key}_{key}", value)
         finally:
@@ -546,9 +661,13 @@ class NeuralOCRSettings(QWidget):
         languages = "\n".join(
             f"• {ocr_language_label(code)} ({code})" for code in selected
         )
+        model_line = ""
+        spec = self.model_selector.find_spec()
+        if spec is not None:
+            model_line = f"Model profile: {spec.label}\n\n"
         box = MessageBox(
             f"Download {len(selected)} {self.engine} model(s)?",
-            f"The following languages will be downloaded:\n\n{languages}",
+            f"{model_line}The following languages will be downloaded:\n\n{languages}",
             self.window(),
         )
         box.yesButton.setText("Download")
@@ -587,18 +706,26 @@ class NeuralOCRSettings(QWidget):
         downloaded = self._downloaded_languages
         self._checked_languages.difference_update(downloaded)
         query = self.language_search.text().strip().casefold()
-        render_key = (query, frozenset(downloaded), frozenset(self._checked_languages), self.service.busy)
+        all_codes = sorted(language_codes(self.engine), key=ocr_language_label)
+        render_key = (
+            query,
+            tuple(all_codes),
+            frozenset(downloaded),
+            frozenset(self._checked_languages),
+            self.service.busy,
+        )
         if getattr(self, "_language_table_render_key", None) == render_key:
             return
         self._language_table_render_key = render_key
         codes = [
             code
-            for code in sorted(language_codes(self.engine), key=ocr_language_label)
+            for code in all_codes
             if not query or query in code.casefold() or query in ocr_language_label(code).casefold()
         ]
         delete_icon = load_qta_icon("mdi6.delete-outline") if downloaded else None
-        was_updates_enabled = self.language_table.updatesEnabled()
-        self.language_table.setUpdatesEnabled(False)
+        should_suspend_updates = self.language_table.updatesEnabled()
+        if should_suspend_updates:
+            self.language_table.setUpdatesEnabled(False)
         self.language_table.blockSignals(True)
         try:
             self.language_table.setRowCount(len(codes))
@@ -632,7 +759,9 @@ class NeuralOCRSettings(QWidget):
                     self.language_table.removeCellWidget(row, 3)
         finally:
             self.language_table.blockSignals(False)
-            self.language_table.setUpdatesEnabled(was_updates_enabled)
+            if should_suspend_updates:
+                self.language_table.setUpdatesEnabled(True)
+        self.language_table.viewport().update()
         self.language_table.setEnabled(not self.service.busy and bool(codes))
         downloadable = any(code.casefold() not in downloaded for code in codes)
         self.download.setText("Download selected models" if downloadable else "No languages to download")
@@ -810,6 +939,7 @@ class NeuralOCRSettings(QWidget):
             self.service.delete_models(self.engine)
 
     def refresh(self, *_args: object) -> None:
+        self._update_variant_info()
         busy = self.service.busy
         raw_state = self.service.status.get(self.engine)
         state = raw_state if isinstance(raw_state, dict) else {}

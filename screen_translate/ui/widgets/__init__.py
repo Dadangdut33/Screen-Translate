@@ -11,6 +11,7 @@ from .dictionary_text_edit import DictionaryTextEdit
 from .icon_picker import IconPickerButton, IconPickerDialog, IconPickerToolButton
 from .icons import load_colored_qta_icon, load_qta_icon
 from .info_banner_card import InfoBannerCard
+from .ocr_model_selector import AddOCRModelDialog, OCRModelInfoCard, OCRModelSelectorWidget
 from .ocr_setup import (
     OCRRecommendationDialog,
     OCRSetupConsole,
@@ -26,12 +27,15 @@ from .setting_cards import (
 from .suggestion_combo import SuggestionComboBox
 
 __all__ = [
+    "AddOCRModelDialog",
     "ChangelogDialog",
     "DictionaryTextEdit",
     "IconPickerButton",
     "IconPickerDialog",
     "IconPickerToolButton",
     "InfoBannerCard",
+    "OCRModelInfoCard",
+    "OCRModelSelectorWidget",
     "OCRRecommendationDialog",
     "OCRSetupConsole",
     "OCRSetupFlowBanner",

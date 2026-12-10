@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import Qt, QUrl
+from PyQt6.QtCore import Qt, QTimer, QUrl
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -37,7 +37,7 @@ from qfluentwidgets import (
 from screen_translate.config.settings import DEFAULTS
 from screen_translate.core.ocr.catalog import OCR_ENGINES, read_cached_versions
 from screen_translate.core.ocr.tesseract_setup import (
-    TESSDATA_LANGUAGE_CODES,
+    available_tessdata_languages,
     default_tessdata_directory,
     has_app_tessdata_cache,
     installed_app_tessdata_languages,
@@ -116,6 +116,7 @@ class TesseractSettings(QWidget):
         self._checked_languages: set[str] = set()
         self._downloaded_languages: set[str] = set()
         self._installed_languages: set[str] = set()
+        self._language_table_render_key: tuple[object, ...] | None = None
 
         vl = QVBoxLayout(self)
         vl.setContentsMargins(0, 0, 0, 0)
@@ -276,7 +277,12 @@ class TesseractSettings(QWidget):
         search_layout.addWidget(self.language_search, 1)
         self.select_all_languages = PushButton("Select all", search_row)
         self.select_all_languages.clicked.connect(self._toggle_select_all_languages)
+        self.refresh_languages_button = ToolButton(load_qta_icon("mdi6.refresh"), search_row)
+        self.refresh_languages_button.setObjectName("tesseract_refresh_languages")
+        self.refresh_languages_button.setToolTip("Refresh available Tesseract language packs from GitHub")
+        self.refresh_languages_button.clicked.connect(self.refresh_languages)
         search_layout.addWidget(self.select_all_languages)
+        search_layout.addWidget(self.refresh_languages_button)
         form.addRow("Search:", search_row)
         self.language_table = QTableWidget(packs_group)
         self.language_table.setObjectName("tesseract_language_table")
@@ -479,11 +485,32 @@ class TesseractSettings(QWidget):
         self.service.operation_finished.connect(self.on_finished)
         self.service.update_checked.connect(self.on_update_checked)
         self.service.versions_loaded.connect(self.on_versions_loaded)
+        self.service.languages_catalog_loaded.connect(self.on_languages_catalog_loaded)
         self.refresh()
 
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
+        QTimer.singleShot(0, self._schedule_background_catalogs)
+
+    def _schedule_background_catalogs(self) -> None:
+        if not self.isVisible():
+            return
         self.service.ensure_versions_loaded("Tesseract")
+        self.service.ensure_languages_loaded("Tesseract")
+
+    def refresh_languages(self) -> None:
+        """Manually refresh available Tesseract language packs from GitHub."""
+        self.refresh_languages_button.setEnabled(False)
+        self.service.ensure_languages_loaded("Tesseract", force=True)
+
+    def on_languages_catalog_loaded(self, engine: str, payload: object) -> None:
+        """Refresh the Tesseract language table when upstream language catalog updates arrive."""
+        if engine != "Tesseract" or not isinstance(payload, dict):
+            return
+        refreshing = bool(payload.get("refreshing", False))
+        self.refresh_languages_button.setEnabled(not refreshing)
+        self._language_table_render_key = None
+        self._refresh_language_table()
 
     def on_versions_loaded(self, engine: str, payload: object) -> None:
         if engine != "Tesseract" or not isinstance(payload, dict):
@@ -618,8 +645,10 @@ class TesseractSettings(QWidget):
         installed = self._installed_languages
         self._checked_languages.difference_update(downloaded)
         query = self.language_search.text().strip().casefold()
+        all_codes = sorted(available_tessdata_languages(), key=tesseract_language_label)
         render_key = (
             query,
+            tuple(all_codes),
             frozenset(downloaded),
             frozenset(installed),
             frozenset(self._checked_languages),
@@ -630,7 +659,7 @@ class TesseractSettings(QWidget):
         self._language_table_render_key = render_key
         codes = [
             code
-            for code in sorted(TESSDATA_LANGUAGE_CODES, key=tesseract_language_label)
+            for code in all_codes
             if (
                 not query
                 or query in code.casefold()
@@ -638,8 +667,9 @@ class TesseractSettings(QWidget):
             )
         ]
         delete_icon = load_qta_icon("mdi6.delete-outline") if downloaded else None
-        was_updates_enabled = self.language_table.updatesEnabled()
-        self.language_table.setUpdatesEnabled(False)
+        should_suspend_updates = self.language_table.updatesEnabled()
+        if should_suspend_updates:
+            self.language_table.setUpdatesEnabled(False)
         self.language_table.blockSignals(True)
         try:
             self.language_table.setRowCount(len(codes))
@@ -677,7 +707,9 @@ class TesseractSettings(QWidget):
                     self.language_table.removeCellWidget(row, 3)
         finally:
             self.language_table.blockSignals(False)
-            self.language_table.setUpdatesEnabled(was_updates_enabled)
+            if should_suspend_updates:
+                self.language_table.setUpdatesEnabled(True)
+        self.language_table.viewport().update()
         self.language_table.setEnabled(not self.service.busy and bool(codes))
         downloadable = any(code.casefold() not in downloaded for code in codes)
         self.download.setText("Download selected language packs" if downloadable else "No languages to download")
