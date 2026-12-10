@@ -58,9 +58,10 @@ from screen_translate.ui.update_check import (
     AppUpgradeWorker,
     UpdateCheckWorker,
     describe_upgrade_action,
+    detect_git_install_info,
     detect_install_method,
     detect_run_method,
-    is_newer_version,
+    is_update_available,
     releases_url,
     restart_application,
     select_release_asset,
@@ -973,17 +974,24 @@ class AboutPage(QWidget):
         self._capture_path_label.setText(
             f"{capture_path}\n{file_count} file(s), {_human_bytes(total_size)}"
         )
-        self._install_method_label.setText(detect_install_method())
+        method = detect_install_method()
+        git_info = detect_git_install_info()
+        if git_info is not None:
+            method = f"{method} (commit {git_info.short_sha})"
+        self._install_method_label.setText(method)
         self._run_method_label.setText(detect_run_method())
 
     @pyqtSlot()
     def _check_for_updates(self) -> None:
-        """Fetch the latest release and compare it with the running version."""
+        """Fetch the latest release (or commit for git installs) and compare."""
         if self._update_worker_running:
             return
         self._update_worker_running = True
         self._btn_check_update.setEnabled(False)
-        self._update_status.setText("Checking GitHub releases...")
+        if detect_git_install_info() is not None:
+            self._update_status.setText("Checking GitHub commits...")
+        else:
+            self._update_status.setText("Checking GitHub releases...")
 
         worker = UpdateCheckWorker()
         worker.signals.finished_with_assets.connect(self._on_update_check_finished)
@@ -1005,22 +1013,37 @@ class AboutPage(QWidget):
         self._latest_release_url = release_url
         self._latest_release_assets = list(assets) if isinstance(assets, list) else []
 
-        if is_newer_version(latest_version, __version__):
+        if is_update_available(
+            latest_version,
+            __version__,
+            assets=self._latest_release_assets,
+        ):
+            is_commit_update = latest_version.startswith("commit-")
             self._update_status.setText(
                 f"Update available: {latest_version} ({release_title})"
             )
+            banner_prefix = (
+                f"New commit {latest_version.removeprefix('commit-')}"
+                if is_commit_update
+                else f"Version {latest_version}"
+            )
             self._update_banner.contentLabel.setText(
-                f"Version {latest_version} is available ({detect_install_method()})."
+                f"{banner_prefix} is available ({detect_install_method()})."
             )
             self._btn_upgrade_now.show()
             self._btn_restart_now.hide()
             self._update_banner.show()
             method = detect_install_method()
             asset = select_release_asset(self._latest_release_assets, method)
+            summary_label = (
+                f"A newer commit is available: {latest_version} ({release_title})"
+                if is_commit_update
+                else f"A newer version is available: {latest_version}"
+            )
             dialog = Dialog(
                 "Update Available",
                 (
-                    f"A newer version is available: {latest_version}\n\n"
+                    f"{summary_label}\n\n"
                     f"Detected install method:\n{method}\n\n"
                     f"In-app upgrade action:\n{describe_upgrade_action(method, latest_version, asset)}"
                 ),
@@ -1033,12 +1056,20 @@ class AboutPage(QWidget):
             return
 
         self._update_banner.hide()
-        self._update_status.setText("You are already on the latest version.")
-        QMessageBox.information(
-            self,
-            "Up To Date",
-            "You are already running the latest available version.",
-        )
+        if detect_git_install_info() is not None:
+            self._update_status.setText("You are already on the latest commit.")
+            QMessageBox.information(
+                self,
+                "Up To Date",
+                "You are already running the latest commit.",
+            )
+        else:
+            self._update_status.setText("You are already on the latest version.")
+            QMessageBox.information(
+                self,
+                "Up To Date",
+                "You are already running the latest available version.",
+            )
 
     def _start_in_app_upgrade(self, *, skip_confirm: bool = False) -> None:
         """Run the install-method-aware in-app upgrade off the GUI thread."""

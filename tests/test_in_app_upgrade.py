@@ -320,3 +320,119 @@ def test_relocate_settings_directory_and_saved_images_follow_default(monkeypatch
     assert not pointer_file.exists()
     assert settings_module.resolve_settings_directory() == default_dir
     assert captured_dir() == default_dir / "captured"
+
+
+def test_release_notes_include_pipx_and_uvx_latest_commit(tmp_path):
+    from scripts import generate_release_notes
+
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / "screen_translate-3.0.1-py3-none-any.whl").write_bytes(b"wheel")
+    out_dir = tmp_path / "out"
+
+    notes_file = generate_release_notes.generate_release_notes(
+        "v3.0.1",
+        "Dadangdut33/Screen-Translate",
+        artifacts,
+        out_dir,
+    )
+    text = notes_file.read_text(encoding="utf-8")
+    assert (
+        "[![Download Screen Translate](https://a.fsdn.com/con/app/sf-download-button)]"
+        "(https://sourceforge.net/projects/screen-translate/files/latest/download)" in text
+    )
+    assert "### Latest commit (pipx / uvx)" in text
+    assert 'pipx install --python 3.14 "git+https://github.com/Dadangdut33/Screen-Translate.git"' in text
+    assert 'uvx --python 3.14 --from "git+https://github.com/Dadangdut33/Screen-Translate.git" screen-translate' in text
+    assert 'uv tool install --python 3.14 "git+https://github.com/Dadangdut33/Screen-Translate.git"' in text
+
+
+def test_commit_based_update_check_and_git_upgrade(app, monkeypatch):
+    import json
+
+    monkeypatch.setattr(update_check.sys, "frozen", False, raising=False)
+    fake_dist = Mock()
+    fake_dist.read_text.return_value = json.dumps(
+        {
+            "url": "https://github.com/Dadangdut33/Screen-Translate.git",
+            "vcs_info": {
+                "vcs": "git",
+                "commit_id": "1111111222222233333334444444555555566666",
+                "requested_revision": "master",
+            },
+        }
+    )
+    monkeypatch.setattr(update_check.importlib.metadata, "distribution", lambda _name: fake_dist)
+
+    git_info = update_check.detect_git_install_info()
+    assert git_info is not None
+    assert git_info.short_sha == "1111111"
+
+    def fake_urlopen(req, timeout=10):
+        resp = Mock()
+        resp.read.return_value = json.dumps(
+            {
+                "sha": "aaaaaaa222222233333334444444555555566666",
+                "html_url": "https://github.com/Dadangdut33/Screen-Translate/commit/aaaaaaa",
+                "commit": {"message": "feat: add sound feedback\n\nmore"},
+            }
+        ).encode("utf-8")
+        cm = Mock()
+        cm.__enter__ = lambda _s: resp
+        cm.__exit__ = lambda _s, *a: False
+        return cm
+
+    monkeypatch.setattr(update_check.urllib.request, "urlopen", fake_urlopen)
+
+    captured: list[tuple[str, str, str, object]] = []
+    worker = update_check.UpdateCheckWorker()
+    worker.signals.finished_with_assets.connect(
+        lambda v, u, t, a: captured.append((v, u, t, a))
+    )
+    worker.run()
+    assert len(captured) == 1
+    ver, _url, title, assets = captured[0]
+    assert ver == "commit-aaaaaaa"
+    assert title == "feat: add sound feedback"
+    assert update_check.is_update_available(ver, "3.0.1", assets=assets) is True
+    assert (
+        update_check.is_update_available(
+            "commit-1111111",
+            "3.0.1",
+            installed_commit="1111111222222233333334444444555555566666",
+        )
+        is False
+    )
+
+    # Upgrade worker uses git+ URL instead of release wheel when assets are kind=git_commit
+    ran_cmds: list[list[str]] = []
+    monkeypatch.setattr(
+        update_check.AppUpgradeWorker,
+        "_run_streaming",
+        lambda self, cmd, *, cwd=None: ran_cmds.append(list(cmd)),
+    )
+    monkeypatch.setattr(update_check.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    w_uv = update_check.AppUpgradeWorker(ver, assets, install_method="uv tool-managed package")
+    res_uv: list[bool] = []
+    w_uv.signals.finished.connect(lambda ok, _m, _e: res_uv.append(ok))
+    w_uv.run()
+    assert res_uv == [True]
+    assert ran_cmds[-1] == [
+        "/usr/bin/uv",
+        "tool",
+        "install",
+        "--force",
+        "--reinstall",
+        "git+https://github.com/Dadangdut33/Screen-Translate.git@master",
+    ]
+
+    w_pipx = update_check.AppUpgradeWorker(ver, assets, install_method="pipx-managed package")
+    w_pipx.run()
+    assert ran_cmds[-1] == [
+        "/usr/bin/pipx",
+        "install",
+        "--force",
+        "git+https://github.com/Dadangdut33/Screen-Translate.git@master",
+    ]
+

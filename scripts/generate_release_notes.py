@@ -168,6 +168,8 @@ def generate_release_notes(
         "",
         f"> Built automatically via [GitHub Actions](https://github.com/{repository}/blob/main/.github/workflows/build.yml).",
         "",
+        "[![Download Screen Translate](https://a.fsdn.com/con/app/sf-download-button)](https://sourceforge.net/projects/screen-translate/files/latest/download)",
+        "",
     ]
 
     if wheel_name:
@@ -184,6 +186,23 @@ def generate_release_notes(
                 "",
             ]
         )
+
+    git_repo_url = f"git+https://github.com/{repository}.git"
+    lines.extend(
+        [
+            "### Latest commit (pipx / uvx)",
+            "",
+            "Install or run directly from the latest commit (in-app update checker will track new commits on `master` instead of tagged releases):",
+            "",
+            "```bash",
+            f'pipx install --python 3.14 "{git_repo_url}"',
+            "# or run/install with uv:",
+            f'uvx --python 3.14 --from "{git_repo_url}" screen-translate',
+            f'uv tool install --python 3.14 "{git_repo_url}"',
+            "```",
+            "",
+        ]
+    )
 
     grouped: dict[str, list[dict[str, object]]] = {}
     for item in staged:
