@@ -1,5 +1,8 @@
 # Changelog
-Latest V3.1.0
+Latest V3.1.1
+
+[V3.1.1 fix updater and versions]
+- chore(docs): Point repository links to master
 
 [V3.1.0 Live Theme Switching, Sound Feedback, Quick Menu & Polish Onboarding]
 - Added live Dark/Light theme switching without restarting and dynamic theme-aware QtAwesome icons across toolbars, settings, and sidebar
