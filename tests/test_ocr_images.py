@@ -155,3 +155,49 @@ def test_delete_helpers_remove_records_and_files(
     assert removed_records == 1
     assert removed_files == 2
     assert load_ocr_image_manifest() == []
+
+
+def test_open_local_path_atomic_save_and_pyinstaller_data_hooks(
+    app,
+    tmp_ocr_storage: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Captured images save atomically, open reliably via native OS launch, and PyInstaller hooks include NLP data."""
+    from PyInstaller.utils.hooks import collect_data_files
+
+    from screen_translate.core.ocr_images import new_ocr_run_id, save_ocr_image
+    from screen_translate.ui.pages import ocr_images_page
+
+    captured = tmp_path / "captured"
+    img_path = captured / "shot test.png"
+    save_ocr_image(
+        Image.new("RGB", (16, 16), color="green"),
+        output_path=img_path,
+        run_id=new_ocr_run_id(),
+        tag="snip_raw",
+        source="snip",
+    )
+    assert img_path.is_file()
+    assert not list(captured.glob(".*.tmp*"))
+
+    # Missing path returns False without calling OS launcher
+    assert ocr_images_page._open_local_path(captured / "does_not_exist.png") is False
+
+    # Existing path on Windows opens via os.startfile(resolved_path)
+    opened: list[str] = []
+    monkeypatch.setattr(ocr_images_page.sys, "platform", "win32")
+    monkeypatch.setattr(ocr_images_page.os, "startfile", lambda p: opened.append(str(p)), raising=False)
+    assert ocr_images_page._open_local_path(img_path) is True
+    assert opened == [str(img_path.resolve())]
+
+    # Verify PyInstaller hook + collect_data_files bundle Janome sysdic & BudouX JSON specs
+    hook_ns: dict[str, object] = {}
+    hook_src = Path("packaging/pyinstaller_hooks/hook-janome.py").read_text(encoding="utf-8")
+    exec(compile(hook_src, "hook-janome.py", "exec"), hook_ns)
+    janome_files = [Path(src).name for src, _dest in hook_ns["datas"]]  # type: ignore[attr-defined]
+    assert "entries_compact0.py" in janome_files
+
+    budoux_files = [Path(src).name for src, _dest in collect_data_files("budoux")]
+    assert "html_spec.json" in budoux_files
+    assert "ja.json" in budoux_files

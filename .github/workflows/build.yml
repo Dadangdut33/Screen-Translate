@@ -62,6 +62,8 @@ jobs:
             --windowed \
             --name screen-translate \
             --exclude-module torch \
+            --additional-hooks-dir packaging/pyinstaller_hooks \
+            --collect-data budoux \
             --add-data "pyproject.toml:." \
             --copy-metadata screen-translate \
             --add-data "screen_translate/assets:screen_translate/assets" \
@@ -156,6 +158,8 @@ jobs:
             --name screen-translate \
             --icon "screen_translate/assets/logo.ico" \
             --exclude-module torch \
+            --additional-hooks-dir packaging/pyinstaller_hooks \
+            --collect-data budoux \
             --add-data "pyproject.toml:." \
             --copy-metadata screen-translate \
             --add-data "screen_translate/assets:screen_translate/assets" \
@@ -223,6 +227,8 @@ jobs:
             --name screen-translate \
             --icon "screen_translate/assets/logo.png" \
             --exclude-module torch \
+            --additional-hooks-dir packaging/pyinstaller_hooks \
+            --collect-data budoux \
             --add-data "pyproject.toml:." \
             --copy-metadata screen-translate \
             --add-data "screen_translate/assets:screen_translate/assets" \
