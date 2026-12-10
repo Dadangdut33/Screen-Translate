@@ -110,6 +110,19 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _describe_translation_backend(backend: TranslationBackend) -> str:
+    """Return a concise non-sensitive description of *backend* for logs."""
+    cfg = getattr(backend, "_config", None)
+    if cfg is not None:
+        model = str(getattr(cfg, "model", "") or "").strip()
+        if model:
+            return f"{backend.name} (model={model})"
+        if hasattr(cfg, "use_local"):
+            mode = "local" if bool(getattr(cfg, "use_local", False)) else "remote"
+            return f"{backend.name} ({mode})"
+    return backend.name
+
+
 @dataclass(slots=True)
 class _TranslationRequest:
     """Validated translation request."""
@@ -174,9 +187,30 @@ class _LensBlockTranslationWorker(QRunnable):
 
     @pyqtSlot()
     def run(self) -> None:
+        desc = _describe_translation_backend(self.backend)
+        total_chars = sum(len(b.text) for b in self.blocks)
+        started = time.perf_counter()
+        logger.info(
+            "Translating Lens blocks: backend=%s languages=%s->%s blocks=%d chars=%d",
+            desc,
+            self.source_lang,
+            self.target_lang,
+            len(self.blocks),
+            total_chars,
+        )
         try:
             translations = translate_blocks_with_backend(
                 self.backend, self.blocks, self.source_lang, self.target_lang
+            )
+            out_chars = sum(len(t) for t in translations)
+            logger.info(
+                "Lens block translation completed: backend=%s languages=%s->%s blocks=%d output_chars=%d elapsed=%.0fms",
+                desc,
+                self.source_lang,
+                self.target_lang,
+                len(translations),
+                out_chars,
+                (time.perf_counter() - started) * 1000.0,
             )
             self.signals.finished.emit(translations)
         except Exception as exc:
@@ -201,9 +235,15 @@ def translate_blocks_with_backend(
         batched = str(backend.translate(joined, source_lang, target_lang))
         parts = [part.strip() for part in batched.split(marker)]
         if len(parts) == len(blocks) and all(parts):
+            logger.debug("Lens blocks translated in 1 batched request (blocks=%d)", len(blocks))
             return parts
-    except Exception:
-        pass
+        logger.debug(
+            "Lens batched delimiter count mismatch (%d vs %d); falling back to per-block translation",
+            len(parts),
+            len(blocks),
+        )
+    except Exception as exc:
+        logger.debug("Lens batched translation failed (%s); falling back to per-block translation", exc)
 
     return [str(backend.translate(b.text, source_lang, target_lang)).strip() for b in blocks]
 
@@ -237,9 +277,27 @@ class _TranslationWorker(QRunnable):
     @pyqtSlot()
     def run(self) -> None:
         """Execute translation and emit result or error signal."""
+        desc = _describe_translation_backend(self.backend)
+        started = time.perf_counter()
+        logger.info(
+            "Translating text: backend=%s languages=%s->%s chars=%d",
+            desc,
+            self.source_lang,
+            self.target_lang,
+            len(self.text),
+        )
         try:
             result = self.backend.translate(
                 self.text, self.source_lang, self.target_lang
+            )
+            logger.info(
+                "Translation completed: backend=%s languages=%s->%s input_chars=%d output_chars=%d elapsed=%.0fms",
+                desc,
+                self.source_lang,
+                self.target_lang,
+                len(self.text),
+                len(result),
+                (time.perf_counter() - started) * 1000.0,
             )
             self.signals.finished.emit(result)
         except (TranslationError, Exception) as exc:
@@ -1299,6 +1357,7 @@ class AppController(QObject):
             self.status_idle.emit()
             return
         if not blocks:
+            logger.debug("Lens OCR found 0 text blocks (live=%s)", is_live)
             in_capture_win = self._pending_lens_in_capture_window
             self._pending_lens_image = None
             self._pending_lens_rect = None
@@ -1324,6 +1383,7 @@ class AppController(QObject):
             and self.capture_window is not None
             and self.capture_window.has_lens_result()
         ):
+            logger.debug("Live Lens skipped unchanged OCR text (%d chars)", len(original_text))
             self._pending_lens_image = None
             self._pending_lens_rect = None
             self._pending_ocr_run_id = ""
@@ -1419,6 +1479,7 @@ class AppController(QObject):
         image = self._pending_lens_image
         cleaned = result.full_text.strip()
         if is_live and (not result.blocks and not cleaned):
+            logger.debug("Live Vision Lens skipped (no readable blocks)")
             in_capture_win = self._pending_lens_in_capture_window
             self._pending_lens_image = None
             self._pending_lens_rect = None
@@ -1526,6 +1587,11 @@ class AppController(QObject):
         cleaned = result.text.strip()
         if is_live:
             if not cleaned or cleaned == self._last_live_ocr_text:
+                logger.debug(
+                    "Live Vision translation skipped (%s, chars=%d)",
+                    "empty" if not cleaned else "unchanged",
+                    len(cleaned),
+                )
                 self._active_task_context = None
                 self._task_hid_main_window = False
                 self.status_idle.emit()
@@ -1565,7 +1631,6 @@ class AppController(QObject):
         Args:
             text: Recognised text.
         """
-        logger.info("OCR succeeded (%d chars)", len(text))
         is_live = self._is_live_context()
 
         replace_nl: bool = self.settings.get("replaceNewLine", True)
@@ -1576,6 +1641,11 @@ class AppController(QObject):
         cleaned = text.strip()
         if is_live:
             if not cleaned or cleaned == self._last_live_ocr_text:
+                logger.debug(
+                    "Live OCR skipped (%s, chars=%d)",
+                    "empty" if not cleaned else "unchanged",
+                    len(cleaned),
+                )
                 self._pending_ocr_translate = True
                 self._pending_ocr_grab_result = False
                 self._pending_ocr_run_id = ""
@@ -1600,6 +1670,14 @@ class AppController(QObject):
         is_grab_result = self._pending_ocr_grab_result
         self._pending_ocr_translate = True
         self._last_ocr_will_translate = bool(should_translate and cleaned)
+        logger.debug(
+            "OCR post-processing: chars=%d should_translate=%s grab_result=%s ocr_only=%s live=%s",
+            len(text),
+            should_translate,
+            is_grab_result,
+            was_ocr_only,
+            is_live,
+        )
 
         if not is_live:
             play_action_sound(self.settings, "ocr_complete", task_context=self._active_task_context)
@@ -1719,9 +1797,16 @@ class AppController(QObject):
         target_lang: str = self._task_target_lang(self._active_task_context)
 
         if source_lang and source_lang not in supported_languages:
-            source_lang = (
+            adjusted_source = (
                 "auto" if "auto" in supported_languages else supported_languages[0]
             )
+            logger.debug(
+                "Adjusted unsupported source language for %s: %s -> %s",
+                backend_name,
+                source_lang,
+                adjusted_source,
+            )
+            source_lang = adjusted_source
             if not (self._active_task_context and self._active_task_context.get("override_languages")):
                 self.settings.set("sourceLang", source_lang)
 
@@ -1735,7 +1820,14 @@ class AppController(QObject):
                     f"{backend_name} did not provide any target languages.",
                 )
                 return None
-            target_lang = target_candidates[0]
+            adjusted_target = target_candidates[0]
+            logger.debug(
+                "Adjusted unsupported target language for %s: %s -> %s",
+                backend_name,
+                target_lang,
+                adjusted_target,
+            )
+            target_lang = adjusted_target
             if not (self._active_task_context and self._active_task_context.get("override_languages")):
                 self.settings.set("targetLang", target_lang)
 
@@ -1753,16 +1845,24 @@ class AppController(QObject):
         Args:
             result: Translated text.
         """
-        logger.info("Translation succeeded (%d chars)", len(result))
-        self._last_translated_text = result
         is_grab_result = self._pending_ocr_grab_result
         self._pending_ocr_grab_result = False
+        self._last_translated_text = result
 
         copy_default = True if is_grab_result else bool(self.settings.get("auto_copy_translated", False))
-        if self._resolve_after_flag("copy_translated_text", copy_default):
+        copied = self._resolve_after_flag("copy_translated_text", copy_default)
+        if copied:
             pyperclip.copy(result)
 
-        if self._resolve_after_flag("save_history", bool(self.settings.get("save_history", True))):
+        saved_history = self._resolve_after_flag("save_history", bool(self.settings.get("save_history", True)))
+        logger.debug(
+            "Translation post-processing: output_chars=%d grab_result=%s copied=%s save_history=%s",
+            len(result),
+            is_grab_result,
+            copied,
+            saved_history,
+        )
+        if saved_history:
             run_id = self._pending_ocr_run_id
             ocr_records = list_ocr_images_for_run(run_id) if run_id else []
             entry = append_history(
@@ -1836,6 +1936,7 @@ class AppController(QObject):
         """
         if not text.strip():
             return
+        logger.debug("Manual text translation requested (chars=%d, active_backend=%s)", len(text), self._active_backend_name)
         if self._active_backend_name == "None":
             if not allow_ocr_only_fallback:
                 self._show_warning(
@@ -2109,6 +2210,7 @@ class AppController(QObject):
         """Grab selected text (or use *text*) and translate it in the floating QTranslate popup."""
         from PyQt6.QtGui import QCursor
 
+        logger.info("Triggering Quick Translate selection (has_inline_text=%s)", text is not None)
         pos = anchor_pos if anchor_pos is not None else QCursor.pos()
         src_override = (
             str(task_context.get("source_lang", "")).strip() or None
@@ -2161,6 +2263,8 @@ class AppController(QObject):
         task_context: dict[str, Any] | None = None,
     ) -> bool:
         """Grab selected text (or use *text*), populate the Main Window, and translate it."""
+        logger.info("Sending selected text to Main Window (has_inline_text=%s)", text is not None)
+
         def _deliver(captured: str) -> None:
             cleaned = captured.strip()
             if self.main_window is not None:
@@ -2268,6 +2372,7 @@ class AppController(QObject):
 
         action = str(binding.get("action", "snip")).strip()
         task_settings = binding_task_settings(binding)
+        logger.info("Executing task binding: action=%s", action)
 
         if is_custom_action_id(action):
             custom = find_custom_action(self.settings, action)
@@ -2453,6 +2558,14 @@ class AppController(QObject):
         self._apply_pre_capture_visibility(task_context)
         QApplication.processEvents()
         run_id = new_ocr_run_id()
+        logger.info(
+            "Capturing rect region: trigger=%s mode=%s rect=%dx%d run_id=%s",
+            trigger_action,
+            direct_mode,
+            rect.width(),
+            rect.height(),
+            run_id,
+        )
         pil_image = capture_rect_image(
             rect,
             screen,
@@ -2486,6 +2599,11 @@ class AppController(QObject):
                 return False
         self._active_task_context = dict(task_context) if task_context is not None else None
         native_backend = preferred_interactive_snip_backend()
+        logger.info(
+            "Starting snip capture: mode=%s backend=%s",
+            mode,
+            native_backend or "qt-overlay",
+        )
         if native_backend is not None:
             return self._start_native_snip_capture(native_backend, mode=mode, task_context=task_context)
 
@@ -2507,7 +2625,12 @@ class AppController(QObject):
                 self.notify_capture_unavailable(reason)
                 return False
         if self.capture_window is not None:
-            if not (task_context and task_context.get("live_monitoring")):
+            is_live = bool(task_context and task_context.get("live_monitoring"))
+            if not is_live:
+                logger.info(
+                    "Triggering Capture Window OCR: mode=%s",
+                    after_action or ("lens" if lens else "translate"),
+                )
                 play_action_sound(self.settings, "capture", task_context=task_context)
             self.capture_window.trigger_capture(
                 lens=lens,
@@ -2530,6 +2653,13 @@ class AppController(QObject):
 
         ctx = dict(task_context) if task_context is not None else (
             dict(self._active_task_context) if self._active_task_context is not None else None
+        )
+        logger.info(
+            "Dispatching snip action: action=%s image=%dx%d run_id=%s",
+            action,
+            pil_image.width,
+            pil_image.height,
+            run_id or "-",
         )
         if is_custom_action_id(action):
             custom = find_custom_action(self.settings, action)

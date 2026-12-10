@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 import requests
 
@@ -125,6 +127,17 @@ class LibreTranslateBackend(TranslationBackend):
             payload["api_key"] = api_key
 
         try:
+            started = time.perf_counter()
+            parts = urlsplit(url)
+            safe_url = f"{parts.scheme}://{parts.hostname}{f':{parts.port}' if parts.port else ''}{parts.path}"
+            logger.debug(
+                "LibreTranslate request: endpoint=%s languages=%s->%s chars=%d proxy=%s",
+                safe_url,
+                source_lang,
+                target_lang,
+                len(text),
+                bool(self._config.proxies),
+            )
             response = requests.post(
                 url,
                 data=payload,
@@ -136,6 +149,12 @@ class LibreTranslateBackend(TranslationBackend):
             translated = str(data.get("translatedText", "")).strip()
             if not translated:
                 raise TranslationError("LibreTranslate returned an empty response.")
+            logger.debug(
+                "LibreTranslate response: status=%s output_chars=%d elapsed=%.0fms",
+                response.status_code,
+                len(translated),
+                (time.perf_counter() - started) * 1000.0,
+            )
             return translated
         except TranslationError:
             raise

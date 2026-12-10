@@ -6,6 +6,7 @@ import logging
 import sys
 from pathlib import Path
 from types import FrameType
+from typing import Any
 
 from loguru import logger
 
@@ -21,6 +22,8 @@ _THIRD_PARTY_LOGGERS = (
     "aioquic",
     "quic",
 )
+
+_current_level_no: int = logging.INFO
 
 
 class _InterceptHandler(logging.Handler):
@@ -58,13 +61,26 @@ def get_log_path() -> Path:
     return get_log_dir() / "screen_translate.log"
 
 
+def level_filter(record: Any) -> bool:
+    """Return True when *record* meets the active runtime log-level threshold."""
+    return int(record["level"].no) >= _current_level_no
+
+
+def set_suppress_third_party(enabled: bool) -> None:
+    """Enable or disable throttling of noisy external library loggers."""
+    target_level = logging.WARNING if enabled else logging.NOTSET
+    for logger_name in _THIRD_PARTY_LOGGERS:
+        logging.getLogger(logger_name).setLevel(target_level)
+
+
 def setup_logging(
-    level: str = "DEBUG",
+    level: str = "INFO",
     keep_log: bool = False,
     suppress_third_party: bool = True,
     max_log_rotation: int = 5,
 ) -> None:
     """Initialise application logging through loguru."""
+    logger.configure(extra={"logger_name": "screen_translate"})
     _configure_stdlib_intercept()
     set_log_level(level)
     logger.remove()
@@ -72,7 +88,8 @@ def setup_logging(
     if stream is not None:
         logger.add(
             stream,
-            level=level.upper(),
+            level="DEBUG",
+            filter=level_filter,
             format=_loguru_format(),
             enqueue=True,
             backtrace=False,
@@ -82,7 +99,8 @@ def setup_logging(
     if keep_log:
         logger.add(
             str(get_log_path()),
-            level=level.upper(),
+            level="DEBUG",
+            filter=level_filter,
             format=_loguru_format(),
             rotation="00:00",
             retention=max(1, max_log_rotation),
@@ -92,14 +110,18 @@ def setup_logging(
             diagnose=False,
         )
 
-    if suppress_third_party:
-        _quiet_third_party_loggers()
+    set_suppress_third_party(suppress_third_party)
 
 
 def set_log_level(level: str) -> None:
-    """Update stdlib logger thresholds and return value storage callers can use."""
-    normalized = level.upper()
-    logging.getLogger().setLevel(getattr(logging, normalized, logging.DEBUG))
+    """Update stdlib and loguru runtime thresholds immediately."""
+    global _current_level_no
+    normalized = level.strip().upper() or "INFO"
+    resolved = getattr(logging, normalized, logging.INFO)
+    if not isinstance(resolved, int):
+        resolved = logging.INFO
+    _current_level_no = resolved
+    logging.getLogger().setLevel(resolved)
 
 
 def _configure_stdlib_intercept() -> None:
@@ -125,8 +147,15 @@ def _loguru_format() -> str:
 
 def _quiet_third_party_loggers() -> None:
     """Reduce noisy dependency logs while keeping app logs at the chosen level."""
-    for logger_name in _THIRD_PARTY_LOGGERS:
-        logging.getLogger(logger_name).setLevel(logging.WARNING)
+    set_suppress_third_party(True)
 
 
-__all__ = ["get_log_dir", "get_log_path", "logger", "set_log_level", "setup_logging"]
+__all__ = [
+    "get_log_dir",
+    "get_log_path",
+    "level_filter",
+    "logger",
+    "set_log_level",
+    "set_suppress_third_party",
+    "setup_logging",
+]

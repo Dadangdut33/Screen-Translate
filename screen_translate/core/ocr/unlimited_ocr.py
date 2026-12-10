@@ -13,6 +13,7 @@ import base64
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -20,10 +21,12 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import requests
 from PIL import Image
@@ -45,6 +48,7 @@ from screen_translate.core.ocr.uv_runtime import (
 )
 
 Progress = Callable[[str], None]
+logger = logging.getLogger(__name__)
 
 UNLIMITED_OCR_MODELS: tuple[str, ...] = (
     "baidu/Unlimited-OCR-2",
@@ -239,6 +243,12 @@ def fetch_unlimited_ocr_models(config: UnlimitedOCRConfig) -> list[str]:
     specs = unlimited_model_specs_from_ids(result, docs_base_url=docs_base)
     if specs:
         write_cached_engine_models(UNLIMITED_OCR_ENGINE, specs)
+    logger.debug(
+        "Fetched Unlimited OCR models: mode=%s discovered=%d total=%d",
+        config.mode,
+        len(found),
+        len(result),
+    )
     return result
 
 
@@ -290,6 +300,13 @@ def install_unlimited_ocr_runtime(
             resolved_version = UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS
     else:
         resolved_version = requested
+
+    logger.info(
+        "Installing Unlimited OCR local runtime: transformers==%s device=%s directory=%s",
+        resolved_version,
+        device,
+        root,
+    )
 
     specs: list[tuple[str, str | None]] = [
         ("transformers", resolved_version),
@@ -402,6 +419,7 @@ def download_unlimited_ocr_model(
     hf_cache = root / "hf_cache"
     hf_cache.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "HF_HOME": str(hf_cache), "PYTHONUNBUFFERED": "1"}
+    logger.info("Downloading Unlimited OCR model '%s' into %s", cleaned_model, hf_cache)
     progress(f"Downloading Hugging Face model '{cleaned_model}' into {hf_cache}…")
     script = (
         "import sys\n"
@@ -418,6 +436,7 @@ def uninstall_unlimited_ocr_runtime(custom_directory: str = "") -> None:
     close_unlimited_ocr_worker()
     root = unlimited_ocr_runtime_directory(custom_directory)
     if root.exists():
+        logger.info("Uninstalling Unlimited OCR local runtime at %s", root)
         shutil.rmtree(root, ignore_errors=True)
 
 
@@ -775,6 +794,11 @@ class _UnlimitedLocalWorker:
         if sys.platform == "win32":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+        logger.info(
+            "Starting Unlimited OCR local worker (model=%s, device=%s)",
+            config.model.strip(),
+            config.device,
+        )
         proc = subprocess.Popen(
             [str(py), "-c", _LOCAL_WORKER_SCRIPT, config.model.strip(), config.device],
             **kwargs,
@@ -955,8 +979,20 @@ class UnlimitedOCRBackend:
             if not proxies:
                 proxies = None
         try:
+            started = time.perf_counter()
+            endpoint = self.config.normalized_endpoint()
+            ep_parts = urlsplit(endpoint)
+            safe_endpoint = f"{ep_parts.scheme}://{ep_parts.hostname}{f':{ep_parts.port}' if ep_parts.port else ''}{ep_parts.path}"
+            logger.debug(
+                "Unlimited OCR server request: endpoint=%s model=%s crop_mode=%s max_tokens=%d proxy=%s",
+                safe_endpoint,
+                self.config.model.strip(),
+                bool(self.config.crop_mode),
+                max(256, int(self.config.max_tokens)),
+                bool(proxies),
+            )
             resp = requests.post(
-                self.config.normalized_endpoint(),
+                endpoint,
                 headers=headers,
                 json=payload,
                 timeout=max(10, int(self.config.timeout)),
@@ -964,6 +1000,11 @@ class UnlimitedOCRBackend:
             )
             resp.raise_for_status()
             data = resp.json()
+            logger.debug(
+                "Unlimited OCR server response: status=%s elapsed=%.0fms",
+                resp.status_code,
+                (time.perf_counter() - started) * 1000.0,
+            )
         except requests.RequestException as exc:
             raise OCRError(f"Unlimited OCR server request failed: {exc}") from exc
         except ValueError as exc:
@@ -981,7 +1022,16 @@ class UnlimitedOCRBackend:
             raise OCRError("Install the Unlimited OCR local runtime with uv in OCR settings first.")
         if cancel.is_set():
             raise OCRError("OCR cancelled.")
-        return _LOCAL_WORKER.infer(self.config, image, cancel)
+        started = time.perf_counter()
+        text = _LOCAL_WORKER.infer(self.config, image, cancel)
+        logger.debug(
+            "Unlimited OCR local inference completed: model=%s device=%s chars=%d elapsed=%.0fms",
+            self.config.model,
+            self.config.device,
+            len(text),
+            (time.perf_counter() - started) * 1000.0,
+        )
+        return text
 
     def recognize_with_blocks(
         self,
@@ -994,7 +1044,9 @@ class UnlimitedOCRBackend:
             if self.config.mode == "server"
             else self._infer_via_local(image, cancel)
         )
-        return parse_unlimited_ocr_output(raw, image.width, image.height)
+        text, blocks = parse_unlimited_ocr_output(raw, image.width, image.height)
+        logger.debug("Unlimited OCR parsed output: chars=%d blocks=%d", len(text), len(blocks))
+        return text, blocks
 
     def recognize(self, image: Image.Image, cancel: threading.Event) -> str:
         text, _blocks = self.recognize_with_blocks(image, cancel)

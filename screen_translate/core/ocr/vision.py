@@ -6,10 +6,13 @@ import base64
 import hashlib
 import io
 import json
+import logging
 import math
 import secrets
 import threading
+import time
 from dataclasses import asdict, dataclass
+from urllib.parse import urlsplit
 
 from PIL import Image, ImageDraw
 
@@ -18,6 +21,8 @@ from screen_translate.core.translation.openai_compatible_backend import OpenAICo
 from screen_translate.core.translation.openrouter_backend import render_prompt_template
 
 from .base import OCRError, OCRTextBlock
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_VISION_PROMPT = (
     "Translate all readable text in this screenshot from {{source_language}} to {{target_language}}. "
@@ -95,9 +100,20 @@ class VisionTranslator:
             raise OCRError(error)
         if cancel.is_set():
             raise OCRError("Image translation cancelled.")
+        started = time.perf_counter()
         # Resize and encode on the worker thread. Never mutate the capture or create a public image URL.
         prepared = image.convert("RGB")
         prepared.thumbnail((self.config.max_image_size, self.config.max_image_size), Image.Resampling.LANCZOS)
+        parts = urlsplit(self.config.base_url.strip())
+        endpoint_host = f"{parts.scheme}://{parts.hostname}{f':{parts.port}' if parts.port else ''}{parts.path}"
+        logger.debug(
+            "Vision LLM request: endpoint=%s model=%s prepared_image=%dx%d max_side=%d",
+            endpoint_host,
+            self.config.model.strip(),
+            prepared.width,
+            prepared.height,
+            self.config.max_image_size,
+        )
         buffer = io.BytesIO()
         prepared.save(buffer, format="PNG")
         data_url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
@@ -108,6 +124,12 @@ class VisionTranslator:
         result = OpenAICompatibleBackend(self.config.connection()).complete(messages)
         if cancel.is_set():
             raise OCRError("Image translation cancelled.")
+        logger.debug(
+            "Vision LLM response received: model=%s chars=%d elapsed=%.0fms",
+            self.config.model.strip(),
+            len(result),
+            (time.perf_counter() - started) * 1000.0,
+        )
         return result
 
     def translate(
@@ -156,6 +178,7 @@ class VisionTranslator:
         forwards images. The random code is present only in the image.
         """
         code = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(6))
+        logger.debug("Running Vision LLM image capability check (model=%s)", self.config.model.strip())
         sample = Image.new("RGB", (300, 100), "white")
         ImageDraw.Draw(sample).text((24, 24), code, fill="black", font_size=44)
         result = self._request(sample, "Read the code in this image. Reply with only the code, no explanation.", cancel)
@@ -164,6 +187,7 @@ class VisionTranslator:
                 "The model did not read the test image correctly. Check that both the model and connector "
                 "support image input, then test again."
             )
+        logger.debug("Vision LLM image capability check succeeded (model=%s)", self.config.model.strip())
         return self.config.fingerprint()
 
 
@@ -218,9 +242,11 @@ def _parse_vision_blocks(raw: str, width: int, height: int) -> list[tuple[OCRTex
                     translated,
                 )
             )
+        logger.debug("Parsed %d Vision Lens blocks from JSON response", len(results))
         return results
 
     if cleaned and cleaned != "[No readable text]":
+        logger.debug("Vision Lens response not JSON; using plain-text full-image fallback")
         return [
             (
                 OCRTextBlock(

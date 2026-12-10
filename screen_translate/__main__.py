@@ -126,7 +126,7 @@ def main() -> None:
     configure_translators_region(str(settings.get("translators_region", "EN")))
 
     # --- Logging setup ---
-    log_level: str = str(settings.get("log_level", "DEBUG"))
+    log_level: str = str(settings.get("log_level", "INFO"))
     keep_log: bool = bool(settings.get("keep_log", False))
     suppress_third_party_loggers: bool = bool(
         settings.get("suppress_third_party_loggers", True)

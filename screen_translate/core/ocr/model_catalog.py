@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import re
 import threading
 import time
@@ -32,6 +33,7 @@ UNLIMITED_OCR_DOCS_URL = "https://github.com/baidu/Unlimited-OCR"
 UNLIMITED_OCR_HF_URL = "https://huggingface.co/baidu/Unlimited-OCR-2"
 HF_MODEL_BASE_URL = "https://huggingface.co/"
 HF_API_MODEL_BASE_URL = "https://huggingface.co/api/models/"
+logger = logging.getLogger(__name__)
 
 _ENGINE_MODELS_CACHE_LOCK = threading.Lock()
 _ENGINE_CUSTOM_MODELS_LOCK = threading.Lock()
@@ -308,6 +310,12 @@ def read_cached_engine_models(
     if not models or fetched_at <= 0.0:
         return models, False, fetched_at
     is_fresh = max_age_seconds is None or (time.time() - fetched_at) < max_age_seconds
+    logger.debug(
+        "Read cached engine models: engine=%s count=%d fresh=%s",
+        engine,
+        len(models),
+        is_fresh,
+    )
     return models, is_fresh, fetched_at
 
 
@@ -322,13 +330,15 @@ def write_cached_engine_models(engine: str, models: list[OCRModelSpec]) -> None:
                 payload = {}
         except (OSError, ValueError):
             payload = {}
+        stored = [spec.to_dict() for spec in models if not spec.custom]
         payload[engine] = {
             "fetched_at": time.time(),
-            "models": [spec.to_dict() for spec in models if not spec.custom],
+            "models": stored,
         }
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         tmp.replace(path)
+    logger.debug("Wrote cached engine models: engine=%s count=%d", engine, len(stored))
 
 
 def read_custom_engine_models(engine: str) -> list[OCRModelSpec]:
@@ -548,10 +558,12 @@ def resolve_model_metadata_from_input(
         raise OCRError("Enter a Hugging Face URL, GitHub URL, or Model ID first.")
 
     headers = {"User-Agent": "Screen-Translate"}
+    logger.debug("Resolving model metadata: engine=%s input=%r", engine, cleaned)
 
     # 1. GitHub repo or release asset URL
     gh_repo, asset_stem = _parse_github_repo_from_input(cleaned)
     if gh_repo:
+        logger.info("Resolving GitHub model metadata: engine=%s repo=%s", engine, gh_repo)
         description = ""
         html_url = f"https://github.com/{gh_repo}"
         try:
@@ -609,6 +621,7 @@ def resolve_model_metadata_from_input(
     bare_paddle_repo = f"PaddlePaddle/{cleaned}" if (not hf_repo and cleaned.startswith("PP-OCR")) else ""
     target_hf = hf_repo or bare_paddle_repo
     if target_hf:
+        logger.info("Resolving Hugging Face model metadata: engine=%s repo=%s", engine, target_hf)
         try:
             resp = requests.get(
                 f"{HF_API_MODEL_BASE_URL}{target_hf}",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from types import ModuleType
 
 from screen_translate.core.translation.base import TranslationBackend, TranslationError
@@ -69,16 +70,32 @@ class TranslatorsBackend(TranslationBackend):
             self._langs = []
 
     def translate(self, text: str, source_lang: str, target_lang: str) -> str:
+        started = time.perf_counter()
+        logger.debug(
+            "Translators request: provider=%s languages=%s->%s chars=%d proxy=%s",
+            self._provider,
+            source_lang,
+            target_lang,
+            len(text),
+            bool(self._proxies),
+        )
         try:
             ts = _import_translators()
             # The library might expect "auto" to be "auto"
-            return ts.translate_text(
+            result = ts.translate_text(
                 query_text=text,
                 translator=self._provider,
                 from_language=source_lang,
                 to_language=target_lang,
                 proxies=self._proxies or None,
             )
+            logger.debug(
+                "Translators response: provider=%s output_chars=%d elapsed=%.0fms",
+                self._provider,
+                len(str(result)),
+                (time.perf_counter() - started) * 1000.0,
+            )
+            return str(result)
         except Exception as e:
             raise TranslationError(f"{self.name} error: {e}") from e
 

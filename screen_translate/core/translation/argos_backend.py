@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable
 from importlib.resources import files
 from pathlib import Path
@@ -354,6 +355,11 @@ def install_argos_runtime(
         resolved_version = requested
 
     runtime = argos_runtime_directory(custom_directory)
+    logger.info(
+        "Installing Argos Translate runtime: version=%s directory=%s",
+        resolved_version,
+        runtime,
+    )
     runtime.mkdir(parents=True, exist_ok=True)
     marker = runtime / "screen-translate-runtime.json"
     marker.unlink(missing_ok=True)
@@ -458,6 +464,7 @@ def uninstall_argos_runtime(custom_directory: str = "") -> None:
     """Remove only the app-managed Argos runtime directory."""
     runtime = argos_runtime_directory(custom_directory)
     if runtime.exists():
+        logger.info("Uninstalling Argos Translate runtime at %s", runtime)
         shutil.rmtree(runtime)
 
 
@@ -531,6 +538,7 @@ class ArgosTranslateBackend(TranslationBackend):
     def _ensure_worker_started(self) -> ManagedProcess:
         if self._child is None or self._child.process.poll() is not None:
             self.close()
+            logger.info("Starting isolated Argos Translate worker process")
             self._child = ManagedProcess(
                 [
                     str(argos_runtime_python(self.custom_directory)),
@@ -572,6 +580,8 @@ class ArgosTranslateBackend(TranslationBackend):
         """Pre-start the isolated worker and preload Argos translation modules/models."""
         if not argos_runtime_ready(self.custom_directory):
             return
+        started = time.perf_counter()
+        logger.info("Warming up Argos Translate worker (pair=%s->%s)", source_lang or "-", target_lang or "-")
         with self._lock:
             self._send_worker_request(
                 {
@@ -582,25 +592,44 @@ class ArgosTranslateBackend(TranslationBackend):
                 },
                 timeout=180,
             )
+        logger.info("Argos Translate worker warmed up (elapsed=%.0fms)", (time.perf_counter() - started) * 1000.0)
 
     def translate(self, text: str, source_lang: str, target_lang: str) -> str:
         """Translate text using installed packs."""
+        pkg_dir = str(argos_package_dir_from_setting(self.package_dir))
+        started = time.perf_counter()
+        logger.debug(
+            "Argos worker translate request: languages=%s->%s chars=%d package_dir=%s",
+            source_lang,
+            target_lang,
+            len(text),
+            pkg_dir,
+        )
         with self._lock:
             result = self._send_worker_request(
                 {
                     "action": "translate",
-                    "package_dir": str(argos_package_dir_from_setting(self.package_dir)),
+                    "package_dir": pkg_dir,
                     "text": text,
                     "source": source_lang,
                     "target": target_lang,
                 },
                 timeout=900,
             )
-            return str(result.get("text", ""))
+            translated = str(result.get("text", ""))
+        logger.debug(
+            "Argos worker translate completed: languages=%s->%s output_chars=%d elapsed=%.0fms",
+            source_lang,
+            target_lang,
+            len(translated),
+            (time.perf_counter() - started) * 1000.0,
+        )
+        return translated
 
     def close(self) -> None:
         """Stop the persistent isolated Argos worker."""
         if self._child is not None:
+            logger.info("Stopping isolated Argos Translate worker process")
             self._child.stop()
             self._child = None
 
@@ -620,6 +649,7 @@ def run_argos_install_cli(
     """Install selected Argos language packs in the isolated runtime."""
     if not argos_runtime_ready(custom_directory):
         raise TranslationError("Argos runtime is not installed. Install it in Settings → Translation → Argos.")
+    logger.info("Installing %d Argos language pack(s): %s", len(pairs), ", ".join(f"{s}->{t}" for s, t in pairs))
     run_argos_operation(
         "install",
         package_dir=package_dir,
@@ -639,6 +669,11 @@ def uninstall_argos_packages(
     """Uninstall selected or all Argos language packs via the isolated runtime."""
     if not argos_runtime_ready(custom_directory):
         raise TranslationError("Argos runtime is not installed. Install it in Settings → Translation → Argos.")
+    logger.info(
+        "Uninstalling Argos language packs (all=%s, count=%d)",
+        remove_all,
+        len(pairs or []),
+    )
     payload: dict[str, Any] = {
         "all": bool(remove_all),
         "pairs": [[src, tgt] for src, tgt in (pairs or [])],

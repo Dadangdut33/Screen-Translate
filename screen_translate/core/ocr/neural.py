@@ -5,11 +5,13 @@ from __future__ import annotations
 import base64
 import io
 import json
+import logging
 import os
 import re
 import shutil
 import sys
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import asdict
 from importlib.resources import files
@@ -48,6 +50,7 @@ from .uv_runtime import (
 )
 
 Progress = Callable[[str], None]
+logger = logging.getLogger(__name__)
 _PREFIX = "SCREEN_TRANSLATE_OCR:"
 _STABLE_VERSION_RE = re.compile(r"^\d+(?:\.\d+)*$")
 _PYPI_PACKAGES = {"PaddleOCR": "paddleocr", "EasyOCR": "easyocr"}
@@ -193,6 +196,7 @@ def fetch_available_neural_versions(engine: str, cancel: threading.Event | None 
     versions.sort(key=lambda v: _stable_version_tuple(v) or (0,), reverse=True)
     result = versions[:25]
     write_cached_versions(engine, result, result[0] if result else baseline)
+    logger.debug("Fetched %d %s versions from PyPI (latest=%s)", len(result), engine, result[0] if result else baseline)
     return result
 
 
@@ -222,7 +226,9 @@ def fetch_paddle_ocr_models(cancel: threading.Event | None = None) -> list[Paddl
     models = parse_paddle_hf_models(repo_ids)
     if models:
         write_cached_paddle_models(models)
+        logger.debug("Fetched %d PaddleOCR models from Hugging Face", len(models))
         return models
+    logger.debug("Using fallback default PaddleOCR models (%d entries)", len(DEFAULT_PADDLE_OCR_MODELS))
     return list(DEFAULT_PADDLE_OCR_MODELS)
 
 
@@ -248,6 +254,7 @@ def fetch_easyocr_models(cancel: threading.Event | None = None) -> list[OCRModel
     if not models:
         raise OCRError("No EasyOCR models parsed from upstream config.")
     write_cached_engine_models("EasyOCR", models)
+    logger.debug("Fetched %d EasyOCR models from upstream config", len(models))
     return models
 
 
@@ -269,6 +276,7 @@ def fetch_available_neural_languages(engine: str, cancel: threading.Event | None
         if not langs:
             raise OCRError("No languages parsed from upstream EasyOCR config.")
         write_cached_languages("EasyOCR", langs)
+        logger.debug("Fetched %d EasyOCR languages from upstream config", len(langs))
         return langs
 
     if engine == "PaddleOCR":
@@ -293,6 +301,7 @@ def fetch_available_neural_languages(engine: str, cancel: threading.Event | None
         if not langs:
             raise OCRError("No languages parsed from upstream PaddleOCR catalog.")
         write_cached_languages("PaddleOCR", langs, groups=groups)
+        logger.debug("Fetched %d PaddleOCR languages (%d groups) from upstream", len(langs), len(groups))
         return langs
 
     raise OCRError(f"Unsupported neural OCR engine: {engine}")
@@ -409,6 +418,14 @@ def install_runtime(
             resolved_version = _baseline_version(engine)
     else:
         resolved_version = requested
+
+    logger.info(
+        "Installing %s runtime: version=%s device=%s directory=%s",
+        engine,
+        resolved_version,
+        selected_device,
+        directory,
+    )
 
     repair = runtime_python(engine, custom_directory).is_file()
     if not repair:
@@ -544,6 +561,7 @@ def uninstall_runtime(engine: str, custom_directory: str = "") -> None:
     pyvenv_cfg = directory / "pyvenv.cfg"
     if not marker.is_file() and not pyvenv_cfg.is_file():
         raise OCRError("This directory is not an app-managed OCR runtime; no files were deleted.")
+    logger.info("Uninstalling %s runtime at %s", engine, directory)
     shutil.rmtree(directory)
 
 
@@ -626,6 +644,12 @@ class NeuralOCRBackend(OCRBackend):
             request["image"] = base64.b64encode(buffer.getvalue()).decode("ascii")
         if self._child is None or self._child.process.poll() is not None:
             self.close()
+            logger.info(
+                "Starting %s worker process (device=%s, model=%s)",
+                self.name,
+                self.config.device,
+                self.config.variant,
+            )
             self._child = ManagedProcess(
                 [
                     str(runtime_python(self.name, self.config.runtime_directory)),
@@ -633,6 +657,15 @@ class NeuralOCRBackend(OCRBackend):
                     str(_worker_script(self.name, self.config.runtime_directory)),
                 ]
             )
+        started = time.perf_counter()
+        logger.debug(
+            "%s worker IPC request: op=%s lang=%s image=%s models=%s",
+            self.name,
+            operation,
+            language,
+            f"{image.width}x{image.height}" if image is not None else "none",
+            config["paddle_models"] or config["easyocr_models"] or self.config.variant,
+        )
         try:
             self._child.send(json.dumps(request))
             output_tail: list[str] = []
@@ -651,6 +684,13 @@ class NeuralOCRBackend(OCRBackend):
                     raise OCRError("Invalid response from the OCR worker.")
                 if not response.get("ok"):
                     raise OCRError(f"{self.name}: {response.get('error', 'OCR worker failed')}")
+                logger.debug(
+                    "%s worker IPC response: op=%s lang=%s elapsed=%.0fms",
+                    self.name,
+                    operation,
+                    language,
+                    (time.perf_counter() - started) * 1000.0,
+                )
                 return response
             detail = f" Last output: {' | '.join(output_tail[-3:])}" if output_tail else ""
             raise OCRError(

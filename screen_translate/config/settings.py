@@ -120,11 +120,12 @@ DEFAULTS: dict[str, Any] = {
     "sound_feedback_actions": {},
     # Logging
     "keep_log": True,
-    "log_level": "DEBUG",
+    "log_level": "INFO",
     "suppress_third_party_loggers": True,
     "max_log_rotation_days": 5,
     "auto_scroll_log": True,
     "auto_refresh_log": True,
+    "log_word_wrap": True,
     "log_font_family": "Courier New",
     # Capture window offsets
     "offSetX": 0,

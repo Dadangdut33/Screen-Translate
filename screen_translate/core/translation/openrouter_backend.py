@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
@@ -418,6 +419,15 @@ class OpenRouterBackend(TranslationBackend):
             user_prompt,
         )
 
+        started = time.perf_counter()
+        logger.debug(
+            "OpenRouter translation request: model=%s languages=%s->%s chars=%d proxy=%s",
+            payload["model"],
+            source_lang,
+            target_lang,
+            len(text),
+            bool(self._config.proxies),
+        )
         try:
             response = requests.post(
                 self._config.endpoint_url(),
@@ -428,6 +438,12 @@ class OpenRouterBackend(TranslationBackend):
             )
             response.raise_for_status()
             data = response.json()
+            logger.debug(
+                "OpenRouter response received: model=%s status=%s elapsed=%.0fms",
+                payload["model"],
+                response.status_code,
+                (time.perf_counter() - started) * 1000.0,
+            )
             self._debug("OpenRouter raw response: %s", data)
             choices = data.get("choices", [])
             if not choices:

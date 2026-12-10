@@ -91,3 +91,100 @@ def test_setup_logging_handles_windowed_none_streams(
         assert log_file.is_file()
     finally:
         logging_setup.logger.remove()
+
+
+def test_logging_live_level_filtering_and_third_party_toggle(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Changing runtime log level filters active sinks dynamically without KeyError."""
+    import logging
+
+    from screen_translate import logging_setup
+
+    log_file = tmp_path / "live_filter.log"
+    monkeypatch.setattr(logging_setup, "get_log_path", lambda: log_file)
+    stdlib_logger = logging.getLogger("screen_translate.test.live_filter")
+
+    try:
+        logging_setup.setup_logging(level="INFO", keep_log=True, suppress_third_party=True)
+        stdlib_logger.debug("debug hidden at info")
+        stdlib_logger.info("stdlib info visible")
+        logging_setup.logger.info("loguru info visible")
+        logging_setup.logger.complete()
+
+        content = log_file.read_text(encoding="utf-8")
+        assert "debug hidden at info" not in content
+        assert "stdlib info visible" in content
+        assert "screen_translate: loguru info visible" in content
+
+        logging_setup.set_log_level("DEBUG")
+        stdlib_logger.debug("debug visible after switch")
+        logging_setup.logger.complete()
+        content = log_file.read_text(encoding="utf-8")
+        assert "debug visible after switch" in content
+
+        logging_setup.set_log_level("WARNING")
+        stdlib_logger.info("info hidden at warning")
+        stdlib_logger.warning("warning visible")
+        logging_setup.logger.complete()
+        content = log_file.read_text(encoding="utf-8")
+        assert "info hidden at warning" not in content
+        assert "warning visible" in content
+
+        assert logging.getLogger("urllib3").level == logging.WARNING
+        logging_setup.set_suppress_third_party(False)
+        assert logging.getLogger("urllib3").level == logging.NOTSET
+    finally:
+        logging_setup.set_log_level("INFO")
+        logging_setup.logger.remove()
+
+
+def test_default_log_level_is_info_and_terminal_log_page_detach_sync(
+    tmp_settings: SettingsManager, app
+) -> None:
+    """Default log level is INFO and LogPage renders color HTML and syncs DetachedLogWindow."""
+    from types import SimpleNamespace
+
+    from qfluentwidgets import Theme, setTheme
+
+    from screen_translate.config.settings import DEFAULTS
+    from screen_translate.ui.pages.log_page import LogPage, format_log_entry_html
+
+    assert DEFAULTS["log_level"] == "INFO"
+    assert tmp_settings.get("log_level") == "INFO"
+
+    dark_html = format_log_entry_html("12:00:00", "ERROR", "ocr", "bad <tag>\nline2", dark=True)
+    light_html = format_log_entry_html("12:00:00", "INFO", "ocr", "ok", dark=False)
+    assert "#f85149" in dark_html
+    assert "bad &lt;tag&gt;<br/>line2" in dark_html
+    assert "#0969da" in light_html
+
+    page = LogPage(SimpleNamespace(settings=tmp_settings))
+    try:
+        assert page._cb_level.currentText() == "INFO"
+        page._append_log_entry("12:01:02", "WARNING", "app", "sample warning")
+        assert "sample warning" in page._log_view.toPlainText()
+
+        page.open_detached_window()
+        detached = page._detached_window
+        assert detached is not None
+        assert detached.isVisible()
+        assert "sample warning" in detached._log_view.toPlainText()
+
+        page._append_log_entry("12:01:03", "ERROR", "app", "live error")
+        assert "live error" in detached._log_view.toPlainText()
+
+        setTheme(Theme.LIGHT)
+        page._on_theme_changed()
+        assert "#f6f8fa" in page._log_view.styleSheet()
+        assert "#f6f8fa" in detached._log_view.styleSheet()
+
+        page.clear_logs()
+        assert page._log_view.toPlainText() == ""
+        assert detached._log_view.toPlainText() == ""
+    finally:
+        setTheme(Theme.DARK)
+        page.close_detached()
+        page.close()
+        page.deleteLater()
+        app.processEvents()

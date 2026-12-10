@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from typing import Any
 
 from .base import TranslationBackend, TranslationError
@@ -321,6 +322,8 @@ class DeepLOfficialBackend(TranslationBackend):
 
     def test_connection(self) -> dict[str, Any]:
         """Verify the configured API key, fetch usage, and refresh supported languages."""
+        started = time.perf_counter()
+        logger.info("Testing DeepL Official API connection (proxy=%s)", bool(self._proxies))
         deepl_mod, (usage, sources, targets) = self._run_deepl_call(
             lambda _deepl, client: (
                 client.get_usage(),
@@ -331,6 +334,12 @@ class DeepLOfficialBackend(TranslationBackend):
         self._apply_api_languages(sources, targets)
         payload = self._build_usage_payload(deepl_mod, usage)
         self._last_usage = dict(payload)
+        logger.info(
+            "DeepL Official API check succeeded: sources=%d targets=%d elapsed=%.0fms",
+            len(self._source_langs),
+            len(self._target_langs),
+            (time.perf_counter() - started) * 1000.0,
+        )
         return {
             **payload,
             "source_count": len(self._source_langs),
@@ -370,10 +379,25 @@ class DeepLOfficialBackend(TranslationBackend):
                 elif tgt_code == "ZH":
                     tgt_code = "ZH-HANS"
 
+                started = time.perf_counter()
+                logger.debug(
+                    "DeepL request: source=%s target=%s chars=%d proxy=%s",
+                    src_code or "auto",
+                    tgt_code,
+                    len(text),
+                    bool(self._proxies),
+                )
                 result = client.translate_text(
                     text.strip(), source_lang=src_code, target_lang=tgt_code
                 )
-            return str(getattr(result, "text", result))
+            output = str(getattr(result, "text", result))
+            logger.debug(
+                "DeepL response: target=%s output_chars=%d elapsed=%.0fms",
+                tgt_code,
+                len(output),
+                (time.perf_counter() - started) * 1000.0,
+            )
+            return output
         except auth_errors as exc:
             raise TranslationError(
                 "Invalid DeepL API key (authentication failed)."

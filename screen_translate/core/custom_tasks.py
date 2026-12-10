@@ -6,6 +6,7 @@ import copy
 import logging
 import shlex
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -366,6 +367,7 @@ class CustomTaskRunner(QObject):
             task_context=dict(task_context) if task_context is not None else None,
         )
         self._active_workers: list[_FuncRunnable] = []
+        self._started_at: float = 0.0
 
     def _effective_sound_context(self) -> dict[str, Any] | None:
         task_ov = normalize_sound_override(self.task_def.get("sound_override"))
@@ -386,11 +388,36 @@ class CustomTaskRunner(QObject):
     def _finish_task(self, ok: bool, message: str) -> None:
         settings = getattr(self.controller, "settings", None)
         action_key = "custom_task" if ok else "error"
+        task_name = str(self.task_def.get("name", "") or "Custom Task")
+        elapsed_ms = (time.perf_counter() - self._started_at) * 1000.0 if self._started_at else 0.0
+        if ok:
+            logger.info(
+                "Custom task '%s' completed (elapsed=%.0fms, run_id=%s)",
+                task_name,
+                elapsed_ms,
+                self.ctx.run_id,
+            )
+        else:
+            logger.warning(
+                "Custom task '%s' failed: %s (elapsed=%.0fms, run_id=%s)",
+                task_name,
+                message,
+                elapsed_ms,
+                self.ctx.run_id,
+            )
         play_action_sound(settings, action_key, task_context=self._effective_sound_context())
         self.finished.emit(ok, message)
 
     def start(self) -> None:
         """Begin executing step 0."""
+        self._started_at = time.perf_counter()
+        task_name = str(self.task_def.get("name", "") or "Custom Task")
+        logger.info(
+            "Starting custom task '%s' (steps=%d, run_id=%s)",
+            task_name,
+            len(self._steps),
+            self.ctx.run_id,
+        )
         if not self._steps:
             self._finish_task(True, "Task has no steps.")
             return
@@ -403,6 +430,13 @@ class CustomTaskRunner(QObject):
         step = self._steps[self._index]
         self._index += 1
         step_type = step["type"]
+        logger.debug(
+            "Custom task '%s' step %d/%d: type=%s",
+            str(self.task_def.get("name", "") or "Custom Task"),
+            self._index,
+            len(self._steps),
+            step_type,
+        )
 
         try:
             if step_type == "delay":
@@ -691,15 +725,48 @@ class CustomTaskRunner(QObject):
             return
 
         def _work() -> tuple[str, list[tuple[OCRTextBlock, str]]]:
+            started = time.perf_counter()
             if self.ctx.ocr_blocks:
+                logger.info(
+                    "Translating custom task blocks: backend=%s languages=%s->%s blocks=%d",
+                    backend_name,
+                    source_lang,
+                    target_lang,
+                    len(self.ctx.ocr_blocks),
+                )
                 pairs: list[tuple[OCRTextBlock, str]] = []
                 for blk in self.ctx.ocr_blocks:
                     tr = backend.translate(blk.text, source_lang, target_lang) if blk.text.strip() else ""
                     pairs.append((blk, str(tr or "").strip()))
                 joined = "\n".join(t for _b, t in pairs if t).strip()
+                logger.info(
+                    "Custom task block translation completed: backend=%s languages=%s->%s blocks=%d output_chars=%d elapsed=%.0fms",
+                    backend_name,
+                    source_lang,
+                    target_lang,
+                    len(pairs),
+                    len(joined),
+                    (time.perf_counter() - started) * 1000.0,
+                )
                 return joined, pairs
+            logger.info(
+                "Translating custom task text: backend=%s languages=%s->%s chars=%d",
+                backend_name,
+                source_lang,
+                target_lang,
+                len(self.ctx.ocr_text),
+            )
             tr_text = backend.translate(self.ctx.ocr_text, source_lang, target_lang)
-            return str(tr_text or "").strip(), []
+            cleaned_tr = str(tr_text or "").strip()
+            logger.info(
+                "Custom task text translation completed: backend=%s languages=%s->%s output_chars=%d elapsed=%.0fms",
+                backend_name,
+                source_lang,
+                target_lang,
+                len(cleaned_tr),
+                (time.perf_counter() - started) * 1000.0,
+            )
+            return cleaned_tr, []
 
         worker = _FuncRunnable(_work)
         self._active_workers.append(worker)

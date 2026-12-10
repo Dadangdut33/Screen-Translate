@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import platform
 import re
@@ -29,6 +30,7 @@ from .catalog import (
 from .process import run_command
 
 Progress = Callable[[str], None]
+logger = logging.getLogger(__name__)
 
 _TESSDATA_FAST_RAW_URL = "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main"
 _UB_MANNHEIM_RELEASES_API = "https://api.github.com/repos/UB-Mannheim/tesseract/releases/latest"
@@ -251,6 +253,7 @@ def fetch_available_tessdata_languages(cancel: threading.Event | None = None) ->
     if not codes:
         raise OCRError("No Tesseract language packs found in upstream tessdata_fast repository.")
     write_cached_languages("Tesseract", codes)
+    logger.debug("Fetched %d Tesseract language packs from tessdata_fast", len(codes))
     return codes
 
 
@@ -294,6 +297,7 @@ def download_tessdata_language(
     destination = target_dir / f"{code}.traineddata"
     temporary = target_dir / f"{code}.traineddata.tmp"
     url = f"{_TESSDATA_FAST_RAW_URL}/{code}.traineddata"
+    logger.debug("Downloading Tesseract tessdata '%s' from %s to %s", code, url, destination)
 
     progress(f"Downloading Tesseract language pack '{code}'…")
     deadline = time.monotonic() + 300
@@ -425,6 +429,7 @@ def delete_app_tessdata_language(language: str, directory: Path | str | None = N
     pack = target_dir / f"{code}.traineddata"
     if not pack.is_file():
         raise OCRError(f"The app-managed Tesseract language pack '{code}' was not found.")
+    logger.info("Deleted Tesseract language pack '%s' at %s", code, pack)
     pack.unlink()
     (target_dir / f"{code}.traineddata.tmp").unlink(missing_ok=True)
     if not any(target_dir.glob("*.traineddata")):
@@ -1067,6 +1072,7 @@ def uninstall_tesseract(
     exe = find_tesseract_executable(custom_path, install_dir)
     if exe is None:
         raise OCRError("Tesseract is not installed.")
+    logger.info("Uninstalling Tesseract from %s", exe)
 
     if sys.platform == "win32":
         exe_path = Path(exe)
@@ -1135,6 +1141,8 @@ def install_tesseract(
 ) -> str:
     """Install Tesseract for the active desktop OS and ensure at least one language pack exists."""
     from .tesseract import TesseractOCRBackend
+
+    logger.info("Starting Tesseract installation (platform=%s version=%s)", sys.platform, version)
 
     if sys.platform == "win32":
         resolved = _install_tesseract_windows(cancel, progress, install_dir=install_dir, version=version)

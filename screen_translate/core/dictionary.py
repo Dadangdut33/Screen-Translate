@@ -14,6 +14,7 @@ import html
 import logging
 import re
 import threading
+import time
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
@@ -719,8 +720,17 @@ def lookup_dictionary(
 
     with _CACHE_LOCK:
         if cache_key in _CACHE:
-            return list(_CACHE[cache_key])
+            cached = list(_CACHE[cache_key])
+            logger.debug(
+                "Dictionary cache hit: lang=%s mode=%s entries=%d",
+                norm_lang,
+                def_mode,
+                len(cached),
+            )
+            return cached
 
+    started = time.perf_counter()
+    provider_used = "none"
     entries: list[DictionaryEntry] = []
     candidates = [cleaned]
     if cleaned.lower() != cleaned:
@@ -728,11 +738,13 @@ def lookup_dictionary(
 
     # 0. Native-language Wiktionary ({lang}.wiktionary.org) when preferred and concrete non-English language is known
     if def_mode == "native" and norm_lang not in {"auto", "en"}:
+        logger.debug("Dictionary query provider=%s.wiktionary lang=%s", norm_lang, norm_lang)
         for cand in candidates:
             entries = _query_native_wiktionary(
                 cand, norm_lang, proxies=proxies, timeout=timeout
             )
             if entries:
+                provider_used = f"{norm_lang}.wiktionary"
                 break
         if (
             not entries
@@ -743,31 +755,51 @@ def lookup_dictionary(
             entries = _query_native_wiktionary(
                 cleaned[:-5], "ja", proxies=proxies, timeout=timeout
             )
+            if entries:
+                provider_used = "ja.wiktionary"
 
     # 1. Japanese specialist (Jisho.org) when language is Japanese or word has Kana/Kanji
     if not entries and (norm_lang == "ja" or (norm_lang == "auto" and _has_japanese(cleaned))):
+        logger.debug("Dictionary query provider=jisho lang=%s", norm_lang)
         entries = _query_jisho(cleaned, proxies=proxies, timeout=timeout)
+        if entries:
+            provider_used = "jisho"
 
     # 2. FreeDictionaryAPI (100+ languages) when a concrete language is known
     if not entries and norm_lang != "auto":
+        logger.debug("Dictionary query provider=freedictionaryapi lang=%s", norm_lang)
         for cand in candidates:
             entries = _query_freedictionaryapi(cand, norm_lang, proxies=proxies, timeout=timeout)
             if entries:
+                provider_used = "freedictionaryapi"
                 break
 
     # 3. Wikimedia Wiktionary REST API (broad cross-language fallback, great for 'auto')
     if not entries:
+        logger.debug("Dictionary query provider=wiktionary-rest lang=%s", norm_lang)
         for cand in candidates:
             entries = _query_wiktionary_rest(cand, norm_lang, proxies=proxies, timeout=timeout)
             if entries:
+                provider_used = "wiktionary-rest"
                 break
 
     # 4. Final fallback: FreeDictionaryAPI English for ASCII words when lang was 'auto'
     if not entries and norm_lang == "auto" and cleaned.isascii():
+        logger.debug("Dictionary query provider=freedictionaryapi-en fallback")
         for cand in candidates:
             entries = _query_freedictionaryapi(cand, "en", proxies=proxies, timeout=timeout)
             if entries:
+                provider_used = "freedictionaryapi-en"
                 break
+
+    logger.info(
+        "Dictionary lookup completed: lang=%s mode=%s provider=%s entries=%d elapsed=%.0fms",
+        norm_lang,
+        def_mode,
+        provider_used,
+        len(entries),
+        (time.perf_counter() - started) * 1000.0,
+    )
 
     with _CACHE_LOCK:
         if len(_CACHE) >= _CACHE_MAX:

@@ -7,6 +7,7 @@ import os
 import platform
 import shutil
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
@@ -398,6 +399,17 @@ class TesseractOCRBackend(OCRBackend):
         if "--psm" not in config and psm5_vertical and "_vert" in lang_code:
             config = (config + " --psm 5").strip()
 
+        started = time.perf_counter()
+        logger.debug(
+            "Tesseract text OCR: lang=%s config=%r grayscale=%s contour=%s background=%s image=%dx%d",
+            lang_code,
+            config,
+            self._grayscale,
+            self._use_cv2_contour,
+            self._background_mode,
+            image.width,
+            image.height,
+        )
         try:
             with self._tessdata_env(lang_code, config):
                 if self._use_cv2_contour:
@@ -418,7 +430,14 @@ class TesseractOCRBackend(OCRBackend):
                             processed, lang=lang_code, config=config
                         )
                     )
-            return result.strip()
+            cleaned = result.strip()
+            logger.debug(
+                "Tesseract text OCR finished: lang=%s chars=%d elapsed=%.0fms",
+                lang_code,
+                len(cleaned),
+                (time.perf_counter() - started) * 1000.0,
+            )
+            return cleaned
         except Exception as exc:
             raise OCRError(str(exc)) from exc
 
@@ -435,19 +454,38 @@ class TesseractOCRBackend(OCRBackend):
         if "--psm" not in config and psm5_vertical and "_vert" in lang_code:
             config = (config + " --psm 5").strip()
 
+        started = time.perf_counter()
+        logger.debug(
+            "Tesseract block OCR: lang=%s config=%r grayscale=%s contour=%s background=%s image=%dx%d",
+            lang_code,
+            config,
+            self._grayscale,
+            self._use_cv2_contour,
+            self._background_mode,
+            image.width,
+            image.height,
+        )
         try:
             output_dict = getattr(self._pytesseract.Output, "DICT", "dict")
             with self._tessdata_env(lang_code, config):
                 if self._use_cv2_contour:
-                    return self._extract_cv2_blocks(image, lang_code, config, output_dict, run_id)
-                processed = _preprocess(image, grayscale=self._grayscale)
-                data = self._pytesseract.image_to_data(
-                    processed,
-                    lang=lang_code,
-                    config=config,
-                    output_type=output_dict,
-                )
-            return _group_tesseract_data_blocks(data, image.width, image.height)
+                    blocks = self._extract_cv2_blocks(image, lang_code, config, output_dict, run_id)
+                else:
+                    processed = _preprocess(image, grayscale=self._grayscale)
+                    data = self._pytesseract.image_to_data(
+                        processed,
+                        lang=lang_code,
+                        config=config,
+                        output_type=output_dict,
+                    )
+                    blocks = _group_tesseract_data_blocks(data, image.width, image.height)
+            logger.debug(
+                "Tesseract block OCR finished: lang=%s blocks=%d elapsed=%.0fms",
+                lang_code,
+                len(blocks),
+                (time.perf_counter() - started) * 1000.0,
+            )
+            return blocks
         except Exception as exc:
             raise OCRError(str(exc)) from exc
 

@@ -487,17 +487,17 @@ class OCROnboardingWindow(QDialog):
         self.engine_cards: dict[str, CardWidget] = {}
         descriptions = (
             (
-                "Tesseract",
-                "Lightweight · Local",
-                "Fast and reliable for printed text, UI labels, and documents. Installs directly from this app.",
-                "mdi6.text-recognition",
-                True,
-            ),
-            (
                 "PaddleOCR",
                 "Neural · Local",
                 "Strong for stylized fonts, game text, vertical scripts, and complex layouts.",
                 "mdi6.brain",
+                True,
+            ),
+            (
+                "Tesseract",
+                "Lightweight · Local",
+                "Fast and reliable for printed text, UI labels, and documents. Installs directly from this app.",
+                "mdi6.text-recognition",
                 False,
             ),
             (
@@ -578,7 +578,7 @@ class OCROnboardingWindow(QDialog):
 
         self.engine.addItems(list(OCR_ENGINES))
         active = controller.active_ocr_backend_name()
-        self.engine.setCurrentText(active if active in OCR_ENGINES else "Tesseract")
+        self.engine.setCurrentText(active if active in OCR_ENGINES else "PaddleOCR")
         self.engine.hide()
 
         self._choose_ocr_page = self._scroll_page(guide)

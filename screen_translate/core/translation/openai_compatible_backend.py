@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import math
+import time
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -14,6 +16,7 @@ from .base import TranslationBackend, TranslationError
 from .openrouter_backend import render_prompt_template
 
 DEFAULT_BASE_URL = "http://127.0.0.1:1234/v1"
+logger = logging.getLogger(__name__)
 DEFAULT_SYSTEM_PROMPT = (
     "You are a precise translation engine.\n"
     "Translate from {{source_language}} to {{target_language}}.\n"
@@ -119,6 +122,17 @@ class OpenAICompatibleBackend(TranslationBackend):
         if self._config.no_proxy and requests.utils.should_bypass_proxies(endpoint, self._config.no_proxy):
             proxies = {"http": "", "https": ""}
 
+        parts = urlsplit(endpoint)
+        safe_endpoint = f"{parts.scheme}://{parts.hostname}{f':{parts.port}' if parts.port else ''}{parts.path}"
+        started = time.perf_counter()
+        logger.debug(
+            "OpenAI-compatible request: endpoint=%s model=%s messages=%d timeout=%.1fs proxy=%s",
+            safe_endpoint,
+            model,
+            len(messages),
+            timeout,
+            bool(proxies),
+        )
         try:
             response = requests.post(
                 endpoint,
@@ -128,6 +142,12 @@ class OpenAICompatibleBackend(TranslationBackend):
                 proxies=proxies,
             )
             response.raise_for_status()
+            logger.debug(
+                "OpenAI-compatible response: model=%s status=%s elapsed=%.0fms",
+                model,
+                response.status_code,
+                (time.perf_counter() - started) * 1000.0,
+            )
         except requests.Timeout:
             raise TranslationError(
                 "OpenAI-compatible: request timed out. Check the server or increase the timeout."

@@ -2096,6 +2096,7 @@ class CaptureWindow(QWidget):
         """Persist a new live monitoring output mode and refresh active baseline."""
         cleaned = mode if mode in {"translate", "lens", "ocr_only"} else "translate"
         self.controller.settings.set("capture_window_live_output_mode", cleaned)
+        logger.info("Live monitoring output mode changed to %s", cleaned)
         self._sync_live_buttons()
         if self._live_monitoring:
             if cleaned != "lens" and self.has_lens_result():
@@ -2309,7 +2310,15 @@ class CaptureWindow(QWidget):
             if hasattr(self.controller, "_last_live_ocr_text"):
                 self.controller._last_live_ocr_text = ""
             self._sync_live_buttons()
-            self._live_timer.start(self.live_interval_ms())
+            interval_ms = self.live_interval_ms()
+            logger.info(
+                "Live monitoring started: mode=%s interval=%dms threshold=%.1f%% pixel_delta=%d",
+                self.live_output_mode(),
+                interval_ms,
+                self.live_threshold_pct(),
+                self.live_pixel_delta(),
+            )
+            self._live_timer.start(interval_ms)
         else:
             self._live_monitoring = False
             self._live_timer.stop()
@@ -2323,6 +2332,7 @@ class CaptureWindow(QWidget):
             if hasattr(self.controller, "_last_live_ocr_text"):
                 self.controller._last_live_ocr_text = ""
             self._sync_live_buttons()
+            logger.info("Live monitoring stopped")
         self._sync_capture_exclusion()
         self.update()
 

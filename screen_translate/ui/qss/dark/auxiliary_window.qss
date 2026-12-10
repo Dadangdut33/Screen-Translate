@@ -1,10 +1,9 @@
-QWidget#HistoryPage, QWidget#LogPage, QWidget#AboutPage, QDialog {
+QWidget#HistoryPage, QWidget#LogPage, QWidget#DetachedLogWindow, QWidget#AboutPage, QDialog {
     background-color: rgb(32, 32, 32);
     color: rgb(244, 244, 244);
 }
 
-QWidget#HistoryPage QPlainTextEdit,
-QWidget#LogPage QPlainTextEdit {
+QWidget#HistoryPage QPlainTextEdit {
     background-color: rgba(39, 39, 39, 0.92);
     border-radius: 8px;
     border: 1px solid rgba(255, 255, 255, 0.08);
@@ -22,12 +21,22 @@ QWidget#LogPage ComboBox QLineEdit,
 QWidget#LogPage ComboBox QAbstractItemView,
 QWidget#LogPage PushButton,
 QWidget#LogPage CheckBox,
+QWidget#DetachedLogWindow QLabel,
+QWidget#DetachedLogWindow QFontComboBox,
+QWidget#DetachedLogWindow QFontComboBox QLineEdit,
+QWidget#DetachedLogWindow QFontComboBox QAbstractItemView,
+QWidget#DetachedLogWindow ComboBox,
+QWidget#DetachedLogWindow ComboBox QLineEdit,
+QWidget#DetachedLogWindow ComboBox QAbstractItemView,
+QWidget#DetachedLogWindow PushButton,
+QWidget#DetachedLogWindow CheckBox,
 QWidget#HistoryPage QLabel,
 QWidget#HistoryPage PushButton,
 QWidget#AboutPage QLabel,
 QWidget#AboutPage PushButton,
 QWidget#HistoryPage BodyLabel,
 QWidget#LogPage BodyLabel,
+QWidget#DetachedLogWindow BodyLabel,
 QWidget#AboutPage BodyLabel,
 QDialog QLabel,
 QDialog BodyLabel,
@@ -38,7 +47,9 @@ QDialog CaptionLabel {
 }
 
 QWidget#LogPage QFontComboBox,
-QWidget#LogPage ComboBox {
+QWidget#LogPage ComboBox,
+QWidget#DetachedLogWindow QFontComboBox,
+QWidget#DetachedLogWindow ComboBox {
     background-color: rgba(39, 39, 39, 0.92);
     border: 1px solid rgba(255, 255, 255, 0.10);
     border-radius: 6px;
@@ -46,7 +57,9 @@ QWidget#LogPage ComboBox {
 }
 
 QWidget#LogPage QFontComboBox QAbstractItemView,
-QWidget#LogPage ComboBox QAbstractItemView {
+QWidget#LogPage ComboBox QAbstractItemView,
+QWidget#DetachedLogWindow QFontComboBox QAbstractItemView,
+QWidget#DetachedLogWindow ComboBox QAbstractItemView {
     background-color: rgb(32, 32, 32);
     color: rgb(244, 244, 244);
     selection-color: rgb(255, 255, 255);

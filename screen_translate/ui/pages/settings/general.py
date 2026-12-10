@@ -26,6 +26,7 @@ from screen_translate.core.os_integration import (
     remove_desktop_entry,
     set_run_at_startup,
 )
+from screen_translate.logging_setup import set_log_level, set_suppress_third_party
 from screen_translate.ui.pages.settings.translation_sections.shared import (
     confirm_directory_move,
     directory_has_content,
@@ -41,7 +42,7 @@ from screen_translate.ui.widgets import (
     make_switch_setting_card,
 )
 
-from .common import bind_combo, bind_line, bind_spin, confirm_reset_defaults
+from .common import bind_combo_with_callback, bind_line, bind_spin, confirm_reset_defaults
 
 
 def build_general_page(dialog: Any) -> QWidget:
@@ -565,6 +566,17 @@ def build_general_page(dialog: Any) -> QWidget:
     )
     vl.addWidget(grp_text)
 
+    def _on_suppress_third_party_changed(value: bool) -> None:
+        dialog.s.set("suppress_third_party_loggers", value)
+        set_suppress_third_party(bool(value))
+
+    def _on_log_level_changed() -> None:
+        set_log_level(str(dialog.s.get("log_level", "INFO")))
+        ctrl = getattr(dialog, "controller", None)
+        log_win = getattr(ctrl, "log_window", None)
+        if log_win is not None and hasattr(log_win, "sync_level_from_settings"):
+            log_win.sync_level_from_settings()
+
     grp_logging = SettingsCardGroup("Logging", w)
     grp_logging.addSettingCards(
         [
@@ -581,17 +593,18 @@ def build_general_page(dialog: Any) -> QWidget:
                 title="Suppress third-party loggers",
                 content="Reduce noisy logs from external libraries.",
                 checked=bool(dialog.s.get("suppress_third_party_loggers", False)),
-                on_changed=lambda value: dialog.s.set(
-                    "suppress_third_party_loggers", value
-                ),
+                on_changed=_on_suppress_third_party_changed,
                 parent=grp_logging,
             ),
             WidgetSettingCard(
                 load_qta_icon("mdi6.math-log"),
                 "Log level",
                 "Choose how verbose the app log should be.",
-                bind_combo(
-                    "log_level", ["DEBUG", "INFO", "WARNING", "ERROR"], dialog.s
+                bind_combo_with_callback(
+                    "log_level",
+                    ["DEBUG", "INFO", "WARNING", "ERROR"],
+                    dialog.s,
+                    _on_log_level_changed,
                 ),
                 grp_logging,
             ),

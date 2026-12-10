@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import platform
 import re
@@ -21,6 +22,7 @@ from .process import run_command
 
 _UV_MODE: str = "auto"  # "auto" | "app_only" | "system"
 _UV_CUSTOM_DIR: str = ""
+logger = logging.getLogger(__name__)
 
 
 def configure_uv_runtime(*, mode: str | None = None, custom_directory: str | None = None) -> None:
@@ -210,6 +212,7 @@ def find_uv(*, mode: str | None = None, custom_directory: str | None = None) -> 
 def uninstall_uv(custom_directory: str | None = None) -> None:
     """Remove only the app-managed uv executable (never touches a system install)."""
     destination = uv_directory(custom_directory)
+    logger.info("Uninstalling app-managed uv at %s", destination)
     exe = destination / _uv_executable_name()
     if exe.is_file():
         exe.unlink()
@@ -262,6 +265,7 @@ def _install_uv_from_release_archive(
 ) -> str:
     """Download and extract the official standalone uv archive directly without PowerShell/sh."""
     url = f"https://github.com/astral-sh/uv/releases/latest/download/{asset_name}"
+    logger.debug("Downloading uv release archive from %s into %s", url, destination)
     exe_name = _uv_executable_name()
     uvx_name = "uvx.exe" if sys.platform == "win32" else "uvx"
 
@@ -362,6 +366,7 @@ def install_uv(
         return existing
     destination = uv_directory(custom_directory)
     destination.mkdir(parents=True, exist_ok=True)
+    logger.info("Installing app-managed uv into %s", destination)
 
     asset_name = _uv_release_asset_name()
     if asset_name is not None:
