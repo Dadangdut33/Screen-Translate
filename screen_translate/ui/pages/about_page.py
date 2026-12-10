@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlparse
 
-from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, QUrl, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, QUrl, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QAction, QDesktopServices
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -1109,6 +1109,16 @@ class AboutPage(QWidget):
         self._update_status.setText(message)
         self._upgrade_console.append_line(message)
 
+    def _quit_application(self) -> None:
+        """Close workers, tray, and auxiliary windows cleanly before exiting Qt."""
+        main_win = getattr(self.controller, "main_window", None) if self.controller is not None else None
+        if main_win is not None and hasattr(main_win, "_quit_app"):
+            main_win._quit_app()
+            return
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
     @pyqtSlot(bool, str, bool)
     def _on_upgrade_finished(self, ok: bool, message: str, needs_exit_to_apply: bool) -> None:
         self._upgrade_worker_running = False
@@ -1126,9 +1136,7 @@ class AboutPage(QWidget):
                 position=InfoBarPosition.TOP_RIGHT,
                 duration=2500,
             )
-            app = QApplication.instance()
-            if app is not None:
-                app.quit()
+            QTimer.singleShot(150, self._quit_application)
             return
 
         if ok:
@@ -1153,9 +1161,7 @@ class AboutPage(QWidget):
     def _restart_now(self) -> None:
         """Relaunch Screen Translate and quit the current process."""
         if restart_application():
-            app = QApplication.instance()
-            if app is not None:
-                app.quit()
+            self._quit_application()
 
     @pyqtSlot(str)
     def _on_update_check_error(self, error: str) -> None:

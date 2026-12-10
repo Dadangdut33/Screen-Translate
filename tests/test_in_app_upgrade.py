@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 from PyQt6.QtCore import QEvent
 from PyQt6.QtWidgets import QApplication
 
@@ -96,15 +99,23 @@ def test_windows_frozen_installer_and_zip_detection_and_launch(monkeypatch, tmp_
             yield b"MZ\x90\x00"
 
     monkeypatch.setattr(update_check.requests, "get", lambda *a, **kw: nullcontext(_FakeResp()))
-    spawned: list[tuple[list[str], str]] = []
+    spawned: list[tuple[list[str], str, dict[str, object]]] = []
 
-    def fake_popen(cmd, **_kw):
+    def fake_popen(cmd, **kw):
         script_file = cmd[-1]
-        spawned.append((list(cmd), open(script_file, encoding="utf-8").read()))
+        spawned.append((list(cmd), open(script_file, encoding="utf-8-sig").read(), dict(kw)))
         return Mock()
 
     monkeypatch.setattr(update_check.subprocess, "Popen", fake_popen)
 
+    # 1. Preferred PowerShell updater path
+    monkeypatch.setattr(
+        update_check.shutil,
+        "which",
+        lambda name: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        if "powershell" in name.lower()
+        else None,
+    )
     worker = update_check.AppUpgradeWorker("v3.1.0", assets, install_method="Frozen executable")
     outcomes: list[tuple[bool, str, bool]] = []
     worker.signals.finished.connect(lambda ok, msg, ex: outcomes.append((ok, msg, ex)))
@@ -112,10 +123,79 @@ def test_windows_frozen_installer_and_zip_detection_and_launch(monkeypatch, tmp_
 
     assert outcomes and outcomes[0][0] is True and outcomes[0][2] is True
     assert len(spawned) == 1
-    cmd, bat_text = spawned[0]
-    assert cmd[:2] == ["cmd.exe", "/c"]
-    assert cmd[2].endswith("run_installer.bat")
+    cmd, ps_text, kw = spawned[0]
+    assert "powershell" in cmd[0].lower()
+    assert "-WindowStyle" in cmd and "Hidden" in cmd
+    assert cmd[-1].endswith("run_installer.ps1")
+    assert "Start-Process" in ps_text
+    assert "Get-Process -Id" in ps_text
+    assert "screen-translate-Windows-X64-Setup.exe" in ps_text
+    assert kw.get("stdin") == subprocess.DEVNULL
+    assert kw.get("stdout") == subprocess.DEVNULL
+    assert kw.get("stderr") == subprocess.DEVNULL
+    flags = int(kw.get("creationflags", 0))
+    assert not (flags & getattr(subprocess, "DETACHED_PROCESS", 0x8))
+    if sys.platform == "win32":
+        assert flags & subprocess.CREATE_NO_WINDOW
+        assert flags & subprocess.CREATE_NEW_PROCESS_GROUP
+
+    # 2. Fallback cmd.exe batch path when PowerShell is unavailable
+    spawned.clear()
+    outcomes.clear()
+    monkeypatch.setattr(update_check.shutil, "which", lambda _name: None)
+    worker2 = update_check.AppUpgradeWorker("v3.1.0", assets, install_method="Frozen executable")
+    worker2.signals.finished.connect(lambda ok, msg, ex: outcomes.append((ok, msg, ex)))
+    worker2.run()
+
+    assert outcomes and outcomes[0][0] is True and outcomes[0][2] is True
+    cmd2, bat_text, kw2 = spawned[0]
+    assert cmd2[:2] == ["cmd.exe", "/c"]
+    assert cmd2[2].endswith("run_installer.bat")
     assert "screen-translate-Windows-X64-Setup.exe" in bat_text
+    assert "ping -n 2" in bat_text
+    assert "timeout /t" not in bat_text
+    assert not (int(kw2.get("creationflags", 0)) & getattr(subprocess, "DETACHED_PROCESS", 0x8))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only updater execution test")
+def test_windows_updater_script_runs_after_child_exit_and_cleans_staging(tmp_path):
+    """Real Windows execution smoke test: helper waits for PID, runs action, and deletes staging."""
+    import time
+
+    staging_root = tmp_path / "st_live_stage"
+    staging_root.mkdir()
+    marker = tmp_path / "marker.txt"
+
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(0.4)"],
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    ps_body, bat_body = update_check._build_windows_updater_scripts(
+        pid=child.pid,
+        staging_root=staging_root,
+        wait_label="smoke-test",
+        ps_action=f"    Set-Content -LiteralPath {update_check._ps_quote(str(marker))} -Value 'UPDATED' -Encoding UTF8\n",
+        bat_action=f"echo UPDATED > \"{marker}\"\r\n",
+        done_log="Smoke test finished.",
+    )
+    cmd, _script_path = update_check._launch_windows_updater_script(
+        staging_root,
+        ps_body=ps_body,
+        bat_body=bat_body,
+        stem="smoke_updater",
+    )
+    # Wait directly by re-running/polling marker up to 10s
+    deadline = time.monotonic() + 10.0
+    while not marker.is_file() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert marker.is_file()
+    assert "UPDATED" in marker.read_text(encoding="utf-8")
+    # Allow finally cleanup brief moment to finish removing staging_root
+    cleanup_deadline = time.monotonic() + 3.0
+    while staging_root.exists() and time.monotonic() < cleanup_deadline:
+        time.sleep(0.05)
+    assert not staging_root.exists()
+    assert cmd
 
 
 def test_app_upgrade_worker_runs_pip_uv_pipx_and_guards_dirty_git(app, monkeypatch):

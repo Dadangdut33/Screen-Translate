@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import json
+import logging
 import os
 import platform
 import re
@@ -31,6 +32,110 @@ _DEFAULT_OWNER_REPO = "Dadangdut33/Screen-Translate"
 _REPO_GIT_URL = f"https://github.com/{_DEFAULT_OWNER_REPO}.git"
 _COMMITS_API_TEMPLATE = "https://api.github.com/repos/{owner_repo}/commits/{ref}"
 _HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+logger = logging.getLogger(__name__)
+
+
+def _ps_quote(value: str) -> str:
+    """Return a single-quoted PowerShell literal."""
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _windows_updater_creationflags() -> int:
+    """Return detached process-group flags compatible with hidden Win32 consoles."""
+    return int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) | int(
+        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    )
+
+
+def _build_windows_updater_scripts(
+    *,
+    pid: int,
+    staging_root: Path,
+    wait_label: str,
+    ps_action: str,
+    bat_action: str,
+    done_log: str,
+) -> tuple[str, str]:
+    """Build synchronized PowerShell and cmd.exe scripts that wait for *pid*, act, and clean up."""
+    ps_body = (
+        "$ErrorActionPreference = 'Stop'\n"
+        "$logFile = Join-Path $env:TEMP 'screen-translate-updater.log'\n"
+        "function Write-Log([string]$msg) {\n"
+        "    Add-Content -LiteralPath $logFile -Value \"$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $msg\" -Encoding UTF8 -ErrorAction SilentlyContinue\n"
+        "}\n"
+        "try {\n"
+        f"    Write-Log {_ps_quote(f'Waiting for Screen Translate PID {pid} ({wait_label})')}\n"
+        "    for ($i = 0; $i -lt 60; $i++) {\n"
+        f"        if (-not (Get-Process -Id {pid} -ErrorAction SilentlyContinue)) {{ break }}\n"
+        "        Start-Sleep -Milliseconds 500\n"
+        "    }\n"
+        "    Start-Sleep -Milliseconds 500\n"
+        f"{ps_action}"
+        f"    Write-Log {_ps_quote(done_log)}\n"
+        "} catch {\n"
+        "    Write-Log \"ERROR: $_\"\n"
+        "} finally {\n"
+        "    Set-Location -LiteralPath $env:TEMP\n"
+        f"    Remove-Item -LiteralPath {_ps_quote(str(staging_root))} -Recurse -Force -ErrorAction SilentlyContinue\n"
+        "}\n"
+    )
+    bat_body = (
+        "@echo off\r\n"
+        "set tries=0\r\n"
+        ":wait\r\n"
+        f"tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\n"
+        "if errorlevel 1 goto run\r\n"
+        "set /a tries+=1\r\n"
+        "if %tries% GEQ 60 goto run\r\n"
+        "ping -n 2 127.0.0.1 >NUL\r\n"
+        "goto wait\r\n"
+        ":run\r\n"
+        f"{bat_action}"
+        "cd /d \"%TEMP%\"\r\n"
+        f"rmdir /S /Q \"{staging_root}\"\r\n"
+    )
+    return ps_body, bat_body
+
+
+def _launch_windows_updater_script(
+    staging_root: Path,
+    *,
+    ps_body: str,
+    bat_body: str,
+    stem: str,
+) -> tuple[list[str], Path]:
+    """Write and spawn the hidden Windows updater helper outside the app directory."""
+    ps = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+    if ps:
+        script_path = staging_root / f"{stem}.ps1"
+        script_path.write_text(ps_body, encoding="utf-8-sig")
+        cmd = [
+            ps,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            str(script_path),
+        ]
+    else:
+        script_path = staging_root / f"{stem}.bat"
+        script_path.write_text(bat_body, encoding="utf-8")
+        cmd = ["cmd.exe", "/c", str(script_path)]
+
+    logger.info("Launching Windows updater helper: %s", script_path.name)
+    subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        cwd=tempfile.gettempdir(),
+        creationflags=_windows_updater_creationflags(),
+        close_fds=True,
+    )
+    return cmd, script_path
 
 
 @dataclass(frozen=True)
@@ -492,7 +597,7 @@ class AppUpgradeWorker(QRunnable):
         if rc != 0:
             raise RuntimeError("\n".join(tail[-5:]) or f"Command exited with status {rc}.")
 
-    def _upgrade_frozen(self) -> None:
+    def _upgrade_frozen(self) -> str:
         asset = select_release_asset(self.assets, "Frozen executable")
         if asset is None:
             raise RuntimeError(
@@ -504,6 +609,7 @@ class AppUpgradeWorker(QRunnable):
         extract_dir = staging_root / "extracted"
         extract_dir.mkdir(parents=True, exist_ok=True)
 
+        logger.info("Downloading release asset for upgrade: %s", asset_name)
         self.signals.progress.emit(f"Downloading {asset_name}…")
         with requests.get(download_url, stream=True, timeout=(15, 60), allow_redirects=True) as resp:
             resp.raise_for_status()
@@ -512,6 +618,8 @@ class AppUpgradeWorker(QRunnable):
             last_report = 0.0
             with archive_path.open("wb") as out:
                 for chunk in resp.iter_content(256 * 1024):
+                    if not chunk:
+                        continue
                     out.write(chunk)
                     downloaded += len(chunk)
                     now = time.monotonic()
@@ -526,28 +634,39 @@ class AppUpgradeWorker(QRunnable):
                         else:
                             self.signals.progress.emit(f"Downloading {asset_name}… {downloaded / (1024 * 1024):.1f} MB")
 
+        if not archive_path.is_file() or archive_path.stat().st_size == 0:
+            raise RuntimeError(f"Downloaded asset '{asset_name}' is empty. Please retry.")
+        logger.info(
+            "Downloaded release asset %s (%d bytes)",
+            asset_name,
+            archive_path.stat().st_size,
+        )
+
         current_exe = Path(sys.executable).resolve()
         pid = os.getpid()
 
         if sys.platform == "win32" and asset_name.lower().endswith(".exe"):
-            script_path = staging_root / "run_installer.bat"
-            script = (
-                "@echo off\r\n"
-                ":wait\r\n"
-                f"tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\n"
-                "if not errorlevel 1 (timeout /t 1 /nobreak >NUL & goto wait)\r\n"
-                f"start /wait \"\" \"{archive_path}\"\r\n"
-                f"rmdir /S /Q \"{staging_root}\"\r\n"
+            ps_action = (
+                f"    Write-Log {_ps_quote(f'Launching installer: {archive_path.name}')}\n"
+                f"    Start-Process -FilePath {_ps_quote(str(archive_path))} -WorkingDirectory {_ps_quote(str(staging_root))} -Wait\n"
             )
-            script_path.write_text(script, encoding="utf-8")
+            bat_action = f"start /wait \"\" \"{archive_path}\"\r\n"
+            ps_body, bat_body = _build_windows_updater_scripts(
+                pid=pid,
+                staging_root=staging_root,
+                wait_label=archive_path.name,
+                ps_action=ps_action,
+                bat_action=bat_action,
+                done_log="Installer process finished.",
+            )
             self.signals.progress.emit(f"Launching installer {asset_name} and closing app…")
-            subprocess.Popen(
-                ["cmd.exe", "/c", str(script_path)],
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                | getattr(subprocess, "DETACHED_PROCESS", 0),
-                close_fds=True,
+            _launch_windows_updater_script(
+                staging_root,
+                ps_body=ps_body,
+                bat_body=bat_body,
+                stem="run_installer",
             )
-            return
+            return "installer"
 
         self.signals.progress.emit("Extracting release archive…")
         lower_asset = asset_name.lower()
@@ -571,39 +690,53 @@ class AppUpgradeWorker(QRunnable):
                 raise RuntimeError("Extracted archive did not contain screen-translate.exe.")
             is_onedir_new = (new_exe.parent / "_internal").is_dir()
             is_onedir_cur = (current_exe.parent / "_internal").is_dir()
-            script_path = staging_root / "apply_update.bat"
             if is_onedir_new and is_onedir_cur:
                 src_dir = new_exe.parent
                 dst_dir = current_exe.parent
                 relaunch = dst_dir / "screen-translate.exe"
-                script = (
-                    "@echo off\r\n"
-                    f":wait\r\n"
-                    f"tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\n"
-                    f"if not errorlevel 1 (timeout /t 1 /nobreak >NUL & goto wait)\r\n"
-                    f"robocopy \"{src_dir}\" \"{dst_dir}\" /E /MIR /NFL /NDL /NJH /NJS /NC /NS >NUL\r\n"
+                ps_apply = (
+                    f"    & robocopy {_ps_quote(str(src_dir))} {_ps_quote(str(dst_dir))} /E /MIR /R:5 /W:1 /NFL /NDL /NJH /NJS /NC /NS | Out-Null\n"
+                    "    if ($LASTEXITCODE -ge 8) { throw \"robocopy failed with exit code $LASTEXITCODE\" }\n"
+                    f"    Start-Process -FilePath {_ps_quote(str(relaunch))} -WorkingDirectory {_ps_quote(str(dst_dir))}\n"
+                )
+                bat_apply = (
+                    f"robocopy \"{src_dir}\" \"{dst_dir}\" /E /MIR /R:5 /W:1 /NFL /NDL /NJH /NJS /NC /NS >NUL\r\n"
                     f"start \"\" \"{relaunch}\"\r\n"
-                    f"rmdir /S /Q \"{staging_root}\"\r\n"
                 )
             else:
-                script = (
-                    "@echo off\r\n"
-                    f":wait\r\n"
-                    f"tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\n"
-                    f"if not errorlevel 1 (timeout /t 1 /nobreak >NUL & goto wait)\r\n"
+                ps_apply = (
+                    "    for ($r = 0; $r -lt 5; $r++) {\n"
+                    "        try {\n"
+                    f"            Copy-Item -LiteralPath {_ps_quote(str(new_exe))} -Destination {_ps_quote(str(current_exe))} -Force\n"
+                    "            break\n"
+                    "        } catch {\n"
+                    "            if ($r -eq 4) { throw }\n"
+                    "            Start-Sleep -Milliseconds 500\n"
+                    "        }\n"
+                    "    }\n"
+                    f"    Start-Process -FilePath {_ps_quote(str(current_exe))} -WorkingDirectory {_ps_quote(str(current_exe.parent))}\n"
+                )
+                bat_apply = (
                     f"copy /Y \"{new_exe}\" \"{current_exe}\" >NUL\r\n"
                     f"start \"\" \"{current_exe}\"\r\n"
-                    f"rmdir /S /Q \"{staging_root}\"\r\n"
                 )
-            script_path.write_text(script, encoding="utf-8")
-            self.signals.progress.emit("Launching updater script and closing app to apply update…")
-            subprocess.Popen(
-                ["cmd.exe", "/c", str(script_path)],
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                | getattr(subprocess, "DETACHED_PROCESS", 0),
-                close_fds=True,
+
+            ps_body, bat_body = _build_windows_updater_scripts(
+                pid=pid,
+                staging_root=staging_root,
+                wait_label="portable update",
+                ps_action=ps_apply,
+                bat_action=bat_apply,
+                done_log="Portable update applied and relaunched.",
             )
-            return
+            self.signals.progress.emit("Launching updater script and closing app to apply update…")
+            _launch_windows_updater_script(
+                staging_root,
+                ps_body=ps_body,
+                bat_body=bat_body,
+                stem="apply_update",
+            )
+            return "archive"
 
         # macOS (.app bundle) or Linux (--onedir / --onefile)
         if sys.platform == "darwin":
@@ -653,18 +786,20 @@ class AppUpgradeWorker(QRunnable):
         script_path.chmod(0o755)
         self.signals.progress.emit("Launching updater script and closing app to apply update…")
         subprocess.Popen(["/bin/sh", str(script_path)], start_new_session=True, close_fds=True)
+        return "archive"
 
     @pyqtSlot()
     def run(self) -> None:
         try:
             method = self.install_method
             if method == "Frozen executable":
-                self._upgrade_frozen()
-                self.signals.finished.emit(
-                    True,
-                    f"Update {self.latest_version} staged. Screen Translate will close and relaunch automatically.",
-                    True,
+                kind = self._upgrade_frozen()
+                msg = (
+                    f"Installer for {self.latest_version} is launching. Screen Translate will close now."
+                    if kind == "installer"
+                    else f"Update {self.latest_version} staged. Screen Translate will close and relaunch automatically."
                 )
+                self.signals.finished.emit(True, msg, True)
                 return
 
             if method == "Source checkout / editable install":
