@@ -22,7 +22,7 @@ STL a.k.a **Screen Translate** is a cross-platform desktop OCR and translation a
 Inspired by software such as Visual Novel Reader (VNR), [Visual Novel OCR](https://github.com/leminhyen2/Visual-Novel-OCR), and [QTranslate](https://quest-app.appspot.com/). Also available to download at [SourceForge](https://sourceforge.net/projects/screen-translate/).
 
 <p align="center">
-    <a href="https://sourceforge.net/projects/screen-translate/"><img width="125px" alt="OSS Rising Star" src="https://sourceforge.net/cdn/syndication/badge_img/3437888/oss-rising-star-white?achievement=oss-rising-star"></a>
+    <a href="https://sourceforge.net/projects/screen-translate/"><img width="125px" alt="OSS Rising Star" src="https://sourceforge.net/cdn/syndication/badge_img/3437888/oss-community-choice-white?achievement=oss-community-choice"></a>
 </p>
 
 <h1>Jump to</h1>
