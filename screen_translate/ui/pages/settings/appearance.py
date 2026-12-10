@@ -16,7 +16,7 @@ from qfluentwidgets import (
     InfoBarPosition,
     PushButton,
     Theme,
-    qconfig,
+    setTheme,
 )
 
 from screen_translate.ui.widgets import (
@@ -35,12 +35,6 @@ _THEME_OPTIONS: list[str] = ["Dark", "Light"]
 logger = logging.getLogger(__name__)
 
 
-def _is_theme_current(theme: str) -> bool:
-    """Return whether the selected theme already matches the live app theme."""
-    target_theme = Theme.DARK if theme == "Dark" else Theme.LIGHT
-    return qconfig.theme == target_theme
-
-
 def _is_fusion_style_current(dialog: SettingsPage) -> bool:
     """Return whether the selected Fusion base-style preference matches the live app."""
     app = QApplication.instance()
@@ -53,9 +47,19 @@ def _is_fusion_style_current(dialog: SettingsPage) -> bool:
     return bool(current) == expected
 
 
-def _needs_restart(dialog: SettingsPage, theme: str) -> bool:
-    """Return whether the current appearance settings differ from the live app state."""
-    return (not _is_theme_current(theme)) or (not _is_fusion_style_current(dialog))
+def _needs_restart(dialog: SettingsPage, _theme: str = "") -> bool:
+    """Return whether changing the Qt base style still requires an app restart."""
+    return not _is_fusion_style_current(dialog)
+
+
+def apply_live_theme(theme: str) -> None:
+    """Apply ``Dark`` or ``Light`` theme immediately across all windows and icons."""
+    target_theme = Theme.DARK if str(theme).strip().title() == "Dark" else Theme.LIGHT
+    setTheme(target_theme, save=False, lazy=False)
+    for top in QApplication.topLevelWidgets():
+        top.update()
+        for child in top.findChildren(QWidget):
+            child.update()
 
 
 def _update_theme_restart_notice(dialog: SettingsPage, theme: str) -> None:
@@ -98,8 +102,9 @@ def _restart_application(dialog: SettingsPage) -> None:
 
 
 def on_theme_changed(dialog: SettingsPage, theme: str) -> None:
-    """Persist the selected theme."""
+    """Persist the selected theme and apply it immediately without restarting."""
     dialog.s.set("theme", theme)
+    apply_live_theme(theme)
     _update_theme_restart_notice(dialog, theme)
 
 
@@ -179,7 +184,7 @@ def build_appearance_page(dialog: SettingsPage) -> QWidget:
     dialog._theme_restart_notice = InfoBar(
         InfoBarIcon.WARNING,
         "Restart Required",
-        "Restart the app to apply the selected appearance settings.",
+        "Restart the app to apply the Fusion base style change.",
         duration=-1,
         position=InfoBarPosition.NONE,
         parent=w,

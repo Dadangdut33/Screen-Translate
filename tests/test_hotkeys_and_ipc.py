@@ -320,7 +320,9 @@ def test_snip_menu_editor_customizes_and_persists_items(app, monkeypatch, tmp_pa
 
     dlg = SnipMenuEditorDialog(ctrl)
     try:
-        initial = dlg.table.rowCount()
+        initial_items = len(hotkeys.load_snip_menu_items(settings))
+        initial_rows = dlg.table.rowCount()
+        assert initial_rows == initial_items + 1  # includes Row 2 divider
         assert dlg.table.columnWidth(0) == 30
         assert dlg.table.columnWidth(2) >= 56
         icon_wrap = dlg.table.cellWidget(0, 2)
@@ -330,16 +332,16 @@ def test_snip_menu_editor_customizes_and_persists_items(app, monkeypatch, tmp_pa
 
         # Canceling Add dialog does not add a row
         dlg._add_item()
-        assert dlg.table.rowCount() == initial
+        assert dlg.table.rowCount() == initial_rows
 
-        # Accepting Add dialog adds the configured item
+        # Accepting Add dialog adds the configured item into its row group
         add_accept[0] = True
         dlg._add_item()
-        assert dlg.table.rowCount() == initial + 1
+        assert dlg.table.rowCount() == initial_rows + 1
         dlg._save_and_accept()
         saved = hotkeys.load_snip_menu_items(settings)
-        assert len(saved) == initial + 1
-        assert saved[-1]["action"] == "grab_result"
+        assert len(saved) == initial_items + 1
+        assert any(it["action"] == "grab_result" and it["row"] == 1 for it in saved)
     finally:
         dlg.close()
         dlg.deleteLater()
@@ -360,7 +362,7 @@ def test_snip_menu_editor_customizes_and_persists_items(app, monkeypatch, tmp_pa
         ts = menu_item_dlg.result_task_settings()
         assert ts["override_after_capture"] is True
 
-        before = widget.table.rowCount()
+        before_items = len(hotkeys.load_snip_menu_items(settings))
         assert widget.table.columnCount() == 10
         widget.resize(450, 420)
         widget.show()
@@ -372,42 +374,54 @@ def test_snip_menu_editor_customizes_and_persists_items(app, monkeypatch, tmp_pa
         app.processEvents()
         assert widget.table.scrollDelagate.hScrollBar.maximum() == 0
 
-        # Row 2 Quick Controls appear right inside the table and grabber reorder persists
+        # Row 2 Quick Controls appear right inside the table with a Row 2 divider, and grabber reorder persists
         assert any(item["action"] == "swap_languages" and item["row"] == 2 for item in hotkeys.load_snip_menu_items(settings))
+        assert 2 in widget._divider_row_num.values()
         first_action = hotkeys.load_snip_menu_items(settings)[0]["action"]
         assert widget.move_row(0, 2) is True
         assert hotkeys.load_snip_menu_items(settings)[2]["action"] == first_action
         assert widget.move_row(2, 0) is True
 
-        # Assigning rows 1..7 persists cleanly and max-rows selector is removed
+        # Assigning rows 1..7 adds a Row 7 divider & automatically moves the item into Row 7,
+        # and changing it back to Row 1 automatically moves it back and removes the Row 7 divider.
         assert not hasattr(widget, "cb_max_rows")
         row_combo = widget.table.cellWidget(0, 5)
         assert row_combo.count() == 7
         row_combo.setCurrentIndex(row_combo.findData(7))
-        assert hotkeys.load_snip_menu_items(settings)[0]["row"] == 7
-        row_combo.setCurrentIndex(row_combo.findData(1))
+        saved_after_move_7 = hotkeys.load_snip_menu_items(settings)
+        assert saved_after_move_7[-1]["action"] == first_action
+        assert saved_after_move_7[-1]["row"] == 7
+        assert 7 in widget._divider_row_num.values()
+
+        moved_table_row = widget._item_idx_to_table_row[len(saved_after_move_7) - 1]
+        moved_row_combo = widget.table.cellWidget(moved_table_row, 5)
+        moved_row_combo.setCurrentIndex(moved_row_combo.findData(1))
+        saved_after_move_1 = hotkeys.load_snip_menu_items(settings)
+        assert 7 not in widget._divider_row_num.values()
+        assert any(it["action"] == first_action and it["row"] == 1 for it in saved_after_move_1)
 
         widget._add_item()
-        assert len(hotkeys.load_snip_menu_items(settings)) == before + 1
+        assert len(hotkeys.load_snip_menu_items(settings)) == before_items + 1
+        added_table_row = widget.table.currentRow()
 
         # Inline delete confirmation: cancel keeps item, confirm removes it
         monkeypatch.setattr(snip_menu_settings, "confirm_action", Mock(return_value=False))
-        widget.table.cellWidget(before, 9).click()
-        assert len(hotkeys.load_snip_menu_items(settings)) == before + 1
+        widget.table.cellWidget(added_table_row, 9).click()
+        assert len(hotkeys.load_snip_menu_items(settings)) == before_items + 1
         monkeypatch.setattr(snip_menu_settings, "confirm_action", Mock(return_value=True))
-        widget.table.cellWidget(before, 9).click()
-        assert len(hotkeys.load_snip_menu_items(settings)) == before
+        widget.table.cellWidget(added_table_row, 9).click()
+        assert len(hotkeys.load_snip_menu_items(settings)) == before_items
 
         # Duplicate confirmation: cancel keeps count, confirm duplicates row
         widget.table.selectRow(0)
         monkeypatch.setattr(snip_menu_settings, "confirm_action", Mock(return_value=False))
         widget.btn_duplicate.click()
-        assert len(hotkeys.load_snip_menu_items(settings)) == before
+        assert len(hotkeys.load_snip_menu_items(settings)) == before_items
         monkeypatch.setattr(snip_menu_settings, "confirm_action", Mock(return_value=True))
         widget.btn_duplicate.click()
-        assert len(hotkeys.load_snip_menu_items(settings)) == before + 1
+        assert len(hotkeys.load_snip_menu_items(settings)) == before_items + 1
         widget.table.cellWidget(1, 9).click()
-        assert len(hotkeys.load_snip_menu_items(settings)) == before
+        assert len(hotkeys.load_snip_menu_items(settings)) == before_items
 
         # Button / icon / text color dialog & adaptive contrast presets
         from screen_translate.ui.pages.settings.snip_menu import SnipItemStyleDialog
@@ -446,10 +460,10 @@ def test_snip_menu_editor_customizes_and_persists_items(app, monkeypatch, tmp_pa
 
         # Canceling reset modal keeps custom item; accepting restores defaults
         widget._add_item()
-        assert len(hotkeys.load_snip_menu_items(settings)) == before + 1
+        assert len(hotkeys.load_snip_menu_items(settings)) == before_items + 1
         monkeypatch.setattr(snip_menu_settings, "confirm_reset_defaults", Mock(return_value=False))
         widget.btn_reset.click()
-        assert len(hotkeys.load_snip_menu_items(settings)) == before + 1
+        assert len(hotkeys.load_snip_menu_items(settings)) == before_items + 1
         monkeypatch.setattr(snip_menu_settings, "confirm_reset_defaults", Mock(return_value=True))
         widget.btn_reset.click()
         assert len(hotkeys.load_snip_menu_items(settings)) == len(hotkeys.default_snip_menu_items())

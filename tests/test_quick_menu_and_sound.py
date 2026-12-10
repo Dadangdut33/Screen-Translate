@@ -459,3 +459,73 @@ def test_default_quick_menu_row2_order_and_capture_click_through_and_table_hover
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         app.processEvents()
 
+
+def test_dynamic_icons_and_live_theme_switch_without_restart(app, monkeypatch, tmp_path):
+    from qfluentwidgets import Theme, qconfig, setTheme
+
+    from screen_translate.ui.pages.settings import appearance as appearance_settings
+    from screen_translate.ui.widgets.icons import load_qta_icon
+
+    def _avg_opaque_luminance(icon_obj) -> float:
+        img = icon_obj.pixmap(24, 24).toImage()
+        vals: list[float] = []
+        for y in range(img.height()):
+            for x in range(img.width()):
+                c = img.pixelColor(x, y)
+                if c.alpha() >= 180:
+                    vals.append(0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue())
+        assert vals, "Expected opaque pixels in rendered QtAwesome icon"
+        return sum(vals) / len(vals)
+
+    # 1. Single load_qta_icon instance adapts dynamically between Dark and Light themes
+    setTheme(Theme.DARK, save=False)
+    terminal_icon = load_qta_icon("mdi6.console")
+    dark_lum = _avg_opaque_luminance(terminal_icon)
+    assert dark_lum > 180.0
+
+    setTheme(Theme.LIGHT, save=False)
+    light_lum = _avg_opaque_luminance(terminal_icon)
+    assert light_lum < 80.0
+
+    # 2. Appearance Settings applies theme live without showing Restart Required
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
+    monkeypatch.setattr(OCRController, "refresh", lambda self, _eng: None)
+    monkeypatch.setattr(OCRController, "ensure_versions_loaded", lambda self, _eng: None)
+    setTheme(Theme.DARK, save=False)
+    settings = SettingsManager()
+    settings.set("theme", "Dark")
+    settings.set("use_fusion_base_style", False)
+    app.setProperty("useFusionBaseStyle", False)
+
+    ctrl = AppController(settings)
+    page = SettingsPage(ctrl)
+    try:
+        page.open_page("Appearance")
+        app.processEvents()
+        assert page._theme_restart_notice.isHidden() is True
+
+        idx_light = page._cb_theme.findText("Light")
+        assert idx_light >= 0
+        page._cb_theme.setCurrentIndex(idx_light)
+        app.processEvents()
+
+        assert settings.get("theme") == "Light"
+        assert qconfig.theme == Theme.LIGHT
+        assert appearance_settings._needs_restart(page, "Light") is False
+        assert page._theme_restart_notice.isHidden() is True
+
+        # Only toggling Fusion base style triggers the restart notice
+        appearance_settings.on_fusion_base_style_changed(page, True)
+        assert appearance_settings._needs_restart(page, "Light") is True
+        assert page._theme_restart_notice.isHidden() is False
+    finally:
+        setTheme(Theme.DARK, save=False)
+        QThreadPool.globalInstance().waitForDone(3000)
+        page.close()
+        page.deleteLater()
+        ctrl.ocr._closed = True
+        ctrl.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+

@@ -5,17 +5,19 @@ from __future__ import annotations
 import copy
 from typing import Any
 
-from PyQt6.QtCore import QEvent, QObject, QSize, Qt
-from PyQt6.QtGui import QColor, QIcon, QMouseEvent, QPainter, QPixmap
+from PyQt6.QtCore import QEvent, QObject, QRect, QSize, Qt
+from PyQt6.QtGui import QColor, QIcon, QMouseEvent, QPainter, QPaintEvent, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QColorDialog,
     QDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QSizePolicy,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -289,13 +291,19 @@ class _RowDragHandle(QLabel):
         self.setFixedSize(26, 34)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self.setToolTip("Drag to reorder position")
-        self.setPixmap(load_qta_icon("mdi6.drag-vertical").pixmap(16, 16))
+        self._icon = load_qta_icon("mdi6.drag-vertical")
 
-    def _current_row(self) -> int | None:
+    def paintEvent(self, _event: QPaintEvent | None) -> None:  # type: ignore[override]
+        painter = QPainter(self)
+        rect = QRect((self.width() - 16) // 2, (self.height() - 16) // 2, 16, 16)
+        self._icon.paint(painter, rect)
+        painter.end()
+
+    def _current_item_index(self) -> int | None:
         table = self._editor.table
         for row in range(table.rowCount()):
             if table.cellWidget(row, 0) is self:
-                return row
+                return self._editor._item_index_for_table_row(row)
         return None
 
     def _target_row_for_event(self, event: QMouseEvent) -> int | None:
@@ -313,14 +321,15 @@ class _RowDragHandle(QLabel):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
         if event.button() == Qt.MouseButton.LeftButton:
-            row = self._current_row()
-            if row is not None:
-                self._drag_start_row = row
-                self._last_hover_row = row
-                self._editor.table.selectRow(row)
-                self.setCursor(Qt.CursorShape.ClosedHandCursor)
-                event.accept()
-                return
+            table = self._editor.table
+            for r in range(table.rowCount()):
+                if table.cellWidget(r, 0) is self:
+                    self._drag_start_row = r
+                    self._last_hover_row = r
+                    table.selectRow(r)
+                    self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                    event.accept()
+                    return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
@@ -335,13 +344,20 @@ class _RowDragHandle(QLabel):
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
         if self._drag_start_row is not None and event.button() == Qt.MouseButton.LeftButton:
-            src_row = self._drag_start_row
-            target = self._target_row_for_event(event)
+            src_table_row = self._drag_start_row
+            target_table_row = self._target_row_for_event(event)
             self._drag_start_row = None
             self._last_hover_row = None
             self.setCursor(Qt.CursorShape.OpenHandCursor)
-            if target is not None and target != src_row:
-                self._editor.move_row(src_row, target)
+            src_item_idx = self._editor._item_index_for_table_row(src_table_row)
+            if src_item_idx is not None and target_table_row is not None and target_table_row != src_table_row:
+                target_item_idx = self._editor._item_index_for_table_row(target_table_row)
+                if target_item_idx is not None:
+                    self._editor.move_row(src_item_idx, target_item_idx)
+                else:
+                    div_row_num = self._editor._divider_row_num_for_table_row(target_table_row)
+                    if div_row_num is not None:
+                        self._editor.move_item_to_menu_row(src_item_idx, div_row_num)
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -362,6 +378,9 @@ class SnipMenuEditorWidget(QWidget):
         self.s = controller.settings
         self._auto_save = auto_save
         self._loading = False
+        self._table_row_to_item_idx: dict[int, int] = {}
+        self._item_idx_to_table_row: dict[int, int] = {}
+        self._divider_row_num: dict[int, int] = {}
         self._items = load_snip_menu_items(self.s)
 
         self._build_ui()
@@ -465,7 +484,7 @@ class SnipMenuEditorWidget(QWidget):
         self.table.setMinimumHeight(320)
         self.table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.table.itemSelectionChanged.connect(self._sync_toolbar_buttons)
-        self.table.cellDoubleClicked.connect(lambda row, _col: self.edit_item_at(row))
+        self.table.cellDoubleClicked.connect(self._on_table_cell_double_clicked)
         self.table.viewport().installEventFilter(self)
         layout.addWidget(self.table, 1)
 
@@ -510,6 +529,73 @@ class SnipMenuEditorWidget(QWidget):
             self.table.setColumnWidth(3, min_label + label_extra)
             self.table.setColumnWidth(4, min_action + action_extra)
 
+    def _item_index_for_table_row(self, table_row: int) -> int | None:
+        return self._table_row_to_item_idx.get(table_row)
+
+    def _divider_row_num_for_table_row(self, table_row: int) -> int | None:
+        return self._divider_row_num.get(table_row)
+
+    def _current_item_index(self) -> int | None:
+        return self._item_index_for_table_row(self.table.currentRow())
+
+    def _on_table_cell_double_clicked(self, table_row: int, _col: int) -> None:
+        item_idx = self._item_index_for_table_row(table_row)
+        if item_idx is not None:
+            self.edit_item_at(item_idx)
+
+    def _sort_items_by_row(self, track_item: dict[str, Any] | None = None) -> int:
+        self._items.sort(key=lambda it: normalize_snip_menu_row(it.get("row", 1)))
+        if track_item is not None:
+            for idx, it in enumerate(self._items):
+                if it is track_item:
+                    return idx
+        return 0
+
+    def _append_row_divider(self, row_num: int) -> int:
+        table_row = self.table.rowCount()
+        self.table.insertRow(table_row)
+        self.table.setRowHeight(table_row, 28)
+        self.table.setSpan(table_row, 0, 1, self.table.columnCount())
+
+        placeholder = QTableWidgetItem()
+        placeholder.setFlags(Qt.ItemFlag.NoItemFlags)
+        self.table.setItem(table_row, 0, placeholder)
+
+        dark = isDarkTheme()
+        line_color = "rgba(255, 255, 255, 28)" if dark else "rgba(0, 0, 0, 26)"
+        pill_bg = "rgba(255, 255, 255, 0.08)" if dark else "rgba(0, 0, 0, 0.06)"
+        pill_fg = "#d4d4d8" if dark else "#3f3f46"
+
+        divider = QWidget(self.table)
+        divider.setObjectName("snip_menu_row_divider")
+        divider.setProperty("dividerRowNum", row_num)
+        dl = QHBoxLayout(divider)
+        dl.setContentsMargins(8, 2, 8, 2)
+        dl.setSpacing(8)
+
+        left_line = QFrame(divider)
+        left_line.setFrameShape(QFrame.Shape.HLine)
+        left_line.setFixedHeight(1)
+        left_line.setStyleSheet(f"background-color: {line_color}; border: none;")
+
+        badge = QLabel(f"Row {row_num}", divider)
+        badge.setStyleSheet(
+            f"background-color: {pill_bg}; color: {pill_fg}; "
+            "border-radius: 8px; padding: 1px 10px; font-size: 11px; font-weight: 600;"
+        )
+
+        right_line = QFrame(divider)
+        right_line.setFrameShape(QFrame.Shape.HLine)
+        right_line.setFixedHeight(1)
+        right_line.setStyleSheet(f"background-color: {line_color}; border: none;")
+
+        dl.addWidget(left_line, 1)
+        dl.addWidget(badge)
+        dl.addWidget(right_line, 1)
+        self.table.setCellWidget(table_row, 0, divider)
+        self._divider_row_num[table_row] = row_num
+        return table_row
+
     def reload_from_settings(self, *, select_row: int = 0) -> None:
         self._items = load_snip_menu_items(self.s)
         self._populate_table(select_row=select_row)
@@ -517,26 +603,45 @@ class SnipMenuEditorWidget(QWidget):
     def _populate_table(self, select_row: int = 0) -> None:
         self._loading = True
         try:
+            tracked = self._items[select_row] if 0 <= select_row < len(self._items) else None
+            target_item_idx = self._sort_items_by_row(track_item=tracked)
+            self._table_row_to_item_idx.clear()
+            self._item_idx_to_table_row.clear()
+            self._divider_row_num.clear()
             self.table.setRowCount(0)
-            for item in self._items:
-                self._append_row(item)
-            if self.table.rowCount() > 0:
-                self.table.selectRow(max(0, min(self.table.rowCount() - 1, select_row)))
+
+            distinct_rows = {normalize_snip_menu_row(it.get("row", 1)) for it in self._items}
+            show_dividers = len(distinct_rows) > 1 or (distinct_rows and min(distinct_rows) > 1)
+            prev_menu_row: int | None = None
+            for item_idx, item in enumerate(self._items):
+                cur_menu_row = normalize_snip_menu_row(item.get("row", 1))
+                if show_dividers and (
+                    (prev_menu_row is None and cur_menu_row > 1)
+                    or (prev_menu_row is not None and cur_menu_row > prev_menu_row)
+                ):
+                    self._append_row_divider(cur_menu_row)
+                prev_menu_row = cur_menu_row
+                table_row = self._append_row(item, item_idx=item_idx)
+                self._table_row_to_item_idx[table_row] = item_idx
+                self._item_idx_to_table_row[item_idx] = table_row
+
+            if self._items and target_item_idx in self._item_idx_to_table_row:
+                self.table.selectRow(self._item_idx_to_table_row[target_item_idx])
         finally:
             self._loading = False
         self._sync_toolbar_buttons()
         self._update_column_widths()
 
     def _sync_toolbar_buttons(self) -> None:
-        row = self.table.currentRow()
-        has_sel = 0 <= row < len(self._items)
+        item_idx = self._current_item_index()
+        has_sel = item_idx is not None and 0 <= item_idx < len(self._items)
         self.btn_remove.setEnabled(has_sel and len(self._items) > 1)
         self.btn_edit_item.setEnabled(has_sel)
         self.btn_duplicate.setEnabled(has_sel)
-        self.btn_up.setEnabled(has_sel and row > 0)
-        self.btn_down.setEnabled(has_sel and row < len(self._items) - 1)
+        self.btn_up.setEnabled(has_sel and item_idx is not None and item_idx > 0)
+        self.btn_down.setEnabled(has_sel and item_idx is not None and item_idx < len(self._items) - 1)
 
-    def _append_row(self, entry: dict[str, Any]) -> None:
+    def _append_row(self, entry: dict[str, Any], *, item_idx: int) -> int:
         row = self.table.rowCount()
         self.table.insertRow(row)
         self.table.setRowHeight(row, 46)
@@ -595,7 +700,7 @@ class SnipMenuEditorWidget(QWidget):
             cb_row.addItem(f"Row {r_num}", userData=r_num)
         row_val = normalize_snip_menu_row(entry.get("row", 1))
         cb_row.setCurrentIndex(max(0, cb_row.findData(row_val)))
-        cb_row.currentIndexChanged.connect(lambda _i: self._commit_if_auto())
+        cb_row.currentIndexChanged.connect(lambda _i, c=cb_row: self._on_row_combo_changed(c))
         self.table.setCellWidget(row, 5, cb_row)
 
         txt_wrap = QWidget(self.table)
@@ -611,7 +716,7 @@ class SnipMenuEditorWidget(QWidget):
         btn_colors.setProperty("buttonColor", str(entry.get("button_color", "auto") or "auto"))
         btn_colors.setProperty("iconColor", str(entry.get("icon_color", "auto") or "auto"))
         btn_colors.setProperty("textColor", str(entry.get("text_color", "auto") or "auto"))
-        self._refresh_color_button(btn_colors, is_primary=(row == 0))
+        self._refresh_color_button(btn_colors, is_primary=(item_idx == 0))
         btn_colors.clicked.connect(
             lambda _c=False, b=btn_colors, lbl=ed_label, act_c=cb_act, ib=icon_btn: self._edit_item_colors(
                 b, lbl, act_c, ib
@@ -640,6 +745,7 @@ class SnipMenuEditorWidget(QWidget):
             lambda _checked=False, btn=remove_btn: self._remove_row_by_widget(btn)
         )
         self.table.setCellWidget(row, 9, remove_btn)
+        return row
 
     def _refresh_color_button(self, btn: PushButton, *, is_primary: bool = False) -> None:
         btn_color = str(btn.property("buttonColor") or "auto")
@@ -673,10 +779,12 @@ class SnipMenuEditorWidget(QWidget):
         cb_act: ComboBox,
         icon_btn: IconPickerToolButton,
     ) -> None:
-        row_idx = 0
+        item_idx = 0
         for r in range(self.table.rowCount()):
             if self.table.cellWidget(r, 7) is btn_colors:
-                row_idx = r
+                mapped = self._item_index_for_table_row(r)
+                if mapped is not None:
+                    item_idx = mapped
                 break
         pseudo = {
             "label": ed_label.text().strip() or str(cb_act.currentText()),
@@ -686,14 +794,33 @@ class SnipMenuEditorWidget(QWidget):
             "icon_color": str(btn_colors.property("iconColor") or "auto"),
             "text_color": str(btn_colors.property("textColor") or "auto"),
         }
-        dlg = SnipItemStyleDialog(pseudo, is_primary=(row_idx == 0), parent=self)
+        dlg = SnipItemStyleDialog(pseudo, is_primary=(item_idx == 0), parent=self)
         if dlg.exec() == int(QDialog.DialogCode.Accepted):
             b_col, i_col, t_col = dlg.result_colors()
             btn_colors.setProperty("buttonColor", b_col)
             btn_colors.setProperty("iconColor", i_col)
             btn_colors.setProperty("textColor", t_col)
-            self._refresh_color_button(btn_colors, is_primary=(row_idx == 0))
+            self._refresh_color_button(btn_colors, is_primary=(item_idx == 0))
             self._commit_if_auto()
+
+    def _on_row_combo_changed(self, cb_row: ComboBox) -> None:
+        if self._loading:
+            return
+        item_idx: int | None = None
+        for table_row in range(self.table.rowCount()):
+            if self.table.cellWidget(table_row, 5) is cb_row:
+                item_idx = self._item_index_for_table_row(table_row)
+                break
+        if item_idx is None:
+            return
+        self._items = self.collect_items()
+        if not (0 <= item_idx < len(self._items)):
+            return
+        moved_item = self._items[item_idx]
+        moved_item["row"] = normalize_snip_menu_row(cb_row.currentData())
+        new_idx = self._sort_items_by_row(track_item=moved_item)
+        self._populate_table(select_row=new_idx)
+        self._commit_if_auto()
 
     def _on_action_changed(
         self,
@@ -707,38 +834,47 @@ class SnipMenuEditorWidget(QWidget):
         self._commit_if_auto()
 
     def _edit_selected_item(self) -> None:
-        row = self.table.currentRow()
-        if row < 0 and self.table.rowCount() > 0:
-            row = 0
-        self.edit_item_at(row)
+        item_idx = self._current_item_index()
+        if item_idx is None and self._items:
+            item_idx = 0
+        if item_idx is not None:
+            self.edit_item_at(item_idx)
 
     def _edit_item_by_widget(self, label_wrap: QWidget) -> None:
-        for row in range(self.table.rowCount()):
-            if self.table.cellWidget(row, 3) is label_wrap:
-                self.edit_item_at(row)
+        for table_row in range(self.table.rowCount()):
+            if self.table.cellWidget(table_row, 3) is label_wrap:
+                item_idx = self._item_index_for_table_row(table_row)
+                if item_idx is not None:
+                    self.edit_item_at(item_idx)
                 break
 
     def _edit_item_by_workflow_widget(self, btn_wf: QWidget) -> None:
-        for row in range(self.table.rowCount()):
-            if self.table.cellWidget(row, 8) is btn_wf:
-                self.edit_item_at(row)
+        for table_row in range(self.table.rowCount()):
+            if self.table.cellWidget(table_row, 8) is btn_wf:
+                item_idx = self._item_index_for_table_row(table_row)
+                if item_idx is not None:
+                    self.edit_item_at(item_idx)
                 break
 
     def edit_item_at(self, row: int) -> None:
-        """Open the unified item/workflow/colors editor for *row*."""
+        """Open the unified item/workflow/colors editor for item index *row*."""
         self._items = self.collect_items()
         if not (0 <= row < len(self._items)):
             return
         entry = {**self._items[row], "_is_primary": row == 0}
         dlg = HotkeyTaskDialog(self.controller, entry, for_menu_item=True, is_new=False, parent=self)
         if dlg.exec() == int(QDialog.DialogCode.Accepted):
-            self._items[row] = dlg.result_menu_item()
-            self._populate_table(select_row=row)
+            updated = dlg.result_menu_item()
+            self._items[row] = updated
+            new_idx = self._sort_items_by_row(track_item=updated)
+            self._populate_table(select_row=new_idx)
             self._commit_if_auto()
 
     def collect_items(self) -> list[dict[str, Any]]:
         collected: list[dict[str, Any]] = []
         for row in range(self.table.rowCount()):
+            if row not in self._table_row_to_item_idx:
+                continue
             chk_wrap = self.table.cellWidget(row, 1)
             icon_wrap = self.table.cellWidget(row, 2)
             label_wrap = self.table.cellWidget(row, 3)
@@ -800,7 +936,8 @@ class SnipMenuEditorWidget(QWidget):
         new_item = dlg.result_item()
         new_item["id"] = f"custom_{len(self._items)}_{new_item.get('action', 'item')}"
         self._items.append(new_item)
-        self._populate_table(select_row=len(self._items) - 1)
+        new_idx = self._sort_items_by_row(track_item=new_item)
+        self._populate_table(select_row=new_idx)
         self._commit_if_auto()
 
     def _confirm_delete_row(self, row: int) -> bool:
@@ -816,32 +953,33 @@ class SnipMenuEditorWidget(QWidget):
         )
 
     def _remove_row_by_widget(self, button: QWidget) -> None:
-        for row in range(self.table.rowCount()):
-            if self.table.cellWidget(row, 9) is button:
-                if not self._confirm_delete_row(row):
+        for table_row in range(self.table.rowCount()):
+            if self.table.cellWidget(table_row, 9) is button:
+                item_idx = self._item_index_for_table_row(table_row)
+                if item_idx is None or not self._confirm_delete_row(item_idx):
                     return
-                self._items.pop(row)
-                self._populate_table(select_row=min(row, len(self._items) - 1))
+                self._items.pop(item_idx)
+                self._populate_table(select_row=min(item_idx, len(self._items) - 1))
                 self._commit_if_auto()
                 break
 
     def _remove_selected(self) -> None:
-        row = self.table.currentRow()
-        if row < 0:
+        item_idx = self._current_item_index()
+        if item_idx is None:
             return
-        if not self._confirm_delete_row(row):
+        if not self._confirm_delete_row(item_idx):
             return
-        self._items.pop(row)
-        self._populate_table(select_row=min(row, len(self._items) - 1))
+        self._items.pop(item_idx)
+        self._populate_table(select_row=min(item_idx, len(self._items) - 1))
         self._commit_if_auto()
 
     def _duplicate_selected(self) -> None:
-        row = self.table.currentRow()
-        if row < 0:
+        item_idx = self._current_item_index()
+        if item_idx is None:
             return
         self._items = self.collect_items()
-        if 0 <= row < len(self._items):
-            label = str(self._items[row].get("label") or self._items[row].get("action") or "this item")
+        if 0 <= item_idx < len(self._items):
+            label = str(self._items[item_idx].get("label") or self._items[item_idx].get("action") or "this item")
             if not confirm_action(
                 self,
                 "Duplicate Quick Menu Item?",
@@ -849,35 +987,54 @@ class SnipMenuEditorWidget(QWidget):
                 yes_text="Duplicate",
             ):
                 return
-            clone = copy.deepcopy(self._items[row])
+            clone = copy.deepcopy(self._items[item_idx])
             clone["label"] = f"{clone['label']} (Copy)"
-            self._items.insert(row + 1, clone)
-            self._populate_table(select_row=row + 1)
+            self._items.insert(item_idx + 1, clone)
+            self._populate_table(select_row=item_idx + 1)
             self._commit_if_auto()
 
     def move_row(self, from_row: int, to_row: int) -> bool:
-        """Move item from *from_row* to *to_row* (used by drag grabber and helpers)."""
+        """Move item from item index *from_row* to *to_row* (updates row group if crossed)."""
         self._items = self.collect_items()
         if not (0 <= from_row < len(self._items)) or not (0 <= to_row < len(self._items)):
             return False
         if from_row == to_row:
             return False
+        target_menu_row = normalize_snip_menu_row(self._items[to_row].get("row", 1))
         moved = self._items.pop(from_row)
+        moved["row"] = target_menu_row
         self._items.insert(to_row, moved)
-        self._populate_table(select_row=to_row)
+        new_idx = self._sort_items_by_row(track_item=moved)
+        self._populate_table(select_row=new_idx)
+        self._commit_if_auto()
+        return True
+
+    def move_item_to_menu_row(self, from_item_idx: int, target_menu_row: int) -> bool:
+        """Assign item at *from_item_idx* to *target_menu_row* and move it into that group."""
+        self._items = self.collect_items()
+        if not (0 <= from_item_idx < len(self._items)):
+            return False
+        norm_target = normalize_snip_menu_row(target_menu_row)
+        moved = self._items[from_item_idx]
+        if normalize_snip_menu_row(moved.get("row", 1)) == norm_target:
+            return False
+        moved["row"] = norm_target
+        new_idx = self._sort_items_by_row(track_item=moved)
+        self._populate_table(select_row=new_idx)
         self._commit_if_auto()
         return True
 
     def _move_selected(self, delta: int) -> None:
-        row = self.table.currentRow()
-        if row < 0:
+        item_idx = self._current_item_index()
+        if item_idx is None:
             return
-        self.move_row(row, row + delta)
+        self.move_row(item_idx, item_idx + delta)
 
     def _open_custom_actions_manager(self) -> None:
+        cur_item_idx = self._current_item_index()
         dlg = CustomActionsManagerDialog(self.controller, self)
         dlg.exec()
-        self.reload_from_settings(select_row=max(0, self.table.currentRow()))
+        self.reload_from_settings(select_row=max(0, cur_item_idx or 0))
 
     def _reset_defaults(self) -> None:
         if not confirm_reset_defaults(

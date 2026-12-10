@@ -5,7 +5,7 @@ from __future__ import annotations
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor, QPainter, QPaintEvent
 from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
-from qfluentwidgets import BodyLabel, isDarkTheme
+from qfluentwidgets import BodyLabel, IconWidget, isDarkTheme
 
 from .icons import load_qta_icon
 
@@ -28,8 +28,8 @@ class InfoBannerCard(QFrame):
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(12)
 
-        icon_label = QLabel(self)
-        icon_label.setPixmap(load_qta_icon(icon_name).pixmap(18, 18))
+        icon_label = IconWidget(load_qta_icon(icon_name), self)
+        icon_label.setFixedSize(18, 18)
         layout.addWidget(icon_label, 0)
         layout.setAlignment(icon_label, Qt.AlignmentFlag.AlignTop)
 

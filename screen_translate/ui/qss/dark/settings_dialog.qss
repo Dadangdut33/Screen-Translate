@@ -21,6 +21,19 @@ QDialog#OCROnboardingWindow QLabel, QDialog#OCROnboardingWindow QGroupBox {
     color: rgb(244, 244, 244);
 }
 
+QDialog#OCROnboardingWindow SubtitleLabel,
+QDialog#OCROnboardingWindow StrongBodyLabel {
+    color: #f4f4f5;
+}
+
+QDialog#OCROnboardingWindow BodyLabel {
+    color: #d4d4d8;
+}
+
+QDialog#OCROnboardingWindow CaptionLabel {
+    color: #a1a1aa;
+}
+
 QWidget#SettingsPage TableWidget,
 QDialog#OCROnboardingWindow TableWidget,
 QDialog TableWidget {

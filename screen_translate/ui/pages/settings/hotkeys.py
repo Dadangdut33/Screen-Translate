@@ -19,8 +19,10 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 from qfluentwidgets import (
+    CaptionLabel,
     CheckBox,
     ComboBox,
+    IconWidget,
     LineEdit,
     PushButton,
     SpinBox,
@@ -320,6 +322,8 @@ class HotkeyBindingsEditor(QWidget):
             self,
             icon_name="mdi6.keyboard-outline",
         )
+        if compact:
+            self.status_banner.hide()
         layout.addWidget(self.status_banner)
 
         # Top action toolbar
@@ -412,15 +416,15 @@ class HotkeyBindingsEditor(QWidget):
         self.table.setColumnWidth(2, 165)
         self.table.setColumnWidth(3, 145)
         self.table.setColumnWidth(4, 240)
-        self.table.setMinimumHeight(180 if compact else 320)
+        self.table.setMinimumHeight(260 if compact else 320)
         self.table.itemSelectionChanged.connect(self._sync_toolbar_buttons)
         self.table.cellDoubleClicked.connect(lambda row, _col: self.edit_task_at(row))
         layout.addWidget(self.table, 1)
 
-        self.lbl_validation = QLabel(self)
+        self.lbl_validation = CaptionLabel(self)
         self.lbl_validation.setWordWrap(True)
         self.lbl_validation.setText(
-            "Tip: Supports Ctrl, Alt, Shift, and Win/Super (e.g. super+alt+t). Set an IPC Name to trigger any workflow via `screen-translate --action <ipc-name>`."
+            "Tip: Supports Ctrl, Alt, Shift, and Win/Super (e.g. super+alt+t). Set an IPC Name to trigger any workflow via screen-translate --action <ipc-name>."
         )
         layout.addWidget(self.lbl_validation)
 
@@ -500,8 +504,8 @@ class HotkeyBindingsEditor(QWidget):
         task_layout.setContentsMargins(4, 2, 4, 2)
         task_layout.setSpacing(6)
 
-        task_icon_lbl = QLabel(task_wrap)
-        task_icon_lbl.setPixmap(load_qta_icon(binding_icon(entry)).pixmap(18, 18))
+        task_icon_lbl = IconWidget(load_qta_icon(binding_icon(entry)), task_wrap)
+        task_icon_lbl.setFixedSize(18, 18)
 
         custom_desc = str(entry.get("description", "") or "").strip()
         if custom_desc or has_custom_task_settings(entry):
