@@ -12,14 +12,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QEvent, QSize, Qt, QUrl
+from PyQt6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, QUrl
 from PyQt6.QtGui import (
     QAction,
     QDesktopServices,
     QEnterEvent,
+    QKeyEvent,
     QMouseEvent,
     QPixmap,
     QResizeEvent,
+    QShowEvent,
+    QWheelEvent,
 )
 from PyQt6.QtWidgets import (
     QApplication,
@@ -46,6 +49,7 @@ from qfluentwidgets import (
     SmoothScrollArea,
     StrongBodyLabel,
     SubtitleLabel,
+    ToolButton,
     TransparentToolButton,
     isDarkTheme,
     qconfig,
@@ -129,14 +133,113 @@ def _display_timestamp(value: str) -> str:
     return _parse_created_at(value).strftime("%Y-%m-%d %H:%M")
 
 
+class _PreviewScrollArea(SmoothScrollArea):
+    """Scroll area supporting cursor-anchored wheel zoom, drag panning, and double-click toggle."""
+
+    def __init__(self, dialog: _ImagePreviewDialog, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._dialog = dialog
+        self._panning = False
+        self._pan_start = QPoint()
+        self._pan_h_start = 0
+        self._pan_v_start = 0
+
+    def _can_pan(self) -> bool:
+        hbar = self.horizontalScrollBar()
+        vbar = self.verticalScrollBar()
+        return (hbar is not None and hbar.maximum() > 0) or (
+            vbar is not None and vbar.maximum() > 0
+        )
+
+    def refresh_pan_cursor(self) -> None:
+        vp = self.viewport()
+        if vp is None:
+            return
+        if self._panning:
+            vp.setCursor(Qt.CursorShape.ClosedHandCursor)
+        elif self._can_pan():
+            vp.setCursor(Qt.CursorShape.OpenHandCursor)
+        else:
+            vp.unsetCursor()
+
+    def wheelEvent(self, event: QWheelEvent | None) -> None:  # type: ignore[override]
+        if event is None:
+            return
+        delta = event.angleDelta().y() or event.pixelDelta().y()
+        if delta != 0:
+            anchor = event.position().toPoint()
+            if delta > 0:
+                self._dialog.zoom_in(anchor_vp_pos=anchor)
+            else:
+                self._dialog.zoom_out(anchor_vp_pos=anchor)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent | None) -> None:  # type: ignore[override]
+        if (
+            event is not None
+            and event.button() == Qt.MouseButton.LeftButton
+            and self._can_pan()
+        ):
+            self._panning = True
+            self._pan_start = event.globalPosition().toPoint()
+            hbar = self.horizontalScrollBar()
+            vbar = self.verticalScrollBar()
+            self._pan_h_start = hbar.value() if hbar is not None else 0
+            self._pan_v_start = vbar.value() if vbar is not None else 0
+            self.refresh_pan_cursor()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent | None) -> None:  # type: ignore[override]
+        if self._panning and event is not None:
+            delta = event.globalPosition().toPoint() - self._pan_start
+            hbar = self.horizontalScrollBar()
+            vbar = self.verticalScrollBar()
+            if hbar is not None:
+                hbar.setValue(self._pan_h_start - delta.x())
+            if vbar is not None:
+                vbar.setValue(self._pan_v_start - delta.y())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent | None) -> None:  # type: ignore[override]
+        if (
+            self._panning
+            and event is not None
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            self._panning = False
+            self.refresh_pan_cursor()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent | None) -> None:  # type: ignore[override]
+        if event is not None and event.button() == Qt.MouseButton.LeftButton:
+            self._dialog.toggle_fit_or_actual(anchor_vp_pos=event.position().toPoint())
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
 class _ImagePreviewDialog(QDialog):
     """In-app preview modal shown when clicking an OCR image card."""
+
+    _MIN_ZOOM = 0.1
+    _MAX_ZOOM = 8.0
+    _ZOOM_STEP = 1.25
 
     def __init__(self, item: dict[str, Any], parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._item = item
         self._path = str(item.get("path", ""))
         self._raw_pixmap = QPixmap(self._path)
+        self._fit_mode = True
+        self._zoom_factor = 1.0
 
         file_name = Path(self._path).name or "OCR Image Preview"
         self.setWindowTitle(f"{file_name} — Preview")
@@ -147,6 +250,10 @@ class _ImagePreviewDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(12)
+
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(12)
 
         header = QVBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
@@ -166,9 +273,45 @@ class _ImagePreviewDialog(QDialog):
         meta_lbl = CaptionLabel(" · ".join(meta_parts), self)
         meta_lbl.setWordWrap(True)
         header.addWidget(meta_lbl)
-        layout.addLayout(header)
+        header_row.addLayout(header, 1)
 
-        self._scroll = SmoothScrollArea(self)
+        zoom_row = QHBoxLayout()
+        zoom_row.setContentsMargins(0, 0, 0, 0)
+        zoom_row.setSpacing(4)
+
+        self._btn_zoom_out = ToolButton(load_qta_icon("mdi6.magnify-minus-outline"), self)
+        self._btn_zoom_out.setFixedSize(30, 30)
+        self._btn_zoom_out.setToolTip("Zoom out (-)")
+        self._btn_zoom_out.clicked.connect(lambda: self.zoom_out())
+        zoom_row.addWidget(self._btn_zoom_out)
+
+        self._lbl_zoom = CaptionLabel("100%", self)
+        self._lbl_zoom.setFixedWidth(46)
+        self._lbl_zoom.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        zoom_row.addWidget(self._lbl_zoom)
+
+        self._btn_zoom_in = ToolButton(load_qta_icon("mdi6.magnify-plus-outline"), self)
+        self._btn_zoom_in.setFixedSize(30, 30)
+        self._btn_zoom_in.setToolTip("Zoom in (+)")
+        self._btn_zoom_in.clicked.connect(lambda: self.zoom_in())
+        zoom_row.addWidget(self._btn_zoom_in)
+
+        self._btn_zoom_fit = ToolButton(load_qta_icon("mdi6.fit-to-screen-outline"), self)
+        self._btn_zoom_fit.setFixedSize(30, 30)
+        self._btn_zoom_fit.setToolTip("Fit to window (0)")
+        self._btn_zoom_fit.clicked.connect(lambda: self.fit_to_window())
+        zoom_row.addWidget(self._btn_zoom_fit)
+
+        self._btn_zoom_actual = PushButton("100%", self)
+        self._btn_zoom_actual.setFixedHeight(30)
+        self._btn_zoom_actual.setToolTip("Actual size 1:1 (1)")
+        self._btn_zoom_actual.clicked.connect(lambda: self.reset_zoom_actual())
+        zoom_row.addWidget(self._btn_zoom_actual)
+
+        header_row.addLayout(zoom_row)
+        layout.addLayout(header_row)
+
+        self._scroll = _PreviewScrollArea(self, self)
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -178,15 +321,11 @@ class _ImagePreviewDialog(QDialog):
         self._stage.setObjectName("OCRPreviewStage")
         stage_layout = QVBoxLayout(self._stage)
         stage_layout.setContentsMargins(8, 8, 8, 8)
-        stage_layout.addStretch(1)
+        stage_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self._preview_label = QLabel(self._stage)
         self._preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._preview_label.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
-        )
-        stage_layout.addWidget(self._preview_label, 1)
-        stage_layout.addStretch(1)
+        stage_layout.addWidget(self._preview_label, 0, Qt.AlignmentFlag.AlignCenter)
 
         self._scroll.setWidget(self._stage)
         self._scroll.enableTransparentBackground()
@@ -224,7 +363,15 @@ class _ImagePreviewDialog(QDialog):
         layout.addLayout(footer)
 
         self._apply_stage_style()
+        qconfig.themeChanged.connect(self._apply_stage_style)
+        self.finished.connect(self._disconnect_theme)
         self._update_scaled_pixmap()
+
+    def _disconnect_theme(self, _result: int = 0) -> None:
+        try:
+            qconfig.themeChanged.disconnect(self._apply_stage_style)
+        except (TypeError, RuntimeError):
+            pass
 
     def _apply_stage_style(self) -> None:
         if isDarkTheme():
@@ -244,28 +391,154 @@ class _ImagePreviewDialog(QDialog):
         if cb is not None:
             cb.setPixmap(self._raw_pixmap)
 
-    def _update_scaled_pixmap(self) -> None:
+    def _fit_zoom_factor(self) -> float:
         if self._raw_pixmap.isNull():
-            self._preview_label.setText("Preview unavailable")
-            return
+            return 1.0
         vp = self._scroll.viewport().size()
         avail_w = max(240, vp.width() - 28)
         avail_h = max(180, vp.height() - 28)
-        if self._raw_pixmap.width() <= avail_w and self._raw_pixmap.height() <= avail_h:
-            self._preview_label.setPixmap(self._raw_pixmap)
+        raw_w = max(1, self._raw_pixmap.width())
+        raw_h = max(1, self._raw_pixmap.height())
+        fit = min(1.0, avail_w / raw_w, avail_h / raw_h)
+        return max(self._MIN_ZOOM, min(self._MAX_ZOOM, fit))
+
+    def _sync_zoom_controls(self) -> None:
+        has_img = not self._raw_pixmap.isNull()
+        pct = round(self._zoom_factor * 100)
+        self._lbl_zoom.setText(f"{pct}%" if has_img else "--")
+        self._btn_zoom_out.setEnabled(has_img and self._zoom_factor > self._MIN_ZOOM + 1e-4)
+        self._btn_zoom_in.setEnabled(has_img and self._zoom_factor < self._MAX_ZOOM - 1e-4)
+        self._btn_zoom_fit.setEnabled(has_img)
+        self._btn_zoom_actual.setEnabled(has_img)
+
+    def set_zoom(self, factor: float, *, anchor_vp_pos: QPoint | None = None) -> None:
+        """Set explicit zoom *factor*, preserving pixel alignment around *anchor_vp_pos*."""
+        if self._raw_pixmap.isNull():
+            return
+        clamped = max(self._MIN_ZOOM, min(self._MAX_ZOOM, float(factor)))
+
+        rel_x = 0.5
+        rel_y = 0.5
+        valid_anchor = anchor_vp_pos if isinstance(anchor_vp_pos, QPoint) else None
+        vp = self._scroll.viewport()
+        if valid_anchor is not None and vp is not None and self._preview_label.width() > 0 and self._preview_label.height() > 0:
+            pt_stage = self._stage.mapFrom(vp, valid_anchor)
+            rel_x = (pt_stage.x() - self._preview_label.x()) / max(1, self._preview_label.width())
+            rel_y = (pt_stage.y() - self._preview_label.y()) / max(1, self._preview_label.height())
+
+        self._fit_mode = False
+        self._zoom_factor = clamped
+        self._update_scaled_pixmap()
+
+        if valid_anchor is not None and vp is not None:
+            stage_layout = self._stage.layout()
+            if stage_layout is not None:
+                stage_layout.activate()
+            self._stage.adjustSize()
+            hbar = self._scroll.horizontalScrollBar()
+            vbar = self._scroll.verticalScrollBar()
+            new_x = self._preview_label.x() + rel_x * self._preview_label.width()
+            new_y = self._preview_label.y() + rel_y * self._preview_label.height()
+            if hbar is not None:
+                hbar.setValue(round(new_x - valid_anchor.x()))
+            if vbar is not None:
+                vbar.setValue(round(new_y - valid_anchor.y()))
+
+    def zoom_in(self, anchor_vp_pos: QPoint | None = None) -> None:
+        """Zoom in by one step."""
+        self.set_zoom(self._zoom_factor * self._ZOOM_STEP, anchor_vp_pos=anchor_vp_pos)
+
+    def zoom_out(self, anchor_vp_pos: QPoint | None = None) -> None:
+        """Zoom out by one step."""
+        self.set_zoom(self._zoom_factor / self._ZOOM_STEP, anchor_vp_pos=anchor_vp_pos)
+
+    def fit_to_window(self) -> None:
+        """Fit image inside the viewport (without upscaling past 100%)."""
+        if self._raw_pixmap.isNull():
+            return
+        self._fit_mode = True
+        self._update_scaled_pixmap()
+
+    def reset_zoom_actual(self, anchor_vp_pos: QPoint | None = None) -> None:
+        """Zoom to actual 1:1 (100%) pixel size."""
+        self.set_zoom(1.0, anchor_vp_pos=anchor_vp_pos)
+
+    def toggle_fit_or_actual(self, *, anchor_vp_pos: QPoint | None = None) -> None:
+        """Toggle between Fit and 100% (or 200% if Fit already displays at 100%)."""
+        if self._raw_pixmap.isNull():
+            return
+        if self._fit_mode:
+            target = 2.0 if abs(self._fit_zoom_factor() - 1.0) < 0.02 else 1.0
+            self.set_zoom(target, anchor_vp_pos=anchor_vp_pos)
         else:
-            self._preview_label.setPixmap(
-                self._raw_pixmap.scaled(
-                    avail_w,
-                    avail_h,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
+            self.fit_to_window()
+
+    def _update_scaled_pixmap(self) -> None:
+        if self._raw_pixmap.isNull():
+            self._preview_label.setText("Preview unavailable")
+            self._sync_zoom_controls()
+            self._scroll.refresh_pan_cursor()
+            return
+        if self._fit_mode:
+            self._zoom_factor = self._fit_zoom_factor()
+        target_w = max(1, round(self._raw_pixmap.width() * self._zoom_factor))
+        target_h = max(1, round(self._raw_pixmap.height() * self._zoom_factor))
+        if target_w == self._raw_pixmap.width() and target_h == self._raw_pixmap.height():
+            scaled = self._raw_pixmap
+        else:
+            mode = (
+                Qt.TransformationMode.FastTransformation
+                if self._zoom_factor >= 3.0
+                else Qt.TransformationMode.SmoothTransformation
             )
+            scaled = self._raw_pixmap.scaled(
+                target_w,
+                target_h,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                mode,
+            )
+        self._preview_label.setFixedSize(scaled.size())
+        self._preview_label.setPixmap(scaled)
+        self._sync_zoom_controls()
+        self._scroll.refresh_pan_cursor()
+
+    def keyPressEvent(self, event: QKeyEvent | None) -> None:  # type: ignore[override]
+        if event is not None:
+            key = event.key()
+            if key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+                self.zoom_in()
+                event.accept()
+                return
+            if key in (Qt.Key.Key_Minus, Qt.Key.Key_Underscore):
+                self.zoom_out()
+                event.accept()
+                return
+            if key == Qt.Key.Key_0:
+                self.fit_to_window()
+                event.accept()
+                return
+            if key == Qt.Key.Key_1:
+                self.reset_zoom_actual()
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    def _sync_fit_after_show(self) -> None:
+        if self._fit_mode:
+            self._update_scaled_pixmap()
+
+    def showEvent(self, event: QShowEvent | None) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        if self._fit_mode:
+            self._update_scaled_pixmap()
+            QTimer.singleShot(0, self._sync_fit_after_show)
 
     def resizeEvent(self, event: QResizeEvent | None) -> None:  # type: ignore[override]
         super().resizeEvent(event)
-        self._update_scaled_pixmap()
+        if self._fit_mode:
+            self._update_scaled_pixmap()
+        else:
+            self._scroll.refresh_pan_cursor()
 
 
 class _ImageCard(QFrame):

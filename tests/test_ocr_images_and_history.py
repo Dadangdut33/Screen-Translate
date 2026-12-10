@@ -118,6 +118,98 @@ def test_ocr_images_page_cards_preview_and_pagination(app, monkeypatch, tmp_path
         app.processEvents()
 
 
+def test_image_preview_dialog_zoom_controls_wheel_and_shortcuts(app, tmp_path):
+    from PyQt6.QtCore import QPoint, QPointF, Qt
+    from PyQt6.QtGui import QKeyEvent, QWheelEvent
+
+    img_path = tmp_path / "large_sample.png"
+    Image.new("RGB", (1400, 900), (35, 110, 175)).save(img_path)
+    item = {
+        "id": "z1",
+        "run_id": "run1",
+        "created_at": "2026-12-10T10:00:00+07:00",
+        "tag": "snip_cropped",
+        "path": str(img_path),
+        "source": "snip",
+    }
+
+    dlg = ocr_page_mod._ImagePreviewDialog(item)
+    dlg.resize(860, 620)
+    dlg.show()
+    app.processEvents()
+
+    try:
+        # Large image opens in Fit mode (< 100%)
+        assert dlg._fit_mode is True
+        fit_factor = dlg._zoom_factor
+        assert 0.1 <= fit_factor < 1.0
+        assert dlg._lbl_zoom.text() == f"{round(fit_factor * 100)}%"
+
+        # Zoom in / out buttons step zoom and leave fit mode
+        dlg._btn_zoom_in.click()
+        app.processEvents()
+        assert dlg._fit_mode is False
+        zoomed_in = dlg._zoom_factor
+        assert zoomed_in > fit_factor
+
+        dlg._btn_zoom_out.click()
+        app.processEvents()
+        assert dlg._zoom_factor < zoomed_in
+
+        # Actual size button (100%) shows unscaled dimensions and updates label
+        dlg._btn_zoom_actual.click()
+        app.processEvents()
+        assert dlg._fit_mode is False
+        assert abs(dlg._zoom_factor - 1.0) < 1e-6
+        assert dlg._lbl_zoom.text() == "100%"
+        assert dlg._preview_label.width() == 1400
+        assert dlg._preview_label.height() == 900
+
+        # Fit button returns to Fit mode
+        dlg._btn_zoom_fit.click()
+        app.processEvents()
+        assert dlg._fit_mode is True
+        assert dlg._zoom_factor < 1.0
+
+        # Mouse wheel zooms in and out around cursor
+        before_wheel = dlg._zoom_factor
+        wheel_up = QWheelEvent(
+            QPointF(200, 150),
+            QPointF(200, 150),
+            QPoint(0, 0),
+            QPoint(0, 120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        dlg._scroll.wheelEvent(wheel_up)
+        app.processEvents()
+        assert dlg._zoom_factor > before_wheel
+
+        # Keyboard shortcuts: '=', '-', '1', '0' and clamping bounds
+        dlg.set_zoom(100.0)
+        assert dlg._zoom_factor == dlg._MAX_ZOOM
+        assert not dlg._btn_zoom_in.isEnabled()
+
+        dlg.set_zoom(0.01)
+        assert dlg._zoom_factor == dlg._MIN_ZOOM
+        assert not dlg._btn_zoom_out.isEnabled()
+
+        dlg.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_1, Qt.KeyboardModifier.NoModifier))
+        assert abs(dlg._zoom_factor - 1.0) < 1e-6
+        dlg.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Equal, Qt.KeyboardModifier.NoModifier))
+        assert dlg._zoom_factor > 1.0
+        dlg.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Minus, Qt.KeyboardModifier.NoModifier))
+        assert dlg._zoom_factor < 1.25
+        dlg.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_0, Qt.KeyboardModifier.NoModifier))
+        assert dlg._fit_mode is True
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        app.processEvents()
+
+
 def test_history_page_pagination_and_filter(app, monkeypatch):
     entries = [
         HistoryEntry(
