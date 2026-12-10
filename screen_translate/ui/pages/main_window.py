@@ -114,6 +114,81 @@ def _cached_pycountry_language_name(code: str) -> str:
     return code
 
 
+def language_base_label(code: str, backend: object = None) -> str:
+    """Return the human-friendly label for a language code without compatibility suffixes."""
+    if backend is not None:
+        backend_label = getattr(backend, "language_display_name", None)
+        if callable(backend_label):
+            try:
+                label = str(backend_label(code)).strip()
+                if label:
+                    return label
+            except Exception:
+                pass
+    return _cached_pycountry_language_name(code)
+
+
+def language_display_code(code: str, backend: object = None) -> str:
+    """Return the short visible code used in UI for a backend language entry."""
+    if backend is not None:
+        backend_code = getattr(backend, "language_display_code", None)
+        if callable(backend_code):
+            try:
+                label_code = str(backend_code(code)).strip()
+                if label_code:
+                    return label_code
+            except Exception:
+                pass
+    return code
+
+
+def format_language_label(
+    code: str,
+    *,
+    backend: object = None,
+    prefix_code: bool = True,
+    incompatible: bool = False,
+) -> str:
+    """Format a language entry consistently as ``[CODE] Language Name`` or ``Language Name``."""
+    label = language_base_label(code, backend)
+    if prefix_code:
+        display_code = language_display_code(code, backend)
+        label = f"[{display_code.upper()}] {label}"
+    if incompatible:
+        return f"{label}{_OCR_INCOMPATIBLE_SUFFIX}"
+    return label
+
+
+def sort_language_codes(
+    languages: list[str],
+    *,
+    backend: object = None,
+    keep_auto_first: bool = True,
+) -> list[str]:
+    """Sort language codes by human-readable language name while keeping Auto first."""
+    unique = list(dict.fromkeys(languages))
+    if not unique:
+        return unique
+
+    def sort_key(code: str) -> tuple[str, str]:
+        return (
+            language_base_label(code, backend).casefold(),
+            code.casefold(),
+        )
+
+    if keep_auto_first and "auto" in unique:
+        return [
+            "auto",
+            *sorted((code for code in unique if code != "auto"), key=sort_key),
+        ]
+    if keep_auto_first and "Auto" in unique:
+        return [
+            "Auto",
+            *sorted((code for code in unique if code != "Auto"), key=sort_key),
+        ]
+    return sorted(unique, key=sort_key)
+
+
 class _LanguageLoadSignals(QObject):
     """Signals emitted by background language-loading work."""
 
@@ -953,6 +1028,9 @@ class MainWindow(FluentWindow):
         self._populate_language_combo(
             self.cb_target,
             target_candidates,
+            prefix_code=bool(
+                self.controller.settings.get("show_source_language_codes", True)
+            ),
             backend_name=self.cb_engine.currentText().strip(),
         )
         self.cb_target.refresh_completer()
@@ -1010,17 +1088,18 @@ class MainWindow(FluentWindow):
         backend_name: str | None = None,
     ) -> str:
         """Return a human-friendly label for a backend language code."""
-        label = self._base_language_label(code, backend_name=backend_name)
-        if prefix_code:
-            display_code = self._display_language_code(code, backend_name=backend_name)
-            label = f"[{display_code.upper()}] {label}"
-        if (
+        backend = self.controller._backends.get(backend_name) if backend_name else None
+        incompatible = bool(
             mark_ocr_compat
             and incompatible_codes is not None
             and code in incompatible_codes
-        ):
-            return f"{label}{_OCR_INCOMPATIBLE_SUFFIX}"
-        return label
+        )
+        return format_language_label(
+            code,
+            backend=backend,
+            prefix_code=prefix_code,
+            incompatible=incompatible,
+        )
 
     def _ocr_incompatible_codes(
         self, languages: list[str], backend_name: str
@@ -1035,32 +1114,13 @@ class MainWindow(FluentWindow):
 
     def _base_language_label(self, code: str, backend_name: str | None = None) -> str:
         """Return the human-friendly label for a language code without compatibility suffixes."""
-        if backend_name:
-            backend = self.controller._backends.get(backend_name)
-            backend_label = getattr(backend, "language_display_name", None)
-            if callable(backend_label):
-                try:
-                    label = str(backend_label(code)).strip()
-                    if label:
-                        return label
-                except Exception:
-                    pass
-
-        return _cached_pycountry_language_name(code)
+        backend = self.controller._backends.get(backend_name) if backend_name else None
+        return language_base_label(code, backend)
 
     def _display_language_code(self, code: str, backend_name: str | None = None) -> str:
         """Return the short visible code used in UI for a backend language entry."""
-        if backend_name:
-            backend = self.controller._backends.get(backend_name)
-            backend_code = getattr(backend, "language_display_code", None)
-            if callable(backend_code):
-                try:
-                    label_code = str(backend_code(code)).strip()
-                    if label_code:
-                        return label_code
-                except Exception:
-                    pass
-        return code
+        backend = self.controller._backends.get(backend_name) if backend_name else None
+        return language_display_code(code, backend)
 
     def _sorted_language_codes(
         self,
@@ -1070,27 +1130,12 @@ class MainWindow(FluentWindow):
         keep_auto_first: bool = True,
     ) -> list[str]:
         """Sort codes by their visible language label instead of raw code."""
-        unique = list(dict.fromkeys(languages))
-        if not unique:
-            return unique
-
-        def sort_key(code: str) -> tuple[str, str]:
-            return (
-                self._base_language_label(code, backend_name=backend_name).casefold(),
-                code.casefold(),
-            )
-
-        if keep_auto_first and "auto" in unique:
-            return [
-                "auto",
-                *sorted((code for code in unique if code != "auto"), key=sort_key),
-            ]
-        if keep_auto_first and "Auto" in unique:
-            return [
-                "Auto",
-                *sorted((code for code in unique if code != "Auto"), key=sort_key),
-            ]
-        return sorted(unique, key=sort_key)
+        backend = self.controller._backends.get(backend_name) if backend_name else None
+        return sort_language_codes(
+            languages,
+            backend=backend,
+            keep_auto_first=keep_auto_first,
+        )
 
     def refresh_ocr_compatibility_state(self) -> None:
         """Refresh OCR action availability based on source-language compatibility."""
@@ -1648,7 +1693,7 @@ class MainWindow(FluentWindow):
                 langs,
                 mark_ocr_compat=True,
                 prefix_code=bool(
-                    self.controller.settings.get("show_source_language_codes", False)
+                    self.controller.settings.get("show_source_language_codes", True)
                 ),
                 incompatible_codes=incompatible_codes,
                 backend_name=backend_name,

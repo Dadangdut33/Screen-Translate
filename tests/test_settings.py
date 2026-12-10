@@ -188,3 +188,25 @@ def test_default_log_level_is_info_and_terminal_log_page_detach_sync(
         page.close()
         page.deleteLater()
         app.processEvents()
+
+
+def test_language_code_formatting_default_and_name_sorting(
+    tmp_settings: SettingsManager, app
+) -> None:
+    """Language lists default to showing [CODE] prefixes while sorting by language name."""
+    from screen_translate.config.settings import DEFAULTS
+    from screen_translate.ui.pages.main_window import (
+        format_language_label,
+        sort_language_codes,
+    )
+
+    assert DEFAULTS["show_source_language_codes"] is True
+    assert tmp_settings.get("show_source_language_codes") is True
+
+    assert format_language_label("de", prefix_code=True) == "[DE] German"
+    assert format_language_label("zh-CN", prefix_code=True) == "[ZH-CN] Chinese (Simplified)"
+    assert format_language_label("de", prefix_code=False) == "German"
+
+    ordered = sort_language_codes(["de", "es", "auto", "ja", "fr"])
+    # Must sort by language name (French, German, Japanese, Spanish), not by code (de, es, fr, ja)
+    assert ordered == ["auto", "fr", "de", "ja", "es"]

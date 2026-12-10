@@ -157,13 +157,16 @@ def build_general_page(dialog: Any) -> QWidget:
         dialog.s.set("show_source_language_codes", value)
         if getattr(dialog.controller, "main_window", None) is not None:
             dialog.controller.main_window._refresh_lang_combos()
+        cap_win = getattr(dialog.controller, "capture_window", None)
+        if cap_win is not None and hasattr(cap_win, "_populate_languages_for_current_engine"):
+            cap_win._populate_languages_for_current_engine()
 
     grp_app.addSettingCard(
         make_switch_setting_card(
             icon=load_qta_icon("mdi6.identifier"),
-            title="Show source language codes",
-            content="Prefix the source-language list with codes like [EN] or [JA].",
-            checked=bool(dialog.s.get("show_source_language_codes", False)),
+            title="Show language codes",
+            content="Prefix language lists with codes like [EN] or [JA].",
+            checked=bool(dialog.s.get("show_source_language_codes", True)),
             on_changed=_on_show_source_codes_changed,
             parent=grp_app,
         )

@@ -899,37 +899,27 @@ class CaptureWindow(QWidget):
         backend_name: str,
         mark_ocr_compat: bool = False,
     ) -> str:
-        from screen_translate.ui.pages.main_window import (
-            _OCR_INCOMPATIBLE_SUFFIX,
-            _cached_pycountry_language_name,
-        )
+        from screen_translate.ui.pages.main_window import format_language_label
 
-        label = ""
-        backend_label = getattr(backend, "language_display_name", None)
-        if callable(backend_label):
-            try:
-                label = str(backend_label(code)).strip()
-            except Exception:
-                label = ""
-        if not label:
-            label = _cached_pycountry_language_name(code)
-        if (
-            bool(self.controller.settings.get("show_source_language_codes", False))
-            and mark_ocr_compat
-        ):
-            label = f"[{code.upper()}] {label}"
+        incompatible = False
         if mark_ocr_compat and hasattr(
             self.controller, "resolve_ocr_language_for_backend"
         ):
             try:
-                if (
+                incompatible = (
                     self.controller.resolve_ocr_language_for_backend(backend_name, code)
                     is None
-                ):
-                    label += _OCR_INCOMPATIBLE_SUFFIX
+                )
             except Exception:
-                pass
-        return label
+                incompatible = False
+        return format_language_label(
+            code,
+            backend=backend,
+            prefix_code=bool(
+                self.controller.settings.get("show_source_language_codes", True)
+            ),
+            incompatible=incompatible,
+        )
 
     def _update_source_language_tooltip(self, backend_name: str) -> None:
         code = str(self.cb_source.currentData() or "").strip()
@@ -979,22 +969,10 @@ class CaptureWindow(QWidget):
         else:
             targets = [code for code in langs if code.lower() != "auto"] or list(langs)
 
-        def _sort_codes(codes: list[str], *, keep_auto_first: bool) -> list[str]:
-            auto_items = (
-                [c for c in codes if c.lower() == "auto"] if keep_auto_first else []
-            )
-            other_items = [
-                c for c in codes if not (keep_auto_first and c.lower() == "auto")
-            ]
-            other_items.sort(
-                key=lambda c: self._format_language_label(
-                    c, backend=backend, backend_name=engine_name, mark_ocr_compat=False
-                ).casefold()
-            )
-            return [*auto_items, *other_items]
+        from screen_translate.ui.pages.main_window import sort_language_codes
 
         self.cb_source.clear()
-        for code in _sort_codes(langs, keep_auto_first=True):
+        for code in sort_language_codes(langs, backend=backend, keep_auto_first=True):
             label = self._format_language_label(
                 code, backend=backend, backend_name=engine_name, mark_ocr_compat=True
             )
@@ -1008,7 +986,7 @@ class CaptureWindow(QWidget):
         self._update_source_language_tooltip(engine_name)
 
         self.cb_target.clear()
-        for code in _sort_codes(targets, keep_auto_first=False):
+        for code in sort_language_codes(targets, backend=backend, keep_auto_first=False):
             label = self._format_language_label(
                 code, backend=backend, backend_name=engine_name, mark_ocr_compat=False
             )

@@ -377,7 +377,7 @@ DEFAULTS: dict[str, Any] = {
         "Return only the translated text."
     ),
     "openai_compatible_user_prompt_template": "{{text}}",
-    "show_source_language_codes": False,
+    "show_source_language_codes": True,
     # Translation / OCR proxy collections & routing
     "translation_proxy_enabled": False,
     "translation_proxy_http": "",

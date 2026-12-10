@@ -155,7 +155,10 @@ class _SnipActionBar(QFrame):
     def _language_choices(
         self, task_context: dict[str, Any] | None
     ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-        from screen_translate.ui.pages.main_window import _cached_pycountry_language_name
+        from screen_translate.ui.pages.main_window import (
+            format_language_label,
+            sort_language_codes,
+        )
 
         backend = self._active_language_backend(task_context)
         langs: list[str] = []
@@ -167,26 +170,49 @@ class _SnipActionBar(QFrame):
         if not langs:
             langs = ["auto", "en", "es", "fr", "de", "ja", "ko", "zh-CN", "zh-TW", "id", "ru", "ar", "pt", "it"]
 
-        def _lang_label(code: str) -> str:
-            if code.lower() == "auto":
-                return "Auto (auto)"
-            name = ""
-            fn = getattr(backend, "language_display_name", None)
-            if callable(fn):
-                try:
-                    name = str(fn(code)).strip()
-                except Exception:
-                    name = ""
-            if not name:
-                name = _cached_pycountry_language_name(code)
-            return f"{name} ({code})" if name and name.lower() != code.lower() else code
-
-        auto_items = [(c, _lang_label(c)) for c in langs if c.lower() == "auto"]
-        other_items = sorted(
-            ((c, _lang_label(c)) for c in langs if c.lower() != "auto"),
-            key=lambda pair: pair[1].casefold(),
+        prefix_code = bool(self.controller.settings.get("show_source_language_codes", True))
+        backend_name = str(
+            getattr(backend, "name", "") or self.controller.active_backend_name()
         )
-        return ([*auto_items, *other_items], list(other_items) or [*auto_items, *other_items])
+        resolve_compat = getattr(self.controller, "resolve_ocr_language_for_backend", None)
+
+        def _is_incompatible(code: str) -> bool:
+            if not callable(resolve_compat):
+                return False
+            try:
+                return resolve_compat(backend_name, code) is None
+            except Exception:
+                return False
+
+        src_codes = sort_language_codes(langs, backend=backend, keep_auto_first=True)
+        src_items = [
+            (
+                c,
+                format_language_label(
+                    c,
+                    backend=backend,
+                    prefix_code=prefix_code,
+                    incompatible=_is_incompatible(c),
+                ),
+            )
+            for c in src_codes
+        ]
+
+        tgt_candidates = [c for c in langs if c.lower() != "auto"] or list(langs)
+        tgt_codes = sort_language_codes(tgt_candidates, backend=backend, keep_auto_first=False)
+        tgt_items = [
+            (
+                c,
+                format_language_label(
+                    c,
+                    backend=backend,
+                    prefix_code=prefix_code,
+                    incompatible=False,
+                ),
+            )
+            for c in tgt_codes
+        ]
+        return (src_items, tgt_items)
 
     @staticmethod
     def _apply_button_color_qss(
@@ -254,7 +280,7 @@ class _SnipActionBar(QFrame):
             cb = SuggestionComboBox(row_parent)
             cb.setObjectName("snip_menu_source_combo" if is_src else "snip_menu_target_combo")
             cb.setMinimumWidth(90)
-            cb.setMaximumWidth(155)
+            cb.setMaximumWidth(185)
             cb.setFixedHeight(26)
             cb.setMaxVisibleItems(10)
             cb.setPlaceholderText("Source" if is_src else "Target")
