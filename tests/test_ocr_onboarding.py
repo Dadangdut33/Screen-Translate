@@ -21,6 +21,8 @@ def controller(app, monkeypatch, tmp_path):
     monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
     monkeypatch.setattr(OCRController, "refresh", lambda self, engine: None)
     monkeypatch.setattr(OCRController, "ensure_versions_loaded", lambda self, engine, force=False: None)
+    monkeypatch.setattr(OCRController, "ensure_languages_loaded", lambda self, engine, force=False: None)
+    monkeypatch.setattr(OCRController, "ensure_models_loaded", lambda self, engine, force=False: None)
     controller = AppController(SettingsManager())
     yield controller
     controller.ocr._closed = True

@@ -358,3 +358,560 @@ def test_neural_ocr_device_tabs_before_runtime_and_mismatch_notice(tmp_path, app
         ocr_ctrl._closed = True
         ocr_ctrl.deleteLater()
         app.processEvents()
+
+
+def test_paddle_model_catalog_and_names(tmp_path, monkeypatch):
+    from screen_translate.core.ocr import catalog as ocr_catalog
+
+    monkeypatch.setattr(ocr_catalog, "default_ocr_directory", lambda: tmp_path)
+
+    # Minimal offline seed stays neutral when no Hub cache exists yet.
+    assert [spec.id for spec in ocr_catalog.DEFAULT_PADDLE_OCR_MODELS] == ["mobile", "server"]
+    for spec in ocr_catalog.DEFAULT_PADDLE_OCR_MODELS:
+        assert spec.summary == ""
+        assert "(" not in spec.label
+
+    # Parse full Hub catalog including PP-OCRv6/v5/v4/v3 dynamically
+    hub_models = ocr_catalog.parse_paddle_hf_models([
+        "PaddlePaddle/PP-OCRv6_small_det",
+        "PaddlePaddle/PP-OCRv6_small_rec",
+        "PaddlePaddle/PP-OCRv6_medium_det",
+        "PaddlePaddle/PP-OCRv6_medium_rec",
+        "PaddlePaddle/PP-OCRv6_tiny_det",
+        "PaddlePaddle/PP-OCRv6_tiny_rec",
+        "PaddlePaddle/PP-OCRv5_mobile_det",
+        "PaddlePaddle/PP-OCRv5_mobile_rec",
+        "PaddlePaddle/PP-OCRv5_server_det",
+        "PaddlePaddle/PP-OCRv5_server_rec",
+        "PaddlePaddle/en_PP-OCRv5_mobile_rec",
+        "PaddlePaddle/eslav_PP-OCRv5_mobile_rec",
+        "PaddlePaddle/korean_PP-OCRv5_mobile_rec",
+        "PaddlePaddle/PP-OCRv4_mobile_det",
+        "PaddlePaddle/PP-OCRv4_mobile_rec",
+        "PaddlePaddle/en_PP-OCRv4_mobile_rec",
+        "PaddlePaddle/PP-OCRv4_server_det",
+        "PaddlePaddle/PP-OCRv4_server_rec",
+        "PaddlePaddle/PP-OCRv4_server_rec_doc",
+        "PaddlePaddle/PP-OCRv3_mobile_det",
+        "PaddlePaddle/PP-OCRv3_mobile_rec",
+        "PaddlePaddle/en_PP-OCRv3_mobile_rec",
+        "PaddlePaddle/latin_PP-OCRv3_mobile_rec",
+    ])
+    ocr_catalog.write_cached_paddle_models(hub_models)
+
+    for spec in hub_models:
+        assert spec.summary == ""
+        assert spec.docs_url.startswith("https://")
+        assert spec.det_docs_url.startswith("https://")
+        assert spec.rec_docs_url.startswith("https://")
+        for lang in ("en", "ch", "japan", "ru", "fr", "korean", "th"):
+            models = ocr_catalog.paddle_model_names(lang, variant=spec.id, orientation=True)
+            assert models["text_detection"]
+            assert models["text_recognition"]
+            assert models["textline_orientation"] == "PP-LCNet_x1_0_textline_ori"
+
+    assert ocr_catalog.paddle_model_names("en", variant="ppocrv6_small") == {
+        "text_detection": "PP-OCRv6_small_det",
+        "text_recognition": "PP-OCRv6_small_rec",
+    }
+    assert ocr_catalog.paddle_model_names("japan", variant="ppocrv6_small") == {
+        "text_detection": "PP-OCRv6_small_det",
+        "text_recognition": "PP-OCRv6_small_rec",
+    }
+    assert ocr_catalog.paddle_model_names("fr", variant="ppocrv6_medium") == {
+        "text_detection": "PP-OCRv6_medium_det",
+        "text_recognition": "PP-OCRv6_medium_rec",
+    }
+    assert ocr_catalog.paddle_model_names("japan", variant="ppocrv6_tiny") == {
+        "text_detection": "PP-OCRv6_tiny_det",
+        "text_recognition": "PP-OCRv5_mobile_rec",
+    }
+    assert ocr_catalog.paddle_model_names("ru", variant="ppocrv6_small") == {
+        "text_detection": "PP-OCRv6_small_det",
+        "text_recognition": "eslav_PP-OCRv5_mobile_rec",
+    }
+    assert ocr_catalog.paddle_model_names("korean", variant="ppocrv6_medium") == {
+        "text_detection": "PP-OCRv6_medium_det",
+        "text_recognition": "korean_PP-OCRv5_mobile_rec",
+    }
+
+    assert ocr_catalog.paddle_model_names("en", variant="mobile") == {
+        "text_detection": "PP-OCRv5_mobile_det",
+        "text_recognition": "en_PP-OCRv5_mobile_rec",
+    }
+    assert ocr_catalog.paddle_model_names("ch", variant="server") == {
+        "text_detection": "PP-OCRv5_server_det",
+        "text_recognition": "PP-OCRv5_server_rec",
+    }
+    assert ocr_catalog.paddle_model_names("en", variant="ppocrv4_mobile") == {
+        "text_detection": "PP-OCRv4_mobile_det",
+        "text_recognition": "en_PP-OCRv4_mobile_rec",
+    }
+    assert ocr_catalog.paddle_model_names("ch", variant="ppocrv4_server_doc") == {
+        "text_detection": "PP-OCRv4_server_det",
+        "text_recognition": "PP-OCRv4_server_rec_doc",
+    }
+    assert ocr_catalog.paddle_model_names("en", variant="ppocrv3_mobile") == {
+        "text_detection": "PP-OCRv3_mobile_det",
+        "text_recognition": "en_PP-OCRv3_mobile_rec",
+    }
+
+    with pytest.raises(ValueError, match="Unsupported PaddleOCR model"):
+        ocr_catalog.paddle_model_names("en", variant="unknown_model")
+
+
+def test_paddle_dynamic_hf_model_discovery_and_cache(tmp_path, monkeypatch):
+    from screen_translate.core.ocr import catalog as ocr_catalog
+    from screen_translate.core.ocr import neural
+
+    monkeypatch.setattr(ocr_catalog, "default_ocr_directory", lambda: tmp_path)
+
+    repo_ids = [
+        "PaddlePaddle/PP-OCRv7_small_det",
+        "PaddlePaddle/PP-OCRv7_small_rec",
+        "PaddlePaddle/PP-OCRv6_small_det",
+        "PaddlePaddle/PP-OCRv6_small_det_onnx",
+        "PaddlePaddle/PP-OCRv6_small_rec",
+        "PaddlePaddle/PP-OCRv5_mobile_det",
+        "PaddlePaddle/PP-OCRv5_mobile_rec",
+        "PaddlePaddle/en_PP-OCRv5_mobile_rec",
+        "PaddlePaddle/PP-OCRv4_mobile_seal_det",
+    ]
+
+    class _HFResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return [{"id": repo} for repo in repo_ids]
+
+    monkeypatch.setattr(neural.requests, "get", lambda *_args, **_kwargs: _HFResp())
+
+    fetched = neural.fetch_paddle_ocr_models()
+    assert [m.id for m in fetched] == ["ppocrv7_small", "ppocrv6_small", "mobile"]
+    assert fetched[0].label == "PP-OCRv7 Small"
+    assert fetched[0].unified_multilingual is True
+    assert fetched[0].det_docs_url == "https://huggingface.co/PaddlePaddle/PP-OCRv7_small_det"
+    assert fetched[0].rec_docs_url == "https://huggingface.co/PaddlePaddle/PP-OCRv7_small_rec"
+
+    # User-added custom models persist separately and survive Hub refreshes.
+    custom = ocr_catalog.PaddleModelSpec(
+        id="custom_my_v6",
+        label="My Custom v6",
+        family="Custom",
+        version=99,
+        tier="custom",
+        summary="User-supplied model note",
+        det_model="PP-OCRv6_medium_det",
+        rec_model="PP-OCRv6_medium_rec",
+        docs_url="https://example.com/custom-v6",
+        det_docs_url="https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_det",
+        rec_docs_url="https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_rec",
+        unified_multilingual=True,
+        custom=True,
+    )
+    ocr_catalog.upsert_custom_paddle_model(custom)
+    assert [m.id for m in ocr_catalog.get_paddle_ocr_models()] == [
+        "custom_my_v6",
+        "ppocrv7_small",
+        "ppocrv6_small",
+        "mobile",
+    ]
+    assert ocr_catalog.paddle_model_names("ru", variant="custom_my_v6") == {
+        "text_detection": "PP-OCRv6_medium_det",
+        "text_recognition": "PP-OCRv6_medium_rec",
+    }
+
+    # Deleting removes only the custom model.
+    ocr_catalog.delete_custom_paddle_model("custom_my_v6")
+    assert [m.id for m in ocr_catalog.get_paddle_ocr_models()] == [
+        "ppocrv7_small",
+        "ppocrv6_small",
+        "mobile",
+    ]
+
+
+def test_paddle_settings_model_selector_and_docs(tmp_path, app, monkeypatch):
+    from types import SimpleNamespace
+
+    from screen_translate.config import settings as settings_module
+    from screen_translate.config.settings import SettingsManager
+    from screen_translate.core.ocr import catalog as ocr_catalog
+    from screen_translate.ui.ocr_controller import OCRController
+    from screen_translate.ui.pages.settings import neural_ocr as neural_ocr_mod
+
+    monkeypatch.setattr(ocr_catalog, "default_ocr_directory", lambda: tmp_path)
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh", lambda self, _eng: None)
+    monkeypatch.setattr(OCRController, "ensure_versions_loaded", lambda self, _eng: None)
+    refresh_calls: list[bool] = []
+    monkeypatch.setattr(
+        OCRController,
+        "ensure_paddle_models_loaded",
+        lambda self, *, force=False: refresh_calls.append(force),
+    )
+    opened_urls: list[str] = []
+    monkeypatch.setattr(neural_ocr_mod.QDesktopServices, "openUrl", lambda url: opened_urls.append(url.toString()) or True)
+
+    settings = SettingsManager()
+    ocr_ctrl = OCRController(settings)
+    ocr_ctrl.status["PaddleOCR"] = {
+        "runtime_ready": True,
+        "runtime_exists": True,
+        "installed_version": "3.7.0",
+        "installed_device": "cpu",
+        "downloaded": [],
+        "model_cache_exists": False,
+    }
+    controller = SimpleNamespace(settings=settings, ocr=ocr_ctrl)
+    page = neural_ocr_mod.NeuralOCRSettings(SimpleNamespace(controller=controller, s=settings), "PaddleOCR")
+    try:
+        assert page.variant is not None
+        assert page.refresh_models_button is not None
+        assert page.add_model_button is not None
+        assert page.remove_model_button is not None
+        assert page.variant_docs_button is not None
+        assert page.variant_card is not None
+        assert page.variant_info is not None
+        assert page.variant_det_link is not None
+        assert page.variant_rec_link is not None
+
+        listed_ids = [page.variant.itemData(i) for i in range(page.variant.count())]
+        assert listed_ids == ["mobile", "server"]
+        assert page.variant_info.isHidden()
+        assert page.remove_model_button.isHidden()
+
+        # Hub refresh dynamically populates new models & preserves selection and custom entries.
+        page.refresh_models_button.click()
+        assert refresh_calls == [True]
+
+        hub_models = ocr_catalog.parse_paddle_hf_models([
+            "PaddlePaddle/PP-OCRv7_small_det",
+            "PaddlePaddle/PP-OCRv7_small_rec",
+            "PaddlePaddle/PP-OCRv6_small_det",
+            "PaddlePaddle/PP-OCRv6_small_rec",
+            "PaddlePaddle/PP-OCRv5_mobile_det",
+            "PaddlePaddle/PP-OCRv5_mobile_rec",
+        ])
+        custom_spec = ocr_catalog.PaddleModelSpec(
+            id="custom_user_model",
+            label="User Custom Model",
+            family="Custom",
+            version=99,
+            tier="custom",
+            summary="User custom note",
+            det_model="Custom_det",
+            rec_model="Custom_rec",
+            docs_url="https://example.com/docs",
+            det_docs_url="https://huggingface.co/PaddlePaddle/Custom_det",
+            rec_docs_url="https://huggingface.co/PaddlePaddle/Custom_rec",
+            unified_multilingual=True,
+            custom=True,
+        )
+        ocr_ctrl.models_catalog_loaded.emit(
+            "PaddleOCR",
+            {
+                "models": [custom_spec, *hub_models],
+                "source": "live",
+                "refreshing": False,
+            },
+        )
+        assert [page.variant.itemData(i) for i in range(page.variant.count())] == [
+            "custom_user_model",
+            "ppocrv7_small",
+            "ppocrv6_small",
+            "mobile",
+        ]
+        assert page.selected_variant() == "mobile"
+        assert "Live Hub" in page.variant_card.catalog_status_label.text()
+
+        # Selecting custom model shows user note & remove button; docs link opens custom URL.
+        page.variant.setCurrentIndex(0)
+        assert settings.get("paddleocr_variant") == "custom_user_model"
+        assert not page.variant_info.isHidden()
+        assert page.variant_info.text() == "User custom note"
+        assert not page.remove_model_button.isHidden()
+        assert page.variant_det_link.text() == "Custom_det"
+        page.variant_docs_button.click()
+        assert opened_urls[-1] == "https://example.com/docs"
+    finally:
+        page.close()
+        page.deleteLater()
+        ocr_ctrl._closed = True
+        ocr_ctrl.deleteLater()
+        app.processEvents()
+
+
+def test_dynamic_ocr_language_parsers_and_cache(tmp_path, monkeypatch):
+    from screen_translate.core.ocr import catalog as ocr_catalog
+    from screen_translate.core.ocr import neural, tesseract_setup
+
+    monkeypatch.setattr(ocr_catalog, "default_ocr_directory", lambda: tmp_path)
+
+    easyocr_py = """
+latin_lang_list = ["en", "fr", "new_latin"]
+other_lang_list = ["ja", "ko", "ch_sim"]
+all_lang_list = latin_lang_list + other_lang_list
+"""
+    assert ocr_catalog.parse_easyocr_config_languages(easyocr_py) == [
+        "ch_sim",
+        "en",
+        "fr",
+        "ja",
+        "ko",
+        "new_latin",
+    ]
+
+    paddle_langs_py = """
+LATIN_LANGS = frozenset({"en", "fr", "german", "new_lat"})
+ARABIC_LANGS = frozenset({"ar", "fa"})
+ESLAV_LANGS = frozenset({"ru", "be", "uk"})
+CYRILLIC_LANGS = frozenset({"ru", "bg", "new_cyr"})
+DEVANAGARI_LANGS = frozenset({"hi"})
+"""
+    paddle_pipe_py = """
+class Pipeline:
+    def _get_ocr_model_names(self):
+        SPECIFIC_LANGS = ["ch", "en", "korean", "japan", "new_spec"]
+"""
+    p_langs, p_groups = ocr_catalog.parse_paddle_upstream_languages(paddle_langs_py, paddle_pipe_py)
+    assert "new_lat" in p_langs
+    assert "new_cyr" in p_langs
+    assert "new_spec" in p_langs
+    assert "german" not in p_langs  # redundant full-name alias skipped
+    assert "ru" in p_groups["eslav"] and "ru" not in p_groups["cyrillic"]
+
+    class _DummyResp:
+        def __init__(self, *, text="", json_data=None):
+            self.text = text
+            self._json = json_data
+            self.ok = True
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._json
+
+    def fake_get(url, **_kwargs):
+        if url == ocr_catalog.EASYOCR_CONFIG_RAW_URL:
+            return _DummyResp(text=easyocr_py)
+        if url == ocr_catalog.PADDLE_LANGS_RAW_URL:
+            return _DummyResp(text=paddle_langs_py)
+        if url == ocr_catalog.PADDLE_OCR_PIPELINE_RAW_URL:
+            return _DummyResp(text=paddle_pipe_py)
+        if url == ocr_catalog.TESSDATA_CONTENTS_API_URL:
+            return _DummyResp(
+                json_data=[
+                    {"name": "eng.traineddata"},
+                    {"name": "osd.traineddata"},
+                    {"name": "new_tess.traineddata"},
+                    {"name": "../bad.traineddata"},
+                ]
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(neural.requests, "get", fake_get)
+    monkeypatch.setattr(tesseract_setup.requests, "get", fake_get)
+
+    assert "new_latin" in neural.fetch_available_neural_languages("EasyOCR")
+    assert "new_latin" in ocr_catalog.language_codes("EasyOCR")
+
+    assert "new_cyr" in neural.fetch_available_neural_languages("PaddleOCR")
+    assert "new_cyr" in ocr_catalog.language_codes("PaddleOCR")
+    assert ocr_catalog.paddle_model_names("new_cyr", variant="mobile")["text_recognition"] == "cyrillic_PP-OCRv5_mobile_rec"
+
+    tess_langs = tesseract_setup.fetch_available_tessdata_languages()
+    assert tess_langs == ["eng", "new_tess"]
+    assert tesseract_setup.available_tessdata_languages() == ["eng", "new_tess"]
+
+
+def test_tesseract_dynamic_pycountry_alias_resolution():
+    from screen_translate.core.ocr.language_compat import resolve_tesseract_language_code
+
+    installed = ["eng", "tha", "vie", "ukr", "ell"]
+    assert resolve_tesseract_language_code("th", installed) == "tha"
+    assert resolve_tesseract_language_code("vi", installed) == "vie"
+    assert resolve_tesseract_language_code("uk", installed) == "ukr"
+    assert resolve_tesseract_language_code("el", installed) == "ell"
+    assert resolve_tesseract_language_code("ja", installed) is None
+
+
+def test_easyocr_and_unlimited_dynamic_models_cache_and_url_resolution(tmp_path, monkeypatch):
+    from screen_translate.core.ocr import catalog as ocr_catalog
+    from screen_translate.core.ocr import model_catalog, neural
+
+    monkeypatch.setattr(ocr_catalog, "default_ocr_directory", lambda: tmp_path)
+    monkeypatch.setattr(model_catalog, "default_ocr_directory", lambda: tmp_path)
+
+    easyocr_cfg = """
+detection_models = {
+    'craft': {'filename': 'craft_mlt_25k.pth', 'url': 'https://github.com/JaidedAI/EasyOCR/releases/download/pre-v1.1.6/craft_mlt_25k.zip'},
+    'dbnet18': {'filename': 'pretrained_ic15_res18.pt', 'url': 'https://github.com/JaidedAI/EasyOCR/releases/download/v1.6.0/pretrained_ic15_res18.zip'},
+}
+recognition_models = {
+    'gen1': {'latin_g1': {'filename': 'latin.pth', 'url': 'https://example.com/latin.zip'}},
+    'gen2': {'japanese_g2': {'filename': 'japanese_g2.pth', 'url': 'https://example.com/ja_g2.zip'}},
+}
+"""
+
+    class _Resp:
+        def __init__(self, *, text="", json_data=None, ok=True):
+            self.text = text
+            self._json = json_data
+            self.ok = ok
+
+        def raise_for_status(self):
+            if not self.ok:
+                raise RuntimeError("HTTP error")
+
+        def json(self):
+            return self._json
+
+    def fake_get(url, **_kwargs):
+        if url == ocr_catalog.EASYOCR_CONFIG_RAW_URL:
+            return _Resp(text=easyocr_cfg)
+        if url == "https://huggingface.co/api/models/PaddlePaddle/PP-OCRv6_medium_det":
+            return _Resp(json_data={"id": "PaddlePaddle/PP-OCRv6_medium_det", "library_name": "paddleocr"})
+        if url == "https://huggingface.co/api/models/PaddlePaddle/PP-OCRv6_medium_rec":
+            return _Resp(json_data={"id": "PaddlePaddle/PP-OCRv6_medium_rec"})
+        if url == "https://huggingface.co/api/models/baidu/Unlimited-OCR-2":
+            return _Resp(json_data={"id": "baidu/Unlimited-OCR-2", "pipeline_tag": "image-text-to-text"})
+        if url == "https://api.github.com/repos/JaidedAI/EasyOCR":
+            return _Resp(json_data={"html_url": "https://github.com/JaidedAI/EasyOCR", "description": "EasyOCR repo"})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(neural.requests, "get", fake_get)
+    monkeypatch.setattr(model_catalog.requests, "get", fake_get)
+
+    fetched = neural.fetch_easyocr_models()
+    assert [m.id for m in fetched] == [
+        "craft_standard",
+        "dbnet18_standard",
+        "craft_japanese_g2",
+        "craft_latin_g1",
+    ]
+    cached, fresh, fetched_at = model_catalog.read_cached_engine_models("EasyOCR")
+    assert fresh is True and fetched_at > 0 and len(cached) == 4
+    assert model_catalog.easyocr_model_names("dbnet18_standard") == {
+        "detect_network": "dbnet18",
+        "recog_network": "standard",
+    }
+
+    custom_e = model_catalog.OCRModelSpec(
+        engine="EasyOCR",
+        id="custom_easy",
+        label="Custom Easy",
+        family="Custom",
+        primary_model="dbnet18",
+        secondary_model="japanese_g2",
+        custom=True,
+    )
+    model_catalog.upsert_custom_engine_model("EasyOCR", custom_e)
+    assert model_catalog.get_engine_models("EasyOCR")[0].id == "custom_easy"
+    model_catalog.delete_custom_engine_model("EasyOCR", "custom_easy")
+    assert all(m.id != "custom_easy" for m in model_catalog.get_engine_models("EasyOCR"))
+
+    # URL/ID metadata resolver
+    p_meta = model_catalog.resolve_model_metadata_from_input(
+        "PaddleOCR",
+        "https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_det",
+    )
+    assert p_meta["primary_model"] == "PP-OCRv6_medium_det"
+    assert p_meta["secondary_model"] == "PP-OCRv6_medium_rec"
+
+    u_meta = model_catalog.resolve_model_metadata_from_input(
+        "Unlimited OCR",
+        "https://huggingface.co/baidu/Unlimited-OCR-2",
+    )
+    assert u_meta["primary_model"] == "baidu/Unlimited-OCR-2"
+    assert u_meta["docs_url"] == "https://huggingface.co/baidu/Unlimited-OCR-2"
+
+    g_meta = model_catalog.resolve_model_metadata_from_input(
+        "EasyOCR",
+        "https://github.com/JaidedAI/EasyOCR/releases/download/v1.6.0/custom_det.zip",
+    )
+    assert g_meta["primary_model"] == "custom_det"
+    assert g_meta["summary"] == "EasyOCR repo"
+
+
+def test_unified_model_selectors_and_language_table_updates_enabled(tmp_path, app, monkeypatch):
+    from types import SimpleNamespace
+
+    from screen_translate.config import settings as settings_module
+    from screen_translate.config.settings import SettingsManager
+    from screen_translate.core.ocr import catalog as ocr_catalog
+    from screen_translate.core.ocr import model_catalog
+    from screen_translate.ui.ocr_controller import OCRController
+    from screen_translate.ui.pages.settings import neural_ocr as neural_ocr_mod
+    from screen_translate.ui.pages.settings import unlimited_ocr as unlimited_ocr_mod
+    from screen_translate.ui.pages.settings_page import SettingsPage
+
+    monkeypatch.setattr(ocr_catalog, "default_ocr_directory", lambda: tmp_path)
+    monkeypatch.setattr(model_catalog, "default_ocr_directory", lambda: tmp_path)
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh", lambda self, _eng: None)
+    monkeypatch.setattr(OCRController, "ensure_versions_loaded", lambda self, _eng: None)
+    monkeypatch.setattr(OCRController, "ensure_models_loaded", lambda self, _eng, *, force=False: None)
+    monkeypatch.setattr(OCRController, "ensure_languages_loaded", lambda self, _eng, *, force=False: None)
+
+    from screen_translate.ui.controller import AppController
+
+    settings = SettingsManager()
+    ctrl = AppController(settings)
+    ocr_ctrl = ctrl.ocr
+    ctrl_stub = SimpleNamespace(
+        settings=settings,
+        ocr=ocr_ctrl,
+        reset_ocr_backend=lambda: None,
+        main_window=None,
+        translator_manager=SimpleNamespace(backends={}, get_backend=lambda *_a: None),
+        hotkeys=None,
+        sound=None,
+        settings_page=None,
+        active_ocr_backend_name=lambda: "Tesseract",
+    )
+
+    easy_page = neural_ocr_mod.NeuralOCRSettings(SimpleNamespace(controller=ctrl_stub, s=settings), "EasyOCR")
+    u_page = unlimited_ocr_mod.UnlimitedOCRSettings(SimpleNamespace(controller=ctrl_stub, s=settings))
+    sp = SettingsPage(ctrl)
+    try:
+        assert easy_page.variant is not None
+        assert easy_page.model_selector.selected_id() == "craft_standard"
+        easy_page.variant.setCurrentIndex(1)
+        assert settings.get("easyocr_variant") == "dbnet18_standard"
+
+        assert u_page.model_selector.selected_id() == "baidu/Unlimited-OCR-2"
+        ocr_ctrl.models_catalog_loaded.emit(
+            ocr_catalog.UNLIMITED_OCR_ENGINE,
+            {
+                "models": model_catalog.unlimited_model_specs_from_ids(["org/Custom-Unlimited-OCR", "baidu/Unlimited-OCR-2"]),
+                "source": "live",
+                "refreshing": False,
+            },
+        )
+        assert u_page.model_combo.itemData(0) == "org/Custom-Unlimited-OCR"
+
+        # Verify Tesseract language_table never gets stuck with updatesEnabled == False on SettingsPage open.
+        sp.resize(960, 760)
+        sp.show()
+        sp.open_ocr_setup("Tesseract")
+        app.processEvents()
+        from screen_translate.ui.pages.settings.ocr import TesseractSettings
+
+        ts = sp.findChild(TesseractSettings)
+        assert ts is not None
+        assert ts.language_table.updatesEnabled() is True
+        assert ts.language_table.rowCount() > 0
+        ocr_ctrl.languages_catalog_loaded.emit("Tesseract", {"languages": ["eng", "jpn"], "refreshing": False})
+        assert ts.language_table.updatesEnabled() is True
+    finally:
+        easy_page.close()
+        easy_page.deleteLater()
+        u_page.close()
+        u_page.deleteLater()
+        sp.close()
+        sp.deleteLater()
+        ocr_ctrl._closed = True
+        ocr_ctrl.deleteLater()
+        app.processEvents()
