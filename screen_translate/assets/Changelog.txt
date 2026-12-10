@@ -1,5 +1,13 @@
 # Changelog
-Latest V3.0.1
+Latest V3.1.0
+
+[V3.1.0 Live Theme Switching, Sound Feedback, Quick Menu & Polish Onboarding]
+- Added live Dark/Light theme switching without restarting and dynamic theme-aware QtAwesome icons across toolbars, settings, and sidebar
+- Added configurable Sound Feedback
+- Expanded Snip Quick Menu with dynamic rows (1-7), dynamic reodering, and switcher for OCR engine, From/To languages, and swap languages.
+- Added Capture Window click-through mode, hold-to-dictionary lookup with progress highlight, and OCR-only suppression of empty Result Windows
+- Added Changelog modal and refined Onboarding wizard typography
+- Scoped start_in_background strictly to OS system startup and added commit-based update checks for git/pipx/uv tool installs
 
 [V3.0.1 Packaged Build Startup & App Icon Fix]
 - Fixed a startup crash (`TypeError: Cannot log to objects of type 'NoneType'`) in packaged `--windowed` builds when `sys.stdout` and `sys.stderr` are `None`

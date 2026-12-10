@@ -282,6 +282,7 @@ def test_controller_plays_sound_on_actions_and_respects_live_suppression(app, mo
 
 
 def test_changelog_modal_once_after_update_and_general_button(app, monkeypatch, tmp_path):
+    from screen_translate import __version__
     from screen_translate.ui.pages.settings import general as general_settings
     from screen_translate.ui.widgets import (
         ChangelogDialog,
@@ -293,7 +294,7 @@ def test_changelog_modal_once_after_update_and_general_button(app, monkeypatch, 
 
     raw_text = load_changelog_text()
     sections = parse_changelog_sections(raw_text)
-    assert sections and sections[0][0].startswith("V3.0.")
+    assert sections and sections[0][0].startswith(f"V{__version__}")
 
     monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
     settings = SettingsManager()
