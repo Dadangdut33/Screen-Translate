@@ -2,6 +2,8 @@
 Latest V3.1.1
 
 [V3.1.1 fix updater and versions]
+- fix(version): Fix app versions detecting the wrong app after updating from windows installer/setup version 
+- fix(updater): Fix updater not working in app
 - chore(docs): Point repository links to master
 
 [V3.1.0 Live Theme Switching, Sound Feedback, Quick Menu & Polish Onboarding]
