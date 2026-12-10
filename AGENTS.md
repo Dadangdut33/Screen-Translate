@@ -63,11 +63,22 @@ Preserve Python 3.12 compatibility unless a task explicitly changes support.
 
 ## Verification and handoff
 
+Conserve quota and run checks proportionally to the risk of the change:
+- Skip running tests for small, low-risk, or cosmetic changes (wording/copy updates,
+  minor UI layout or styling tweaks, documentation edits, or simple config changes)
+  unless the user explicitly asks for tests.
+- When tests are warranted (core logic, data or storage formats, worker/IPC
+  protocols, bug fixes with regression risk, or dependency/packaging changes), run
+  only the narrowest targeted test file or `-k` filter rather than the full suite.
+- Reserve full `uv run pytest` runs for broad refactors, release prep, or explicit
+  user requests.
+
 Run relevant tests and a package build for dependency or packaging changes. For UI
 changes, smoke-test affected widgets and both themes where a display is available.
 An offscreen import/widget check does not validate actual desktop capture or tray
-behavior. Report which OS/Python combination was tested and any checks that fail;
-do not claim cross-platform runtime validation from dependency resolution alone.
+behavior. Report honestly which checks were run (and which were skipped), which
+OS/Python combination was tested, and any checks that fail; do not claim
+cross-platform runtime validation from dependency resolution alone.
 Lint/type checks may expose existing upgrade debt; distinguish it from regressions.
 Review `git diff` and preserve unrelated user changes. Do not hand-maintain generated
 `*.egg-info`, build outputs, caches, or lockfile contents. Keep installation docs
