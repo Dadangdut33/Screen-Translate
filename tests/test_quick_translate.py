@@ -583,11 +583,14 @@ def test_send_selection_to_dictionary_detects_language_and_handles_empty(app, mo
     settings.set("sourceLang", "en")
     ctrl = AppController(settings)
     try:
-        lookups: list[tuple[str, str]] = []
+        lookups: list[tuple[str, str, bool]] = []
         monkeypatch.setattr(
             ctrl,
             "lookup_dictionary_word",
-            lambda word, language="auto", anchor_pos=None: lookups.append((word, language)) or True,
+            lambda word, language="auto", anchor_pos=None, allow_language_change=False: lookups.append(
+                (word, language, allow_language_change)
+            )
+            or True,
         )
 
         assert ctrl.send_selection_to_dictionary(text="おはようございます", anchor_pos=QPoint(100, 100)) is True
@@ -601,11 +604,11 @@ def test_send_selection_to_dictionary_detects_language_and_handles_empty(app, mo
         ) is True
 
         assert lookups == [
-            ("おはようございます", "ja"),
-            ("안녕하세요", "ko"),
-            ("привет", "ru"),
-            ("hello", "auto"),
-            ("漢字", "zh"),
+            ("おはようございます", "ja", True),
+            ("안녕하세요", "ko", True),
+            ("привет", "ru", True),
+            ("hello", "auto", True),
+            ("漢字", "zh", True),
         ]
 
         # Empty selection opens DictionaryPopup with a clean hint message

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import pyperclip
@@ -19,41 +20,375 @@ from PyQt6.QtCore import (
     pyqtSignal,
     pyqtSlot,
 )
-from PyQt6.QtGui import QCursor, QDesktopServices, QKeyEvent, QMouseEvent
+from PyQt6.QtGui import QCursor, QDesktopServices, QIcon, QKeyEvent, QMouseEvent, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QListWidgetItem,
     QScrollArea,
     QSizeGrip,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 from qfluentwidgets import (
-    ComboBox,
     HyperlinkLabel,
+    LineEdit,
+    ListWidget,
     ToggleToolButton,
     TransparentToolButton,
     isDarkTheme,
     qconfig,
+    themeColor,
 )
 
 from screen_translate.core.dictionary import (
     DictionaryEntry,
     DictionarySense,
+    detect_word_language,
     lookup_dictionary,
+    normalize_dict_lang,
     wiktionary_search_url,
 )
 from screen_translate.core.translation.base import TranslationBackend
 from screen_translate.core.translation.proxy import build_translation_proxies
 from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
+from screen_translate.ui.widgets.language_flags import language_flag_icon
 
 if TYPE_CHECKING:
     from screen_translate.ui.controller import AppController
 
 logger = logging.getLogger(__name__)
+
+_LOOKUP_LANGUAGE_CODES: tuple[str, ...] = (
+    "auto",
+    "en",
+    "ja",
+    "zh",
+    "ko",
+    "id",
+    "es",
+    "fr",
+    "de",
+    "it",
+    "pt",
+    "ru",
+    "uk",
+    "ar",
+    "fa",
+    "he",
+    "el",
+    "hi",
+    "th",
+    "vi",
+    "nl",
+    "pl",
+    "tr",
+)
+
+
+class _SearchableLangMenu(QFrame):
+    """Fluent popup menu with an inline search input and capped scrollable list."""
+
+    choice_selected = pyqtSignal(int)
+    closed = pyqtSignal()
+
+    def __init__(
+        self,
+        choices: Sequence[tuple[str, str, str, QIcon]],
+        current_index: int,
+        *,
+        show_icons: bool,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(
+            parent,
+            Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint,
+        )
+        self._choices = list(choices)
+        self._current_index = current_index
+        self._show_icons = show_icons
+        self.setObjectName("DictLangSearchMenu")
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(6)
+
+        self.search_edit = LineEdit(self)
+        self.search_edit.setObjectName("DictLangSearchEdit")
+        self.search_edit.setPlaceholderText("Search language or code…")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setFixedHeight(28)
+        self.search_edit.textChanged.connect(self._apply_filter)
+        self.search_edit.installEventFilter(self)
+        layout.addWidget(self.search_edit)
+
+        self.list_widget = ListWidget(self)
+        self.list_widget.setObjectName("DictLangSearchList")
+        self.list_widget.setIconSize(QSize(16, 12))
+        self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list_widget.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.list_widget.itemClicked.connect(self._on_item_clicked)
+        layout.addWidget(self.list_widget, 1)
+
+        self._populate_items()
+        self._apply_theme()
+
+    def _populate_items(self) -> None:
+        check_icon = load_qta_icon("mdi6.check")
+        blank_pm = QPixmap(16, 16)
+        blank_pm.fill(Qt.GlobalColor.transparent)
+        blank_icon = QIcon(blank_pm)
+
+        self.list_widget.clear()
+        for idx, (code, _chip_label, menu_label, item_icon) in enumerate(self._choices):
+            if self._show_icons and not item_icon.isNull():
+                icon = item_icon
+                label_text = f"{menu_label}  ✓" if idx == self._current_index else menu_label
+            else:
+                icon = check_icon if idx == self._current_index else blank_icon
+                label_text = menu_label
+            item = QListWidgetItem(icon, label_text)
+            item.setData(Qt.ItemDataRole.UserRole, idx)
+            search_key = (
+                f"{menu_label} {code} {code.replace('-', ' ')} {code.replace('-', '')}".casefold()
+            )
+            item.setData(Qt.ItemDataRole.UserRole + 1, search_key)
+            item.setSizeHint(QSize(0, 30))
+            self.list_widget.addItem(item)
+
+        if 0 <= self._current_index < self.list_widget.count():
+            self.list_widget.setCurrentRow(self._current_index)
+
+    def _apply_theme(self) -> None:
+        dark = isDarkTheme()
+        bg = "#202020" if dark else "#f9f9f9"
+        border = "#383838" if dark else "#d8d8d8"
+        self.setStyleSheet(
+            f"""
+            QFrame#DictLangSearchMenu {{
+                background-color: {bg};
+                border: 1px solid {border};
+                border-radius: 10px;
+            }}
+            QListWidget#DictLangSearchList {{
+                background: transparent;
+                border: none;
+                outline: none;
+            }}
+            """
+        )
+
+    def _apply_filter(self, query: str) -> None:
+        q = query.strip().casefold()
+        first_visible_row = -1
+        for row in range(self.list_widget.count()):
+            item = self.list_widget.item(row)
+            if item is None:
+                continue
+            search_key = str(item.data(Qt.ItemDataRole.UserRole + 1) or "")
+            matched = not q or q in search_key
+            item.setHidden(not matched)
+            if matched and first_visible_row < 0:
+                first_visible_row = row
+        cur = self.list_widget.currentRow()
+        cur_item = self.list_widget.item(cur) if cur >= 0 else None
+        if cur_item is None or cur_item.isHidden():
+            self.list_widget.setCurrentRow(first_visible_row)
+
+    def _move_selection(self, step: int) -> None:
+        count = self.list_widget.count()
+        visible_rows = [
+            r
+            for r in range(count)
+            if (it := self.list_widget.item(r)) is not None and not it.isHidden()
+        ]
+        if not visible_rows:
+            return
+        cur = self.list_widget.currentRow()
+        if cur in visible_rows:
+            pos = visible_rows.index(cur)
+            nxt = visible_rows[(pos + step) % len(visible_rows)]
+        else:
+            nxt = visible_rows[0] if step >= 0 else visible_rows[-1]
+        self.list_widget.setCurrentRow(nxt)
+        self.list_widget.scrollToItem(self.list_widget.item(nxt))
+
+    def _activate_current_or_first(self) -> None:
+        cur = self.list_widget.currentItem()
+        if cur is None or cur.isHidden():
+            for row in range(self.list_widget.count()):
+                cand = self.list_widget.item(row)
+                if cand is not None and not cand.isHidden():
+                    cur = cand
+                    break
+        if cur is not None:
+            self._on_item_clicked(cur)
+
+    def _on_item_clicked(self, item: QListWidgetItem) -> None:
+        raw_idx = item.data(Qt.ItemDataRole.UserRole)
+        if raw_idx is not None:
+            self.choice_selected.emit(int(raw_idx))
+        self.close()
+
+    def eventFilter(self, watched: object, event: QEvent | None) -> bool:  # type: ignore[override]
+        if watched is self.search_edit and event is not None and event.type() == QEvent.Type.KeyPress:
+            key = event.key()  # type: ignore[attr-defined]
+            if key == Qt.Key.Key_Down:
+                self._move_selection(1)
+                return True
+            if key == Qt.Key.Key_Up:
+                self._move_selection(-1)
+                return True
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self._activate_current_or_first()
+                return True
+            if key == Qt.Key.Key_Escape:
+                self.close()
+                return True
+        return super().eventFilter(watched, event)  # type: ignore[arg-type]
+
+    def popup_at(self, anchor_global: QPoint, chip_height: int) -> None:
+        visible_count = min(10, max(1, self.list_widget.count()))
+        list_h = visible_count * 30 + 6
+        self.list_widget.setFixedHeight(list_h)
+        w = max(235, min(320, self.list_widget.sizeHintForColumn(0) + 48))
+        h = list_h + 28 + 18
+        self.resize(w, h)
+
+        target_x = anchor_global.x()
+        target_y = anchor_global.y() + chip_height + 6
+        screen = QApplication.screenAt(anchor_global) or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            if target_y + h > avail.bottom() - 8 and anchor_global.y() - h - 6 >= avail.top() + 8:
+                target_y = anchor_global.y() - h - 6
+            target_x = max(avail.left() + 8, min(target_x, avail.right() - w - 8))
+            target_y = max(avail.top() + 8, min(target_y, avail.bottom() - h - 8))
+        self.move(target_x, target_y)
+        self.show()
+        self.search_edit.setFocus(Qt.FocusReason.PopupFocusReason)
+
+    def closeEvent(self, event: object) -> None:  # type: ignore[override]
+        self.closed.emit()
+        super().closeEvent(event)  # type: ignore[arg-type]
+
+
+class _InlineLangChip(QToolButton):
+    """Compact clickable language chip that opens an in-popup searchable menu."""
+
+    selection_changed = pyqtSignal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._choices: list[tuple[str, str, str, QIcon]] = []
+        self._current_index: int = -1
+        self._active_menu: _SearchableLangMenu | None = None
+        self._show_icons = False
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAutoRaise(True)
+        self.setIconSize(QSize(16, 12))
+        self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.clicked.connect(self._open_menu)
+
+    def set_choices(
+        self,
+        choices: Sequence[tuple[str, str, str] | tuple[str, str, str, QIcon]],
+        *,
+        show_icons: bool = False,
+    ) -> None:
+        normalized: list[tuple[str, str, str, QIcon]] = []
+        for entry in choices:
+            if len(entry) == 4:
+                normalized.append((entry[0], entry[1], entry[2], entry[3]))
+            else:
+                normalized.append((entry[0], entry[1], entry[2], QIcon()))
+        self._choices = normalized
+        self._show_icons = bool(show_icons)
+        self.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+            if self._show_icons
+            else Qt.ToolButtonStyle.ToolButtonTextOnly
+        )
+        if not self._choices:
+            self._current_index = -1
+            self.setText("")
+            self.setIcon(QIcon())
+        elif self._current_index >= len(self._choices):
+            self._current_index = 0
+            self._apply_current_display()
+
+    def _apply_current_display(self) -> None:
+        if not (0 <= self._current_index < len(self._choices)):
+            self.setText("")
+            self.setIcon(QIcon())
+            return
+        _code, chip_label, _menu_label, icon = self._choices[self._current_index]
+        self.setText(f"{chip_label} ▾")
+        self.setIcon(icon if self._show_icons and not icon.isNull() else QIcon())
+
+    def count(self) -> int:
+        return len(self._choices)
+
+    def itemData(self, index: int) -> str:
+        if 0 <= index < len(self._choices):
+            return self._choices[index][0]
+        return ""
+
+    def currentData(self) -> str:
+        if 0 <= self._current_index < len(self._choices):
+            return self._choices[self._current_index][0]
+        return ""
+
+    def findData(self, code: str) -> int:
+        for i, (item_code, _chip, _menu, _icon) in enumerate(self._choices):
+            if item_code == code:
+                return i
+        lower = code.strip().lower()
+        for i, (item_code, _chip, _menu, _icon) in enumerate(self._choices):
+            if item_code.strip().lower() == lower:
+                return i
+        return -1
+
+    def setCurrentIndex(self, index: int) -> None:
+        if not (0 <= index < len(self._choices)):
+            return
+        changed = index != self._current_index
+        self._current_index = index
+        self._apply_current_display()
+        if changed and not self.signalsBlocked():
+            self.selection_changed.emit(self._choices[index][0])
+
+    def has_open_menu(self) -> bool:
+        return self._active_menu is not None and self._active_menu.isVisible()
+
+    def _clear_menu(self) -> None:
+        self._active_menu = None
+
+    def _open_menu(self) -> None:
+        if not self._choices or not self.isEnabled():
+            return
+        if self._active_menu is not None:
+            try:
+                self._active_menu.close()
+            except RuntimeError:
+                pass
+            self._active_menu = None
+
+        menu = _SearchableLangMenu(
+            self._choices,
+            self._current_index,
+            show_icons=self._show_icons,
+            parent=self,
+        )
+        menu.choice_selected.connect(self.setCurrentIndex)
+        menu.closed.connect(self._clear_menu)
+        self._active_menu = menu
+        menu.popup_at(self.mapToGlobal(QPoint(0, 0)), self.height())
 
 
 class _DictLookupSignals(QObject):
@@ -207,6 +542,8 @@ class DictionaryPopup(QWidget):
         self._translated_entries: list[DictionaryEntry] | None = None
         self._showing_translated = False
         self._syncing_lang_combo = False
+        self._syncing_lookup_lang = False
+        self._allow_language_change = False
         self._last_setting_target: str | None = None
 
         self.setObjectName("DictionaryPopup")
@@ -260,27 +597,54 @@ class DictionaryPopup(QWidget):
         title_row.addWidget(self.lbl_phonetic)
         title_row.addStretch(1)
 
+        subtitle_row = QHBoxLayout()
+        subtitle_row.setContentsMargins(0, 0, 0, 0)
+        subtitle_row.setSpacing(6)
+
+        self.btn_lookup_lang = _InlineLangChip(self._header)
+        self.btn_lookup_lang.setObjectName("DictLangChip")
+        self.btn_lookup_lang.setFixedHeight(21)
+        self.btn_lookup_lang.setToolTip("Detected language — click to change and re-look up")
+        self.btn_lookup_lang.selection_changed.connect(self._on_lookup_lang_changed)
+        self.btn_lookup_lang.hide()
+
         self.lbl_subtitle = QLabel("", self._header)
         self.lbl_subtitle.setObjectName("DictPopupSubtitle")
+
+        subtitle_row.addWidget(self.btn_lookup_lang)
+        subtitle_row.addWidget(self.lbl_subtitle, 1)
+
         title_col.addLayout(title_row)
-        title_col.addWidget(self.lbl_subtitle)
+        title_col.addLayout(subtitle_row)
 
-        self.cb_translate_lang = ComboBox(self._header)
-        self.cb_translate_lang.setFixedHeight(28)
-        self.cb_translate_lang.setMinimumWidth(78)
-        self.cb_translate_lang.setMaximumWidth(96)
-        self.cb_translate_lang.setMaxVisibleItems(10)
-        self.cb_translate_lang.setToolTip("Target language for translating definitions")
-        self.cb_translate_lang.currentIndexChanged.connect(
-            self._on_translate_lang_changed
-        )
+        self._translate_pill = QFrame(self._header)
+        self._translate_pill.setObjectName("DictTranslatePill")
+        self._translate_pill.setFixedHeight(28)
+        pill_layout = QHBoxLayout(self._translate_pill)
+        pill_layout.setContentsMargins(2, 2, 2, 2)
+        pill_layout.setSpacing(0)
 
-        self.btn_translate = ToggleToolButton(self._header)
-        self.btn_translate.setFixedSize(28, 28)
-        self.btn_translate.setIconSize(QSize(15, 15))
+        self.btn_translate = ToggleToolButton(self._translate_pill)
+        self.btn_translate.setObjectName("DictTranslateToggle")
+        self.btn_translate.setFixedSize(24, 24)
+        self.btn_translate.setIconSize(QSize(14, 14))
         self.btn_translate.setToolTip("Translate definitions into your target language")
         self.btn_translate.setEnabled(False)
         self.btn_translate.clicked.connect(self._on_translate_clicked)
+
+        self._translate_pill_sep = QFrame(self._translate_pill)
+        self._translate_pill_sep.setObjectName("DictTranslatePillSep")
+        self._translate_pill_sep.setFixedSize(1, 14)
+
+        self.btn_translate_lang = _InlineLangChip(self._translate_pill)
+        self.btn_translate_lang.setObjectName("DictTranslateLangChip")
+        self.btn_translate_lang.setFixedHeight(24)
+        self.btn_translate_lang.setToolTip("Target language for translating definitions")
+        self.btn_translate_lang.selection_changed.connect(self._on_translate_lang_changed)
+
+        pill_layout.addWidget(self.btn_translate)
+        pill_layout.addWidget(self._translate_pill_sep)
+        pill_layout.addWidget(self.btn_translate_lang)
 
         self.btn_pin = TransparentToolButton(self._header)
         self.btn_pin.setCheckable(True)
@@ -312,8 +676,7 @@ class DictionaryPopup(QWidget):
         self.btn_close.clicked.connect(self.hide)
 
         header_layout.addLayout(title_col, 1)
-        header_layout.addWidget(self.cb_translate_lang)
-        header_layout.addWidget(self.btn_translate)
+        header_layout.addWidget(self._translate_pill)
         header_layout.addWidget(self.btn_pin)
         header_layout.addWidget(self.btn_open_web)
         header_layout.addWidget(self.btn_copy)
@@ -351,6 +714,7 @@ class DictionaryPopup(QWidget):
         grip_row.addWidget(self._size_grip)
         card_layout.addLayout(grip_row)
 
+        self._populate_lookup_languages("auto")
         self._populate_translate_languages()
         self._refresh_icons()
 
@@ -368,6 +732,9 @@ class DictionaryPopup(QWidget):
 
     def _apply_theme_styles(self) -> None:
         dark = isDarkTheme()
+        accent = themeColor()
+        accent_rgba_bg = f"rgba({accent.red()}, {accent.green()}, {accent.blue()}, 36)"
+        accent_rgba_border = f"rgba({accent.red()}, {accent.green()}, {accent.blue()}, 125)"
         if dark:
             card_bg = "#141414"
             card_border = "#2e2e2e"
@@ -378,6 +745,9 @@ class DictionaryPopup(QWidget):
             accent_bar = "#38bdf8"
             pos_bg = "rgba(56, 189, 248, 28)"
             pos_fg = "#7dd3fc"
+            chip_bg = "rgba(255, 255, 255, 0.06)"
+            chip_hover = "rgba(255, 255, 255, 0.12)"
+            chip_border = "rgba(255, 255, 255, 0.10)"
             scroll_handle = "#444444"
         else:
             card_bg = "#fbfbfb"
@@ -389,6 +759,9 @@ class DictionaryPopup(QWidget):
             accent_bar = "#0284c7"
             pos_bg = "rgba(2, 132, 199, 20)"
             pos_fg = "#0369a1"
+            chip_bg = "rgba(0, 0, 0, 0.04)"
+            chip_hover = "rgba(0, 0, 0, 0.08)"
+            chip_border = "rgba(0, 0, 0, 0.09)"
             scroll_handle = "#c4c4c4"
 
         self.setStyleSheet(
@@ -421,6 +794,55 @@ class DictionaryPopup(QWidget):
                 color: {muted_fg};
                 font-size: 11px;
                 background: transparent;
+            }}
+            QToolButton#DictLangChip {{
+                color: {pos_fg};
+                background-color: {pos_bg};
+                border: 1px solid transparent;
+                border-radius: 5px;
+                padding: 1px 7px;
+                font-size: 11px;
+                font-weight: 600;
+            }}
+            QToolButton#DictLangChip:hover {{
+                background-color: {chip_hover};
+                border-color: {chip_border};
+            }}
+            QFrame#DictTranslatePill {{
+                background-color: {chip_bg};
+                border: 1px solid {chip_border};
+                border-radius: 7px;
+            }}
+            QFrame#DictTranslatePillSep {{
+                background-color: {chip_border};
+                border: none;
+            }}
+            QToolButton#DictTranslateToggle {{
+                border: none;
+                border-radius: 5px;
+                background: transparent;
+            }}
+            QToolButton#DictTranslateToggle:hover {{
+                background-color: {chip_hover};
+            }}
+            QToolButton#DictTranslateToggle:checked {{
+                background-color: {accent_rgba_bg};
+                border: 1px solid {accent_rgba_border};
+            }}
+            QToolButton#DictTranslateLangChip {{
+                color: {body_fg};
+                background: transparent;
+                border: none;
+                border-radius: 5px;
+                padding: 0 7px;
+                font-size: 11px;
+                font-weight: 600;
+            }}
+            QToolButton#DictTranslateLangChip:hover {{
+                background-color: {chip_hover};
+            }}
+            QToolButton#DictTranslateLangChip:disabled {{
+                color: {muted_fg};
             }}
             QFrame#DictEntryAccent {{
                 background-color: {accent_bar};
@@ -471,13 +893,21 @@ class DictionaryPopup(QWidget):
         *,
         language: str = "auto",
         anchor_pos: QPoint | None = None,
+        keep_position: bool = False,
+        allow_language_change: bool = False,
     ) -> None:
         """Show the popup near *anchor_pos* and look up *word* off the GUI thread."""
         cleaned = word.strip()
         if not cleaned:
             return
+        effective_lang = normalize_dict_lang(language)
+        if effective_lang == "auto":
+            detected = detect_word_language(cleaned)
+            if detected != "auto":
+                effective_lang = detected
         self._current_word = cleaned
-        self._current_lang = language
+        self._current_lang = effective_lang
+        self._allow_language_change = bool(allow_language_change)
         def_lang = "english"
         if hasattr(self.controller, "settings"):
             def_lang = str(
@@ -485,7 +915,7 @@ class DictionaryPopup(QWidget):
                 or "native"
             )
         self._current_url = wiktionary_search_url(
-            cleaned, language if def_lang == "native" else "en"
+            cleaned, effective_lang if def_lang == "native" else "en"
         )
         self._entries = []
         self._translated_entries = None
@@ -495,13 +925,18 @@ class DictionaryPopup(QWidget):
         self.btn_translate.setChecked(False)
         self.btn_translate.setEnabled(False)
         self.btn_translate.blockSignals(False)
+        self._populate_lookup_languages(effective_lang)
+        self.btn_lookup_lang.setVisible(self._allow_language_change)
         self._populate_translate_languages()
         self._refresh_icons()
 
         self.lbl_word.setText(cleaned)
         self.lbl_phonetic.hide()
-        lang_hint = language.upper() if language and language != "auto" else "Auto"
-        self.lbl_subtitle.setText(f"Looking up ({lang_hint})…")
+        if self._allow_language_change:
+            self.lbl_subtitle.setText("Looking up…")
+        else:
+            lang_hint = effective_lang.upper() if effective_lang != "auto" else "Auto"
+            self.lbl_subtitle.setText(f"Looking up ({lang_hint})…")
 
         self._clear_body()
         loading_lbl = QLabel(f"Looking up “{cleaned}”…", self._body)
@@ -509,7 +944,8 @@ class DictionaryPopup(QWidget):
         self._body_layout.addWidget(loading_lbl)
         self._body_layout.addStretch(1)
 
-        self._position_near(anchor_pos or QCursor.pos())
+        if not keep_position:
+            self._position_near(anchor_pos or QCursor.pos())
         self.show()
         self.raise_()
         self.activateWindow()
@@ -522,7 +958,7 @@ class DictionaryPopup(QWidget):
         worker = _DictLookupWorker(
             self._request_id,
             cleaned,
-            language,
+            effective_lang,
             definition_lang=def_lang,
             proxies=proxies,
         )
@@ -536,13 +972,16 @@ class DictionaryPopup(QWidget):
         self._translate_req_id += 1
         self._current_word = ""
         self._current_lang = "auto"
+        self._allow_language_change = False
         self._entries = []
         self._translated_entries = None
         self._showing_translated = False
 
         self.lbl_word.setText("Dictionary")
         self.lbl_phonetic.hide()
+        self.btn_lookup_lang.hide()
         self.lbl_subtitle.setText("No Selection")
+        self._populate_lookup_languages("auto")
         self.btn_translate.blockSignals(True)
         self.btn_translate.setChecked(False)
         self.btn_translate.setEnabled(False)
@@ -632,10 +1071,13 @@ class DictionaryPopup(QWidget):
             self.lbl_phonetic.show()
         else:
             self.lbl_phonetic.hide()
-        base_sub = (
-            f"{first.language} · {first.source_name}" if first.source_name else first.language
-        )
-        self.lbl_subtitle.setText(f"{base_sub}{subtitle_suffix}")
+        if self._allow_language_change:
+            base_sub = f"· {first.source_name}" if first.source_name else ""
+        else:
+            base_sub = (
+                f"{first.language} · {first.source_name}" if first.source_name else first.language
+            )
+        self.lbl_subtitle.setText(f"{base_sub}{subtitle_suffix}".lstrip())
         if first.source_url:
             self._current_url = first.source_url
 
@@ -705,6 +1147,62 @@ class DictionaryPopup(QWidget):
 
         self._body_layout.addStretch(1)
 
+    def _show_flags_enabled(self) -> bool:
+        if not hasattr(self.controller, "settings"):
+            return True
+        val = self.controller.settings.get("show_language_flags", True)
+        return True if val is None else bool(val)
+
+    def _show_codes_enabled(self) -> bool:
+        if not hasattr(self.controller, "settings"):
+            return True
+        val = self.controller.settings.get("show_source_language_codes", True)
+        return True if val is None else bool(val)
+
+    def _populate_lookup_languages(self, active_lang: str) -> None:
+        from screen_translate.ui.pages.main_window import (
+            format_language_label,
+            language_base_label,
+            sort_language_codes,
+        )
+
+        norm = normalize_dict_lang(active_lang)
+        raw_codes = list(_LOOKUP_LANGUAGE_CODES)
+        if norm and norm != "auto" and not any(normalize_dict_lang(c) == norm for c in raw_codes):
+            raw_codes.append(norm)
+
+        show_flags = self._show_flags_enabled()
+        show_codes = self._show_codes_enabled()
+        ordered = sort_language_codes(raw_codes, keep_auto_first=True)
+        choices: list[tuple[str, str, str, QIcon]] = []
+        for code in ordered:
+            base = language_base_label(code)
+            chip_label = "Auto" if code == "auto" else base
+            menu_label = format_language_label(code, prefix_code=show_codes)
+            icon = language_flag_icon(code) if show_flags else QIcon()
+            choices.append((code, chip_label, menu_label, icon))
+
+        self._syncing_lookup_lang = True
+        try:
+            self.btn_lookup_lang.set_choices(choices, show_icons=show_flags)
+            idx = self.btn_lookup_lang.findData(norm)
+            if idx < 0:
+                idx = 0
+            self.btn_lookup_lang.setCurrentIndex(idx)
+        finally:
+            self._syncing_lookup_lang = False
+
+    def _on_lookup_lang_changed(self, chosen: str) -> None:
+        if self._syncing_lookup_lang or not self._current_word:
+            return
+        if chosen and chosen != self._current_lang:
+            self.lookup(
+                self._current_word,
+                language=chosen,
+                keep_position=True,
+                allow_language_change=self._allow_language_change,
+            )
+
     def _default_translate_target(self) -> str:
         if hasattr(self.controller, "settings"):
             explicit = str(
@@ -718,10 +1216,15 @@ class DictionaryPopup(QWidget):
         return "en"
 
     def _populate_translate_languages(self) -> None:
+        from screen_translate.ui.pages.main_window import (
+            format_language_label,
+            sort_language_codes,
+        )
+
         default_tgt = self._default_translate_target()
         prev_choice = (
-            str(self.cb_translate_lang.currentData() or "").strip()
-            if self.cb_translate_lang.count() > 0
+            str(self.btn_translate_lang.currentData() or "").strip()
+            if self.btn_translate_lang.count() > 0
             and self._last_setting_target == default_tgt
             else default_tgt
         )
@@ -729,11 +1232,12 @@ class DictionaryPopup(QWidget):
 
         langs: list[str] = []
         info = self._resolve_translation_backend()
-        if info is not None and hasattr(info[1], "available_languages"):
+        backend_obj = info[1] if info is not None else None
+        if backend_obj is not None and hasattr(backend_obj, "available_languages"):
             try:
                 langs = [
                     str(c).strip()
-                    for c in info[1].available_languages()
+                    for c in backend_obj.available_languages()
                     if str(c).strip() and str(c).strip().lower() != "auto"
                 ]
             except Exception:
@@ -763,25 +1267,31 @@ class DictionaryPopup(QWidget):
         if not any(code.lower() == target_code.lower() for code in langs):
             langs.insert(0, target_code)
 
+        show_flags = self._show_flags_enabled()
+        show_codes = self._show_codes_enabled()
+        ordered = sort_language_codes(langs, backend=backend_obj, keep_auto_first=False)
+        choices = [
+            (
+                code,
+                code.upper(),
+                format_language_label(code, backend=backend_obj, prefix_code=show_codes),
+                language_flag_icon(code) if show_flags else QIcon(),
+            )
+            for code in ordered
+        ]
+
         self._syncing_lang_combo = True
         try:
-            self.cb_translate_lang.clear()
-            for code in langs:
-                self.cb_translate_lang.addItem(code.upper(), userData=code)
-            idx = self.cb_translate_lang.findData(target_code)
+            self.btn_translate_lang.set_choices(choices, show_icons=show_flags)
+            idx = self.btn_translate_lang.findData(target_code)
             if idx < 0:
-                lower = target_code.lower()
-                for i in range(self.cb_translate_lang.count()):
-                    if str(self.cb_translate_lang.itemData(i) or "").lower() == lower:
-                        idx = i
-                        break
-            if idx >= 0:
-                self.cb_translate_lang.setCurrentIndex(idx)
-            self.cb_translate_lang.setEnabled(info is not None)
+                idx = 0
+            self.btn_translate_lang.setCurrentIndex(idx)
+            self.btn_translate_lang.setEnabled(info is not None)
         finally:
             self._syncing_lang_combo = False
 
-    def _on_translate_lang_changed(self, _index: int) -> None:
+    def _on_translate_lang_changed(self, _chosen: str) -> None:
         if self._syncing_lang_combo:
             return
         self._translated_entries = None
@@ -815,8 +1325,8 @@ class DictionaryPopup(QWidget):
         if backend is None:
             return None
         combo_tgt = (
-            str(self.cb_translate_lang.currentData() or "").strip()
-            if hasattr(self, "cb_translate_lang")
+            str(self.btn_translate_lang.currentData() or "").strip()
+            if hasattr(self, "btn_translate_lang")
             else ""
         )
         tgt_raw = combo_tgt or self._default_translate_target()
@@ -1034,8 +1544,14 @@ class DictionaryPopup(QWidget):
             if not self._pinned and self.isVisible():
                 QTimer.singleShot(120, self._maybe_auto_hide)
 
+    def has_open_menu(self) -> bool:
+        """Return True while either inline language menu is open."""
+        return self.btn_lookup_lang.has_open_menu() or self.btn_translate_lang.has_open_menu()
+
     def _maybe_auto_hide(self) -> None:
         if self._pinned or not self.isVisible() or self.isActiveWindow():
+            return
+        if self.has_open_menu():
             return
         if QApplication.activePopupWidget() is not None:
             return

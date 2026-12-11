@@ -416,8 +416,8 @@ def test_native_wiktionary_lookup_and_popup_translate_toggle(app, monkeypatch):
 
         assert popup.btn_translate.isEnabled()
         assert popup.btn_translate.metaObject().className() == "ToggleToolButton"
-        assert popup.cb_translate_lang.isEnabled()
-        assert popup.cb_translate_lang.currentData() == "en"
+        assert popup.btn_translate_lang.isEnabled()
+        assert popup.btn_translate_lang.currentData() == "en"
         assert not popup._showing_translated
         def_labels = [
             lbl.text()
@@ -460,9 +460,9 @@ def test_native_wiktionary_lookup_and_popup_translate_toggle(app, monkeypatch):
         assert len(translator.calls) == 1
 
         # Changing popup target language while active re-translates to the new language
-        ja_idx = popup.cb_translate_lang.findData("ja")
+        ja_idx = popup.btn_translate_lang.findData("ja")
         assert ja_idx >= 0
-        popup.cb_translate_lang.setCurrentIndex(ja_idx)
+        popup.btn_translate_lang.setCurrentIndex(ja_idx)
         QThreadPool.globalInstance().waitForDone(3000)
         app.processEvents()
         QTest.qWait(20)
@@ -650,3 +650,150 @@ def test_detect_word_language_scripts():
     assert detect_word_language("नमस्ते") == "hi"
     assert detect_word_language("tiếng") == "vi"
     assert detect_word_language("bonjour") == "auto"
+
+
+def test_dictionary_popup_detected_language_dropdown_re_queries_in_place(app, monkeypatch):
+    seen_calls: list[tuple[str, str]] = []
+
+    def fake_lookup(word: str, language: str = "auto", **_kwargs):
+        seen_calls.append((word, language))
+        return [
+            DictionaryEntry(
+                word=word,
+                language=language.upper(),
+                part_of_speech="noun",
+                senses=[DictionarySense(definition=f"Def in {language}")],
+                source_name="Test",
+            )
+        ]
+
+    monkeypatch.setattr("screen_translate.ui.windows.dictionary_popup.lookup_dictionary", fake_lookup)
+    ctrl = SimpleNamespace(settings=SimpleNamespace(get=lambda _k, d=None: d))
+    popup = DictionaryPopup(ctrl)
+    try:
+        # In-app known source (allow_language_change=False) hides the clickable detected-language chip
+        popup.lookup("hello", language="en", anchor_pos=QPoint(120, 120), allow_language_change=False)
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        QTest.qWait(20)
+        app.processEvents()
+        assert popup.btn_lookup_lang.isVisible() is False
+
+        # Selection-based lookup (allow_language_change=True) resolves 'auto' -> 'ja' and shows chip
+        popup.lookup("食べる", language="auto", anchor_pos=QPoint(120, 120), allow_language_change=True)
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        QTest.qWait(20)
+        app.processEvents()
+
+        assert seen_calls[-1] == ("食べる", "ja")
+        assert popup.btn_lookup_lang.isVisible() is True
+        assert popup.btn_lookup_lang.currentData() == "ja"
+        assert "Japanese" in popup.btn_lookup_lang.text()
+        pos_before = popup.pos()
+
+        # User clicks detected language chip to change language -> re-queries without moving popup
+        zh_idx = popup.btn_lookup_lang.findData("zh")
+        assert zh_idx >= 0
+        popup.btn_lookup_lang.setCurrentIndex(zh_idx)
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        QTest.qWait(20)
+        app.processEvents()
+
+        assert seen_calls[-2:] == [("食べる", "ja"), ("食べる", "zh")]
+        assert popup.btn_lookup_lang.isVisible() is True
+        assert popup.btn_lookup_lang.currentData() == "zh"
+        assert popup.pos() == pos_before
+    finally:
+        popup.close()
+        popup.deleteLater()
+        app.processEvents()
+
+
+def test_dictionary_popup_translate_dropdown_uses_full_language_names_and_optional_flags(
+    app, monkeypatch
+):
+    from screen_translate.ui.windows.dictionary_popup import _InlineLangChip
+
+    backend = SimpleNamespace(
+        available_languages=lambda: ["auto", "ace", "af", "az", "bg", "en", "ja"],
+        translate=lambda t, _s, _d: t,
+    )
+    store: dict[str, object] = {
+        "show_source_language_codes": True,
+        "show_language_flags": False,
+        "targetLang": "en",
+    }
+    ctrl = SimpleNamespace(
+        settings=SimpleNamespace(get=lambda k, d=None: store.get(k, d)),
+        _backends={"translators-google": backend},
+        active_backend_name=lambda: "translators-google",
+    )
+
+    popup = DictionaryPopup(ctrl)
+    try:
+        assert isinstance(popup.btn_translate_lang, _InlineLangChip)
+        menu_labels = {code: menu_lbl for code, _chip, menu_lbl, _icon in popup.btn_translate_lang._choices}
+        assert menu_labels["af"] == "[AF] Afrikaans"
+        assert menu_labels["az"] == "[AZ] Azerbaijani"
+        assert menu_labels["bg"] == "[BG] Bulgarian"
+        assert popup.btn_translate_lang._show_icons is False
+
+        # Enabling flags & disabling codes updates menu icons and strips [CODE] prefix
+        store["show_language_flags"] = True
+        store["show_source_language_codes"] = False
+        popup._populate_translate_languages()
+        assert popup.btn_translate_lang._show_icons is True
+        updated = {code: (menu_lbl, icon) for code, _chip, menu_lbl, icon in popup.btn_translate_lang._choices}
+        assert updated["bg"][0] == "Bulgarian"
+        assert not updated["ja"][1].isNull()
+    finally:
+        popup.close()
+        popup.deleteLater()
+        app.processEvents()
+
+
+def test_dictionary_popup_inline_chip_menu_is_searchable(app):
+    from screen_translate.ui.windows.dictionary_popup import _SearchableLangMenu
+
+    backend = SimpleNamespace(
+        available_languages=lambda: ["auto", "af", "bg", "en", "es", "ja"],
+        translate=lambda t, _s, _d: t,
+    )
+    ctrl = SimpleNamespace(
+        settings=SimpleNamespace(get=lambda _k, d=None: d),
+        _backends={"translators-google": backend},
+        active_backend_name=lambda: "translators-google",
+    )
+
+    popup = DictionaryPopup(ctrl)
+    try:
+        popup.move(300, 300)
+        popup.show()
+        app.processEvents()
+
+        popup.btn_translate_lang._open_menu()
+        app.processEvents()
+        menu = popup.btn_translate_lang._active_menu
+        assert isinstance(menu, _SearchableLangMenu)
+        assert menu.isVisible()
+
+        menu.search_edit.setText("bulg")
+        app.processEvents()
+        visible_rows = [
+            popup.btn_translate_lang.itemData(int(menu.list_widget.item(r).data(Qt.ItemDataRole.UserRole)))
+            for r in range(menu.list_widget.count())
+            if not menu.list_widget.item(r).isHidden()
+        ]
+        assert visible_rows == ["bg"]
+
+        # Selecting filtered row updates btn_translate_lang and closes menu
+        menu._activate_current_or_first()
+        app.processEvents()
+        assert popup.btn_translate_lang.currentData() == "bg"
+        assert popup.btn_translate_lang.has_open_menu() is False
+    finally:
+        popup.close()
+        popup.deleteLater()
+        app.processEvents()

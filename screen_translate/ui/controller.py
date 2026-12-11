@@ -2166,7 +2166,7 @@ class AppController(QObject):
             self.main_window.sync_dictionary_hover_mode(flag)
         if self.capture_window is not None and hasattr(self.capture_window, "sync_dictionary_hover_mode"):
             self.capture_window.sync_dictionary_hover_mode(flag)
-        for win in (self.query_window, self.result_window):
+        for win in (self.query_window, self.result_window, self.quick_translate_popup):
             if win is not None and hasattr(win, "sync_dictionary_hover_mode"):
                 win.sync_dictionary_hover_mode(flag)
 
@@ -2176,13 +2176,19 @@ class AppController(QObject):
         *,
         language: str = "auto",
         anchor_pos: Any = None,
+        allow_language_change: bool = False,
     ) -> bool:
         """Open the floating Dictionary popup for *word*."""
         cleaned = word.strip()
         if not cleaned:
             return False
         popup = self._ensure_dictionary_popup()
-        popup.lookup(cleaned, language=language, anchor_pos=anchor_pos)
+        popup.lookup(
+            cleaned,
+            language=language,
+            anchor_pos=anchor_pos,
+            allow_language_change=allow_language_change,
+        )
         return True
 
     def _hide_selection_popups_for_grab(self) -> bool:
@@ -2375,7 +2381,12 @@ class AppController(QObject):
                 src_override,
                 preferred_lang,
             )
-            self.lookup_dictionary_word(cleaned, language=lang, anchor_pos=pos)
+            self.lookup_dictionary_word(
+                cleaned,
+                language=lang,
+                anchor_pos=pos,
+                allow_language_change=True,
+            )
             play_action_sound(self.settings, "quick_translate", task_context=task_context)
 
         if text is not None:
