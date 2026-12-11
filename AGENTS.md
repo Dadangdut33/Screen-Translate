@@ -84,6 +84,20 @@ Review `git diff` and preserve unrelated user changes. Do not hand-maintain gene
 `*.egg-info`, build outputs, caches, or lockfile contents. Keep installation docs
 aligned with actual dependency groups, entry points, and external requirements.
 
+## Changelog style
+
+When writing or polishing release notes in `screen_translate/assets/Changelog.txt`:
+- Keep bullets concise, high-level, and end-user-focused rather than listing every
+  small sub-option, button, minor layout move, or filename template (e.g., summarize
+  as "improved logging system" rather than enumerating each logging control).
+- Use plain user-facing terms instead of internal implementation jargon or class
+  names (e.g., "auto language detection" rather than "offline script-based language
+  detection").
+- Omit fixes for intermediate bugs introduced while building new features in the
+  same unreleased cycle; only call out fixes for issues present in prior releases.
+- Skip minor expected UX polish inside a larger feature bullet unless it is a
+  notable standalone change.
+
 ## Agent entry points
 
 This file is the shared source of project guidance for Codex and other agents.

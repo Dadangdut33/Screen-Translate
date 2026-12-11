@@ -1,5 +1,13 @@
 # Changelog
-Latest V3.2.0
+Latest V3.3.0
+
+[V3.3.0 Send to Dictionary, Fluent Updater, Language Flags & Compact Selectors]
+- Added Send Selection to Dictionary shortcut (`Shift+Alt+D` / CLI `send-selection-dict`) with auto language detection, plus hold-click-to-dictionary and word-wrap toggle in the Quick Translate Popup
+- Revamped the Dictionary Popup language and translate selectors with compact inline chips and searchable dropdown menus
+- Added country/region language flags (enabled by default), searchable language selectors in Quick Translate Popup and Dictionary Popup, code-based search even when `[CODE]` prefixes are hidden, and compact flag + code mode in Quick Translate Popup, Snip Quick Menu, and narrow Capture Windows
+- Revamped the in-app Updater with a Fluent release-notes dialog, responsive progress UI, and fix for Windows/archive upgrade execution
+- Enforced single-instance startup (focusing the existing instance) and added piped text support for CLI IPC actions
+- Reorganized Settings with a categorized, auto-collapsing sidebar, and improve logging system
 
 [V3.2.0 Dynamic OCR Catalogs, Color Terminal Log & Searchable Languages]
 - Added dynamic, locally cached OCR model and language catalogs across PaddleOCR, EasyOCR, Unlimited OCR, and Tesseract, with a unified model selector and Hugging Face/GitHub URL & ID metadata resolver
