@@ -757,3 +757,151 @@ def test_quick_translate_and_dictionary_popup_hide_sibling_and_avoid_stale_text(
         ctrl.ocr._closed = True
         ctrl.deleteLater()
         app.processEvents()
+
+
+def test_quick_translate_popup_hold_click_to_dictionary(app, monkeypatch, tmp_path):
+    from PyQt6.QtWidgets import QTextEdit
+
+    from screen_translate.ui.widgets.dictionary_text_edit import DictionaryTextEdit
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    settings = SettingsManager()
+    settings.set("sourceLang", "ja")
+    settings.set("targetLang", "en")
+    stub = _StubBackend("translators-google", "G")
+    lookups: list[tuple[str, str, QPoint | None]] = []
+    ctrl = SimpleNamespace(
+        settings=settings,
+        _backends={"translators-google": stub},
+        active_backend_name=lambda: "translators-google",
+        available_backend_names=lambda: ["translators-google"],
+        normalize_backend_language_code=lambda _e, code: code,
+        main_window=None,
+        capture_window=None,
+        history_window=None,
+        _last_translated_text="",
+        dictionary_hover_mode=lambda: bool(settings.get("dictionary_hover_mode", True)),
+        lookup_dictionary_word=lambda word, language="auto", anchor_pos=None: lookups.append(
+            (word, language, anchor_pos)
+        )
+        or True,
+    )
+
+    popup = QuickTranslatePopup(ctrl)
+    try:
+        assert isinstance(popup.lbl_result, DictionaryTextEdit)
+        assert isinstance(popup.lbl_original, DictionaryTextEdit)
+        assert popup.lbl_result.dictionary_hover_mode() is True
+        assert popup.lbl_original.dictionary_hover_mode() is True
+
+        popup.show_for_text("猫", anchor_pos=QPoint(100, 100))
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+
+        popup.lbl_result.word_clicked.emit("Cat", QPoint(180, 190))
+        popup.lbl_original.word_clicked.emit("Original: 猫", QPoint(185, 210))
+        assert lookups == [
+            ("Cat", "en", QPoint(180, 190)),
+            ("猫", "ja", QPoint(185, 210)),
+        ]
+
+        # Wrap toggle updates lineWrapMode alongside wordWrap() compatibility helper
+        popup.btn_wrap.click()
+        app.processEvents()
+        assert popup.lbl_result.lineWrapMode() == QTextEdit.LineWrapMode.NoWrap
+        assert popup.lbl_result.wordWrap() is False
+        popup.btn_wrap.click()
+        app.processEvents()
+        assert popup.lbl_result.lineWrapMode() == QTextEdit.LineWrapMode.WidgetWidth
+        assert popup.lbl_result.wordWrap() is True
+
+        popup.sync_dictionary_hover_mode(False)
+        assert popup.lbl_result.dictionary_hover_mode() is False
+        assert popup.lbl_original.dictionary_hover_mode() is False
+
+        # QuickTranslatePopup must NOT auto-hide while DictionaryPopup opened from it is active
+        dict_popup = SimpleNamespace(
+            isVisible=lambda: True,
+            isAncestorOf=lambda _w: False,
+            has_open_menu=lambda: False,
+        )
+        ctrl.dictionary_popup = dict_popup
+        popup.show()
+        app.processEvents()
+        monkeypatch.setattr("PyQt6.QtWidgets.QApplication.activeWindow", lambda: dict_popup)
+        monkeypatch.setattr(popup, "isActiveWindow", lambda: False)
+        popup._maybe_auto_hide()
+        assert popup.isVisible() is True
+
+        # Source & target combos are searchable SuggestionComboBox by both name and code, always compact
+        from screen_translate.ui.widgets.suggestion_combo import SuggestionComboBox
+
+        assert isinstance(popup.cb_source, SuggestionComboBox)
+        assert isinstance(popup.cb_target, SuggestionComboBox)
+        assert popup.cb_source.is_compact_mode() is True
+        assert popup.cb_target.is_compact_mode() is True
+        assert popup.cb_source.text() == "JA"
+        assert popup.cb_target.text() == "EN"
+        assert popup.cb_source.completer() is not None
+        assert popup.cb_source.completer().filterMode() == Qt.MatchFlag.MatchContains
+
+        calls_before = len(stub.calls)
+        popup.cb_target.setText("ja")
+        popup.cb_target._onReturnPressed()
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        assert popup.cb_target.currentData() == "ja"
+        assert popup.cb_target.text() == "JA"
+        assert len(stub.calls) == calls_before + 1
+    finally:
+        popup.close()
+        popup.deleteLater()
+        app.processEvents()
+
+
+def test_capture_window_language_combos_compact_mode_responsive(app, monkeypatch, tmp_path):
+    from screen_translate.ui.windows.capture_window import CaptureWindow
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    settings = SettingsManager()
+    settings.set("sourceLang", "ja")
+    settings.set("targetLang", "en")
+
+    google = _StubBackend("translators-google", prefix="G")
+    ctrl = SimpleNamespace(
+        settings=settings,
+        _backends={"translators-google": google},
+        main_window=SimpleNamespace(
+            _restore_state=lambda: None,
+            show_translate_page=lambda: None,
+            show_and_raise=lambda: None,
+        ),
+        active_backend_name=lambda: "translators-google",
+        available_backend_names=lambda: ["translators-google"],
+        set_active_backend=lambda _name: None,
+        active_ocr_backend_name=lambda: "Tesseract",
+        resolve_ocr_language_for_backend=lambda _eng, code: code,
+        capture_unavailable_reason=lambda: "",
+        get_capture_region=lambda: None,
+    )
+
+    win = CaptureWindow(ctrl)
+    try:
+        win.show()
+        win.resize(420, 240)
+        app.processEvents()
+        assert win.cb_source.is_compact_mode() is True
+        assert win.cb_target.is_compact_mode() is True
+        assert win.cb_source.text() == "JA"
+        assert win.cb_target.text() == "EN"
+
+        win.resize(640, 240)
+        app.processEvents()
+        assert win.cb_source.is_compact_mode() is False
+        assert win.cb_target.is_compact_mode() is False
+        assert "Japanese" in win.cb_source.text()
+        assert "English" in win.cb_target.text()
+    finally:
+        win.close()
+        win.deleteLater()
+        app.processEvents()
