@@ -12,7 +12,13 @@ from PyQt6.QtGui import QKeyEvent
 
 from screen_translate.config import settings as settings_module
 from screen_translate.config.settings import SettingsManager
-from screen_translate.ipc import IPCServer, handle_ipc_request, parse_cli_args, send_ipc_command
+from screen_translate.ipc import (
+    IPCServer,
+    focus_existing_instance,
+    handle_ipc_request,
+    parse_cli_args,
+    send_ipc_command,
+)
 from screen_translate.ui import hotkeys
 from screen_translate.ui.pages.settings.hotkey_task_dialog import HotkeyTaskDialog, SnipMenuEditorDialog
 from screen_translate.ui.pages.settings.hotkeys import (
@@ -806,4 +812,47 @@ def test_hotkey_notifies_when_ocr_or_language_not_ready_and_respects_toggle(app,
         ctrl.ocr._closed = True
         ctrl.deleteLater()
         app.processEvents()
+
+
+def test_focus_existing_instance_blocks_second_launch(app):
+    controller = Mock()
+    controller.main_window = Mock()
+    controller._backends = {}
+
+    server_name = f"st-single-instance-{uuid.uuid4().hex[:8]}"
+    server = IPCServer(controller, server_name)
+    assert server.start()
+
+    class _ProbeThread(QThread):
+        def __init__(self, *, silent: bool) -> None:
+            super().__init__()
+            self.silent = silent
+            self.found = False
+
+        def run(self) -> None:
+            self.found = focus_existing_instance(server_name, silent=self.silent, timeout_ms=1500)
+
+    def _run_probe(*, silent: bool) -> bool:
+        probe = _ProbeThread(silent=silent)
+        probe.start()
+        while probe.isRunning():
+            app.processEvents()
+            probe.wait(10)
+        return probe.found
+
+    try:
+        # Normal launch finds running instance and focuses its main window
+        assert _run_probe(silent=False) is True
+        controller.main_window.show_and_raise.assert_called_once()
+
+        # Silent (--silent) launch finds running instance without popping the window open
+        assert _run_probe(silent=True) is True
+        controller.main_window.show_and_raise.assert_called_once()
+    finally:
+        server.stop()
+        server.deleteLater()
+        app.processEvents()
+
+    # Once stopped, no live instance responds
+    assert focus_existing_instance(server_name, silent=False, timeout_ms=300) is False
 

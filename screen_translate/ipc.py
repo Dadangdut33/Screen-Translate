@@ -172,6 +172,22 @@ def send_ipc_command(
         socket.deleteLater()
 
 
+def focus_existing_instance(
+    server_name: str,
+    *,
+    silent: bool = False,
+    timeout_ms: int = 1500,
+) -> bool:
+    """Return True if another Screen Translate instance is already running.
+
+    When *silent* is False, asks the running instance to show and focus its main window.
+    When *silent* is True, pings ``status`` so a tray-only startup does not pop the window open.
+    """
+    payload = {"action": "status" if silent else "show"}
+    response = send_ipc_command(server_name, payload, timeout_ms=timeout_ms)
+    return response is not None
+
+
 def handle_ipc_request(controller: AppController, request: dict[str, Any]) -> dict[str, Any]:
     """Execute one IPC request on the GUI thread and return a JSON-serializable response."""
     action = str(request.get("action", "")).strip()
@@ -391,6 +407,7 @@ class IPCServer(QObject):
     def stop(self) -> None:
         if self.server.isListening():
             self.server.close()
+        QLocalServer.removeServer(self.server_name)
 
     def _on_new_connection(self) -> None:
         while self.server.hasPendingConnections():

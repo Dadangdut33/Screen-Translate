@@ -1224,6 +1224,15 @@ class AboutPage(QWidget):
 
     def _restart_now(self) -> None:
         """Relaunch Screen Translate and quit the current process."""
+        ctrl = getattr(self, "controller", None)
+        if ctrl is not None:
+            for attr in ("ipc_server", "hotkey_manager"):
+                svc = getattr(ctrl, attr, None)
+                if svc is not None and hasattr(svc, "stop"):
+                    try:
+                        svc.stop()
+                    except Exception:
+                        pass
         if restart_application():
             self._quit_application()
 

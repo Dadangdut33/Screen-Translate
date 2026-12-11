@@ -37,6 +37,7 @@ from screen_translate.core.translation.translators_backend import (
 from screen_translate.ipc import (
     IPCServer,
     default_ipc_server_name,
+    focus_existing_instance,
     handle_ipc_request,
     parse_cli_args,
     send_ipc_command,
@@ -119,6 +120,8 @@ def main() -> None:
             print(json.dumps(out) if args.json else out["message"])
             sys.exit(0)
         pending_ipc_request = payload
+    elif focus_existing_instance(server_name, silent=bool(args.silent)):
+        sys.exit(0)
 
     # Keep running when the last window is hidden (tray mode)
     app.setQuitOnLastWindowClosed(False)
