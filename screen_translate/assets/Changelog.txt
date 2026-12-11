@@ -1,5 +1,9 @@
 # Changelog
-Latest V3.3.0
+Latest V3.3.1
+
+[V3.3.1 OCR Worker Reliability & Updater Layout Fixes]
+- Fixed `[Errno 22] Invalid argument` errors when an OCR worker exits unexpectedly, and surfaced clearer error diagnostics
+- Fixed the in-app updater banner shifting during downloads and made the updater panel follow the window width
 
 [V3.3.0 Send to Dictionary, Fluent Updater, Language Flags & Compact Selectors]
 - Added Send Selection to Dictionary shortcut (`Shift+Alt+D` / CLI `send-selection-dict`) with auto language detection, plus hold-click-to-dictionary and word-wrap toggle in the Quick Translate Popup

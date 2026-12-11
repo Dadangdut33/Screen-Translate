@@ -1,6 +1,6 @@
 ; Inno Setup script for Screen Translate (PyInstaller --onedir bundle)
 #ifndef AppVersion
-  #define AppVersion "3.3.0"
+  #define AppVersion "3.3.1"
 #endif
 
 [Setup]
