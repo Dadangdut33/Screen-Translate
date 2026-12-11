@@ -292,6 +292,6 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           draft: true
-          name: Release ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
           body_path: release-assets/release-notes.md
           files: release-assets/assets/*
