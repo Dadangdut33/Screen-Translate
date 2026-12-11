@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "screen-translate"
-version = "3.3.1"
+version = "3.4.0"
 description = "A screen OCR and translation desktop application"
 readme = "readme.md"
 license = "MIT"

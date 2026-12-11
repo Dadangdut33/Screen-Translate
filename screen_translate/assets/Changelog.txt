@@ -1,5 +1,13 @@
 # Changelog
-Latest V3.3.1
+Latest V3.4.0
+
+[V3.4.0 Support multi profiles for OCR and Translation]
+- Added multi-profile support across LLM Vision, OpenRouter, OpenAI-compatible, DeepL (official), LibreTranslate, and Argos Translate so saved profiles appear directly in OCR and translation dropdowns
+- Added smart multi-account DeepL routing with ordered Chaining, Random selection from accounts with remaining quota, and automatic failover when an account reaches its quota limit
+- Added global and per-provider customization options for `translators` backends (HTTP client, timeout, rate delay, query limits, CN mirrors, custom host URLs, API modes, and domains)
+- Enabled coexisting CPU and GPU runtimes for PaddleOCR, EasyOCR, and Unlimited OCR with `[Engine · CPU/GPU] Model` entries in OCR dropdowns
+- Improved Settings responsiveness by debouncing edits and avoiding unnecessary network requests while typing
+- Changed plain left-click on the system tray icon to toggle the main window, and fixed Windows post-install OCR worker launch issues
 
 [V3.3.1 OCR Worker Reliability & Updater Layout Fixes]
 - Fixed `[Errno 22] Invalid argument` errors when an OCR worker exits unexpectedly, and surfaced clearer error diagnostics
