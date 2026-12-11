@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import uuid
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from PyQt6.QtCore import QObject, QProcess, QRunnable, Qt, QUrl, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QBrush, QDesktopServices
@@ -34,6 +35,11 @@ from qfluentwidgets import (
     themeColor,
 )
 
+from screen_translate.config.llm_profiles import (
+    RESERVED_TRANSLATION_NAMES,
+    normalize_argos_profiles,
+    unique_profile_name,
+)
 from screen_translate.core.ocr.catalog import read_cached_versions
 from screen_translate.core.ocr.uv_runtime import find_uv, uv_directory
 from screen_translate.core.translation.argos_backend import (
@@ -56,7 +62,7 @@ from screen_translate.core.translation.argos_backend import (
     uninstall_argos_runtime,
 )
 from screen_translate.ui.pages.settings.common import Debouncer
-from screen_translate.ui.widgets import InfoBannerCard, OCRSetupConsole, load_qta_icon
+from screen_translate.ui.widgets import InfoBannerCard, LLMProfileBar, OCRSetupConsole, load_qta_icon
 
 from .shared import (
     argos_install_dir,
@@ -1263,6 +1269,14 @@ def build_argos_section(dialog: SettingsPage) -> QWidget:
         page,
     )
     layout.addWidget(argos_banner)
+
+    dialog._argos_profile_bar = LLMProfileBar(
+        "Argos Translate profiles",
+        empty_placeholder="No profiles yet (using default Argos Translate entry)",
+        parent=page,
+    )
+    layout.addWidget(dialog._argos_profile_bar)
+
     lbl_argos = QLabel(
         "Argos Translate is the offline backend. It uses installed language packs and "
         "does not use network proxy settings."
@@ -1453,4 +1467,138 @@ def build_argos_section(dialog: SettingsPage) -> QWidget:
     )
     layout.addWidget(grp_argos_manage)
     layout.addWidget(dialog._tbl_argos_packs, 1)
+
+    argos_state: dict[str, Any] = {"idx": -1, "loading": False}
+
+    def _argos_profiles() -> list[dict[str, Any]]:
+        return normalize_argos_profiles(dialog.s.get("argos_profiles", []))
+
+    def _save_active_argos_profile(*_args: object) -> None:
+        if argos_state["loading"]:
+            return
+        rows = _argos_profiles()
+        idx = int(argos_state["idx"])
+        if not (0 <= idx < len(rows)):
+            return
+        pkg_dir = dialog._argos_dir_edit.text().strip()
+        rt_dir = str(dialog.s.get("argos_runtime_directory", "")).strip()
+        updated = {**rows[idx], "package_dir": pkg_dir, "runtime_directory": rt_dir}
+        if updated != rows[idx]:
+            rows[idx] = updated
+            dialog.s.set("argos_profiles", rows)
+            refresh_translation_runtime(dialog)
+
+    def _sync_argos_profile_ui(*, initial: bool = False) -> None:
+        rows = _argos_profiles()
+        if initial and rows:
+            active_name = str(dialog.s.get("engine", "")).strip()
+            argos_state["idx"] = next(
+                (i for i, p in enumerate(rows) if str(p.get("name", "")).strip() == active_name),
+                0,
+            )
+        elif not rows:
+            argos_state["idx"] = -1
+        else:
+            argos_state["idx"] = max(0, min(int(argos_state["idx"]), len(rows) - 1))
+
+        idx = int(argos_state["idx"])
+        dialog._argos_profile_bar.set_profiles([str(p["name"]) for p in rows], idx)
+        if not (0 <= idx < len(rows)):
+            return
+
+        src = rows[idx]
+        argos_state["loading"] = True
+        try:
+            dialog._argos_dir_edit.setText(str(src.get("package_dir", "")))
+        finally:
+            argos_state["loading"] = False
+
+    def _on_argos_select(index: int) -> None:
+        argos_state["idx"] = index
+        _sync_argos_profile_ui()
+
+    def _on_argos_add() -> None:
+        rows = _argos_profiles()
+        new_name = unique_profile_name("Argos Profile", rows, reserved=RESERVED_TRANSLATION_NAMES)
+        pkg_dir = dialog._argos_dir_edit.text().strip() if not rows else ""
+        rt_dir = str(dialog.s.get("argos_runtime_directory", "")).strip()
+        rows.append(
+            {
+                "id": uuid.uuid4().hex[:12],
+                "name": new_name,
+                "package_dir": pkg_dir,
+                "runtime_directory": rt_dir,
+            }
+        )
+        dialog.s.set("argos_profiles", rows)
+        argos_state["idx"] = len(rows) - 1
+        _sync_argos_profile_ui()
+        refresh_translation_runtime(dialog)
+        dialog._argos_profile_bar.focus_name_editor()
+
+    def _on_argos_duplicate() -> None:
+        rows = _argos_profiles()
+        idx = int(argos_state["idx"])
+        if 0 <= idx < len(rows):
+            src = dict(rows[idx])
+            base_name = f"{src.get('name', 'Argos')} Copy"
+        else:
+            src = {
+                "package_dir": dialog._argos_dir_edit.text().strip(),
+                "runtime_directory": str(dialog.s.get("argos_runtime_directory", "")).strip(),
+            }
+            base_name = "Argos Copy"
+        unique_name = unique_profile_name(base_name, rows, reserved=RESERVED_TRANSLATION_NAMES)
+        rows.append({**src, "id": uuid.uuid4().hex[:12], "name": unique_name})
+        dialog.s.set("argos_profiles", rows)
+        argos_state["idx"] = len(rows) - 1
+        _sync_argos_profile_ui()
+        refresh_translation_runtime(dialog)
+        dialog._argos_profile_bar.focus_name_editor()
+
+    def _on_argos_rename(raw_name: str) -> None:
+        rows = _argos_profiles()
+        idx = int(argos_state["idx"])
+        if not (0 <= idx < len(rows)):
+            return
+        old_name = str(rows[idx]["name"])
+        unique_name = unique_profile_name(
+            raw_name or old_name,
+            rows,
+            reserved=RESERVED_TRANSLATION_NAMES,
+            exclude_id=str(rows[idx].get("id", "")),
+        )
+        if unique_name == old_name:
+            if dialog._argos_profile_bar.ed_name.text() != old_name:
+                _sync_argos_profile_ui()
+            return
+        rows[idx] = {**rows[idx], "name": unique_name}
+        dialog.s.set("argos_profiles", rows)
+        if str(dialog.s.get("engine", "")).strip() == old_name:
+            dialog.s.set("engine", unique_name)
+        _sync_argos_profile_ui()
+        refresh_translation_runtime(dialog)
+
+    def _on_argos_delete() -> None:
+        rows = _argos_profiles()
+        idx = int(argos_state["idx"])
+        if not (0 <= idx < len(rows)):
+            return
+        removed_name = str(rows[idx].get("name", ""))
+        rows.pop(idx)
+        dialog.s.set("argos_profiles", rows)
+        if str(dialog.s.get("engine", "")).strip() == removed_name:
+            fallback = str(rows[0]["name"]) if rows else "Argos Translate"
+            dialog.s.set("engine", fallback)
+        argos_state["idx"] = min(idx, len(rows) - 1) if rows else -1
+        _sync_argos_profile_ui()
+        refresh_translation_runtime(dialog)
+
+    dialog._argos_dir_edit.editingFinished.connect(_save_active_argos_profile)
+    dialog._argos_profile_bar.profile_selected.connect(_on_argos_select)
+    dialog._argos_profile_bar.add_requested.connect(_on_argos_add)
+    dialog._argos_profile_bar.duplicate_requested.connect(_on_argos_duplicate)
+    dialog._argos_profile_bar.name_changed.connect(_on_argos_rename)
+    dialog._argos_profile_bar.delete_requested.connect(_on_argos_delete)
+    _sync_argos_profile_ui(initial=True)
     return page

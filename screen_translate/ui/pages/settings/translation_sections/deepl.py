@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, pyqtSignal, pyqtSlot
@@ -14,14 +15,22 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 from qfluentwidgets import (
+    CheckBox,
+    ComboBox,
     IndeterminateProgressBar,
     InfoBar,
     InfoBarPosition,
+    LineEdit,
     PrimaryPushButton,
     ProgressBar,
     PushButton,
 )
 
+from screen_translate.config.llm_profiles import (
+    RESERVED_TRANSLATION_NAMES,
+    normalize_deepl_profiles,
+    unique_profile_name,
+)
 from screen_translate.core.translation.deepl_official_backend import (
     DeepLOfficialBackend,
     format_deepl_quota_short,
@@ -30,8 +39,9 @@ from screen_translate.core.translation.proxy import (
     build_translation_proxies,
     translation_no_proxy,
 )
+from screen_translate.ui.widgets import InfoBannerCard, LLMProfileBar
 
-from .shared import make_reload_line_edit, refresh_translation_runtime
+from .shared import refresh_translation_runtime
 
 
 class _DeepLTestSignals(QObject):
@@ -105,24 +115,119 @@ def build_deepl_section(dialog: Any) -> QWidget:
     layout.setContentsMargins(0, 0, 0, 0)
     layout.setSpacing(12)
 
-    grp_deepl, fl_deepl = dialog._group_form("DeepL (official library)")
-    lbl_deepl = QLabel(
-        "These settings only apply to the dedicated DeepL official backend "
-        "(select 'DeepL (official)' in the main window engine list), not the "
-        "free 'translators-deepl' entry."
+    layout.addWidget(
+        InfoBannerCard(
+            "DeepL (official)",
+            "Official DeepL API backend via deepl-python. You can add multiple account and chain them if needed.",
+            page,
+            icon_name="mdi6.translate",
+        )
     )
-    lbl_deepl.setWordWrap(True)
-    fl_deepl.addRow(lbl_deepl)
 
-    dialog._deepl_key = make_reload_line_edit(
-        dialog,
-        "deepl_api_key",
-        "Enter DEEPL_API_KEY…",
-        password=True,
+    dialog._deepl_profile_bar = LLMProfileBar(
+        "DeepL account profiles",
+        empty_placeholder="No profiles yet (using single DeepL (official) account)",
+        parent=page,
     )
+    layout.addWidget(dialog._deepl_profile_bar)
+
+    state: dict[str, Any] = {"idx": -1, "loading": False}
+
+    def _profiles() -> list[dict[str, Any]]:
+        return normalize_deepl_profiles(dialog.s.get("deepl_profiles", []))
+
+    def _save_field(field: str, value: object, *, reload_runtime: bool = True) -> None:
+        if state["loading"]:
+            return
+        rows = _profiles()
+        idx = int(state["idx"])
+        if 0 <= idx < len(rows):
+            cur = dict(rows[idx])
+            if cur.get(field) == value:
+                return
+            cur[field] = value
+            rows[idx] = cur
+            dialog.s.set("deepl_profiles", rows)
+        else:
+            if field != "api_key" or dialog.s.get("deepl_api_key") == value:
+                return
+            dialog.s.set("deepl_api_key", value)
+        if reload_runtime:
+            refresh_translation_runtime(dialog)
+
+    grp_deepl, fl_deepl = dialog._group_form("DeepL Account")
+    dialog._deepl_key = LineEdit(grp_deepl)
     dialog._deepl_key.setObjectName("deepl_api_key")
+    dialog._deepl_key.setPlaceholderText("Enter DEEPL_API_KEY…")
+    dialog._deepl_key.setEchoMode(LineEdit.EchoMode.Password)
+    dialog._deepl_key.editingFinished.connect(
+        lambda: _save_field("api_key", dialog._deepl_key.text().strip())
+    )
     fl_deepl.addRow("API Key:", dialog._deepl_key)
+
+    dialog._chk_deepl_enabled = CheckBox("Include in chain / random pool", grp_deepl)
+    dialog._chk_deepl_enabled.setObjectName("deepl_profile_enabled")
+    dialog._chk_deepl_enabled.toggled.connect(
+        lambda checked: _save_field("enabled", bool(checked))
+    )
+    fl_deepl.addRow("", dialog._chk_deepl_enabled)
     layout.addWidget(grp_deepl)
+
+    grp_routing, fl_routing = dialog._group_form("Multi-Account Routing")
+    dialog._cb_deepl_account_mode = ComboBox(grp_routing)
+    dialog._cb_deepl_account_mode.setObjectName("deepl_account_mode")
+    dialog._cb_deepl_account_mode.addItem(
+        "Single account (selected profile)", userData="single"
+    )
+    dialog._cb_deepl_account_mode.addItem(
+        "Smart Chain (use in order, skip exhausted accounts)", userData="chain"
+    )
+    dialog._cb_deepl_account_mode.addItem(
+        "Smart Random (pick randomly from accounts with quota)", userData="random"
+    )
+    saved_mode = (
+        str(dialog.s.get("deepl_account_mode", "single") or "single").strip().lower()
+    )
+    mode_idx = dialog._cb_deepl_account_mode.findData(saved_mode)
+    dialog._cb_deepl_account_mode.setCurrentIndex(max(0, mode_idx))
+
+    def _on_account_mode_changed(_idx: int) -> None:
+        if state["loading"]:
+            return
+        val = str(dialog._cb_deepl_account_mode.currentData() or "single")
+        if dialog.s.get("deepl_account_mode") != val:
+            dialog.s.set("deepl_account_mode", val)
+            refresh_translation_runtime(dialog)
+
+    dialog._cb_deepl_account_mode.currentIndexChanged.connect(_on_account_mode_changed)
+    fl_routing.addRow("Pool mode:", dialog._cb_deepl_account_mode)
+
+    dialog._chk_deepl_auto_switch = CheckBox(
+        "Auto-switch to an account with remaining quota when limit is reached",
+        grp_routing,
+    )
+    dialog._chk_deepl_auto_switch.setObjectName("deepl_auto_switch_quota")
+    dialog._chk_deepl_auto_switch.setChecked(
+        bool(dialog.s.get("deepl_auto_switch_quota", True))
+    )
+
+    def _on_auto_switch_toggled(checked: bool) -> None:
+        if state["loading"]:
+            return
+        if bool(dialog.s.get("deepl_auto_switch_quota", True)) != bool(checked):
+            dialog.s.set("deepl_auto_switch_quota", bool(checked))
+            refresh_translation_runtime(dialog)
+
+    dialog._chk_deepl_auto_switch.toggled.connect(_on_auto_switch_toggled)
+    fl_routing.addRow("", dialog._chk_deepl_auto_switch)
+    routing_hint = QLabel(
+        "When Smart Chain or Smart Random is active with 2+ enabled accounts, an extra "
+        "'DeepL (official · Chain)' or 'DeepL (official · Random)' entry is added to the engine list.",
+        grp_routing,
+    )
+    routing_hint.setWordWrap(True)
+    fl_routing.addRow(routing_hint)
+    layout.addWidget(grp_routing)
 
     grp_status = QGroupBox("Connection && Quota", page)
     status_layout = QVBoxLayout(grp_status)
@@ -213,13 +318,160 @@ def build_deepl_section(dialog: Any) -> QWidget:
             dialog._pb_deepl_quota.hide()
         _relayout()
 
-    backends_map = getattr(dialog.controller, "_backends", None)
-    if isinstance(backends_map, dict):
-        cached_usage = getattr(
-            backends_map.get("DeepL (official)"), "_last_usage", None
+    def _refresh_cached_quota_for_active() -> None:
+        from screen_translate.core.translation.deepl_official_backend import (
+            _USAGE_CACHE,
         )
+
+        active_key = dialog._deepl_key.text().strip()
+        cached_usage: dict[str, Any] | None = None
+        if active_key:
+            proxies = build_translation_proxies(dialog.s)
+            no_proxy = translation_no_proxy(dialog.s)
+            raw_cached = _USAGE_CACHE.get(
+                (active_key, tuple(sorted(proxies.items())), no_proxy)
+            )
+            if isinstance(raw_cached, dict):
+                cached_usage = raw_cached
+        if cached_usage is None:
+            backends_map = getattr(dialog.controller, "_backends", None)
+            if isinstance(backends_map, dict):
+                for b in backends_map.values():
+                    if getattr(b, "_api_key", None) == active_key and isinstance(
+                        getattr(b, "_last_usage", None), dict
+                    ):
+                        cached_usage = b._last_usage
+                        break
         if isinstance(cached_usage, dict):
             _apply_quota_display(cached_usage)
+        else:
+            dialog._lbl_deepl_quota.hide()
+            dialog._pb_deepl_quota.hide()
+
+    def _sync_ui(*, initial: bool = False) -> None:
+        rows = _profiles()
+        if initial and rows:
+            active_name = str(dialog.s.get("engine", "")).strip()
+            state["idx"] = next(
+                (
+                    i
+                    for i, p in enumerate(rows)
+                    if str(p.get("name", "")).strip() == active_name
+                ),
+                0,
+            )
+        elif not rows:
+            state["idx"] = -1
+        else:
+            state["idx"] = max(0, min(int(state["idx"]), len(rows) - 1))
+
+        idx = int(state["idx"])
+        dialog._deepl_profile_bar.set_profiles([str(p["name"]) for p in rows], idx)
+
+        state["loading"] = True
+        try:
+            if 0 <= idx < len(rows):
+                src = rows[idx]
+                dialog._deepl_key.setText(str(src.get("api_key", "")))
+                dialog._chk_deepl_enabled.setChecked(bool(src.get("enabled", True)))
+                dialog._chk_deepl_enabled.setEnabled(True)
+            else:
+                dialog._deepl_key.setText(str(dialog.s.get("deepl_api_key", "")))
+                dialog._chk_deepl_enabled.setChecked(True)
+                dialog._chk_deepl_enabled.setEnabled(False)
+        finally:
+            state["loading"] = False
+        dialog._lbl_deepl_status.hide()
+        _refresh_cached_quota_for_active()
+
+    def _on_select_profile(index: int) -> None:
+        state["idx"] = index
+        _sync_ui()
+
+    def _on_add_profile() -> None:
+        rows = _profiles()
+        new_name = unique_profile_name(
+            "DeepL Account", rows, reserved=RESERVED_TRANSLATION_NAMES
+        )
+        src_key = dialog._deepl_key.text().strip() if not rows else ""
+        rows.append(
+            {
+                "id": uuid.uuid4().hex[:12],
+                "name": new_name,
+                "api_key": src_key,
+                "enabled": True,
+            }
+        )
+        dialog.s.set("deepl_profiles", rows)
+        state["idx"] = len(rows) - 1
+        _sync_ui()
+        refresh_translation_runtime(dialog)
+        dialog._deepl_profile_bar.focus_name_editor()
+
+    def _on_duplicate_profile() -> None:
+        rows = _profiles()
+        idx = int(state["idx"])
+        if 0 <= idx < len(rows):
+            src = dict(rows[idx])
+            base_name = f"{src.get('name', 'DeepL')} Copy"
+        else:
+            src = {"api_key": dialog._deepl_key.text().strip(), "enabled": True}
+            base_name = "DeepL Copy"
+        unique_name = unique_profile_name(
+            base_name, rows, reserved=RESERVED_TRANSLATION_NAMES
+        )
+        rows.append({**src, "id": uuid.uuid4().hex[:12], "name": unique_name})
+        dialog.s.set("deepl_profiles", rows)
+        state["idx"] = len(rows) - 1
+        _sync_ui()
+        refresh_translation_runtime(dialog)
+        dialog._deepl_profile_bar.focus_name_editor()
+
+    def _on_rename_profile(raw_name: str) -> None:
+        rows = _profiles()
+        idx = int(state["idx"])
+        if not (0 <= idx < len(rows)):
+            return
+        old_name = str(rows[idx]["name"])
+        unique_name = unique_profile_name(
+            raw_name or old_name,
+            rows,
+            reserved=RESERVED_TRANSLATION_NAMES,
+            exclude_id=str(rows[idx].get("id", "")),
+        )
+        if unique_name == old_name:
+            if dialog._deepl_profile_bar.ed_name.text() != old_name:
+                _sync_ui()
+            return
+        rows[idx] = {**rows[idx], "name": unique_name}
+        dialog.s.set("deepl_profiles", rows)
+        if str(dialog.s.get("engine", "")).strip() == old_name:
+            dialog.s.set("engine", unique_name)
+        _sync_ui()
+        refresh_translation_runtime(dialog)
+
+    def _on_delete_profile() -> None:
+        rows = _profiles()
+        idx = int(state["idx"])
+        if not (0 <= idx < len(rows)):
+            return
+        removed_name = str(rows[idx].get("name", ""))
+        rows.pop(idx)
+        dialog.s.set("deepl_profiles", rows)
+        if str(dialog.s.get("engine", "")).strip() == removed_name:
+            fallback = str(rows[0]["name"]) if rows else "DeepL (official)"
+            dialog.s.set("engine", fallback)
+        state["idx"] = min(idx, len(rows) - 1) if rows else -1
+        _sync_ui()
+        refresh_translation_runtime(dialog)
+
+    dialog._deepl_profile_bar.profile_selected.connect(_on_select_profile)
+    dialog._deepl_profile_bar.add_requested.connect(_on_add_profile)
+    dialog._deepl_profile_bar.duplicate_requested.connect(_on_duplicate_profile)
+    dialog._deepl_profile_bar.name_changed.connect(_on_rename_profile)
+    dialog._deepl_profile_bar.delete_requested.connect(_on_delete_profile)
+
+    _sync_ui(initial=True)
 
     def _on_worker_success(info: dict[str, Any], *, usage_only: bool) -> None:
         summary = _format_usage_summary(info)
@@ -276,7 +528,7 @@ def build_deepl_section(dialog: Any) -> QWidget:
 
     def _start_worker(*, usage_only: bool) -> None:
         api_key = dialog._deepl_key.text().strip()
-        dialog.s.set("deepl_api_key", api_key)
+        _save_field("api_key", api_key, reload_runtime=False)
         proxies = build_translation_proxies(dialog.s)
         no_proxy = translation_no_proxy(dialog.s)
 

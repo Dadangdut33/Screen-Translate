@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from typing import TYPE_CHECKING, Any
 
 from PyQt6.QtCore import QProcess, QProcessEnvironment, QUrl
@@ -15,8 +16,13 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import BodyLabel, CheckBox, PlainTextEdit, PushButton
+from qfluentwidgets import BodyLabel, CheckBox, LineEdit, PlainTextEdit, PushButton
 
+from screen_translate.config.llm_profiles import (
+    RESERVED_TRANSLATION_NAMES,
+    normalize_libre_profiles,
+    unique_profile_name,
+)
 from screen_translate.core.translation.argos_backend import (
     argos_runtime_ready,
     run_argos_operation,
@@ -29,7 +35,7 @@ from screen_translate.core.translation.libretranslate_local import (
     local_libretranslate_python,
     local_libretranslate_setup_steps,
 )
-from screen_translate.ui.widgets import InfoBannerCard
+from screen_translate.ui.widgets import InfoBannerCard, LLMProfileBar
 
 from .shared import (
     argos_install_dir,
@@ -683,6 +689,14 @@ def build_libre_section(dialog: SettingsPage) -> QWidget:
         page,
     )
     layout.addWidget(libre_banner)
+
+    dialog._libre_profile_bar = LLMProfileBar(
+        "LibreTranslate profiles",
+        empty_placeholder="No profiles yet (using default LibreTranslate entry)",
+        parent=page,
+    )
+    layout.addWidget(dialog._libre_profile_bar)
+
     dialog._chk_libre_use_local = CheckBox("Use local LibreTranslate installation")
     dialog._chk_libre_use_local.setChecked(bool(dialog.s.get("libre_use_local", False)))
     dialog._chk_libre_use_local.toggled.connect(
@@ -860,4 +874,158 @@ def build_libre_section(dialog: SettingsPage) -> QWidget:
     fl_libre.addRow(dialog._grp_libre_remote)
     layout.addWidget(grp_libre)
     layout.addStretch()
+
+    libre_state: dict[str, Any] = {"idx": -1, "loading": False}
+
+    def _libre_profiles() -> list[dict[str, Any]]:
+        return normalize_libre_profiles(dialog.s.get("libre_profiles", []))
+
+    def _capture_libre_fields() -> dict[str, Any]:
+        return {
+            "use_local": bool(dialog._chk_libre_use_local.isChecked()),
+            "local_port": dialog._libre_local_port.text().strip() or "5000",
+            "local_dir": dialog._libre_local_dir.text().strip(),
+            "local_package_dir": dialog._libre_local_package_dir.text().strip(),
+            "host": remote_host.text().strip() or "translate.argosopentech.com",
+            "port": remote_port.text().strip(),
+            "use_https": bool(remote_https.isChecked()),
+            "api_key": remote_api_key.text(),
+        }
+
+    def _save_active_libre_profile(*_args: object) -> None:
+        if libre_state["loading"]:
+            return
+        rows = _libre_profiles()
+        idx = int(libre_state["idx"])
+        if not (0 <= idx < len(rows)):
+            return
+        updated = {**rows[idx], **_capture_libre_fields()}
+        if updated != rows[idx]:
+            rows[idx] = updated
+            dialog.s.set("libre_profiles", rows)
+            refresh_translation_runtime(dialog)
+
+    def _sync_libre_profile_ui(*, initial: bool = False) -> None:
+        rows = _libre_profiles()
+        if initial and rows:
+            active_name = str(dialog.s.get("engine", "")).strip()
+            libre_state["idx"] = next(
+                (i for i, p in enumerate(rows) if str(p.get("name", "")).strip() == active_name),
+                0,
+            )
+        elif not rows:
+            libre_state["idx"] = -1
+        else:
+            libre_state["idx"] = max(0, min(int(libre_state["idx"]), len(rows) - 1))
+
+        idx = int(libre_state["idx"])
+        dialog._libre_profile_bar.set_profiles([str(p["name"]) for p in rows], idx)
+        if not (0 <= idx < len(rows)):
+            return
+
+        src = rows[idx]
+        libre_state["loading"] = True
+        try:
+            use_local = bool(src.get("use_local", False))
+            dialog._chk_libre_use_local.setChecked(use_local)
+            dialog._libre_local_dir.setText(str(src.get("local_dir", "")) or str(default_local_libretranslate_dir()))
+            dialog._libre_local_package_dir.setText(str(src.get("local_package_dir", "")) or str(libre_package_dir(dialog)))
+            dialog._libre_local_port.setText(str(src.get("local_port", "5000")))
+            remote_host.setText(str(src.get("host", "translate.argosopentech.com")))
+            remote_port.setText(str(src.get("port", "")))
+            remote_https.setChecked(bool(src.get("use_https", True)))
+            remote_api_key.setText(str(src.get("api_key", "")))
+            update_libre_mode_visibility(dialog)
+        finally:
+            libre_state["loading"] = False
+
+    def _on_libre_select(index: int) -> None:
+        libre_state["idx"] = index
+        _sync_libre_profile_ui()
+
+    def _on_libre_add() -> None:
+        rows = _libre_profiles()
+        new_name = unique_profile_name("Libre Profile", rows, reserved=RESERVED_TRANSLATION_NAMES)
+        src = _capture_libre_fields() if not rows else {
+            "use_local": False,
+            "local_port": "5000",
+            "local_dir": "",
+            "local_package_dir": "",
+            "host": "translate.argosopentech.com",
+            "port": "",
+            "use_https": True,
+            "api_key": "",
+        }
+        rows.append({"id": uuid.uuid4().hex[:12], "name": new_name, **src})
+        dialog.s.set("libre_profiles", rows)
+        libre_state["idx"] = len(rows) - 1
+        _sync_libre_profile_ui()
+        refresh_translation_runtime(dialog)
+        dialog._libre_profile_bar.focus_name_editor()
+
+    def _on_libre_duplicate() -> None:
+        rows = _libre_profiles()
+        idx = int(libre_state["idx"])
+        base = f"{rows[idx].get('name', 'Libre')} Copy" if 0 <= idx < len(rows) else "Libre Copy"
+        unique_name = unique_profile_name(base, rows, reserved=RESERVED_TRANSLATION_NAMES)
+        rows.append({"id": uuid.uuid4().hex[:12], "name": unique_name, **_capture_libre_fields()})
+        dialog.s.set("libre_profiles", rows)
+        libre_state["idx"] = len(rows) - 1
+        _sync_libre_profile_ui()
+        refresh_translation_runtime(dialog)
+        dialog._libre_profile_bar.focus_name_editor()
+
+    def _on_libre_rename(raw_name: str) -> None:
+        rows = _libre_profiles()
+        idx = int(libre_state["idx"])
+        if not (0 <= idx < len(rows)):
+            return
+        old_name = str(rows[idx]["name"])
+        unique_name = unique_profile_name(
+            raw_name or old_name,
+            rows,
+            reserved=RESERVED_TRANSLATION_NAMES,
+            exclude_id=str(rows[idx].get("id", "")),
+        )
+        if unique_name == old_name:
+            if dialog._libre_profile_bar.ed_name.text() != old_name:
+                _sync_libre_profile_ui()
+            return
+        rows[idx] = {**rows[idx], "name": unique_name}
+        dialog.s.set("libre_profiles", rows)
+        if str(dialog.s.get("engine", "")).strip() == old_name:
+            dialog.s.set("engine", unique_name)
+        _sync_libre_profile_ui()
+        refresh_translation_runtime(dialog)
+
+    def _on_libre_delete() -> None:
+        rows = _libre_profiles()
+        idx = int(libre_state["idx"])
+        if not (0 <= idx < len(rows)):
+            return
+        removed_name = str(rows[idx].get("name", ""))
+        rows.pop(idx)
+        dialog.s.set("libre_profiles", rows)
+        if str(dialog.s.get("engine", "")).strip() == removed_name:
+            fallback = str(rows[0]["name"]) if rows else "LibreTranslate"
+            dialog.s.set("engine", fallback)
+        libre_state["idx"] = min(idx, len(rows) - 1) if rows else -1
+        _sync_libre_profile_ui()
+        refresh_translation_runtime(dialog)
+
+    dialog._chk_libre_use_local.toggled.connect(_save_active_libre_profile)
+    dialog._libre_local_dir.editingFinished.connect(_save_active_libre_profile)
+    dialog._libre_local_package_dir.editingFinished.connect(_save_active_libre_profile)
+    dialog._libre_local_port.editingFinished.connect(_save_active_libre_profile)
+    for w in (remote_host, remote_port, remote_api_key):
+        if isinstance(w, LineEdit):
+            w.editingFinished.connect(_save_active_libre_profile)
+    remote_https.toggled.connect(_save_active_libre_profile)
+
+    dialog._libre_profile_bar.profile_selected.connect(_on_libre_select)
+    dialog._libre_profile_bar.add_requested.connect(_on_libre_add)
+    dialog._libre_profile_bar.duplicate_requested.connect(_on_libre_duplicate)
+    dialog._libre_profile_bar.name_changed.connect(_on_libre_rename)
+    dialog._libre_profile_bar.delete_requested.connect(_on_libre_delete)
+    _sync_libre_profile_ui(initial=True)
     return page

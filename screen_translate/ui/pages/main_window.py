@@ -1403,25 +1403,25 @@ class MainWindow(FluentWindow):
         self._lbl_deepl_quota.setToolTip(detailed)
         self._lbl_deepl_quota.setVisible(True)
 
+    def _active_deepl_quota_backend(self) -> object | None:
+        if self.chk_no_translation.isChecked():
+            return None
+        name = self.cb_engine.currentText().strip()
+        backend = self.controller._backends.get(name)
+        if backend is None or not callable(getattr(backend, "get_usage_info", None)):
+            return None
+        has_key = bool(getattr(backend, "has_api_key", getattr(backend, "_api_key", "")))
+        return backend if has_key else None
+
     def _schedule_deepl_quota_refresh(self, delay_ms: int = 800) -> None:
         """Schedule a single-shot DeepL quota refresh after translation usage."""
-        if (
-            not self.chk_no_translation.isChecked()
-            and self.cb_engine.currentText().strip() == "DeepL (official)"
-        ):
+        if self._active_deepl_quota_backend() is not None:
             self._deepl_quota_refresh_timer.start(max(0, delay_ms))
 
     def _refresh_deepl_quota(self, *, force: bool = False) -> None:
-        """Update the DeepL quota status indicator when DeepL (official) is active."""
-        if (
-            self.chk_no_translation.isChecked()
-            or self.cb_engine.currentText().strip() != "DeepL (official)"
-        ):
-            self._lbl_deepl_quota.setVisible(False)
-            return
-
-        backend = self.controller._backends.get("DeepL (official)")
-        if backend is None or not getattr(backend, "_api_key", ""):
+        """Update the DeepL quota status indicator when any DeepL backend is active."""
+        backend = self._active_deepl_quota_backend()
+        if backend is None:
             self._lbl_deepl_quota.setVisible(False)
             return
 
@@ -1459,10 +1459,7 @@ class MainWindow(FluentWindow):
                 self._deepl_quota_in_flight = False
                 self._active_deepl_quota_worker = None
                 self._deepl_quota_last_fetch = time.monotonic()
-                if (
-                    self.chk_no_translation.isChecked()
-                    or self.cb_engine.currentText().strip() != "DeepL (official)"
-                ):
+                if self._active_deepl_quota_backend() is None:
                     self._lbl_deepl_quota.setVisible(False)
                     self._deepl_quota_refresh_pending = False
                     return
