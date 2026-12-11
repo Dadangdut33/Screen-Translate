@@ -53,7 +53,7 @@ from screen_translate import __version__
 from screen_translate.core.ocr.catalog import VISION_ENGINE
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
-from screen_translate.ui.widgets import DictionaryTextEdit, SuggestionComboBox
+from screen_translate.ui.widgets import DictionaryTextEdit, SuggestionComboBox, language_flag_icon
 from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
 
 if TYPE_CHECKING:
@@ -1059,6 +1059,7 @@ class MainWindow(FluentWindow):
         """Populate a language combo with display labels while keeping the code as user data."""
         was_updates_enabled = combo.updatesEnabled()
         combo.setUpdatesEnabled(False)
+        show_flags = bool(self.controller.settings.get("show_language_flags", True))
         try:
             for code in self._sorted_language_codes(
                 languages,
@@ -1073,6 +1074,7 @@ class MainWindow(FluentWindow):
                         incompatible_codes=incompatible_codes,
                         backend_name=backend_name,
                     ),
+                    icon=language_flag_icon(code) if show_flags else None,
                     userData=code,
                 )
         finally:

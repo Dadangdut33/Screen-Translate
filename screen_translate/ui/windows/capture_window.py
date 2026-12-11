@@ -79,6 +79,7 @@ from screen_translate.ui.widgets.icons import (
     load_primary_qta_icon,
     load_qta_icon,
 )
+from screen_translate.ui.widgets.language_flags import language_flag_icon
 from screen_translate.ui.widgets.suggestion_combo import SuggestionComboBox
 from screen_translate.ui.windows.quick_translate_popup import _friendly_engine_name
 
@@ -597,6 +598,7 @@ class CaptureWindow(QWidget):
 
         self._refresh_button_icons()
         self._refresh_engine_and_languages()
+        self._update_compact_buttons()
 
     def has_lens_result(self) -> bool:
         """Return True when a Lens translated overlay is currently displayed inside CaptureWindow."""
@@ -971,12 +973,18 @@ class CaptureWindow(QWidget):
 
         from screen_translate.ui.pages.main_window import sort_language_codes
 
+        show_flags = bool(self.controller.settings.get("show_language_flags", True))
+
         self.cb_source.clear()
         for code in sort_language_codes(langs, backend=backend, keep_auto_first=True):
             label = self._format_language_label(
                 code, backend=backend, backend_name=engine_name, mark_ocr_compat=True
             )
-            self.cb_source.addItem(label, userData=code)
+            self.cb_source.addItem(
+                label,
+                icon=language_flag_icon(code) if show_flags else None,
+                userData=code,
+            )
         self.cb_source.refresh_completer()
         src_idx = self._find_lang_index(self.cb_source, src_code)
         if src_idx < 0 and self.cb_source.count() > 0:
@@ -990,7 +998,11 @@ class CaptureWindow(QWidget):
             label = self._format_language_label(
                 code, backend=backend, backend_name=engine_name, mark_ocr_compat=False
             )
-            self.cb_target.addItem(label, userData=code)
+            self.cb_target.addItem(
+                label,
+                icon=language_flag_icon(code) if show_flags else None,
+                userData=code,
+            )
         self.cb_target.refresh_completer()
         tgt_idx = self._find_lang_index(self.cb_target, tgt_code)
         if tgt_idx < 0 and self.cb_target.count() > 0:
@@ -1227,6 +1239,15 @@ class CaptureWindow(QWidget):
         self._btn_lens_toggle_icon.setIcon(toggle_ico)
         self._btn_lens_toggle_icon.setVisible(has_lens and compact)
         self._btn_lens_toggle_icon.setToolTip(lens_tip)
+
+        for cb in (self.cb_source, self.cb_target):
+            cb.set_compact_mode(compact)
+            if compact:
+                cb.setMinimumWidth(80)
+                cb.setMaximumWidth(106)
+            else:
+                cb.setMinimumWidth(90)
+                cb.setMaximumWidth(155)
 
     def _position_controls_bar(self) -> None:
         """Position the external floating controls bar above (or below) CaptureWindow."""

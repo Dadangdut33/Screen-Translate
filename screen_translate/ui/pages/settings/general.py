@@ -158,13 +158,32 @@ def build_general_page(dialog: Any) -> QWidget:
             parent=grp_app,
         )
     )
-    def _on_show_source_codes_changed(value: bool) -> None:
-        dialog.s.set("show_source_language_codes", value)
-        if getattr(dialog.controller, "main_window", None) is not None:
-            dialog.controller.main_window._refresh_lang_combos()
+    def _refresh_all_language_dropdowns() -> None:
+        mw = getattr(dialog.controller, "main_window", None)
+        if mw is not None and hasattr(mw, "_refresh_lang_combos"):
+            mw._refresh_lang_combos()
         cap_win = getattr(dialog.controller, "capture_window", None)
         if cap_win is not None and hasattr(cap_win, "_populate_languages_for_current_engine"):
             cap_win._populate_languages_for_current_engine()
+        qt_popup = getattr(dialog.controller, "quick_translate_popup", None)
+        if qt_popup is not None and hasattr(qt_popup, "_refresh_engines_and_languages"):
+            qt_popup._refresh_engines_and_languages()
+        dict_popup = getattr(dialog.controller, "dictionary_popup", None)
+        if dict_popup is not None:
+            if hasattr(dict_popup, "_populate_lookup_languages"):
+                dict_popup._populate_lookup_languages(
+                    str(getattr(dict_popup, "_current_lang", "auto") or "auto")
+                )
+            if hasattr(dict_popup, "_populate_translate_languages"):
+                dict_popup._populate_translate_languages()
+
+    def _on_show_source_codes_changed(value: bool) -> None:
+        dialog.s.set("show_source_language_codes", value)
+        _refresh_all_language_dropdowns()
+
+    def _on_show_language_flags_changed(value: bool) -> None:
+        dialog.s.set("show_language_flags", value)
+        _refresh_all_language_dropdowns()
 
     grp_app.addSettingCard(
         make_switch_setting_card(
@@ -173,6 +192,16 @@ def build_general_page(dialog: Any) -> QWidget:
             content="Prefix language lists with codes like [EN] or [JA].",
             checked=bool(dialog.s.get("show_source_language_codes", True)),
             on_changed=_on_show_source_codes_changed,
+            parent=grp_app,
+        )
+    )
+    grp_app.addSettingCard(
+        make_switch_setting_card(
+            icon=load_qta_icon("mdi6.flag-outline"),
+            title="Show language flags",
+            content="Display country/region flag icons beside language entries.",
+            checked=bool(dialog.s.get("show_language_flags", True)),
+            on_changed=_on_show_language_flags_changed,
             parent=grp_app,
         )
     )

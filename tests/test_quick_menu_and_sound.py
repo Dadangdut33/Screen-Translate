@@ -65,6 +65,8 @@ def test_quick_menu_2row_layout_and_row2_dropdown_overrides(app, monkeypatch, tm
         cb_tgt = overlay.action_bar.cb_target_lang
         assert isinstance(cb_src, SuggestionComboBox)
         assert isinstance(cb_tgt, SuggestionComboBox)
+        assert cb_src.is_compact_mode() is True
+        assert cb_tgt.is_compact_mode() is True
         assert cb_src.completer() is not None and cb_tgt.completer() is not None
         cb_ocr.setCurrentIndex(cb_ocr.findData("PaddleOCR"))
         # Typing into the searchable Quick Menu combo commits selection and updates overrides

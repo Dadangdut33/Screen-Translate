@@ -395,6 +395,7 @@ DEFAULTS: dict[str, Any] = {
     ),
     "openai_compatible_user_prompt_template": "{{text}}",
     "show_source_language_codes": True,
+    "show_language_flags": True,
     # Translation / OCR proxy collections & routing
     "translation_proxy_enabled": False,
     "translation_proxy_http": "",

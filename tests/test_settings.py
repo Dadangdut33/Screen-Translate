@@ -267,3 +267,105 @@ def test_custom_log_directory_and_open_button(
             logging_setup.logger.remove(ui_sink_id)
         except ValueError:
             pass
+
+
+def test_show_language_flags_default_and_renderer(app) -> None:
+    """Language flags default to True and render valid crisp QIcons across scripts/regions."""
+    from screen_translate.config.settings import DEFAULTS
+    from screen_translate.ui.widgets.language_flags import language_country_code, language_flag_icon
+
+    assert DEFAULTS["show_language_flags"] is True
+    assert language_country_code("auto") == "AUTO"
+    assert language_country_code("en-GB") == "GB"
+    assert language_country_code("zh-TW") == "TW"
+
+    for code in ("auto", "ja", "en-GB", "de", "ace"):
+        icon = language_flag_icon(code)
+        assert not icon.isNull()
+
+
+def test_suggestion_combo_searches_by_code_even_without_code_prefix(app) -> None:
+    """Typing a language code still filters and commits when [CODE] prefixes are hidden."""
+    from screen_translate.ui.widgets.suggestion_combo import SuggestionComboBox
+
+    cb = SuggestionComboBox()
+    try:
+        cb.addItem("German", userData="de")
+        cb.addItem("Spanish", userData="es")
+        cb.addItem("Chinese (Simplified)", userData="zh-CN")
+        cb.addItem("Japanese", userData="ja")
+        cb.refresh_completer()
+
+        comp = cb.completer()
+        assert comp is not None
+
+        comp.setCompletionPrefix("de")
+        matches_de = [comp.completionModel().index(r, 0).data() for r in range(comp.completionModel().rowCount())]
+        assert matches_de == ["German"]
+
+        comp.setCompletionPrefix("zh-cn")
+        matches_zh = [comp.completionModel().index(r, 0).data() for r in range(comp.completionModel().rowCount())]
+        assert matches_zh == ["Chinese (Simplified)"]
+
+        # Exact code matches Spanish on Return even though "es" also appears in "Chinese"
+        cb.setText("es")
+        cb._onReturnPressed()
+        assert cb.currentData() == "es"
+        assert cb.currentText() == "Spanish"
+    finally:
+        cb.close()
+        cb.deleteLater()
+        app.processEvents()
+
+
+def test_suggestion_combo_compact_mode_displays_code_flag_and_searches_full_labels(app) -> None:
+    """Compact mode renders short uppercase codes + flag while preserving full-label dropdown & search."""
+    from screen_translate.ui.widgets.language_flags import language_flag_icon
+    from screen_translate.ui.widgets.suggestion_combo import SuggestionComboBox
+
+    cb = SuggestionComboBox()
+    try:
+        cb.addItem("[EN] English", icon=language_flag_icon("en"), userData="en")
+        cb.addItem("[JA] Japanese", icon=language_flag_icon("ja"), userData="ja")
+        cb.addItem("[ZH-CN] Chinese (Simplified)", icon=language_flag_icon("zh-CN"), userData="zh-CN")
+        cb.refresh_completer()
+
+        cb.set_compact_mode(True)
+        cb.setCurrentIndex(1)
+        cb.show()
+        app.processEvents()
+
+        assert cb.is_compact_mode() is True
+        assert cb.text() == "JA"
+        assert cb.currentData() == "ja"
+        assert cb.itemText(1) == "[JA] Japanese"
+        assert cb._leading_icon_label.isVisible() is True
+
+        # Searching by full language name or code resolves cleanly and snaps back to uppercase code
+        comp = cb.completer()
+        assert comp is not None
+        comp.setCompletionPrefix("english")
+        assert [comp.completionModel().index(r, 0).data() for r in range(comp.completionModel().rowCount())] == [
+            "[EN] English"
+        ]
+
+        cb.setText("english")
+        cb._onReturnPressed()
+        assert cb.currentData() == "en"
+        assert cb.text() == "EN"
+
+        cb.setText("zh-cn")
+        cb._onReturnPressed()
+        assert cb.currentData() == "zh-CN"
+        assert cb.text() == "ZH-CN"
+
+        # Disabling compact mode restores full formatted label and hides the leading flag overlay
+        cb.set_compact_mode(False)
+        app.processEvents()
+        assert cb.is_compact_mode() is False
+        assert cb.text() == "[ZH-CN] Chinese (Simplified)"
+        assert cb._leading_icon_label.isVisible() is False
+    finally:
+        cb.close()
+        cb.deleteLater()
+        app.processEvents()

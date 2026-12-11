@@ -34,6 +34,7 @@ from screen_translate.ui.hotkeys import (
 )
 from screen_translate.ui.screen_capture import capture_rect_image, pixmap_to_pil, save_cropped_image
 from screen_translate.ui.widgets.icons import load_colored_qta_icon, load_qta_icon
+from screen_translate.ui.widgets.language_flags import language_flag_icon
 from screen_translate.ui.widgets.suggestion_combo import SuggestionComboBox
 
 if TYPE_CHECKING:
@@ -279,8 +280,9 @@ class _SnipActionBar(QFrame):
 
             cb = SuggestionComboBox(row_parent)
             cb.setObjectName("snip_menu_source_combo" if is_src else "snip_menu_target_combo")
-            cb.setMinimumWidth(90)
-            cb.setMaximumWidth(185)
+            cb.set_compact_mode(True)
+            cb.setMinimumWidth(80)
+            cb.setMaximumWidth(108)
             cb.setFixedHeight(26)
             cb.setMaxVisibleItems(10)
             cb.setPlaceholderText("Source" if is_src else "Target")
@@ -289,8 +291,13 @@ class _SnipActionBar(QFrame):
                 if label
                 else ("Source language (type to search)" if is_src else "Target language (type to search)")
             )
+            show_flags = bool(settings.get("show_language_flags", True))
             for code, disp in choices:
-                cb.addItem(disp, userData=code)
+                cb.addItem(
+                    disp,
+                    icon=language_flag_icon(code) if show_flags else None,
+                    userData=code,
+                )
             cb.refresh_completer()
 
             cur_val = ""

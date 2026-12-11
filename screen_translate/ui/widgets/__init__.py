@@ -11,6 +11,7 @@ from .dictionary_text_edit import DictionaryTextEdit
 from .icon_picker import IconPickerButton, IconPickerDialog, IconPickerToolButton
 from .icons import load_colored_qta_icon, load_qta_icon
 from .info_banner_card import InfoBannerCard
+from .language_flags import language_flag_icon
 from .ocr_model_selector import AddOCRModelDialog, OCRModelInfoCard, OCRModelSelectorWidget
 from .ocr_setup import (
     OCRRecommendationDialog,
@@ -46,6 +47,7 @@ __all__ = [
     "UpdateAvailableDialog",
     "UpgradeProgressCard",
     "WidgetSettingCard",
+    "language_flag_icon",
     "load_changelog_text",
     "load_colored_qta_icon",
     "load_qta_icon",
