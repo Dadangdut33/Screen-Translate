@@ -17,6 +17,7 @@ from PyQt6.QtCore import (
     QRectF,
     QSize,
     Qt,
+    QThreadPool,
     QTimer,
     pyqtSlot,
 )
@@ -223,6 +224,8 @@ class CaptureWindow(QWidget):
         self._hover_leave_timer.setSingleShot(True)
         self._hover_leave_timer.setInterval(180)
         self._hover_leave_timer.timeout.connect(self._on_hover_leave_timeout)
+        self._engines_dirty = False
+        self._lang_request_id = 0
         StyleSheet.FLOATING_WINDOW.apply(self)
 
         icon = load_icon()
@@ -243,7 +246,7 @@ class CaptureWindow(QWidget):
         qconfig.themeChanged.connect(self._on_theme_changed)
         if hasattr(self.controller, "translation_backends_reloaded"):
             self.controller.translation_backends_reloaded.connect(
-                self._refresh_engine_and_languages
+                self._on_translation_backends_reloaded
             )
         if hasattr(self.controller, "status_busy"):
             self.controller.status_busy.connect(self._on_live_pipeline_busy)
@@ -943,6 +946,14 @@ class CaptureWindow(QWidget):
         else:
             self.cb_source.setToolTip("Source language")
 
+    @pyqtSlot()
+    def _on_translation_backends_reloaded(self) -> None:
+        if not self.isVisible():
+            self._engines_dirty = True
+            return
+        self._engines_dirty = False
+        self._refresh_engine_and_languages()
+
     def _populate_languages_for_current_engine(self) -> None:
         engine_name = str(
             self.cb_engine.currentData() or self.controller.active_backend_name()
@@ -952,6 +963,28 @@ class CaptureWindow(QWidget):
         src_code = str(self.controller.settings.get("sourceLang", "auto"))
         tgt_code = str(self.controller.settings.get("targetLang", "en"))
 
+        fallback_langs = ["auto", "en", "es", "fr", "de", "ja", "ko", "zh-CN", "id"]
+        has_cached_fn = getattr(backend, "has_cached_languages", None)
+        if backend is not None and callable(has_cached_fn) and not has_cached_fn():
+            self._apply_language_lists(
+                fallback_langs,
+                [c for c in fallback_langs if c != "auto"],
+                engine_name=engine_name,
+                backend=backend,
+                src_code=src_code,
+                tgt_code=tgt_code,
+            )
+            self._lang_request_id += 1
+            req_id = self._lang_request_id
+            from screen_translate.ui.pages.main_window import _LanguageLoadWorker
+
+            worker = _LanguageLoadWorker(req_id, backend, src_code or "auto")
+            worker.signals.finished.connect(self._on_async_languages_loaded)
+            pool = QThreadPool.globalInstance()
+            if pool is not None:
+                pool.start(worker)
+            return
+
         langs: list[str] = []
         if backend is not None and hasattr(backend, "available_languages"):
             try:
@@ -959,7 +992,7 @@ class CaptureWindow(QWidget):
             except Exception:
                 langs = []
         if not langs:
-            langs = ["auto", "en", "es", "fr", "de", "ja", "ko", "zh-CN", "id"]
+            langs = fallback_langs
 
         if backend is not None and hasattr(backend, "available_target_languages"):
             try:
@@ -971,6 +1004,51 @@ class CaptureWindow(QWidget):
         else:
             targets = [code for code in langs if code.lower() != "auto"] or list(langs)
 
+        self._apply_language_lists(
+            langs,
+            targets,
+            engine_name=engine_name,
+            backend=backend,
+            src_code=src_code,
+            tgt_code=tgt_code,
+        )
+
+    @pyqtSlot(int, object, object, bool)
+    def _on_async_languages_loaded(
+        self, request_id: int, langs_obj: object, targets_obj: object, _target_only: bool
+    ) -> None:
+        if request_id != self._lang_request_id:
+            return
+        langs = list(langs_obj) if isinstance(langs_obj, list) else []
+        targets = list(targets_obj) if isinstance(targets_obj, list) else []
+        if not langs:
+            return
+        engine_name = str(
+            self.cb_engine.currentData() or self.controller.active_backend_name()
+        )
+        backends = getattr(self.controller, "_backends", {})
+        backend = backends.get(engine_name) if isinstance(backends, dict) else None
+        src_code = str(self.controller.settings.get("sourceLang", "auto"))
+        tgt_code = str(self.controller.settings.get("targetLang", "en"))
+        self._apply_language_lists(
+            langs,
+            targets or [c for c in langs if c.lower() != "auto"] or list(langs),
+            engine_name=engine_name,
+            backend=backend,
+            src_code=src_code,
+            tgt_code=tgt_code,
+        )
+
+    def _apply_language_lists(
+        self,
+        langs: list[str],
+        targets: list[str],
+        *,
+        engine_name: str,
+        backend: object,
+        src_code: str,
+        tgt_code: str,
+    ) -> None:
         from screen_translate.ui.pages.main_window import sort_language_codes
 
         show_flags = bool(self.controller.settings.get("show_language_flags", True))
@@ -1335,6 +1413,9 @@ class CaptureWindow(QWidget):
 
     def showEvent(self, event: QShowEvent | None) -> None:  # type: ignore[override]
         super().showEvent(event)
+        if self._engines_dirty:
+            self._engines_dirty = False
+            self._refresh_engine_and_languages()
         self._apply_click_through()
         self._sync_capture_exclusion()
         self._update_controls_visibility()

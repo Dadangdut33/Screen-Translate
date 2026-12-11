@@ -5,9 +5,50 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Protocol
 
-from PyQt6.QtCore import QEvent, QSize, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QSize, QTimer, pyqtSignal
 from PyQt6.QtWidgets import QFormLayout, QHBoxLayout, QSizePolicy, QStackedLayout, QWidget
 from qfluentwidgets import CheckBox, ComboBox, LineEdit, MessageBox, SegmentedWidget, SpinBox
+
+
+class Debouncer(QObject):
+    """Single-shot timer helper that coalesces rapid calls and supports immediate flush."""
+
+    def __init__(
+        self,
+        parent: QObject | None,
+        interval_ms: int,
+        callback: Callable[[], None],
+    ) -> None:
+        super().__init__(parent)
+        self._callback = callback
+        self._pending = False
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(max(0, int(interval_ms)))
+        self._timer.timeout.connect(self._fire)
+
+    def _fire(self) -> None:
+        if not self._pending:
+            return
+        self._pending = False
+        self._callback()
+
+    def trigger(self, *_args: object) -> None:
+        """Schedule (or reschedule) the callback after the debounce interval."""
+        self._pending = True
+        self._timer.start()
+
+    def flush(self) -> None:
+        """Invoke the callback immediately if a trigger is pending."""
+        if self._pending:
+            self._timer.stop()
+            self._pending = False
+            self._callback()
+
+    def cancel(self) -> None:
+        """Cancel any pending callback without firing it."""
+        self._pending = False
+        self._timer.stop()
 
 
 class SettingsLike(Protocol):
@@ -27,23 +68,27 @@ def bind_check(key: str, label: str, settings: SettingsLike) -> CheckBox:
 
 
 def bind_line(key: str, settings: SettingsLike, placeholder: str = "") -> LineEdit:
-    """Create a line edit pre-filled from settings and auto-save on change."""
+    """Create a line edit pre-filled from settings and debounced auto-save on change."""
     le = LineEdit()
     le.setText(str(settings.get(key, "")))
     le.setPlaceholderText(placeholder)
-    le.textChanged.connect(lambda v: settings.set(key, v))
+    debouncer = Debouncer(le, 250, lambda: settings.set(key, le.text()))
+    le.textChanged.connect(debouncer.trigger)
+    le.editingFinished.connect(debouncer.flush)
     return le
 
 
 def bind_spin(
     key: str, settings: SettingsLike, min_val: int = 0, max_val: int = 9999
 ) -> SpinBox:
-    """Create a spin box pre-filled from settings and auto-save on change."""
+    """Create a spin box pre-filled from settings and debounced auto-save on change."""
     sb = SpinBox()
     sb.setRange(min_val, max_val)
     raw_val = settings.get(key, 0)
     sb.setValue(int(raw_val) if isinstance(raw_val, int | float | str) else 0)
-    sb.valueChanged.connect(lambda v: settings.set(key, v))
+    debouncer = Debouncer(sb, 250, lambda: settings.set(key, sb.value()))
+    sb.valueChanged.connect(debouncer.trigger)
+    sb.editingFinished.connect(debouncer.flush)
     return sb
 
 
@@ -78,12 +123,18 @@ def bind_line_with_callback(
     callback: Callable[[], None],
     placeholder: str = "",
 ) -> LineEdit:
-    """Create a line edit that persists immediately and also runs a callback."""
+    """Create a line edit that debounces persistence and runs a callback."""
     le = LineEdit()
     le.setText(str(settings.get(key, "")))
     le.setPlaceholderText(placeholder)
-    le.textChanged.connect(lambda v: settings.set(key, v))
-    le.textChanged.connect(lambda _v: callback())
+
+    def _apply() -> None:
+        settings.set(key, le.text())
+        callback()
+
+    debouncer = Debouncer(le, 250, _apply)
+    le.textChanged.connect(debouncer.trigger)
+    le.editingFinished.connect(debouncer.flush)
     return le
 
 

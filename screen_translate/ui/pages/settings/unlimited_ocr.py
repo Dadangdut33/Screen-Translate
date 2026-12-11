@@ -37,7 +37,7 @@ from screen_translate.ui.widgets import (
     OCRSystemRequirementsCard,
 )
 
-from .common import confirm_action
+from .common import Debouncer, confirm_action
 
 
 class UnlimitedOCRSettings(QWidget):
@@ -49,6 +49,8 @@ class UnlimitedOCRSettings(QWidget):
         self.service = dialog.controller.ocr
         self.engine = UNLIMITED_OCR_ENGINE
         self.controls: list[QWidget] = []
+        self._pending_saves: dict[str, object] = {}
+        self._save_debouncer = Debouncer(self, 300, self.flush_pending_saves)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -135,7 +137,8 @@ class UnlimitedOCRSettings(QWidget):
         self.base_url.setObjectName("unlimited_ocr_base_url")
         self.base_url.setText(str(dialog.s.get("unlimited_ocr_base_url", "http://127.0.0.1:10000")))
         self.base_url.setPlaceholderText("http://127.0.0.1:10000")
-        self.base_url.textChanged.connect(lambda v: self.save("base_url", v.strip()))
+        self.base_url.textChanged.connect(lambda v: self.schedule_save("base_url", v.strip()))
+        self.base_url.editingFinished.connect(self.flush_pending_saves)
         self._row_url_lbl = QLabel("Server URL:", conn_group)
         form.addRow(self._row_url_lbl, self.base_url)
         self.controls.append(self.base_url)
@@ -144,7 +147,8 @@ class UnlimitedOCRSettings(QWidget):
         self.api_key.setObjectName("unlimited_ocr_api_key")
         self.api_key.setText(str(dialog.s.get("unlimited_ocr_api_key", "")))
         self.api_key.setPlaceholderText("Optional (leave empty for local SGLang / vLLM)")
-        self.api_key.textChanged.connect(lambda v: self.save("api_key", v.strip()))
+        self.api_key.textChanged.connect(lambda v: self.schedule_save("api_key", v.strip()))
+        self.api_key.editingFinished.connect(self.flush_pending_saves)
         self._row_key_lbl = QLabel("API key:", conn_group)
         form.addRow(self._row_key_lbl, self.api_key)
         self.controls.append(self.api_key)
@@ -159,14 +163,16 @@ class UnlimitedOCRSettings(QWidget):
         self.max_tokens.setRange(256, 32000)
         self.max_tokens.setSingleStep(512)
         self.max_tokens.setValue(int(dialog.s.get("unlimited_ocr_max_tokens", 8000)))
-        self.max_tokens.valueChanged.connect(lambda v: self.save("max_tokens", int(v)))
+        self.max_tokens.valueChanged.connect(lambda v: self.schedule_save("max_tokens", int(v)))
+        self.max_tokens.editingFinished.connect(self.flush_pending_saves)
         form.addRow("Max tokens:", self.max_tokens)
         self.controls.append(self.max_tokens)
 
         self.timeout = SpinBox(conn_group)
         self.timeout.setRange(10, 900)
         self.timeout.setValue(int(dialog.s.get("unlimited_ocr_timeout", 120)))
-        self.timeout.valueChanged.connect(lambda v: self.save("timeout", int(v)))
+        self.timeout.valueChanged.connect(lambda v: self.schedule_save("timeout", int(v)))
+        self.timeout.editingFinished.connect(self.flush_pending_saves)
         form.addRow("Timeout (seconds):", self.timeout)
         self.controls.append(self.timeout)
 
@@ -380,7 +386,32 @@ class UnlimitedOCRSettings(QWidget):
         self.save("mode", mode)
         self.refresh()
 
+    def schedule_save(self, key: str, value: object) -> None:
+        self._pending_saves[key] = value
+        self._save_debouncer.trigger()
+
+    def flush_pending_saves(self) -> None:
+        self._save_debouncer.cancel()
+        if not self._pending_saves:
+            return
+        pending = dict(self._pending_saves)
+        self._pending_saves.clear()
+        changed = False
+        invalidated = False
+        for key, value in pending.items():
+            full_key = f"unlimited_ocr_{key}"
+            if self.dialog.s.get(full_key) != value:
+                self.dialog.s.set(full_key, value)
+                changed = True
+                if key in {"mode", "base_url", "api_key", "model", "crop_mode", "device"}:
+                    invalidated = True
+        if invalidated:
+            self.dialog.s.set("unlimited_ocr_verified_config", "")
+        if changed:
+            self.service.changed.emit()
+
     def save(self, key: str, value: object) -> None:
+        self._pending_saves.pop(key, None)
         full_key = f"unlimited_ocr_{key}"
         if self.dialog.s.get(full_key) != value:
             self.dialog.s.set(full_key, value)
@@ -431,6 +462,7 @@ class UnlimitedOCRSettings(QWidget):
         self.service.uninstall(UNLIMITED_OCR_ENGINE)
 
     def test_connection(self) -> None:
+        self.flush_pending_saves()
         self.save("base_url", self.base_url.text().strip())
         self.save("api_key", self.api_key.text().strip())
         self.save("model", self.model_selector.selected_id())

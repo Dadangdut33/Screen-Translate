@@ -65,6 +65,7 @@ from screen_translate.ui.widgets.ocr_setup import tesseract_setup_text
 
 from .common import (
     CurrentPageStackedWidget,
+    Debouncer,
     ScrollableSegmentedWidget,
     bind_combo_with_callback,
     bind_line_with_callback,
@@ -270,7 +271,8 @@ class TesseractSettings(QWidget):
         self.language_search = LineEdit(packs_group)
         self.language_search.setObjectName("tesseract_language_search")
         self.language_search.setPlaceholderText("Search languages by name or code…")
-        self.language_search.textChanged.connect(lambda _text: self._refresh_language_table())
+        self._lang_search_debouncer = Debouncer(self.language_search, 150, self._refresh_language_table)
+        self.language_search.textChanged.connect(self._lang_search_debouncer.trigger)
         search_row = QWidget(packs_group)
         search_layout = QHBoxLayout(search_row)
         search_layout.setContentsMargins(0, 0, 0, 0)
@@ -1102,11 +1104,13 @@ def build_ocr_page(dialog: Any) -> QWidget:
 
     timeout = bind_spin("ocr_timeout", dialog.s, 10, 900)
 
-    def refresh_timeout(_value: int) -> None:
+    def refresh_timeout() -> None:
         for engine in ("PaddleOCR", "EasyOCR"):
             dialog.controller.ocr.refresh(engine)
 
-    timeout.valueChanged.connect(refresh_timeout)
+    _timeout_refresh_debouncer = Debouncer(timeout, 260, refresh_timeout)
+    timeout.valueChanged.connect(_timeout_refresh_debouncer.trigger)
+    timeout.editingFinished.connect(_timeout_refresh_debouncer.flush)
     grp_engine.addSettingCard(
         WidgetSettingCard(
             load_qta_icon("mdi6.timer-outline"),

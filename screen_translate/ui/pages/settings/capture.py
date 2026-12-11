@@ -17,7 +17,7 @@ from screen_translate.ui.widgets import (
 )
 from screen_translate.ui.windows.capture_window import LIVE_SENSITIVITY_PRESETS
 
-from .common import bind_combo, bind_combo_with_callback
+from .common import Debouncer, bind_combo, bind_combo_with_callback
 from .hotkey_task_dialog import SnipMenuEditorDialog
 
 _SNIP_ACTION_ITEMS: tuple[tuple[str, str], ...] = (
@@ -50,11 +50,13 @@ def _make_opacity_percent_spin(
         max(min_pct, min(max_pct, round(float(dialog.s.get(key, default)) * 100)))
     )
 
-    def _on_changed(val: int) -> None:
-        dialog.s.set(key, round(val / 100.0, 2))
+    def _apply_pct() -> None:
+        dialog.s.set(key, round(int(spin.value()) / 100.0, 2))
         refresh_capture_window_ui(dialog)
 
-    spin.valueChanged.connect(_on_changed)
+    debouncer = Debouncer(spin, 200, _apply_pct)
+    spin.valueChanged.connect(debouncer.trigger)
+    spin.editingFinished.connect(debouncer.flush)
     return spin
 
 
@@ -307,11 +309,13 @@ def build_capture_page(dialog: Any) -> QWidget:
         max(300, min(10000, int(dialog.s.get("capture_window_live_interval_ms", 1000))))
     )
 
-    def _on_live_interval_changed(val: int) -> None:
-        dialog.s.set("capture_window_live_interval_ms", int(val))
+    def _apply_live_interval() -> None:
+        dialog.s.set("capture_window_live_interval_ms", int(live_interval_spin.value()))
         refresh_capture_window_ui(dialog)
 
-    live_interval_spin.valueChanged.connect(_on_live_interval_changed)
+    _live_interval_debouncer = Debouncer(live_interval_spin, 250, _apply_live_interval)
+    live_interval_spin.valueChanged.connect(_live_interval_debouncer.trigger)
+    live_interval_spin.editingFinished.connect(_live_interval_debouncer.flush)
 
     live_output_combo = ComboBox()
     for label, mode_id in (
@@ -385,18 +389,31 @@ def build_capture_page(dialog: Any) -> QWidget:
         dialog.s.set("capture_window_live_threshold_pct", pct)
         dialog.s.set("capture_window_live_pixel_delta", delta)
 
-    def _on_live_threshold_changed(val: int) -> None:
-        dialog.s.set("capture_window_live_threshold_pct", int(val))
-        _sync_sensitivity_combo()
+    _live_thresh_debouncer = Debouncer(
+        live_threshold_spin,
+        200,
+        lambda: dialog.s.set("capture_window_live_threshold_pct", int(live_threshold_spin.value())),
+    )
+    _live_delta_debouncer = Debouncer(
+        live_pixel_delta_spin,
+        200,
+        lambda: dialog.s.set("capture_window_live_pixel_delta", int(live_pixel_delta_spin.value())),
+    )
 
-    def _on_live_pixel_delta_changed(val: int) -> None:
-        dialog.s.set("capture_window_live_pixel_delta", int(val))
+    def _on_live_threshold_changed(_val: int) -> None:
         _sync_sensitivity_combo()
+        _live_thresh_debouncer.trigger()
+
+    def _on_live_pixel_delta_changed(_val: int) -> None:
+        _sync_sensitivity_combo()
+        _live_delta_debouncer.trigger()
 
     _sync_sensitivity_combo()
     live_sensitivity_combo.currentIndexChanged.connect(_on_sensitivity_preset_changed)
     live_threshold_spin.valueChanged.connect(_on_live_threshold_changed)
+    live_threshold_spin.editingFinished.connect(_live_thresh_debouncer.flush)
     live_pixel_delta_spin.valueChanged.connect(_on_live_pixel_delta_changed)
+    live_pixel_delta_spin.editingFinished.connect(_live_delta_debouncer.flush)
 
     live_cards: list[QWidget] = [
         make_switch_setting_card(

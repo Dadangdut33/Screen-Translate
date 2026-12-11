@@ -511,7 +511,7 @@ def _schedule_cold_start_ipc(
         ocr_ready = (
             not needs_ocr
             or controller.active_ocr_backend_name() in controller.ocr.status
-            or controller.active_ocr_backend_name() == "LLM vision"
+            or controller.is_vision_ocr_engine()
         )
         trans_ready = not needs_translation or controller.translation_backends_ready()
         if (ocr_ready and trans_ready) or time.monotonic() >= deadline:

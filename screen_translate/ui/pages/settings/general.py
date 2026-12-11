@@ -47,7 +47,7 @@ from screen_translate.ui.widgets import (
     make_switch_setting_card,
 )
 
-from .common import bind_combo_with_callback, bind_line, bind_spin, confirm_reset_defaults
+from .common import Debouncer, bind_combo_with_callback, bind_line, bind_spin, confirm_reset_defaults
 
 
 def build_general_page(dialog: Any) -> QWidget:
@@ -706,7 +706,9 @@ def build_general_page(dialog: Any) -> QWidget:
     _refresh_log_dir_ui()
 
     sb_log_rotation = bind_spin("max_log_rotation_days", dialog.s, 1, 365)
-    sb_log_rotation.valueChanged.connect(lambda _v: _apply_log_file_settings())
+    _log_rotation_debouncer = Debouncer(sb_log_rotation, 260, _apply_log_file_settings)
+    sb_log_rotation.valueChanged.connect(_log_rotation_debouncer.trigger)
+    sb_log_rotation.editingFinished.connect(_log_rotation_debouncer.flush)
 
     grp_logging.addSettingCards(
         [

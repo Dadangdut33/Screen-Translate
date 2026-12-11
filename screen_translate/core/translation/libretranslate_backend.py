@@ -12,6 +12,10 @@ import requests
 from .base import TranslationBackend, TranslationError
 
 logger = logging.getLogger(__name__)
+_LANGUAGE_CACHE: dict[
+    tuple[str, str, tuple[tuple[str, str], ...]],
+    tuple[list[str], dict[str, list[str]]],
+] = {}
 
 
 @dataclass(slots=True)
@@ -48,9 +52,26 @@ class LibreTranslateBackend(TranslationBackend):
         self._config = config
         self._langs: list[str] = []
         self._targets_by_source: dict[str, list[str]] = {}
+        cached = _LANGUAGE_CACHE.get(self._cache_key())
+        if cached is not None:
+            langs, targets = cached
+            self._langs = list(langs)
+            self._targets_by_source = {k: list(v) for k, v in targets.items()}
+
+    def _cache_key(self) -> tuple[str, str, tuple[tuple[str, str], ...]]:
+        return (
+            self._config.base_url(),
+            self._config.api_key,
+            tuple(sorted((self._config.proxies or {}).items())),
+        )
+
+    def has_cached_languages(self) -> bool:
+        """Return True when language metadata is already cached in memory."""
+        return bool(self._langs)
 
     def invalidate_languages_cache(self) -> None:
         """Clear the cached supported-language list."""
+        _LANGUAGE_CACHE.pop(self._cache_key(), None)
         self._langs = []
         self._targets_by_source = {}
 
@@ -96,6 +117,11 @@ class LibreTranslateBackend(TranslationBackend):
             normalized = sorted(code for code in codes if code)
             self._targets_by_source = targets_by_source
             self._langs = ["auto", *normalized] if normalized else ["auto"]
+            if normalized:
+                _LANGUAGE_CACHE[self._cache_key()] = (
+                    list(self._langs),
+                    {k: list(v) for k, v in self._targets_by_source.items()},
+                )
         except Exception as exc:
             logger.warning("Failed to load LibreTranslate languages from %s: %s", url, exc)
             self._langs = ["auto"]

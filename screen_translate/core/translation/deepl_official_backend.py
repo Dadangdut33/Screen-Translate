@@ -11,6 +11,11 @@ from .base import TranslationBackend, TranslationError
 from .proxy import temporary_proxy_env
 
 logger = logging.getLogger(__name__)
+_LANGUAGE_CACHE: dict[
+    tuple[str, tuple[tuple[str, str], ...], str],
+    tuple[list[str], list[str], dict[str, str]],
+] = {}
+_USAGE_CACHE: dict[tuple[str, tuple[tuple[str, str], ...], str], dict[str, Any]] = {}
 
 _FALLBACK_SOURCE_LANGUAGES: tuple[str, ...] = (
     "AR",
@@ -170,9 +175,35 @@ class DeepLOfficialBackend(TranslationBackend):
         self._proxies = proxies or {}
         self._no_proxy = no_proxy
 
+        cached_langs = _LANGUAGE_CACHE.get(self._cache_key())
+        if cached_langs is not None:
+            src_langs, tgt_langs, lang_names = cached_langs
+            self._source_langs = list(src_langs)
+            self._target_langs = list(tgt_langs)
+            self._language_names = dict(lang_names)
+            self._fetched_from_api = True
+        cached_usage = _USAGE_CACHE.get(self._cache_key())
+        if cached_usage is not None:
+            self._last_usage = dict(cached_usage)
+
         deepl_logger = logging.getLogger("deepl")
         if deepl_logger.level == logging.NOTSET or deepl_logger.level < logging.WARNING:
             deepl_logger.setLevel(logging.WARNING)
+
+    def _cache_key(self) -> tuple[str, tuple[tuple[str, str], ...], str]:
+        return (self._api_key, tuple(sorted(self._proxies.items())), self._no_proxy)
+
+    def has_cached_languages(self) -> bool:
+        """Return True when languages are already cached or no API key is set."""
+        return bool(self._fetched_from_api or not self._api_key)
+
+    def invalidate_languages_cache(self) -> None:
+        """Clear cached supported languages for the active API configuration."""
+        _LANGUAGE_CACHE.pop(self._cache_key(), None)
+        self._fetched_from_api = False
+        self._source_langs = []
+        self._target_langs = []
+        self._language_names = {}
 
     def _create_client(self, deepl_module: object) -> Any:
         """Create a DeepL client supporting both deepl>=2.0 (DeepLClient) and 1.x (Translator)."""
@@ -206,6 +237,12 @@ class DeepLOfficialBackend(TranslationBackend):
         self._target_langs = sorted(target_codes) or list(_FALLBACK_TARGET_LANGUAGES)
         self._language_names = names
         self._fetched_from_api = bool(source_codes and target_codes)
+        if self._fetched_from_api:
+            _LANGUAGE_CACHE[self._cache_key()] = (
+                list(self._source_langs),
+                list(self._target_langs),
+                dict(self._language_names),
+            )
 
     def _fetch_langs(self) -> None:
         if self._fetched_from_api:
@@ -318,6 +355,7 @@ class DeepLOfficialBackend(TranslationBackend):
         deepl_mod, usage = self._run_deepl_call(lambda _deepl, client: client.get_usage())
         payload = self._build_usage_payload(deepl_mod, usage)
         self._last_usage = dict(payload)
+        _USAGE_CACHE[self._cache_key()] = dict(payload)
         return payload
 
     def test_connection(self) -> dict[str, Any]:
@@ -334,6 +372,7 @@ class DeepLOfficialBackend(TranslationBackend):
         self._apply_api_languages(sources, targets)
         payload = self._build_usage_payload(deepl_mod, usage)
         self._last_usage = dict(payload)
+        _USAGE_CACHE[self._cache_key()] = dict(payload)
         logger.info(
             "DeepL Official API check succeeded: sources=%d targets=%d elapsed=%.0fms",
             len(self._source_langs),

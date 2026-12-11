@@ -29,6 +29,7 @@ DEFAULT_SYSTEM_PROMPT = (
 class OpenAICompatibleConfig:
     """Connection and prompt settings, independent of OpenRouter configuration."""
 
+    name: str = "OpenAI-compatible"
     base_url: str = DEFAULT_BASE_URL
     api_key: str = ""
     model: str = ""
@@ -80,7 +81,7 @@ class OpenAICompatibleBackend(TranslationBackend):
 
     @property
     def name(self) -> str:
-        return "OpenAI-compatible"
+        return self._config.name.strip() or "OpenAI-compatible"
 
     def available_languages(self) -> list[str]:
         return ["auto", *sorted(code for code in self._languages if code != "auto")]

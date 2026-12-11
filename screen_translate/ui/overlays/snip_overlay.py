@@ -373,7 +373,13 @@ class _SnipActionBar(QFrame):
             cb_ocr.setObjectName("snip_menu_ocr_combo")
             cb_ocr.setMaxVisibleItems(10)
             ocr_ctrl = getattr(self.controller, "ocr", None)
-            for eng in OCR_ENGINES:
+            avail_fn = getattr(self.controller, "available_ocr_backend_names", None)
+            ocr_list = (
+                list(avail_fn())
+                if callable(avail_fn)
+                else (list(ocr_ctrl.available_engines()) if ocr_ctrl is not None and hasattr(ocr_ctrl, "available_engines") else list(OCR_ENGINES))
+            )
+            for eng in ocr_list:
                 if ocr_ctrl is not None and hasattr(ocr_ctrl, "is_ready") and not ocr_ctrl.is_ready(eng):
                     cb_ocr.addItem(f"{eng} ⚠", userData=eng)
                 else:

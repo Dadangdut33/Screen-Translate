@@ -19,10 +19,17 @@ from urllib.parse import urlsplit
 from PIL.Image import Image
 from PyQt6.QtCore import QObject, QRunnable, QThreadPool, pyqtSignal, pyqtSlot
 
+from screen_translate.config.llm_profiles import (
+    find_vision_profile,
+    is_vision_engine_name,
+    vision_profile_names,
+    vision_profiles_from_settings,
+)
 from screen_translate.config.settings import SettingsManager
 from screen_translate.core.ocr.base import OCRError, OCRTextBlock
 from screen_translate.core.ocr.catalog import (
     DEFAULT_PADDLE_OCR_MODELS,
+    LOCAL_OCR_ENGINES,
     NEURAL_ENGINES,
     OCR_ENGINES,
     UNLIMITED_OCR_ENGINE,
@@ -218,6 +225,8 @@ class OCRController(QObject):
         self._closed = False
         self._warmup_cancel = threading.Event()
         self._warmup_key: tuple[str, str] | None = None
+        self._testing_vision_profile: str | None = None
+        self._active_vision_profile: str | None = None
         self.sync_uv_settings()
 
     def sync_uv_settings(self) -> None:
@@ -284,11 +293,60 @@ class OCRController(QObject):
             "background_mode": str(self.settings.get("enhance_background", "Auto-Detect")),
         }
 
-    def vision_config(self) -> VisionConfig:
+    def is_vision_engine(self, engine: str | None = None) -> bool:
+        """Return True when *engine* (or active engine) refers to LLM Vision or a Vision profile."""
+        target = str(engine if engine is not None else self.settings.get("ocr_backend", "Tesseract")).strip()
+        return is_vision_engine_name(self.settings, target)
+
+    def available_engines(self) -> list[str]:
+        """Return selectable OCR engine names, expanding Vision profiles when configured."""
+        v_names = vision_profile_names(self.settings)
+        if v_names:
+            return [*LOCAL_OCR_ENGINES, UNLIMITED_OCR_ENGINE, *v_names]
+        return list(OCR_ENGINES)
+
+    def _resolved_vision_profile(self, profile_name: str | None = None) -> dict[str, Any] | None:
+        target = str(profile_name if profile_name is not None else self.settings.get("ocr_backend", "")).strip()
+        return find_vision_profile(self.settings, target)
+
+    def _vision_verified_fingerprint(self, profile_name: str | None = None) -> str:
+        profile = self._resolved_vision_profile(profile_name)
+        if profile is not None:
+            return str(profile.get("verified_config", ""))
+        return str(self.settings.get("vision_verified_config", ""))
+
+    def _set_vision_verified_fingerprint(self, profile_name: str | None, fingerprint: str) -> None:
+        profile = self._resolved_vision_profile(profile_name)
+        if profile is not None:
+            profiles = vision_profiles_from_settings(self.settings)
+            updated = []
+            target_id = str(profile.get("id", ""))
+            for row in profiles:
+                if row.get("id") == target_id or row.get("name") == profile.get("name"):
+                    row = {**row, "verified_config": fingerprint}
+                updated.append(row)
+            self.settings.set("vision_profiles", updated)
+            return
+        self.settings.set("vision_verified_config", fingerprint)
+
+    def vision_config(self, profile_name: str | None = None) -> VisionConfig:
         # Keep readiness deterministic when proxy collection has multiple entries.
         proxies, no_proxy = resolve_proxy_for_target(
             self.settings, PROXY_TARGET_OCR_VISION, deterministic=True
         )
+        profile = self._resolved_vision_profile(profile_name)
+        if profile is not None:
+            return VisionConfig(
+                base_url=str(profile.get("base_url", "http://127.0.0.1:1234/v1")),
+                api_key=str(profile.get("api_key", "")),
+                model=str(profile.get("model", "")),
+                timeout=int(profile.get("timeout", 120)),
+                max_image_size=int(profile.get("max_image_size", 2048)),
+                prompt=str(profile.get("prompt", "")) or DEFAULT_VISION_PROMPT,
+                proxy_http=proxies.get("http", ""),
+                proxy_https=proxies.get("https", ""),
+                no_proxy=no_proxy,
+            )
         return VisionConfig(
             base_url=str(self.settings.get("vision_base_url", "http://127.0.0.1:1234/v1")),
             api_key=str(self.settings.get("vision_api_key", "")),
@@ -321,8 +379,8 @@ class OCRController(QObject):
         )
 
     def _config_snapshot(self, engine: str) -> dict[str, Any]:
-        if engine == VISION_ENGINE:
-            return asdict(self.vision_config())
+        if self.is_vision_engine(engine):
+            return asdict(self.vision_config(engine))
         if engine == UNLIMITED_OCR_ENGINE:
             return asdict(self.unlimited_ocr_config())
         return asdict(self.config(engine)) if engine in NEURAL_ENGINES else self._tesseract_options()
@@ -334,13 +392,13 @@ class OCRController(QObject):
 
     def readiness_reason(self, engine: str, language: str | None = None) -> str:
         """An empty reason means the selected runtime and model are ready for use."""
-        if engine not in OCR_ENGINES:
+        if engine not in self.available_engines():
             return "Choose a ready OCR engine, or use Set up OCR."
-        if engine == VISION_ENGINE:
-            config = self.vision_config()
+        if self.is_vision_engine(engine):
+            config = self.vision_config(engine)
             if error := config.validation_error():
                 return error
-            if self.settings.get("vision_verified_config", "") != config.fingerprint():
+            if self._vision_verified_fingerprint(engine) != config.fingerprint():
                 return "Test the image connection in LLM vision settings before capturing."
             return ""
         if engine == UNLIMITED_OCR_ENGINE:
@@ -378,7 +436,7 @@ class OCRController(QObject):
 
     def has_runtime_without_models(self, engine: str) -> bool:
         """Return True when *engine*'s runtime is installed but no language models are downloaded yet."""
-        if engine in {VISION_ENGINE, UNLIMITED_OCR_ENGINE}:
+        if self.is_vision_engine(engine) or engine == UNLIMITED_OCR_ENGINE:
             return False
         state = self.status.get(engine, {})
         if not state:
@@ -392,7 +450,7 @@ class OCRController(QObject):
     def selectable_engines(self) -> list[tuple[str, str]]:
         """Return ``(engine_name, warning_or_empty)`` for ready engines and runtime-only engines."""
         items: list[tuple[str, str]] = []
-        for engine in OCR_ENGINES:
+        for engine in self.available_engines():
             if self.is_ready(engine):
                 items.append((engine, ""))
             elif self.has_runtime_without_models(engine):
@@ -400,7 +458,7 @@ class OCRController(QObject):
         return items
 
     def ready_engines(self) -> list[str]:
-        return [engine for engine in OCR_ENGINES if self.is_ready(engine)]
+        return [engine for engine in self.available_engines() if self.is_ready(engine)]
 
     def _neural(self, config: NeuralOCRConfig) -> NeuralOCRBackend:
         """Called exclusively from the serial OCR pool."""
@@ -543,8 +601,8 @@ class OCRController(QObject):
                     self.settings.set("unlimited_ocr_verified_config", result)
                 else:
                     error = "Settings changed during the test. Test the current Unlimited OCR configuration again."
-            elif result == self.vision_config().fingerprint():
-                self.settings.set("vision_verified_config", result)
+            elif result == self.vision_config(self._testing_vision_profile).fingerprint():
+                self._set_vision_verified_fingerprint(self._testing_vision_profile, str(result))
             else:
                 error = "Settings changed during the image test. Test the current configuration again."
         if action == "uninstall" and engine == "Tesseract" and not error:
@@ -552,7 +610,7 @@ class OCRController(QObject):
             if loc and find_tesseract_executable(loc) is None:
                 self.settings.set("tesseract_loc", "")
         if action == "translate_image" and error and not self.cancel_event.is_set():
-            self.settings.set("vision_verified_config", "")
+            self._set_vision_verified_fingerprint(self._active_vision_profile if hasattr(self, "_active_vision_profile") else None, "")
         self.busy = False
         self.active_engine = ""
         self.active_action = ""
@@ -587,7 +645,7 @@ class OCRController(QObject):
         """Probe filesystem/runtime status without importing ML packages in the app."""
         if self._closed:
             return
-        if engine in {VISION_ENGINE, UNLIMITED_OCR_ENGINE}:
+        if self.is_vision_engine(engine) or engine == UNLIMITED_OCR_ENGINE:
             # Configuration/digest checks need no network probe or worker at startup.
             self.changed.emit()
             return
@@ -1086,16 +1144,17 @@ class OCRController(QObject):
 
         return self._start(UNLIMITED_OCR_ENGINE, "test", test)
 
-    def test_vision(self) -> bool:
+    def test_vision(self, profile_name: str | None = None) -> bool:
         if self.busy or self._closed:
             return False
-        config = self.vision_config()
+        self._testing_vision_profile = profile_name
+        config = self.vision_config(profile_name)
         logger.info(
             "Testing Vision LLM connection: model=%s endpoint=%s",
             config.model or "<unset>",
             _safe_url_target(config.base_url),
         )
-        self.settings.set("vision_verified_config", "")
+        self._set_vision_verified_fingerprint(profile_name, "")
 
         def test(cancel: threading.Event, progress: Progress) -> str:
             progress("Testing image input with a generated sample…")
@@ -1103,8 +1162,17 @@ class OCRController(QObject):
 
         return self._start(VISION_ENGINE, "test", test)
 
-    def translate_image(self, image: Image, source: str, target: str, run_id: str) -> bool:
-        config = self.vision_config()
+    def translate_image(
+        self,
+        image: Image,
+        source: str,
+        target: str,
+        run_id: str,
+        *,
+        profile_name: str | None = None,
+    ) -> bool:
+        self._active_vision_profile = profile_name
+        config = self.vision_config(profile_name)
         save_image = bool(self.settings.get("save_cropped_image", False))
 
         def translate(cancel: threading.Event, progress: Progress) -> ImageTranslation:
@@ -1138,8 +1206,17 @@ class OCRController(QObject):
 
         return self._start(VISION_ENGINE, "translate_image", translate)
 
-    def translate_image_blocks(self, image: Image, source: str, target: str, run_id: str) -> bool:
-        config = self.vision_config()
+    def translate_image_blocks(
+        self,
+        image: Image,
+        source: str,
+        target: str,
+        run_id: str,
+        *,
+        profile_name: str | None = None,
+    ) -> bool:
+        self._active_vision_profile = profile_name
+        config = self.vision_config(profile_name)
         save_image = bool(self.settings.get("save_cropped_image", False))
 
         def translate(cancel: threading.Event, progress: Progress) -> VisionOverlayResult:
@@ -1584,9 +1661,9 @@ class OCRController(QObject):
                 run_id or "-",
             )
             return text, blocks
-        if engine == VISION_ENGINE:
+        if self.is_vision_engine(engine):
             target = str(self.settings.get("targetLang", "en"))
-            vision_cfg = self.vision_config()
+            vision_cfg = self.vision_config(engine)
             model_name = _ocr_model_summary(engine, vision_cfg=vision_cfg)
             logger.info(
                 "Running Vision LLM image translation: model=%s languages=%s->%s mode=%s image=%dx%d run_id=%s",

@@ -67,7 +67,7 @@ from screen_translate.ui.widgets import (
     load_qta_icon,
 )
 
-from .common import confirm_reset_defaults
+from .common import Debouncer, confirm_reset_defaults
 
 
 @lru_cache(maxsize=512)
@@ -321,7 +321,8 @@ class NeuralOCRSettings(QWidget):
         self.language_search = LineEdit(models_group)
         self.language_search.setObjectName(f"{self.key}_language_search")
         self.language_search.setPlaceholderText("Search languages by name or code…")
-        self.language_search.textChanged.connect(lambda _text: self._refresh_language_table())
+        self._lang_search_debouncer = Debouncer(self.language_search, 150, self._refresh_language_table)
+        self.language_search.textChanged.connect(self._lang_search_debouncer.trigger)
         search_row = QWidget(models_group)
         search_layout = QHBoxLayout(search_row)
         search_layout.setContentsMargins(0, 0, 0, 0)
@@ -414,6 +415,8 @@ class NeuralOCRSettings(QWidget):
         tuning = QGroupBox("Performance and recognition")
         form = QFormLayout(tuning)
         self._perf_spins: dict[str, SpinBox] = {}
+        self._pending_perf: dict[str, object] = {}
+        self._perf_debouncer = Debouncer(self, 250, self._flush_perf_saves)
         for label, key, low, high, default in (
             ("CPU threads:", "cpu_threads", 1, 32, 2),
             ("Maximum image side (pixels):", "max_image_size", 320, 4096, 1600),
@@ -422,7 +425,8 @@ class NeuralOCRSettings(QWidget):
             spin.setRange(low, high)
             spin.setValue(int(dialog.s.get(f"{self.key}_{key}", default)))
             spin.setObjectName(f"{self.key}_{key}")
-            spin.valueChanged.connect(lambda value, k=key: self.save(k, value))
+            spin.valueChanged.connect(lambda value, k=key: self._schedule_perf_save(k, value))
+            spin.editingFinished.connect(self._perf_debouncer.flush)
             form.addRow(label, spin)
             self._perf_spins[key] = spin
             self.controls.append(spin)
@@ -430,7 +434,8 @@ class NeuralOCRSettings(QWidget):
         self.confidence.setRange(0, 1)
         self.confidence.setSingleStep(0.05)
         self.confidence.setValue(float(dialog.s.get(f"{self.key}_confidence", 0.3)))
-        self.confidence.valueChanged.connect(lambda value: self.save("confidence", value))
+        self.confidence.valueChanged.connect(lambda value: self._schedule_perf_save("confidence", value))
+        self.confidence.editingFinished.connect(self._perf_debouncer.flush)
         form.addRow("Minimum text confidence:", self.confidence)
         self.controls.append(self.confidence)
         self.orientation = CheckBox("Recognize rotated text (slower)")
@@ -602,6 +607,27 @@ class NeuralOCRSettings(QWidget):
         selected = str(self.version.currentData() or "latest")
         self.dialog.s.set(f"{self.key}_runtime_version", selected)
         self.refresh()
+
+    def _schedule_perf_save(self, key: str, value: object) -> None:
+        self._pending_perf[key] = value
+        self._perf_debouncer.trigger()
+
+    def _flush_perf_saves(self) -> None:
+        self._perf_debouncer.cancel()
+        if not self._pending_perf:
+            return
+        pending = dict(self._pending_perf)
+        self._pending_perf.clear()
+        changed = False
+        for key, value in pending.items():
+            full_key = f"{self.key}_{key}"
+            if self.dialog.s.get(full_key) != value:
+                self.dialog.s.set(full_key, value)
+                changed = True
+        if changed:
+            self.service.refresh(self.engine)
+            self.service.changed.emit()
+            self.refresh()
 
     def save(self, key: str, value: object) -> None:
         self.dialog.s.set(f"{self.key}_{key}", value)

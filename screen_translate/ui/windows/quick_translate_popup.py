@@ -19,7 +19,7 @@ from PyQt6.QtCore import (
     pyqtSignal,
     pyqtSlot,
 )
-from PyQt6.QtGui import QCursor, QKeyEvent, QMouseEvent, QResizeEvent
+from PyQt6.QtGui import QCursor, QKeyEvent, QMouseEvent, QResizeEvent, QShowEvent
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
@@ -220,6 +220,8 @@ class QuickTranslatePopup(QWidget):
         self._last_cached_source: str = ""
         self._last_cached_result: str = ""
         self._request_id = 0
+        self._lang_request_id = 0
+        self._engines_dirty = False
         self._syncing_combos = False
         self._last_lang_pair: tuple[str, str] = ("", "")
         self._show_original = False
@@ -239,7 +241,7 @@ class QuickTranslatePopup(QWidget):
         qconfig.themeChanged.connect(self._apply_theme_styles)
         if hasattr(self.controller, "translation_backends_reloaded"):
             self.controller.translation_backends_reloaded.connect(
-                self._refresh_engines_and_languages
+                self._on_translation_backends_reloaded
             )
 
     # ------------------------------------------------------------------
@@ -608,6 +610,7 @@ class QuickTranslatePopup(QWidget):
             cleaned = self._last_cached_source
         self._source_text = cleaned
         self._translated_text = ""
+        self._engines_dirty = False
         self._refresh_engines_and_languages(
             preferred_engine=engine,
             preferred_source=source_lang,
@@ -722,6 +725,20 @@ class QuickTranslatePopup(QWidget):
         finally:
             self._syncing_combos = False
 
+    def showEvent(self, event: QShowEvent | None) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        if self._engines_dirty:
+            self._engines_dirty = False
+            self._refresh_engines_and_languages()
+
+    @pyqtSlot()
+    def _on_translation_backends_reloaded(self) -> None:
+        if not self.isVisible():
+            self._engines_dirty = True
+            return
+        self._engines_dirty = False
+        self._refresh_engines_and_languages()
+
     def _populate_languages_for_current_engine(
         self,
         *,
@@ -754,6 +771,27 @@ class QuickTranslatePopup(QWidget):
                 or str(self.controller.settings.get("targetLang", "en"))
             )
 
+        fallback_langs = ["auto", "en", "es", "fr", "de", "ja", "ko", "zh-CN", "id"]
+        has_cached_fn = getattr(backend, "has_cached_languages", None)
+        if backend is not None and callable(has_cached_fn) and not has_cached_fn():
+            self._apply_language_lists(
+                fallback_langs,
+                [c for c in fallback_langs if c != "auto"],
+                backend=backend,
+                src_code=src_code,
+                tgt_code=tgt_code,
+            )
+            self._lang_request_id += 1
+            req_id = self._lang_request_id
+            from screen_translate.ui.pages.main_window import _LanguageLoadWorker
+
+            worker = _LanguageLoadWorker(req_id, backend, src_code or "auto")
+            worker.signals.finished.connect(self._on_async_languages_loaded)
+            pool = QThreadPool.globalInstance()
+            if pool is not None:
+                pool.start(worker)
+            return
+
         langs: list[str] = []
         if backend is not None and hasattr(backend, "available_languages"):
             try:
@@ -761,10 +799,48 @@ class QuickTranslatePopup(QWidget):
             except Exception:
                 langs = []
         if not langs:
-            langs = ["auto", "en", "es", "fr", "de", "ja", "ko", "zh-CN", "id"]
+            langs = fallback_langs
 
         targets = [code for code in langs if code.lower() != "auto"] or list(langs)
+        self._apply_language_lists(
+            langs,
+            targets,
+            backend=backend,
+            src_code=src_code,
+            tgt_code=tgt_code,
+        )
 
+    @pyqtSlot(int, object, object, bool)
+    def _on_async_languages_loaded(
+        self, request_id: int, langs_obj: object, targets_obj: object, _target_only: bool
+    ) -> None:
+        if request_id != self._lang_request_id:
+            return
+        langs = list(langs_obj) if isinstance(langs_obj, list) else []
+        targets = list(targets_obj) if isinstance(targets_obj, list) else []
+        if not langs:
+            return
+        engine_name = str(self.cb_engine.currentData() or self._resolve_controller_engine())
+        backend = self.controller._backends.get(engine_name)
+        src_code = str(self.cb_source.currentData() or self.controller.settings.get("sourceLang", "auto"))
+        tgt_code = str(self.cb_target.currentData() or self.controller.settings.get("targetLang", "en"))
+        self._apply_language_lists(
+            langs,
+            targets or [c for c in langs if c.lower() != "auto"] or list(langs),
+            backend=backend,
+            src_code=src_code,
+            tgt_code=tgt_code,
+        )
+
+    def _apply_language_lists(
+        self,
+        langs: list[str],
+        targets: list[str],
+        *,
+        backend: object,
+        src_code: str,
+        tgt_code: str,
+    ) -> None:
         from screen_translate.ui.pages.main_window import (
             format_language_label,
             sort_language_codes,

@@ -617,7 +617,9 @@ class HotkeyTaskDialog(QDialog):
         self._cb_ocr_engine = ComboBox(self._lang_box)
         self._cb_ocr_engine.setMaxVisibleItems(10)
         self._cb_ocr_engine.addItem("Default (current OCR engine)", userData="")
-        for eng in OCR_ENGINES:
+        avail_fn = getattr(self.controller, "available_ocr_backend_names", None)
+        ocr_list = list(avail_fn()) if callable(avail_fn) else list(OCR_ENGINES)
+        for eng in ocr_list:
             if ocr_ctrl is not None and hasattr(ocr_ctrl, "is_ready") and not ocr_ctrl.is_ready(eng):
                 label = f"{eng}  ⚠ (Not ready)"
             else:

@@ -55,6 +55,7 @@ from screen_translate.core.translation.argos_backend import (
     uninstall_argos_packages,
     uninstall_argos_runtime,
 )
+from screen_translate.ui.pages.settings.common import Debouncer
 from screen_translate.ui.widgets import InfoBannerCard, OCRSetupConsole, load_qta_icon
 
 from .shared import (
@@ -1377,9 +1378,12 @@ def build_argos_section(dialog: SettingsPage) -> QWidget:
     dialog._le_argos_search.setPlaceholderText(
         "Search by source code, target code, or status…"
     )
-    dialog._le_argos_search.textChanged.connect(
-        lambda text: filter_argos_packages_table(dialog, text)
+    _argos_search_debouncer = Debouncer(
+        dialog._le_argos_search,
+        150,
+        lambda: filter_argos_packages_table(dialog, dialog._le_argos_search.text()),
     )
+    dialog._le_argos_search.textChanged.connect(_argos_search_debouncer.trigger)
     search_row = QHBoxLayout()
     search_row.setContentsMargins(0, 0, 0, 0)
     search_row.addWidget(dialog._le_argos_search, 1)

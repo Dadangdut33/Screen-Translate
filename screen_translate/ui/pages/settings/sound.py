@@ -42,7 +42,7 @@ from screen_translate.core.sound import (
 )
 from screen_translate.ui.widgets.icons import load_qta_icon
 
-from .common import confirm_reset_defaults
+from .common import Debouncer, confirm_reset_defaults
 
 
 class SoundSettingsWidget(QWidget):
@@ -54,6 +54,7 @@ class SoundSettingsWidget(QWidget):
         self.s = dialog.s
         self._loading = False
         self._action_rows: dict[str, tuple[CheckBox, ComboBox]] = {}
+        self._volume_debouncer = Debouncer(self, 200, self._persist_volume)
 
         self._build_ui()
         self.reload_from_settings()
@@ -238,10 +239,13 @@ class SoundSettingsWidget(QWidget):
         if not self._loading:
             self.s.set("sound_feedback_enabled", bool(checked))
 
+    def _persist_volume(self) -> None:
+        self.s.set("sound_feedback_volume", int(self.slider_volume.value()))
+
     def _on_volume_changed(self, value: int) -> None:
         self.lbl_volume.setText(f"{int(value)}%")
         if not self._loading:
-            self.s.set("sound_feedback_volume", int(value))
+            self._volume_debouncer.trigger()
 
     def _on_sound_combo_changed(self, _action_id: str) -> None:
         self._save_actions()

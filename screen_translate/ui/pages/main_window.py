@@ -1005,9 +1005,11 @@ class MainWindow(FluentWindow):
     def _language_backend(self) -> TranslationBackend | None:
         """Vision still needs language choices when typed translation is set to None."""
         backend = self.controller._backends.get(self.cb_engine.currentText())
+        is_vision_fn = getattr(self.controller, "is_vision_ocr_engine", None)
+        is_vision = bool(is_vision_fn()) if callable(is_vision_fn) else self.controller.active_ocr_backend_name() == VISION_ENGINE
         if (
             backend is None
-            and self.controller.active_ocr_backend_name() == VISION_ENGINE
+            and is_vision
         ):
             from screen_translate.core.translation.openai_compatible_backend import (
                 OpenAICompatibleBackend,
@@ -1180,9 +1182,15 @@ class MainWindow(FluentWindow):
         active = self.controller.active_ocr_backend_name()
         previous = getattr(self, "_language_ocr_engine", active)
         self._language_ocr_engine = active
+        is_vision_fn = getattr(self.controller, "is_vision_ocr_engine", None)
+        is_vision_pair = (
+            bool(is_vision_fn(previous) or is_vision_fn(active))
+            if callable(is_vision_fn)
+            else VISION_ENGINE in {previous, active}
+        )
         if (
             previous != active
-            and VISION_ENGINE in {previous, active}
+            and is_vision_pair
             and self.controller._backends.get(self.cb_engine.currentText()) is None
         ):
             self._refresh_lang_combos()
@@ -1607,9 +1615,9 @@ class MainWindow(FluentWindow):
         """Reflect backend-loading state in the main translation controls."""
         no_trans = self.chk_no_translation.isChecked()
         self.cb_engine.setEnabled(not loading and not no_trans)
-        languages_blocked = (
-            loading and self.controller.active_ocr_backend_name() != VISION_ENGINE
-        )
+        is_vision_fn = getattr(self.controller, "is_vision_ocr_engine", None)
+        is_vision = bool(is_vision_fn()) if callable(is_vision_fn) else self.controller.active_ocr_backend_name() == VISION_ENGINE
+        languages_blocked = loading and not is_vision
         self.cb_source.setEnabled(
             not languages_blocked
             and not self._lang_loading
@@ -1641,10 +1649,9 @@ class MainWindow(FluentWindow):
         self._lang_loading = loading
         no_trans = self.chk_no_translation.isChecked()
         backends_loading = not self.controller.translation_backends_ready()
-        languages_blocked = (
-            backends_loading
-            and self.controller.active_ocr_backend_name() != VISION_ENGINE
-        )
+        is_vision_fn = getattr(self.controller, "is_vision_ocr_engine", None)
+        is_vision = bool(is_vision_fn()) if callable(is_vision_fn) else self.controller.active_ocr_backend_name() == VISION_ENGINE
+        languages_blocked = backends_loading and not is_vision
         self.cb_source.setEnabled(
             not loading and not languages_blocked and self.cb_source.count() > 0
         )

@@ -438,7 +438,9 @@ class CustomActionEditorDialog(QDialog):
         elif st == "ocr":
             cb_eng = ComboBox(self._inspector_card)
             cb_eng.addItem("Use active OCR engine", userData="")
-            for eng in OCR_ENGINES:
+            avail_fn = getattr(self.controller, "available_ocr_backend_names", None)
+            ocr_list = list(avail_fn()) if callable(avail_fn) else list(OCR_ENGINES)
+            for eng in ocr_list:
                 cb_eng.addItem(eng, userData=eng)
             cb_eng.setCurrentIndex(max(0, cb_eng.findData(step.get("engine", ""))))
             cb_eng.currentIndexChanged.connect(lambda _i: _set("engine", str(cb_eng.currentData() or "")))

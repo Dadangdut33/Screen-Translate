@@ -266,8 +266,10 @@ def test_vision_settings_copy_and_edit_invalidate_readiness(controller, app, mon
         controller.settings.set("vision_verified_config", controller.ocr.vision_config().fingerprint())
         assert controller.ocr.is_ready(VISION_ENGINE)
         page.fields["model"].setText("different-model")
+        page.fields["model"].editingFinished.emit()
         assert not controller.ocr.is_ready(VISION_ENGINE)
         page.prompt.setPlainText("missing target placeholder")
+        page.flush_pending_saves()
         assert not page.test_button.isEnabled()
         assert "{{target_language}}" in page.status.text()
     finally:

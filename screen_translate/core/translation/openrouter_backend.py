@@ -47,6 +47,7 @@ _LANGUAGE_NAME_OVERRIDES: dict[str, str] = {
 class OpenRouterBackendConfig:
     """Configuration for the OpenRouter backend."""
 
+    name: str = "OpenRouter"
     api_key: str = ""
     base_url: str = "https://openrouter.ai/api/v1"
     model: str = "openrouter/free"
@@ -339,7 +340,7 @@ class OpenRouterBackend(TranslationBackend):
 
     @property
     def name(self) -> str:
-        return "OpenRouter"
+        return self._config.name.strip() or "OpenRouter"
 
     @property
     def requires_api_key(self) -> bool:
@@ -479,6 +480,7 @@ class OpenRouterBackend(TranslationBackend):
 
 def load_openrouter_backend(
     *,
+    name: str = "OpenRouter",
     api_key: str = "",
     base_url: str = "https://openrouter.ai/api/v1",
     model: str = "openrouter/free",
@@ -492,6 +494,7 @@ def load_openrouter_backend(
     """Create a configured OpenRouter backend."""
     return OpenRouterBackend(
         OpenRouterBackendConfig(
+            name=name,
             api_key=api_key,
             base_url=base_url,
             model=model,

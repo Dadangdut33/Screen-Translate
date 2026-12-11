@@ -285,6 +285,7 @@ DEFAULTS: dict[str, Any] = {
     "vision_max_image_size": 2048,
     "vision_prompt": "",  # Empty uses the packaged default prompt.
     "vision_verified_config": "",
+    "vision_profiles": [],
     "unlimited_ocr_mode": "server",
     "unlimited_ocr_base_url": "http://127.0.0.1:10000",
     "unlimited_ocr_api_key": "",
@@ -382,6 +383,7 @@ DEFAULTS: dict[str, Any] = {
     ),
     "openrouter_user_prompt_template": "{{text}}",
     "openrouter_custom_languages": [],
+    "openrouter_profiles": [],
     # Generic OpenAI-compatible servers and provider connectors
     "openai_compatible_base_url": "http://127.0.0.1:1234/v1",
     "openai_compatible_api_key": "",
@@ -394,6 +396,7 @@ DEFAULTS: dict[str, Any] = {
         "Return only the translated text."
     ),
     "openai_compatible_user_prompt_template": "{{text}}",
+    "openai_compatible_profiles": [],
     "show_source_language_codes": True,
     "show_language_flags": True,
     # Translation / OCR proxy collections & routing

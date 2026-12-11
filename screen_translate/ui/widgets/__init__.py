@@ -19,6 +19,7 @@ from .ocr_setup import (
     OCRSetupFlowBanner,
     OCRSystemRequirementsCard,
 )
+from .profile_bar import LLMProfileBar
 from .setting_cards import (
     SettingsCardGroup,
     WidgetSettingCard,
@@ -36,6 +37,7 @@ __all__ = [
     "IconPickerDialog",
     "IconPickerToolButton",
     "InfoBannerCard",
+    "LLMProfileBar",
     "OCRModelInfoCard",
     "OCRModelSelectorWidget",
     "OCRRecommendationDialog",

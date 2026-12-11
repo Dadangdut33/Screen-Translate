@@ -2,28 +2,36 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFocusEvent, QTextOption
 from PyQt6.QtWidgets import QHeaderView, QLabel, QTableWidgetItem, QVBoxLayout, QWidget
 from qfluentwidgets import CheckBox, LineEdit, PlainTextEdit, PushButton, TableWidget
 
+from screen_translate.config.llm_profiles import (
+    RESERVED_TRANSLATION_NAMES,
+    normalize_openrouter_profiles,
+    unique_profile_name,
+)
+from screen_translate.config.settings import DEFAULTS
 from screen_translate.core.translation.openrouter_backend import (
     CustomLanguageList,
     language_entries,
 )
-from screen_translate.ui.widgets import InfoBannerCard
+from screen_translate.ui.pages.settings.common import Debouncer
+from screen_translate.ui.widgets import InfoBannerCard, LLMProfileBar
 
-from .shared import make_reload_line_edit, refresh_translation_runtime
+from .shared import refresh_translation_runtime
 
 if TYPE_CHECKING:
     from screen_translate.ui.pages.settings_page import SettingsPage
 
 
 class _ReloadPlainTextEdit(PlainTextEdit):
-    """Plain-text editor that persists immediately and reloads on focus-out."""
+    """Plain-text editor with debounced persistence and commit-on-focus-out when edited."""
 
     def __init__(
         self,
@@ -32,25 +40,48 @@ class _ReloadPlainTextEdit(PlainTextEdit):
         *,
         placeholder: str = "",
         on_commit: Callable[[], None] | None = None,
+        on_persist: Callable[[str], None] | None = None,
         fixed_height: int = 120,
+        debounce_ms: int = 350,
     ) -> None:
         super().__init__()
         self._dialog = dialog
         self._key = key
         self._on_commit = on_commit
+        self._on_persist = on_persist
+        self._dirty = False
         self.setPlaceholderText(placeholder)
         self.setPlainText(str(dialog.s.get(key, "")))
         self.setFixedHeight(fixed_height)
         self.setWordWrapMode(QTextOption.WrapMode.WordWrap)
-        self.textChanged.connect(self._persist)
+        self._persist_debouncer = Debouncer(self, debounce_ms, self._write_value)
+        self.textChanged.connect(self._on_text_changed)
 
-    def _persist(self) -> None:
-        self._dialog.s.set(self._key, self.toPlainText())
+    def _write_value(self) -> None:
+        text = self.toPlainText()
+        if self._on_persist is not None:
+            self._on_persist(text)
+        else:
+            self._dialog.s.set(self._key, text)
+
+    def mark_clean(self) -> None:
+        self._persist_debouncer.cancel()
+        self._dirty = False
+
+    def flush_persist(self) -> None:
+        self._persist_debouncer.flush()
+
+    def _on_text_changed(self) -> None:
+        self._dirty = True
+        self._persist_debouncer.trigger()
 
     def focusOutEvent(self, event: QFocusEvent | None) -> None:  # type: ignore[override]
         super().focusOutEvent(event)
-        if self._on_commit is not None:
-            self._on_commit()
+        self._persist_debouncer.flush()
+        if self._dirty:
+            self._dirty = False
+            if self._on_commit is not None:
+                self._on_commit()
 
 
 def _openrouter_custom_languages(dialog: SettingsPage) -> CustomLanguageList:
@@ -264,6 +295,38 @@ def build_openrouter_section(dialog: SettingsPage) -> QWidget:
         )
     )
 
+    dialog._openrouter_profile_bar = LLMProfileBar(
+        "OpenRouter profiles",
+        empty_placeholder="No profiles yet (using default OpenRouter entry)",
+        parent=page,
+    )
+    layout.addWidget(dialog._openrouter_profile_bar)
+
+    state: dict[str, Any] = {"idx": -1, "loading": False}
+
+    def _profiles() -> list[dict[str, Any]]:
+        return normalize_openrouter_profiles(dialog.s.get("openrouter_profiles", []))
+
+    def _save_field(field: str, value: object, *, reload_runtime: bool = True) -> None:
+        if state["loading"]:
+            return
+        rows = _profiles()
+        idx = int(state["idx"])
+        if 0 <= idx < len(rows):
+            cur = dict(rows[idx])
+            if cur.get(field) == value:
+                return
+            cur[field] = value
+            rows[idx] = cur
+            dialog.s.set("openrouter_profiles", rows)
+        else:
+            legacy_key = f"openrouter_{field}"
+            if dialog.s.get(legacy_key) == value:
+                return
+            dialog.s.set(legacy_key, value)
+        if reload_runtime:
+            refresh_translation_runtime(dialog)
+
     grp_api, fl_api = dialog._group_form("Connection")
     fl_api.addRow(
         QLabel(
@@ -271,27 +334,41 @@ def build_openrouter_section(dialog: SettingsPage) -> QWidget:
             "The backend will call the chat completions endpoint under that base URL."
         )
     )
-    dialog._openrouter_base_url = make_reload_line_edit(
-        dialog,
-        "openrouter_base_url",
-        "https://openrouter.ai/api/v1",
+    dialog._openrouter_base_url = LineEdit()
+    dialog._openrouter_base_url.setPlaceholderText("https://openrouter.ai/api/v1")
+    dialog._openrouter_base_url.editingFinished.connect(
+        lambda: _save_field("base_url", dialog._openrouter_base_url.text().strip())
     )
-    dialog._openrouter_api_key = make_reload_line_edit(
-        dialog,
-        "openrouter_api_key",
-        "Enter API key…",
-        password=True,
+
+    dialog._openrouter_api_key = LineEdit()
+    dialog._openrouter_api_key.setPlaceholderText("Enter API key…")
+    dialog._openrouter_api_key.setEchoMode(LineEdit.EchoMode.Password)
+    dialog._openrouter_api_key.editingFinished.connect(
+        lambda: _save_field("api_key", dialog._openrouter_api_key.text())
     )
-    dialog._openrouter_model = make_reload_line_edit(
-        dialog,
-        "openrouter_model",
-        "openrouter/free",
+
+    dialog._openrouter_model = LineEdit()
+    dialog._openrouter_model.setPlaceholderText("openrouter/free")
+    dialog._openrouter_model.editingFinished.connect(
+        lambda: _save_field("model", dialog._openrouter_model.text().strip())
     )
-    dialog._openrouter_timeout = make_reload_line_edit(
-        dialog,
-        "openrouter_timeout",
-        "60",
-    )
+
+    dialog._openrouter_timeout = LineEdit()
+    dialog._openrouter_timeout.setPlaceholderText("60")
+
+    def _commit_timeout() -> None:
+        raw = dialog._openrouter_timeout.text().strip()
+        try:
+            val: object = max(1, min(3600, int(float(raw)))) if raw else 60
+        except ValueError:
+            val = 60
+        rows = _profiles()
+        if rows:
+            _save_field("timeout", val)
+        else:
+            _save_field("timeout", raw or "60")
+
+    dialog._openrouter_timeout.editingFinished.connect(_commit_timeout)
     fl_api.addRow("Base URL:", dialog._openrouter_base_url)
     fl_api.addRow("API key:", dialog._openrouter_api_key)
     fl_api.addRow("Model:", dialog._openrouter_model)
@@ -299,14 +376,9 @@ def build_openrouter_section(dialog: SettingsPage) -> QWidget:
     dialog._openrouter_debug_logging = CheckBox(
         "Enable debug logging for prompt and response"
     )
-    dialog._openrouter_debug_logging.setChecked(
-        bool(dialog.s.get("openrouter_debug_logging", False))
+    dialog._openrouter_debug_logging.toggled.connect(
+        lambda checked: _save_field("debug_logging", bool(checked))
     )
-    def _on_debug_logging_toggled(checked: bool) -> None:
-        dialog.s.set("openrouter_debug_logging", checked)
-        refresh_translation_runtime(dialog)
-
-    dialog._openrouter_debug_logging.toggled.connect(_on_debug_logging_toggled)
     fl_api.addRow(dialog._openrouter_debug_logging)
     layout.addWidget(grp_api)
 
@@ -320,19 +392,171 @@ def build_openrouter_section(dialog: SettingsPage) -> QWidget:
         dialog,
         "openrouter_system_prompt_template",
         placeholder="System prompt template…",
+        on_persist=lambda text: _save_field("system_prompt_template", text, reload_runtime=False),
         on_commit=lambda: refresh_translation_runtime(dialog),
         fixed_height=150,
     )
+
     dialog._openrouter_user_prompt = _ReloadPlainTextEdit(
         dialog,
         "openrouter_user_prompt_template",
         placeholder="User prompt template…",
+        on_persist=lambda text: _save_field("user_prompt_template", text, reload_runtime=False),
         on_commit=lambda: refresh_translation_runtime(dialog),
         fixed_height=90,
     )
+
     fl_prompt.addRow("System template:", dialog._openrouter_system_prompt)
     fl_prompt.addRow("User template:", dialog._openrouter_user_prompt)
     layout.addWidget(grp_prompt)
+
+    def _sync_ui(*, initial: bool = False) -> None:
+        rows = _profiles()
+        if initial and rows:
+            active_name = str(dialog.s.get("engine", "")).strip()
+            state["idx"] = next(
+                (i for i, p in enumerate(rows) if str(p.get("name", "")).strip() == active_name),
+                0,
+            )
+        elif not rows:
+            state["idx"] = -1
+        else:
+            state["idx"] = max(0, min(int(state["idx"]), len(rows) - 1))
+
+        idx = int(state["idx"])
+        dialog._openrouter_profile_bar.set_profiles([str(p["name"]) for p in rows], idx)
+
+        src: dict[str, Any]
+        if 0 <= idx < len(rows):
+            src = rows[idx]
+        else:
+            src = {
+                "base_url": dialog.s.get("openrouter_base_url", DEFAULTS.get("openrouter_base_url", "")),
+                "api_key": dialog.s.get("openrouter_api_key", ""),
+                "model": dialog.s.get("openrouter_model", DEFAULTS.get("openrouter_model", "openrouter/free")),
+                "timeout": dialog.s.get("openrouter_timeout", 60),
+                "debug_logging": dialog.s.get("openrouter_debug_logging", False),
+                "system_prompt_template": dialog.s.get("openrouter_system_prompt_template", ""),
+                "user_prompt_template": dialog.s.get("openrouter_user_prompt_template", "{{text}}"),
+            }
+
+        state["loading"] = True
+        try:
+            dialog._openrouter_base_url.setText(str(src.get("base_url", "")))
+            dialog._openrouter_api_key.setText(str(src.get("api_key", "")))
+            dialog._openrouter_model.setText(str(src.get("model", "")))
+            dialog._openrouter_timeout.setText(str(src.get("timeout", 60)))
+            dialog._openrouter_debug_logging.setChecked(bool(src.get("debug_logging", False)))
+            dialog._openrouter_system_prompt.setPlainText(str(src.get("system_prompt_template", "")))
+            dialog._openrouter_system_prompt.mark_clean()
+            dialog._openrouter_user_prompt.setPlainText(str(src.get("user_prompt_template", "{{text}}")))
+            dialog._openrouter_user_prompt.mark_clean()
+        finally:
+            state["loading"] = False
+
+    def _flush_editors() -> None:
+        dialog._openrouter_system_prompt.flush_persist()
+        dialog._openrouter_user_prompt.flush_persist()
+
+    def _on_select(index: int) -> None:
+        _flush_editors()
+        state["idx"] = index
+        _sync_ui()
+
+    def _on_add() -> None:
+        _flush_editors()
+        rows = _profiles()
+        if not rows:
+            base = dialog._openrouter_model.text().strip() or "OpenRouter Profile"
+            entry: dict[str, Any] = {
+                "id": uuid.uuid4().hex[:12],
+                "name": unique_profile_name(base, rows, reserved=RESERVED_TRANSLATION_NAMES),
+                "base_url": dialog._openrouter_base_url.text().strip() or str(DEFAULTS.get("openrouter_base_url", "")),
+                "api_key": dialog._openrouter_api_key.text(),
+                "model": dialog._openrouter_model.text().strip() or "openrouter/free",
+                "timeout": int(float(dialog._openrouter_timeout.text().strip() or 60)),
+                "debug_logging": dialog._openrouter_debug_logging.isChecked(),
+                "system_prompt_template": dialog._openrouter_system_prompt.toPlainText(),
+                "user_prompt_template": dialog._openrouter_user_prompt.toPlainText(),
+            }
+        else:
+            entry = {
+                "id": uuid.uuid4().hex[:12],
+                "name": unique_profile_name("OpenRouter Profile", rows, reserved=RESERVED_TRANSLATION_NAMES),
+                "base_url": str(DEFAULTS.get("openrouter_base_url", "https://openrouter.ai/api/v1")),
+                "api_key": "",
+                "model": str(DEFAULTS.get("openrouter_model", "openrouter/free")),
+                "timeout": 60,
+                "debug_logging": False,
+                "system_prompt_template": str(DEFAULTS.get("openrouter_system_prompt_template", "")),
+                "user_prompt_template": str(DEFAULTS.get("openrouter_user_prompt_template", "{{text}}")),
+            }
+        rows.append(entry)
+        dialog.s.set("openrouter_profiles", rows)
+        state["idx"] = len(rows) - 1
+        _sync_ui()
+        refresh_translation_runtime(dialog)
+        dialog._openrouter_profile_bar.focus_name_editor()
+
+    def _on_duplicate() -> None:
+        rows = _profiles()
+        idx = int(state["idx"])
+        if not (0 <= idx < len(rows)):
+            return
+        copy_row = dict(rows[idx])
+        copy_row["id"] = uuid.uuid4().hex[:12]
+        copy_row["name"] = unique_profile_name(
+            f"{copy_row.get('name', 'OpenRouter')} Copy", rows, reserved=RESERVED_TRANSLATION_NAMES
+        )
+        rows.append(copy_row)
+        dialog.s.set("openrouter_profiles", rows)
+        state["idx"] = len(rows) - 1
+        _sync_ui()
+        refresh_translation_runtime(dialog)
+        dialog._openrouter_profile_bar.focus_name_editor()
+
+    def _on_delete() -> None:
+        rows = _profiles()
+        idx = int(state["idx"])
+        if not (0 <= idx < len(rows)):
+            return
+        del rows[idx]
+        dialog.s.set("openrouter_profiles", rows)
+        state["idx"] = min(idx, len(rows) - 1)
+        _sync_ui()
+        refresh_translation_runtime(dialog)
+
+    def _on_rename(raw_name: str) -> None:
+        rows = _profiles()
+        idx = int(state["idx"])
+        if not (0 <= idx < len(rows)):
+            return
+        cur = rows[idx]
+        old_name = str(cur.get("name", ""))
+        new_name = unique_profile_name(
+            raw_name or old_name,
+            rows,
+            reserved=RESERVED_TRANSLATION_NAMES,
+            exclude_id=str(cur.get("id", "")),
+        )
+        if new_name == old_name:
+            if dialog._openrouter_profile_bar.ed_name.text() != old_name:
+                _sync_ui()
+            return
+        cur["name"] = new_name
+        rows[idx] = cur
+        dialog.s.set("openrouter_profiles", rows)
+        if str(dialog.s.get("engine", "")).strip() == old_name:
+            dialog.s.set("engine", new_name)
+        _sync_ui()
+        refresh_translation_runtime(dialog)
+
+    dialog._openrouter_profile_bar.profile_selected.connect(_on_select)
+    dialog._openrouter_profile_bar.add_requested.connect(_on_add)
+    dialog._openrouter_profile_bar.duplicate_requested.connect(_on_duplicate)
+    dialog._openrouter_profile_bar.delete_requested.connect(_on_delete)
+    dialog._openrouter_profile_bar.name_changed.connect(_on_rename)
+    _sync_ui(initial=True)
 
     grp_languages, fl_languages = dialog._group_form("Language Injection")
     lbl_lang = QLabel("Add custom language code/name pairs for OpenRouter. ")
@@ -359,9 +583,12 @@ def build_openrouter_section(dialog: SettingsPage) -> QWidget:
     dialog._openrouter_language_search.setPlaceholderText(
         "Search by language code, name, or source…"
     )
-    dialog._openrouter_language_search.textChanged.connect(
-        lambda text: _filter_openrouter_language_table(dialog, text)
+    _lang_search_debouncer = Debouncer(
+        dialog._openrouter_language_search,
+        150,
+        lambda: _filter_openrouter_language_table(dialog, dialog._openrouter_language_search.text()),
     )
+    dialog._openrouter_language_search.textChanged.connect(_lang_search_debouncer.trigger)
     fl_languages.addRow(dialog._openrouter_language_search)
 
     dialog._tbl_openrouter_languages = TableWidget()

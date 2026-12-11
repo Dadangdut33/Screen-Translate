@@ -41,13 +41,12 @@ from screen_translate.core.ocr.catalog import (
     NEURAL_ENGINES,
     OCR_ENGINES,
     UNLIMITED_OCR_ENGINE,
-    VISION_ENGINE,
     resolve_neural_language,
 )
 from screen_translate.core.ocr.language_compat import resolve_tesseract_language_code
 from screen_translate.core.translation.base import TranslationBackend
 
-from .common import ScrollableSegmentedWidget
+from .common import Debouncer, ScrollableSegmentedWidget
 
 if TYPE_CHECKING:
     from screen_translate.ui.pages.settings_page import SettingsPage
@@ -225,7 +224,7 @@ class _OverrideLoader(QObject):
             return
         self.dirty = False
         engine = dialog._override_ocr_engine
-        if engine in {VISION_ENGINE, UNLIMITED_OCR_ENGINE}:
+        if dialog.controller.ocr.is_vision_engine(engine) or engine == UNLIMITED_OCR_ENGINE:
             self.request_id += 1
             self._last_key = (engine,)
             dialog._tbl_ocr_overrides.setRowCount(0)
@@ -378,7 +377,9 @@ def select_override_engine(dialog: SettingsPage, engine: str) -> None:
     dialog._override_ocr_sections.setCurrentItem(engine)
     dialog._tbl_ocr_overrides.setHorizontalHeaderLabels(["Code", "Name", "Resolved", f"{engine} Key Override"])
     for control in (dialog._cb_override_backend, dialog._le_ocr_override_search, dialog._chk_show_incompatible):
-        control.setEnabled(engine not in {VISION_ENGINE, UNLIMITED_OCR_ENGINE})
+        control.setEnabled(
+            not dialog.controller.ocr.is_vision_engine(engine) and engine != UNLIMITED_OCR_ENGINE
+        )
     refresh_ocr_override_table(dialog, dialog._cb_override_backend.currentText())
 
 
@@ -441,7 +442,12 @@ def build_ocr_overrides_page(dialog: SettingsPage) -> QWidget:
     form.addRow("Translation provider:", dialog._cb_override_backend)
     dialog._le_ocr_override_search = LineEdit()
     dialog._le_ocr_override_search.setPlaceholderText("Search language code, name, resolved key, or override…")
-    dialog._le_ocr_override_search.textChanged.connect(lambda text: apply_ocr_override_filter(dialog, text))
+    _override_search_debouncer = Debouncer(
+        dialog._le_ocr_override_search,
+        150,
+        lambda: apply_ocr_override_filter(dialog, dialog._le_ocr_override_search.text()),
+    )
+    dialog._le_ocr_override_search.textChanged.connect(_override_search_debouncer.trigger)
     form.addRow("Search:", dialog._le_ocr_override_search)
     dialog._chk_show_incompatible = CheckBox("Show incompatible languages")
     dialog._chk_show_incompatible.setChecked(True)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 from PyQt6.QtWidgets import QFormLayout, QGroupBox, QHBoxLayout, QVBoxLayout, QWidget
@@ -18,12 +19,18 @@ from qfluentwidgets import (
     ToolButton,
 )
 
+from screen_translate.config.llm_profiles import (
+    RESERVED_OCR_NAMES,
+    unique_profile_name,
+    vision_profiles_from_settings,
+)
 from screen_translate.config.settings import DEFAULTS
 from screen_translate.core.ocr.catalog import VISION_ENGINE
 from screen_translate.core.ocr.vision import DEFAULT_VISION_PROMPT
-from screen_translate.ui.pages.settings.common import confirm_action
+from screen_translate.ui.pages.settings.common import Debouncer, confirm_action
 from screen_translate.ui.widgets import (
     InfoBannerCard,
+    LLMProfileBar,
     OCRSetupConsole,
     OCRSetupFlowBanner,
     OCRSystemRequirementsCard,
@@ -77,10 +84,28 @@ class VisionSettings(QWidget):
             ],
         )
         layout.addWidget(self.requirements_card)
+
+        self._loading_profile = False
+        self._active_profile_idx = -1
+        self._pending_saves: dict[str, object] = {}
+        self._save_debouncer = Debouncer(self, 300, self.flush_pending_saves)
+        self.profile_bar = LLMProfileBar(
+            "Vision profiles",
+            empty_placeholder="No profiles yet (using default LLM vision entry)",
+            parent=self,
+        )
+        self.profile_bar.profile_selected.connect(self._on_profile_selected)
+        self.profile_bar.add_requested.connect(self._on_add_profile)
+        self.profile_bar.duplicate_requested.connect(self._on_duplicate_profile)
+        self.profile_bar.delete_requested.connect(self._on_delete_profile)
+        self.profile_bar.name_changed.connect(self._on_rename_profile)
+        layout.addWidget(self.profile_bar)
+
         group = QGroupBox("Vision connection", self)
         form = QFormLayout(group)
-        self.controls: list[QWidget] = []
+        self.controls: list[QWidget] = [self.profile_bar]
         self.fields: dict[str, LineEdit] = {}
+        self.spins: dict[str, SpinBox] = {}
         for key, title, placeholder in (
             ("base_url", "API base URL:", "http://127.0.0.1:1234/v1"),
             ("api_key", "API key:", "Optional for local servers"),
@@ -90,7 +115,8 @@ class VisionSettings(QWidget):
             field.setText(str(dialog.s.get(f"vision_{key}", "")))
             field.setPlaceholderText(placeholder)
             field.setObjectName(f"vision_{key}")
-            field.textChanged.connect(lambda value, k=key: self.save(k, value.strip()))
+            field.textChanged.connect(lambda value, k=key: self.schedule_save(k, value.strip()))
+            field.editingFinished.connect(self.flush_pending_saves)
             self.fields[key] = field
             self.controls.append(field)
             if key == "base_url":
@@ -129,13 +155,15 @@ class VisionSettings(QWidget):
             spin = SpinBox(self)
             spin.setRange(low, high)
             spin.setValue(int(dialog.s.get(f"vision_{key}", default)))
-            spin.valueChanged.connect(lambda value, k=key: self.save(k, value))
+            spin.valueChanged.connect(lambda value, k=key: self.schedule_save(k, value))
+            spin.editingFinished.connect(self.flush_pending_saves)
+            self.spins[key] = spin
             self.controls.append(spin)
             form.addRow(title, spin)
         self.prompt = PlainTextEdit(self)
         self.prompt.setPlainText(str(dialog.s.get("vision_prompt", "")) or DEFAULT_VISION_PROMPT)
         self.prompt.setMinimumHeight(110)
-        self.prompt.textChanged.connect(lambda: self.save("prompt", self.prompt.toPlainText()))
+        self.prompt.textChanged.connect(lambda: self.schedule_save("prompt", self.prompt.toPlainText()))
         self.controls.append(self.prompt)
         form.addRow("Prompt:", self.prompt)
         hint = BodyLabel("Use {{source_language}} and {{target_language}}. "
@@ -168,9 +196,207 @@ class VisionSettings(QWidget):
         self.service.busy_changed.connect(self.refresh)
         self.service.progress.connect(self.on_progress)
         self.service.operation_finished.connect(self.on_finished)
+        self._sync_profiles_ui(initial=True)
         self.refresh()
 
+    def _active_profile_name(self) -> str | None:
+        profiles = vision_profiles_from_settings(self.dialog.s)
+        if 0 <= self._active_profile_idx < len(profiles):
+            return str(profiles[self._active_profile_idx]["name"])
+        return None
+
+    def _sync_profiles_ui(self, *, initial: bool = False) -> None:
+        profiles = vision_profiles_from_settings(self.dialog.s)
+        if initial and profiles:
+            active_engine = str(self.dialog.s.get("ocr_backend", "")).strip()
+            matched = next(
+                (i for i, p in enumerate(profiles) if str(p.get("name", "")).strip() == active_engine),
+                0,
+            )
+            self._active_profile_idx = matched
+        elif not profiles:
+            self._active_profile_idx = -1
+        else:
+            self._active_profile_idx = max(0, min(self._active_profile_idx, len(profiles) - 1))
+
+        names = [str(p["name"]) for p in profiles]
+        self.profile_bar.set_profiles(names, self._active_profile_idx)
+
+        self._save_debouncer.cancel()
+        self._pending_saves.clear()
+        self._loading_profile = True
+        try:
+            source: dict[str, Any]
+            if 0 <= self._active_profile_idx < len(profiles):
+                source = profiles[self._active_profile_idx]
+            else:
+                source = {
+                    "base_url": self.dialog.s.get("vision_base_url", DEFAULTS.get("vision_base_url", "")),
+                    "api_key": self.dialog.s.get("vision_api_key", ""),
+                    "model": self.dialog.s.get("vision_model", ""),
+                    "timeout": self.dialog.s.get("vision_timeout", 120),
+                    "max_image_size": self.dialog.s.get("vision_max_image_size", 2048),
+                    "prompt": self.dialog.s.get("vision_prompt", ""),
+                }
+            for key in ("base_url", "api_key", "model"):
+                field = self.fields.get(key)
+                if field is not None:
+                    field.setText(str(source.get(key, "")))
+            for key, default in (("timeout", 120), ("max_image_size", 2048)):
+                spin = self.spins.get(key)
+                if spin is not None:
+                    spin.setValue(int(source.get(key, default)))
+            self.prompt.setPlainText(str(source.get("prompt", "")) or DEFAULT_VISION_PROMPT)
+        finally:
+            self._loading_profile = False
+
+    def _on_profile_selected(self, index: int) -> None:
+        self.flush_pending_saves()
+        self._active_profile_idx = index
+        self._sync_profiles_ui()
+        self.refresh()
+
+    def _on_add_profile(self) -> None:
+        self.flush_pending_saves()
+        profiles = vision_profiles_from_settings(self.dialog.s)
+        if not profiles:
+            base = self.fields["model"].text().strip() or "Vision Profile"
+            entry: dict[str, Any] = {
+                "id": uuid.uuid4().hex[:12],
+                "name": unique_profile_name(base, profiles, reserved=RESERVED_OCR_NAMES),
+                "base_url": self.fields["base_url"].text().strip() or str(DEFAULTS.get("vision_base_url", "")),
+                "api_key": self.fields["api_key"].text(),
+                "model": self.fields["model"].text().strip(),
+                "timeout": int(self.spins["timeout"].value()),
+                "max_image_size": int(self.spins["max_image_size"].value()),
+                "prompt": self.prompt.toPlainText(),
+                "verified_config": str(self.dialog.s.get("vision_verified_config", "")),
+            }
+        else:
+            entry = {
+                "id": uuid.uuid4().hex[:12],
+                "name": unique_profile_name("Vision Profile", profiles, reserved=RESERVED_OCR_NAMES),
+                "base_url": str(DEFAULTS.get("vision_base_url", "http://127.0.0.1:1234/v1")),
+                "api_key": "",
+                "model": "",
+                "timeout": int(DEFAULTS.get("vision_timeout", 120)),
+                "max_image_size": int(DEFAULTS.get("vision_max_image_size", 2048)),
+                "prompt": "",
+                "verified_config": "",
+            }
+        profiles.append(entry)
+        self.dialog.s.set("vision_profiles", profiles)
+        self._active_profile_idx = len(profiles) - 1
+        self._sync_profiles_ui()
+        self.service.changed.emit()
+        self.profile_bar.focus_name_editor()
+
+    def _on_duplicate_profile(self) -> None:
+        self.flush_pending_saves()
+        profiles = vision_profiles_from_settings(self.dialog.s)
+        if not (0 <= self._active_profile_idx < len(profiles)):
+            return
+        src = dict(profiles[self._active_profile_idx])
+        src["id"] = uuid.uuid4().hex[:12]
+        src["name"] = unique_profile_name(
+            f"{src.get('name', 'Vision')} Copy", profiles, reserved=RESERVED_OCR_NAMES
+        )
+        profiles.append(src)
+        self.dialog.s.set("vision_profiles", profiles)
+        self._active_profile_idx = len(profiles) - 1
+        self._sync_profiles_ui()
+        self.service.changed.emit()
+        self.profile_bar.focus_name_editor()
+
+    def _on_delete_profile(self) -> None:
+        self.flush_pending_saves()
+        profiles = vision_profiles_from_settings(self.dialog.s)
+        if not (0 <= self._active_profile_idx < len(profiles)):
+            return
+        del profiles[self._active_profile_idx]
+        self.dialog.s.set("vision_profiles", profiles)
+        self._active_profile_idx = min(self._active_profile_idx, len(profiles) - 1)
+        self._sync_profiles_ui()
+        self.service.changed.emit()
+
+    def _on_rename_profile(self, raw_name: str) -> None:
+        self.flush_pending_saves()
+        profiles = vision_profiles_from_settings(self.dialog.s)
+        if not (0 <= self._active_profile_idx < len(profiles)):
+            return
+        cur = profiles[self._active_profile_idx]
+        old_name = str(cur.get("name", ""))
+        new_name = unique_profile_name(
+            raw_name or old_name,
+            profiles,
+            reserved=RESERVED_OCR_NAMES,
+            exclude_id=str(cur.get("id", "")),
+        )
+        if new_name == old_name:
+            if self.profile_bar.ed_name.text() != old_name:
+                self._sync_profiles_ui()
+            return
+        cur["name"] = new_name
+        profiles[self._active_profile_idx] = cur
+        self.dialog.s.set("vision_profiles", profiles)
+        if str(self.dialog.s.get("ocr_backend", "")).strip() == old_name:
+            self.dialog.s.set("ocr_backend", new_name)
+        self._sync_profiles_ui()
+        self.service.changed.emit()
+
+    def schedule_save(self, key: str, value: object) -> None:
+        """Queue a field edit to be persisted after a short idle debounce."""
+        if self._loading_profile:
+            return
+        self._pending_saves[key] = value
+        self._save_debouncer.trigger()
+
+    def flush_pending_saves(self) -> None:
+        """Persist any queued field edits in a single batch and emit changed once."""
+        self._save_debouncer.cancel()
+        if not self._pending_saves:
+            return
+        pending = dict(self._pending_saves)
+        self._pending_saves.clear()
+
+        profiles = vision_profiles_from_settings(self.dialog.s)
+        if 0 <= self._active_profile_idx < len(profiles):
+            cur = dict(profiles[self._active_profile_idx])
+            changed = False
+            for key, value in pending.items():
+                if cur.get(key) != value:
+                    cur[key] = value
+                    changed = True
+            if changed:
+                cur["verified_config"] = ""
+                profiles[self._active_profile_idx] = cur
+                self.dialog.s.set("vision_profiles", profiles)
+                self.service.changed.emit()
+            return
+
+        changed = False
+        for key, value in pending.items():
+            if self.dialog.s.get(f"vision_{key}") != value:
+                self.dialog.s.set(f"vision_{key}", value)
+                changed = True
+        if changed:
+            self.dialog.s.set("vision_verified_config", "")
+            self.service.changed.emit()
+
     def save(self, key: str, value: object) -> None:
+        if self._loading_profile:
+            return
+        self._pending_saves.pop(key, None)
+        profiles = vision_profiles_from_settings(self.dialog.s)
+        if 0 <= self._active_profile_idx < len(profiles):
+            cur = dict(profiles[self._active_profile_idx])
+            if cur.get(key) != value:
+                cur[key] = value
+                cur["verified_config"] = ""
+                profiles[self._active_profile_idx] = cur
+                self.dialog.s.set("vision_profiles", profiles)
+                self.service.changed.emit()
+            return
         if self.dialog.s.get(f"vision_{key}") != value:
             self.dialog.s.set(f"vision_{key}", value)
             self.dialog.s.set("vision_verified_config", "")
@@ -205,9 +431,10 @@ class VisionSettings(QWidget):
         )
 
     def test_connection(self) -> None:
+        self.flush_pending_saves()
         for key, field in self.fields.items():
             self.save(key, field.text().strip())
-        self.service.test_vision()
+        self.service.test_vision(profile_name=self._active_profile_name())
 
     def cancel(self) -> None:
         self.service.cancel()
@@ -215,13 +442,15 @@ class VisionSettings(QWidget):
 
     def refresh(self, *_args: object) -> None:
         busy = self.service.busy
-        self.status.setText(self.service.readiness_reason(VISION_ENGINE) or "Ready for screenshot translation.")
-        self.test_button.setEnabled(not busy and not self.service.vision_config().validation_error())
+        profile_name = self._active_profile_name()
+        target_engine = profile_name or VISION_ENGINE
+        self.status.setText(self.service.readiness_reason(target_engine) or "Ready for screenshot translation.")
+        cfg = self.service.vision_config(profile_name)
+        self.test_button.setEnabled(not busy and not cfg.validation_error())
         self.cancel_button.setEnabled(busy)
         self.progress.setVisible(busy)
-        cfg = self.service.vision_config()
         valid = not bool(cfg.validation_error())
-        is_ready_all = self.service.is_ready(VISION_ENGINE)
+        is_ready_all = self.service.is_ready(target_engine)
         model_short = cfg.model.strip() or "No model"
         self.flow_banner.set_steps([
             (

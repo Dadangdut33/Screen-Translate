@@ -22,6 +22,11 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
+from screen_translate.config.llm_profiles import (
+    normalize_openai_compatible_profiles,
+    normalize_openrouter_profiles,
+    unique_profile_name,
+)
 from screen_translate.config.settings import SettingsManager
 from screen_translate.core.history import append_history
 from screen_translate.core.ocr.base import OCRTextBlock
@@ -437,6 +442,10 @@ class AppController(QObject):
         self._translators_cache: list[TranslationBackend] = []
         self._pending_translators_key: tuple[object, ...] | None = None
         self._translation_warmup_key: tuple[str, int, str, str] | None = None
+        self._backend_reload_timer = QTimer(self)
+        self._backend_reload_timer.setSingleShot(True)
+        self._backend_reload_timer.setInterval(450)
+        self._backend_reload_timer.timeout.connect(self._execute_reload_translation_backends)
 
     # ------------------------------------------------------------------
     # Backend management
@@ -526,6 +535,8 @@ class AppController(QObject):
         )
         backends.append(libre)
 
+        used_names = {b.name for b in backends}
+
         timeout_raw = settings.get("openrouter_timeout", 60)
         timeout_val = (
             float(timeout_raw) if isinstance(timeout_raw, int | float | str) else 60.0
@@ -536,32 +547,84 @@ class AppController(QObject):
             if isinstance(raw_custom_languages, dict | list | str)
             else {}
         )
-        openrouter_backend = load_openrouter_backend(
-            api_key=str(settings.get("openrouter_api_key", "")),
-            base_url=str(settings.get("openrouter_base_url", "https://openrouter.ai/api/v1")),
-            model=str(settings.get("openrouter_model", "openrouter/free")),
-            timeout=timeout_val,
-            debug_logging=bool(settings.get("openrouter_debug_logging", False)),
-            system_prompt_template=str(
-                settings.get("openrouter_system_prompt_template", "")
-            ),
-            user_prompt_template=str(settings.get("openrouter_user_prompt_template", "{{text}}")),
-            custom_languages=custom_languages_val,
-            proxies=openrouter_proxies,
-        )
-        backends.append(openrouter_backend)
+        or_profiles = normalize_openrouter_profiles(settings.get("openrouter_profiles", []))
+        if or_profiles:
+            for profile in or_profiles:
+                profile_name = unique_profile_name(
+                    str(profile.get("name", "OpenRouter")),
+                    [{"name": n} for n in used_names],
+                )
+                used_names.add(profile_name)
+                backends.append(
+                    load_openrouter_backend(
+                        name=profile_name,
+                        api_key=str(profile.get("api_key", "")),
+                        base_url=str(profile.get("base_url", "https://openrouter.ai/api/v1")),
+                        model=str(profile.get("model", "openrouter/free")),
+                        timeout=float(profile.get("timeout", 60)),
+                        debug_logging=bool(profile.get("debug_logging", False)),
+                        system_prompt_template=str(profile.get("system_prompt_template", "")),
+                        user_prompt_template=str(profile.get("user_prompt_template", "{{text}}")),
+                        custom_languages=custom_languages_val,
+                        proxies=openrouter_proxies,
+                    )
+                )
+        else:
+            openrouter_backend = load_openrouter_backend(
+                api_key=str(settings.get("openrouter_api_key", "")),
+                base_url=str(settings.get("openrouter_base_url", "https://openrouter.ai/api/v1")),
+                model=str(settings.get("openrouter_model", "openrouter/free")),
+                timeout=timeout_val,
+                debug_logging=bool(settings.get("openrouter_debug_logging", False)),
+                system_prompt_template=str(
+                    settings.get("openrouter_system_prompt_template", "")
+                ),
+                user_prompt_template=str(settings.get("openrouter_user_prompt_template", "{{text}}")),
+                custom_languages=custom_languages_val,
+                proxies=openrouter_proxies,
+            )
+            backends.append(openrouter_backend)
+            used_names.add(openrouter_backend.name)
 
-        openai_compatible_backend = OpenAICompatibleBackend(OpenAICompatibleConfig(
-            base_url=str(settings.get("openai_compatible_base_url", DEFAULT_BASE_URL)),
-            api_key=str(settings.get("openai_compatible_api_key", "")),
-            model=str(settings.get("openai_compatible_model", "")),
-            timeout=str(settings.get("openai_compatible_timeout", 60)),
-            system_prompt_template=str(settings.get("openai_compatible_system_prompt_template", DEFAULT_SYSTEM_PROMPT)),
-            user_prompt_template=str(settings.get("openai_compatible_user_prompt_template", "{{text}}")),
-            proxies=openai_proxies,
-            no_proxy=openai_no_proxy,
-        ))
-        backends.append(openai_compatible_backend)
+        oai_profiles = normalize_openai_compatible_profiles(
+            settings.get("openai_compatible_profiles", [])
+        )
+        if oai_profiles:
+            for profile in oai_profiles:
+                profile_name = unique_profile_name(
+                    str(profile.get("name", "OpenAI-compatible")),
+                    [{"name": n} for n in used_names],
+                )
+                used_names.add(profile_name)
+                backends.append(
+                    OpenAICompatibleBackend(
+                        OpenAICompatibleConfig(
+                            name=profile_name,
+                            base_url=str(profile.get("base_url", DEFAULT_BASE_URL)),
+                            api_key=str(profile.get("api_key", "")),
+                            model=str(profile.get("model", "")),
+                            timeout=str(profile.get("timeout", 60)),
+                            system_prompt_template=str(
+                                profile.get("system_prompt_template", DEFAULT_SYSTEM_PROMPT)
+                            ),
+                            user_prompt_template=str(profile.get("user_prompt_template", "{{text}}")),
+                            proxies=openai_proxies,
+                            no_proxy=openai_no_proxy,
+                        )
+                    )
+                )
+        else:
+            openai_compatible_backend = OpenAICompatibleBackend(OpenAICompatibleConfig(
+                base_url=str(settings.get("openai_compatible_base_url", DEFAULT_BASE_URL)),
+                api_key=str(settings.get("openai_compatible_api_key", "")),
+                model=str(settings.get("openai_compatible_model", "")),
+                timeout=str(settings.get("openai_compatible_timeout", 60)),
+                system_prompt_template=str(settings.get("openai_compatible_system_prompt_template", DEFAULT_SYSTEM_PROMPT)),
+                user_prompt_template=str(settings.get("openai_compatible_user_prompt_template", "{{text}}")),
+                proxies=openai_proxies,
+                no_proxy=openai_no_proxy,
+            ))
+            backends.append(openai_compatible_backend)
 
         deepl_key = str(settings.get("deepl_api_key", ""))
         deepl_official = load_deepl_official_backend(
@@ -600,12 +663,14 @@ class AppController(QObject):
             "openrouter_system_prompt_template",
             "openrouter_user_prompt_template",
             "openrouter_custom_languages",
+            "openrouter_profiles",
             "openai_compatible_base_url",
             "openai_compatible_api_key",
             "openai_compatible_model",
             "openai_compatible_timeout",
             "openai_compatible_system_prompt_template",
             "openai_compatible_user_prompt_template",
+            "openai_compatible_profiles",
             "translators_region",
         ]
         return {key: self.settings.get(key, "") for key in keys}
@@ -639,12 +704,24 @@ class AppController(QObject):
             logger.warning("Async backend discovery returned unexpected result")
             return
         new_backends = {b.name: b for b in backends if hasattr(b, "name")}
-        for name, old_backend in self._backends.items():
-            if new_backends.get(name) is old_backend:
-                continue
-            close = getattr(old_backend, "close", None)
-            if callable(close):
-                close()
+        stale_backends = [
+            old_backend
+            for name, old_backend in self._backends.items()
+            if new_backends.get(name) is not old_backend and callable(getattr(old_backend, "close", None))
+        ]
+        if stale_backends:
+            def _close_stale(items: list[TranslationBackend] = stale_backends) -> None:
+                for backend in items:
+                    try:
+                        backend.close()  # type: ignore[attr-defined]
+                    except Exception:
+                        pass
+
+            threading.Thread(
+                target=_close_stale,
+                name="st-close-stale-backends",
+                daemon=True,
+            ).start()
         self._backends = new_backends
         self._translators_cache_key = self._pending_translators_key
         self._translators_cache = [
@@ -674,8 +751,15 @@ class AppController(QObject):
             self._backend_reload_pending = False
             self.start_async_translation_backends_load()
 
-    def reload_translation_backends(self) -> None:
-        """Reload translation backends asynchronously after settings changes."""
+    def reload_translation_backends(self, *, immediate: bool = False) -> None:
+        """Reload translation backends asynchronously after settings changes (debounced by default)."""
+        if immediate:
+            self._backend_reload_timer.stop()
+            self._execute_reload_translation_backends()
+            return
+        self._backend_reload_timer.start()
+
+    def _execute_reload_translation_backends(self) -> None:
         self._reconcile_local_libretranslate_server()
         self.start_async_translation_backends_load(queue_if_busy=True)
 
@@ -917,13 +1001,21 @@ class AppController(QObject):
         self.set_active_backend(remembered or "translators-google")
 
     def available_ocr_backend_names(self) -> list[str]:
+        if hasattr(self.ocr, "available_engines"):
+            return list(self.ocr.available_engines())
         return list(OCR_ENGINES)
+
+    def is_vision_ocr_engine(self, engine: str | None = None) -> bool:
+        target = engine if engine is not None else self.active_ocr_backend_name()
+        if hasattr(self.ocr, "is_vision_engine"):
+            return bool(self.ocr.is_vision_engine(target))
+        return str(target).strip() == VISION_ENGINE
 
     def active_ocr_backend_name(self) -> str:
         return str(self.settings.get("ocr_backend", "Tesseract"))
 
     def set_active_ocr_backend(self, name: str) -> None:
-        if name not in OCR_ENGINES:
+        if name not in self.available_ocr_backend_names():
             raise ValueError(f"Unknown OCR engine: {name}")
         has_partial = (
             hasattr(self.ocr, "has_runtime_without_models")
@@ -957,7 +1049,7 @@ class AppController(QObject):
             return reason
         if self.ocr.busy:
             return "OCR is busy. Wait for the current operation or cancel it in OCR settings."
-        if engine == VISION_ENGINE:
+        if self.is_vision_ocr_engine(engine):
             target = str(self.settings.get("targetLang", "en")).strip()
             return "Choose a target language for image translation." if not target or target.lower() == "auto" else ""
         selected = selected or str(self.settings.get("sourceLang", "auto"))
@@ -1043,7 +1135,7 @@ class AppController(QObject):
     def resolve_ocr_language_for_backend(self, backend_name: str, selected: str, ocr_engine: str | None = None) -> str | None:
         """Apply the exact selection override before normalizing translation aliases."""
         engine = ocr_engine or self.active_ocr_backend_name()
-        if engine in {VISION_ENGINE, UNLIMITED_OCR_ENGINE}:
+        if self.is_vision_ocr_engine(engine) or engine == UNLIMITED_OCR_ENGINE:
             return selected  # Vision and Unlimited OCR are multilingual and need no OCR pack keys.
         normalized = self.normalize_backend_language_code(backend_name, selected)
         overrides = self.backend_ocr_overrides(backend_name, engine)
@@ -1286,10 +1378,17 @@ class AppController(QObject):
         selected = self._task_source_lang(ctx)
         backend_name = self._task_translation_engine(ctx)
         effective_ocr = ocr_override or self.active_ocr_backend_name()
-        if effective_ocr == VISION_ENGINE and translate:
+        if self.is_vision_ocr_engine(effective_ocr) and translate:
             source = self.normalize_backend_language_code(backend_name, selected)
             target = self.normalize_backend_language_code(backend_name, self._task_target_lang(ctx))
-            if self.ocr.translate_image(pil_image, source, target, run_id or new_ocr_run_id()):
+            started = (
+                self.ocr.translate_image(
+                    pil_image, source, target, run_id or new_ocr_run_id(), profile_name=effective_ocr
+                )
+                if effective_ocr != VISION_ENGINE
+                else self.ocr.translate_image(pil_image, source, target, run_id or new_ocr_run_id())
+            )
+            if started:
                 self.ocr_started.emit()
                 self.status_busy.emit()
             return
@@ -1327,10 +1426,17 @@ class AppController(QObject):
         self._pending_lens_blocks = []
         self._pending_lens_in_capture_window = bool(in_capture_window)
 
-        if effective_ocr == VISION_ENGINE:
+        if self.is_vision_ocr_engine(effective_ocr):
             source = self.normalize_backend_language_code(backend_name, selected)
             target = self.normalize_backend_language_code(backend_name, self._task_target_lang(ctx))
-            if self.ocr.translate_image_blocks(pil_image, source, target, effective_run_id):
+            started = (
+                self.ocr.translate_image_blocks(
+                    pil_image, source, target, effective_run_id, profile_name=effective_ocr
+                )
+                if effective_ocr != VISION_ENGINE
+                else self.ocr.translate_image_blocks(pil_image, source, target, effective_run_id)
+            )
+            if started:
                 self._pending_ocr_run_id = effective_run_id
                 self.ocr_started.emit()
                 self.status_busy.emit()
