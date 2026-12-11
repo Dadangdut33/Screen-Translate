@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -465,6 +466,24 @@ class AppController(QObject):
         )
 
     @staticmethod
+    def _translators_options_from_snapshot(
+        snapshot: dict[str, object],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        global_opts: dict[str, Any] = {
+            "http_client": str(snapshot.get("translators_http_client", "") or "").strip(),
+            "timeout": snapshot.get("translators_timeout", 0.0),
+            "sleep_seconds": snapshot.get("translators_sleep_seconds", 0.0),
+            "if_use_preacceleration": bool(snapshot.get("translators_if_use_preacceleration", False)),
+            "if_ignore_limit_of_length": bool(snapshot.get("translators_if_ignore_limit_of_length", False)),
+            "limit_of_length": snapshot.get("translators_limit_of_length", 20000),
+            "update_session_after_freq": snapshot.get("translators_update_session_after_freq", 1000),
+            "update_session_after_seconds": snapshot.get("translators_update_session_after_seconds", 1500),
+        }
+        raw_prov = snapshot.get("translators_provider_options", {})
+        provider_opts = dict(raw_prov) if isinstance(raw_prov, dict) else {}
+        return global_opts, provider_opts
+
+    @staticmethod
     def _translators_key_from_snapshot(snapshot: dict[str, object]) -> tuple[object, ...]:
         class _SnapshotSettings:
             def __init__(self, values: dict[str, object]) -> None:
@@ -473,12 +492,15 @@ class AppController(QObject):
             def get(self, key: str, default: object = None) -> object:
                 return self._values.get(key, default)
 
+        global_opts, provider_opts = AppController._translators_options_from_snapshot(snapshot)
         return (
             resolve_proxy_spec_for_target(
                 _SnapshotSettings(snapshot),
                 PROXY_TARGET_TRANSLATION_TRANSLATORS,
             ),
             str(snapshot.get("translators_region", "")),
+            json.dumps(global_opts, sort_keys=True, default=str),
+            json.dumps(provider_opts, sort_keys=True, default=str),
         )
 
     @staticmethod
@@ -673,6 +695,15 @@ class AppController(QObject):
             "openai_compatible_user_prompt_template",
             "openai_compatible_profiles",
             "translators_region",
+            "translators_http_client",
+            "translators_timeout",
+            "translators_sleep_seconds",
+            "translators_if_use_preacceleration",
+            "translators_if_ignore_limit_of_length",
+            "translators_limit_of_length",
+            "translators_update_session_after_freq",
+            "translators_update_session_after_seconds",
+            "translators_provider_options",
         ]
         return {key: self.settings.get(key, "") for key in keys}
 
