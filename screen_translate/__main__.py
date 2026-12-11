@@ -40,6 +40,7 @@ from screen_translate.ipc import (
     focus_existing_instance,
     handle_ipc_request,
     parse_cli_args,
+    resolve_cli_text,
     send_ipc_command,
 )
 from screen_translate.logging_setup import setup_logging
@@ -94,10 +95,15 @@ def main() -> None:
     requested_action = str(args.action or "").strip()
     requested_task = str(getattr(args, "task", "") or "").strip()
     if requested_action or requested_task:
+        resolved_text = resolve_cli_text(
+            args.text,
+            action=requested_action,
+            task=requested_task,
+        )
         payload: dict[str, Any] = {
             "action": requested_action or requested_task,
             "task": requested_task,
-            "text": args.text,
+            "text": resolved_text,
             "source": args.source,
             "target": args.target,
             "engine": args.engine,

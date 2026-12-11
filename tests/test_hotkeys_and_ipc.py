@@ -17,6 +17,7 @@ from screen_translate.ipc import (
     focus_existing_instance,
     handle_ipc_request,
     parse_cli_args,
+    resolve_cli_text,
     send_ipc_command,
 )
 from screen_translate.ui import hotkeys
@@ -855,4 +856,99 @@ def test_focus_existing_instance_blocks_second_launch(app):
 
     # Once stopped, no live instance responds
     assert focus_existing_instance(server_name, silent=False, timeout_ms=300) is False
+
+
+def test_resolve_cli_text_supports_piped_stdin_and_explicit_dash(app, monkeypatch, tmp_path):
+    import io
+    import sys
+
+    # Explicit --text wins over piped stdin
+    assert (
+        resolve_cli_text(
+            "Explicit",
+            action="quick-translate",
+            stdin=io.StringIO("From pipe\n"),
+        )
+        == "Explicit"
+    )
+
+    # Text / selection / custom actions read piped non-TTY stdin automatically
+    for act in ("quick-translate", "send-selection", "send-selection-dict", "translate"):
+        assert (
+            resolve_cli_text("", action=act, stdin=io.StringIO("こんにちは\r\n"))
+            == "こんにちは"
+        )
+    assert resolve_cli_text("", task="my-custom-dict", stdin=io.StringIO("word\n")) == "word"
+    assert resolve_cli_text("", action="my-custom-alias", stdin=io.StringIO("phrase\n")) == "phrase"
+
+    # Interactive TTY or None stdin (windowed builds) must never block or read
+    class _TtyStream:
+        closed = False
+
+        @staticmethod
+        def isatty() -> bool:
+            return True
+
+        @staticmethod
+        def read() -> str:
+            raise AssertionError("TTY stdin must not be read")
+
+    assert resolve_cli_text("", action="quick-translate", stdin=_TtyStream()) == ""
+    assert resolve_cli_text("", action="quick-translate", stdin=None) == ""
+
+    # Non-text actions ignore piped stdin unless --text - is passed explicitly
+    assert resolve_cli_text("", action="snip", stdin=io.StringIO("ignored")) == ""
+    assert resolve_cli_text("-", action="snip", stdin=io.StringIO("forced\n")) == "forced"
+
+    # Custom selection hotkey tasks triggered over IPC also forward piped text + task_context
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    settings = SettingsManager()
+    hotkeys.save_hotkey_bindings(
+        settings,
+        [
+            {
+                "action": "send_selection_to_dictionary",
+                "description": "Pipe to Dict",
+                "ipc_name": "pipe-dict",
+                "shortcut": "",
+                "delay_ms": 0,
+                "enabled": True,
+                "task_settings": {"override_languages": True, "source_lang": "ja"},
+            },
+            {
+                "action": "quick_translate",
+                "description": "Pipe to Quick",
+                "ipc_name": "pipe-qt",
+                "shortcut": "",
+                "delay_ms": 0,
+                "enabled": True,
+            },
+        ],
+    )
+    ctrl = Mock()
+    ctrl.settings = settings
+    ctrl._backends = {}
+    ctrl.main_window = None
+    ctrl.capture_unavailable_reason.return_value = ""
+    ctrl.quick_translate_selection.return_value = True
+    ctrl.send_selection_to_dictionary.return_value = True
+
+    res_dict = handle_ipc_request(ctrl, {"action": "pipe-dict", "text": "食べる"})
+    res_qt = handle_ipc_request(ctrl, {"action": "pipe-qt", "text": "Bonjour"})
+    assert res_dict["ok"] is True and res_qt["ok"] is True
+
+    app.processEvents()
+    ctrl.send_selection_to_dictionary.assert_called_once()
+    dict_kwargs = ctrl.send_selection_to_dictionary.call_args.kwargs
+    assert dict_kwargs["text"] == "食べる"
+    assert dict_kwargs["task_context"]["override_languages"] is True
+    assert dict_kwargs["task_context"]["source_lang"] == "ja"
+    ctrl.quick_translate_selection.assert_called_once_with(
+        text="Bonjour",
+        task_context=None,
+    )
+
+    monkeypatch.setattr(sys, "stdin", None)
+    assert resolve_cli_text("", action="quick-translate") == ""
+    assert resolve_cli_text("-", action="quick-translate") == ""
 

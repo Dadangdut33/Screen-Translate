@@ -7,6 +7,7 @@ import getpass
 import hashlib
 import json
 import logging
+import sys
 from typing import TYPE_CHECKING, Any
 
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
@@ -82,6 +83,61 @@ _ACTION_TO_HOTKEY: dict[str, str] = {
     "show": "show_main",
 }
 
+TEXT_IPC_ACTIONS: frozenset[str] = frozenset(
+    {
+        "translate",
+        "quick-translate",
+        "send-selection",
+        "send-selection-dict",
+    }
+)
+
+
+def _read_stream_text(stream: Any) -> str:
+    if stream is None or getattr(stream, "closed", False):
+        return ""
+    try:
+        raw = stream.read()
+    except (OSError, ValueError):
+        return ""
+    return str(raw or "").rstrip("\r\n")
+
+
+def resolve_cli_text(
+    text_arg: str,
+    *,
+    action: str = "",
+    task: str = "",
+    stdin: Any = None,
+) -> str:
+    """Resolve CLI text from ``--text`` or piped (non-TTY) standard input.
+
+    When ``--text -`` is passed, reads directly from stdin. When ``--text`` is
+    omitted for text/selection or custom-task actions and stdin is piped (not a TTY),
+    reads stdin automatically so commands like ``wl-paste -p | screen-translate --action quick-translate``
+    work seamlessly on Wayland and in shell scripts.
+    """
+    stream = sys.stdin if stdin is None else stdin
+    if text_arg == "-":
+        return _read_stream_text(stream)
+    if text_arg:
+        return text_arg
+
+    wants_stdin = (
+        action in TEXT_IPC_ACTIONS
+        or bool(task)
+        or (bool(action) and action not in IPC_ACTIONS)
+    )
+    if not wants_stdin or stream is None or getattr(stream, "closed", False):
+        return ""
+    isatty = getattr(stream, "isatty", None)
+    try:
+        if callable(isatty) and isatty():
+            return ""
+    except (OSError, ValueError):
+        return ""
+    return _read_stream_text(stream)
+
 
 def default_ipc_server_name() -> str:
     """Return a per-user IPC socket/pipe name."""
@@ -118,7 +174,14 @@ def build_cli_parser() -> argparse.ArgumentParser:
         default="",
         help="Trigger a custom hotkey task workflow by its configured IPC name.",
     )
-    parser.add_argument("--text", default="", help="Text to translate when --action translate is used.")
+    parser.add_argument(
+        "--text",
+        default="",
+        help=(
+            "Text for translate or selection actions (use '-' or pipe stdin, "
+            "e.g. 'wl-paste -p | screen-translate --action quick-translate')."
+        ),
+    )
     parser.add_argument("--source", default="", help="Optional source language code override.")
     parser.add_argument("--target", default="", help="Optional target language code override.")
     parser.add_argument("--engine", default="", help="Optional translation backend name override.")
@@ -233,12 +296,41 @@ def handle_ipc_request(controller: AppController, request: dict[str, Any]) -> di
             and (reason := controller.capture_unavailable_reason())
         ):
             return {"ok": False, "error": reason}
-        QTimer.singleShot(
-            0,
-            lambda act=task_action, b=dict(custom_binding): dispatch_hotkey_action(
-                controller, act, binding=b
-            ),
-        )
+        selected_text = str(request.get("text", "")).strip() or None
+        if selected_text is not None and task_action in {
+            "quick_translate",
+            "send_selection_to_main",
+            "send_selection_to_dictionary",
+        }:
+            task_ctx = dict(ts) if isinstance(ts, dict) else None
+            if task_action == "quick_translate":
+                QTimer.singleShot(
+                    0,
+                    lambda t=selected_text, ctx=task_ctx: controller.quick_translate_selection(
+                        text=t, task_context=ctx
+                    ),
+                )
+            elif task_action == "send_selection_to_main":
+                QTimer.singleShot(
+                    0,
+                    lambda t=selected_text, ctx=task_ctx: controller.send_selection_to_main_window(
+                        text=t, task_context=ctx
+                    ),
+                )
+            else:
+                QTimer.singleShot(
+                    0,
+                    lambda t=selected_text, ctx=task_ctx: controller.send_selection_to_dictionary(
+                        text=t, task_context=ctx
+                    ),
+                )
+        else:
+            QTimer.singleShot(
+                0,
+                lambda act=task_action, b=dict(custom_binding): dispatch_hotkey_action(
+                    controller, act, binding=b
+                ),
+            )
         return {
             "ok": True,
             "message": f"Triggered custom task '{normalize_ipc_name(lookup_name)}' ({binding_display_title(custom_binding)}).",
@@ -293,7 +385,7 @@ def handle_ipc_request(controller: AppController, request: dict[str, Any]) -> di
     if action == "translate":
         text = str(request.get("text", ""))
         if not text.strip():
-            return {"ok": False, "error": "--text is required for --action translate."}
+            return {"ok": False, "error": "--text or piped stdin is required for --action translate."}
         controller.translate_text(text)
         return {"ok": True, "message": "Translation started."}
 

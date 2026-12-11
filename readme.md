@@ -311,6 +311,12 @@ When running natively on **Wayland**, there are a few compositor caveats and bui
    screen-translate --action grab-result      # Copy latest translation
    screen-translate --action translate --text "Hello" --target ja
    screen-translate --action show             # Show main window (also: hide, toggle, status, quit)
+
+   # Wayland / script piped selection examples (pass primary selection or clipboard via stdin):
+   wl-paste -p | screen-translate --action quick-translate
+   wl-paste -p | screen-translate --action send-selection
+   wl-paste -p | screen-translate --action send-selection-dict
+   wl-paste -p | screen-translate --action translate --target ja
    ```
 
    You can change the actions name and add custom workflows in **Settings → Hotkeys**.
