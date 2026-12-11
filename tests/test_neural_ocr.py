@@ -955,6 +955,7 @@ def test_clean_worker_env_strips_parent_python_vars():
             "PYTHONSTARTUP": "hook.py",
             "PYTHONNOUSERSITE": "1",
             "_MEIPASS2": "C:\\Temp\\_MEI123",
+            "__COMPAT_LAYER": "RunAsInvoker",
             "KEEP_ME": "yes",
         }
     )
