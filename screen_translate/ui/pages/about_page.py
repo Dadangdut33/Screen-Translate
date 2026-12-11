@@ -25,6 +25,7 @@ from PyQt6.QtWidgets import (
     QHeaderView,
     QLabel,
     QMessageBox,
+    QSizePolicy,
     QStackedWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -33,6 +34,7 @@ from PyQt6.QtWidgets import (
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
+    FlowLayout,
     HyperlinkLabel,
     IndeterminateProgressBar,
     InfoBar,
@@ -697,6 +699,7 @@ class AboutPage(QWidget):
 
         hero = QFrame(self)
         hero.setObjectName("AboutHeroCard")
+        hero.setMinimumWidth(0)
         hero_layout = QVBoxLayout(hero)
         hero_layout.setContentsMargins(22, 22, 22, 22)
         hero_layout.setSpacing(12)
@@ -727,12 +730,15 @@ class AboutPage(QWidget):
             hero,
         )
         desc.setWordWrap(True)
+        desc.setMinimumWidth(0)
         title_col.addWidget(desc)
         header_row.addLayout(title_col, 1)
         hero_layout.addLayout(header_row)
 
-        update_row = QHBoxLayout()
-        update_row.setSpacing(10)
+        update_row = FlowLayout(needAni=False)
+        update_row.setContentsMargins(0, 0, 0, 0)
+        update_row.setHorizontalSpacing(10)
+        update_row.setVerticalSpacing(8)
         self._btn_check_update = PrimaryPushButton("Check for Updates", hero)
         self._btn_check_update.clicked.connect(self._check_for_updates)
         update_row.addWidget(self._btn_check_update)
@@ -749,41 +755,69 @@ class AboutPage(QWidget):
         self._btn_repo_activity.setToolTip("View GitHub contributors and recent commits")
         self._btn_repo_activity.clicked.connect(self._open_repo_activity)
         update_row.addWidget(self._btn_repo_activity)
+        hero_layout.addLayout(update_row)
 
         self._update_status = BodyLabel("Update status: not checked yet", hero)
         self._update_status.setObjectName("AboutUpdateStatus")
-        update_row.addWidget(self._update_status, 1)
-        hero_layout.addLayout(update_row)
+        self._update_status.setWordWrap(True)
+        self._update_status.setMinimumWidth(0)
+        self._update_status.setMaximumWidth(760)
+        self._update_status.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        hero_layout.addWidget(self._update_status)
 
         self._update_banner = InfoBar(
             InfoBarIcon.INFORMATION,
             "Update Available",
             "A newer version is available.",
+            orient=Qt.Orientation.Vertical,
             duration=-1,
             position=InfoBarPosition.NONE,
             parent=hero,
             isClosable=False,
         )
-        self._btn_upgrade_now = PrimaryPushButton("Upgrade Now", self._update_banner)
+        self._update_banner.setMinimumWidth(0)
+        self._update_banner.setMaximumWidth(760)
+        self._update_banner.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum
+        )
+        if hasattr(self._update_banner, "titleLabel"):
+            self._update_banner.titleLabel.setWordWrap(True)
+            self._update_banner.titleLabel.setMinimumWidth(0)
+        if hasattr(self._update_banner, "contentLabel"):
+            self._update_banner.contentLabel.setWordWrap(True)
+            self._update_banner.contentLabel.setMinimumWidth(0)
+
+        banner_actions = QWidget(self._update_banner)
+        banner_actions_layout = QHBoxLayout(banner_actions)
+        banner_actions_layout.setContentsMargins(0, 4, 0, 0)
+        banner_actions_layout.setSpacing(8)
+
+        self._btn_upgrade_now = PrimaryPushButton("Upgrade Now", banner_actions)
         self._btn_upgrade_now.setObjectName("btn_upgrade_now")
         self._btn_upgrade_now.setIcon(load_primary_qta_icon("mdi6.download-circle-outline"))
         self._btn_upgrade_now.clicked.connect(self._start_in_app_upgrade)
-        self._update_banner.addWidget(self._btn_upgrade_now)
+        banner_actions_layout.addWidget(self._btn_upgrade_now)
 
-        self._btn_restart_now = PrimaryPushButton("Restart Now", self._update_banner)
+        self._btn_restart_now = PrimaryPushButton("Restart Now", banner_actions)
         self._btn_restart_now.setObjectName("btn_restart_after_upgrade")
         self._btn_restart_now.setIcon(load_primary_qta_icon("mdi6.restart"))
         self._btn_restart_now.clicked.connect(self._restart_now)
         self._btn_restart_now.hide()
-        self._update_banner.addWidget(self._btn_restart_now)
+        banner_actions_layout.addWidget(self._btn_restart_now)
 
-        self._btn_open_release = PushButton("Open Release Page", self._update_banner)
+        self._btn_open_release = PushButton("Open Release Page", banner_actions)
         self._btn_open_release.clicked.connect(self._open_release_page)
-        self._update_banner.addWidget(self._btn_open_release)
+        banner_actions_layout.addWidget(self._btn_open_release)
+        banner_actions_layout.addStretch(1)
+
+        self._update_banner.addWidget(banner_actions)
         self._update_banner.hide()
         hero_layout.addWidget(self._update_banner)
 
         self._upgrade_card = UpgradeProgressCard(hero)
+        self._upgrade_card.setMaximumWidth(760)
         self._upgrade_card.hide()
         self._upgrade_progress = self._upgrade_card.indeterminate_bar
         self._upgrade_console = self._upgrade_card.console
@@ -840,6 +874,7 @@ class AboutPage(QWidget):
 
         credits = QFrame(self)
         credits.setObjectName("AboutInfoCard")
+        credits.setMinimumWidth(0)
         credits_layout = QVBoxLayout(credits)
         credits_layout.setContentsMargins(22, 22, 22, 22)
         credits_layout.setSpacing(12)
@@ -853,6 +888,7 @@ class AboutPage(QWidget):
             credits,
         )
         credits_intro.setWordWrap(True)
+        credits_intro.setMinimumWidth(0)
         credits_layout.addWidget(credits_intro)
 
         credits_form = QFormLayout()
@@ -880,17 +916,18 @@ class AboutPage(QWidget):
             ),
         )
 
-        credits_form.addRow(
-            "External OCR Tools:",
-            BodyLabel(
-                "Tesseract OCR (UB-Mannheim builds & tessdata_fast), PaddleOCR, EasyOCR, uv",
-                credits,
-            ),
+        ext_tools_label = BodyLabel(
+            "Tesseract OCR (UB-Mannheim builds & tessdata_fast), PaddleOCR, EasyOCR, uv",
+            credits,
         )
+        ext_tools_label.setWordWrap(True)
+        ext_tools_label.setMinimumWidth(0)
+        credits_form.addRow("External OCR Tools:", ext_tools_label)
         credits_layout.addLayout(credits_form)
 
         tbl_credits = TableWidget(credits)
         tbl_credits.setObjectName("about_credits_table")
+        tbl_credits.setMinimumWidth(0)
         tbl_credits.setBorderVisible(True)
         tbl_credits.setBorderRadius(8)
         tbl_credits.setColumnCount(3)
@@ -942,6 +979,7 @@ class AboutPage(QWidget):
         link.setUrl(QUrl(url))
         note = BodyLabel(suffix, row)
         note.setWordWrap(True)
+        note.setMinimumWidth(0)
         hl.addWidget(link, 0)
         hl.addWidget(note, 1)
         return row
@@ -1047,9 +1085,9 @@ class AboutPage(QWidget):
                 if is_commit_update
                 else f"Version {latest_version}"
             )
-            self._update_banner.contentLabel.setText(
-                f"{banner_prefix} is available ({detect_install_method()})."
-            )
+            banner_text = f"{banner_prefix} is available ({detect_install_method()})."
+            self._update_banner.content = banner_text
+            self._update_banner.contentLabel.setText(banner_text)
             self._btn_upgrade_now.show()
             self._btn_restart_now.hide()
             self._update_banner.show()

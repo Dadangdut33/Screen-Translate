@@ -427,6 +427,12 @@ DEFAULTS: dict[str, Any] = {
             "enabled": False,
         },
         {
+            "action": "send_selection_to_dictionary",
+            "shortcut": "shift+alt+d",
+            "delay_ms": 0,
+            "enabled": False,
+        },
+        {
             "action": "capture_toggle",
             "shortcut": "shift+alt+c",
             "delay_ms": 0,
@@ -481,6 +487,7 @@ DEFAULTS: dict[str, Any] = {
     # Query/result window geometries
     "ex_qw_geometry": "",
     "ex_resw_geometry": "",
+    "quick_translate_wrap_text": True,
 }
 
 

@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -450,6 +451,8 @@ class UpgradeProgressCard(CardWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("UpgradeProgressCard")
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         self._state = "idle"
         self._version = ""
         self._detail_text = ""
@@ -469,6 +472,7 @@ class UpgradeProgressCard(CardWidget):
 
         self._title_label = StrongBodyLabel("Preparing upgrade…", self)
         self._title_label.setWordWrap(True)
+        self._title_label.setMinimumWidth(0)
         header.addWidget(self._title_label, 1)
 
         self._badge_label = QLabel("Starting", self)
@@ -495,6 +499,7 @@ class UpgradeProgressCard(CardWidget):
 
         self._detail_label = CaptionLabel("", self)
         self._detail_label.setWordWrap(True)
+        self._detail_label.setMinimumWidth(0)
         meta_row.addWidget(self._detail_label, 1)
 
         self._metrics_label = CaptionLabel("", self)

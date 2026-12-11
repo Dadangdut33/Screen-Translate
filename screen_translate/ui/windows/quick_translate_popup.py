@@ -148,6 +148,11 @@ class QuickTranslatePopup(QWidget):
         self._request_id = 0
         self._syncing_combos = False
         self._show_original = False
+        self._wrap_text = (
+            bool(self.controller.settings.get("quick_translate_wrap_text", True))
+            if hasattr(self.controller, "settings")
+            else True
+        )
 
         self.setObjectName("QuickTranslatePopup")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -214,6 +219,13 @@ class QuickTranslatePopup(QWidget):
         self.btn_define.setToolTip("Look up in Dictionary")
         self.btn_define.clicked.connect(self._open_dictionary)
 
+        self.btn_wrap = TransparentToolButton(self._header)
+        self.btn_wrap.setCheckable(True)
+        self.btn_wrap.setFixedSize(28, 28)
+        self.btn_wrap.setIconSize(QSize(15, 15))
+        self.btn_wrap.setChecked(self._wrap_text)
+        self.btn_wrap.toggled.connect(self._on_wrap_toggled)
+
         self.btn_pin = TransparentToolButton(self._header)
         self.btn_pin.setCheckable(True)
         self.btn_pin.setFixedSize(28, 28)
@@ -248,6 +260,7 @@ class QuickTranslatePopup(QWidget):
         header_layout.addWidget(self.cb_target)
         header_layout.addStretch(1)
         header_layout.addWidget(self.btn_define)
+        header_layout.addWidget(self.btn_wrap)
         header_layout.addWidget(self.btn_pin)
         header_layout.addWidget(self.btn_send_main)
         header_layout.addWidget(self.btn_copy)
@@ -360,11 +373,25 @@ class QuickTranslatePopup(QWidget):
         grip_row.addWidget(self._size_grip)
         card_layout.addLayout(grip_row)
 
+        self._apply_wrap_mode()
         self._refresh_icons()
+
+    def _apply_wrap_mode(self) -> None:
+        self.lbl_result.setWordWrap(self._wrap_text)
+        self.lbl_original.setWordWrap(self._wrap_text)
+        self._scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+            if self._wrap_text
+            else Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
 
     def _refresh_icons(self) -> None:
         self.btn_swap.setIcon(load_qta_icon("mdi6.swap-horizontal"))
         self.btn_define.setIcon(load_qta_icon("mdi6.book-open-page-variant-outline"))
+        self.btn_wrap.setIcon(
+            load_qta_icon("mdi6.wrap" if self._wrap_text else "mdi6.wrap-disabled")
+        )
+        self.btn_wrap.setToolTip("Wrap text (On)" if self._wrap_text else "Wrap text (Off)")
         self.btn_pin.setIcon(
             load_qta_icon("mdi6.pin" if self._pinned else "mdi6.pin-outline")
         )
@@ -450,6 +477,19 @@ class QuickTranslatePopup(QWidget):
             }}
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
                 height: 0px;
+            }}
+            QScrollBar:horizontal {{
+                background: transparent;
+                height: 6px;
+                margin: 0 4px 2px 4px;
+            }}
+            QScrollBar::handle:horizontal {{
+                background: {scroll_handle};
+                border-radius: 3px;
+                min-width: 24px;
+            }}
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+                width: 0px;
             }}
             """
         )
@@ -830,6 +870,13 @@ class QuickTranslatePopup(QWidget):
 
     def _on_pin_toggled(self, checked: bool) -> None:
         self._pinned = bool(checked)
+        self._refresh_icons()
+
+    def _on_wrap_toggled(self, checked: bool) -> None:
+        self._wrap_text = bool(checked)
+        if hasattr(self.controller, "settings"):
+            self.controller.settings.set("quick_translate_wrap_text", self._wrap_text)
+        self._apply_wrap_mode()
         self._refresh_icons()
 
     def _copy_translation(self) -> None:

@@ -545,6 +545,7 @@ class OCRSetupConsole(QWidget):
     def __init__(self, title: str = "Setup output", parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("OCRSetupConsole")
+        self.setMinimumWidth(0)
         self._expanded = False
 
         layout = QVBoxLayout(self)
@@ -582,6 +583,9 @@ class OCRSetupConsole(QWidget):
         self.output = QPlainTextEdit(self)
         self.output.setObjectName("OCRSetupConsoleOutput")
         self.output.setReadOnly(True)
+        self.output.setMinimumWidth(0)
+        self.output.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.output.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.output.setMaximumBlockCount(400)
         self.output.setMinimumHeight(130)
         self.output.setMaximumHeight(200)

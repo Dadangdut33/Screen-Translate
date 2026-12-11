@@ -33,6 +33,15 @@ _KANJI_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf々]")
 _HIRAGANA_RE = re.compile(r"[\u3040-\u309fー]")
 _KATAKANA_RE = re.compile(r"[\u30a0-\u30ff\u31f0-\u31ffー]")
 _THAI_RE = re.compile(r"[\u0e00-\u0e7f]")
+_HANGUL_RE = re.compile(r"[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]")
+_CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
+_UKRAINIAN_CHAR_RE = re.compile(r"[єіїґЄІЇҐ]")
+_ARABIC_RE = re.compile(r"[\u0600-\u06ff]")
+_PERSIAN_CHAR_RE = re.compile(r"[پچژگ]")
+_HEBREW_RE = re.compile(r"[\u0590-\u05ff]")
+_GREEK_RE = re.compile(r"[\u0370-\u03ff]")
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097f]")
+_VIETNAMESE_CHAR_RE = re.compile(r"[ăâđêôơưĂÂĐÊÔƠƯ\u1ea0-\u1ef9]")
 _WORD_CHAR_RE = re.compile(r"[\w'-]")
 _TOKENIZE_RE = re.compile(
     r"[\u4e00-\u9fff\u3400-\u4dbf々]+|[\u30a0-\u30ff\u31f0-\u31ffー]+|[\u3040-\u309fー]+|[\u0e00-\u0e7f]+|[^\s\u3040-\u30ff\u31f0-\u31ff\u4e00-\u9fff\u3400-\u4dbf\u0e00-\u0e7f]+|\s+"
@@ -361,6 +370,42 @@ def _strip_html(raw: str) -> str:
 
 def _has_japanese(text: str) -> bool:
     return bool(_JAPANESE_CHAR_RE.search(text))
+
+
+def detect_word_language(text: str, *, preferred_lang: str = "") -> str:
+    """Detect a likely dictionary language code from *text* scripts.
+
+    Returns a short normalized language code when the script uniquely or strongly
+    identifies a language (e.g. Kana -> ``ja``, Hangul -> ``ko``), or ``"auto"``
+    for ambiguous Latin / Hanzi text so cross-language lookup can match broadly.
+    """
+    cleaned = clean_lookup_word(text)
+    if not cleaned:
+        return "auto"
+    if _KANA_RE.search(cleaned):
+        return "ja"
+    if _HANGUL_RE.search(cleaned):
+        return "ko"
+    if _KANJI_RE.search(cleaned):
+        pref = normalize_dict_lang(preferred_lang)
+        if pref in {"ja", "zh"}:
+            return pref
+        return "auto"
+    if _THAI_RE.search(cleaned):
+        return "th"
+    if _CYRILLIC_RE.search(cleaned):
+        return "uk" if _UKRAINIAN_CHAR_RE.search(cleaned) else "ru"
+    if _ARABIC_RE.search(cleaned):
+        return "fa" if _PERSIAN_CHAR_RE.search(cleaned) else "ar"
+    if _HEBREW_RE.search(cleaned):
+        return "he"
+    if _GREEK_RE.search(cleaned):
+        return "el"
+    if _DEVANAGARI_RE.search(cleaned):
+        return "hi"
+    if _VIETNAMESE_CHAR_RE.search(cleaned):
+        return "vi"
+    return "auto"
 
 
 def _query_jisho(
@@ -715,6 +760,10 @@ def lookup_dictionary(
     if not cleaned:
         return []
     norm_lang = normalize_dict_lang(language)
+    if norm_lang == "auto":
+        detected = detect_word_language(cleaned)
+        if detected != "auto":
+            norm_lang = detected
     def_mode = "native" if str(definition_lang).strip().lower() == "native" else "english"
     cache_key = (norm_lang, def_mode, cleaned.lower())
 

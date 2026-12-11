@@ -101,17 +101,30 @@ class SelectionGrabber(QObject):
         copy_trigger: Callable[[], None] | None = None,
         poll_interval_ms: int = 25,
         timeout_ms: int = 260,
+        initial_previous_clipboard: str | None = None,
     ) -> None:
         super().__init__(parent)
         self._copy_trigger = copy_trigger
         self._poll_interval_ms = max(10, int(poll_interval_ms))
         self._timeout_ms = max(50, int(timeout_ms))
+        self._initial_previous_clipboard = initial_previous_clipboard
         self._previous_clipboard: str | None = None
         self._elapsed_ms = 0
         self._active = False
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(self._poll_interval_ms)
         self._poll_timer.timeout.connect(self._on_poll)
+
+    def cancel(self) -> str | None:
+        """Abort an active selection grab without emitting ``captured`` and return saved clipboard."""
+        self._poll_timer.stop()
+        self._active = False
+        prev = self._previous_clipboard
+        self._previous_clipboard = None
+        if prev is None:
+            prev = self._initial_previous_clipboard
+        self._initial_previous_clipboard = None
+        return prev
 
     def grab(self) -> None:
         """Start capturing selected text and emit ``captured(text)`` when done."""
@@ -136,7 +149,11 @@ class SelectionGrabber(QObject):
 
         self._active = True
         self._elapsed_ms = 0
-        self._previous_clipboard = clipboard.text(QClipboard.Mode.Clipboard)
+        if self._initial_previous_clipboard is not None:
+            self._previous_clipboard = self._initial_previous_clipboard
+            self._initial_previous_clipboard = None
+        else:
+            self._previous_clipboard = clipboard.text(QClipboard.Mode.Clipboard)
         clipboard.clear(QClipboard.Mode.Clipboard)
 
         if self._copy_trigger is not None:
@@ -178,9 +195,13 @@ class SelectionGrabber(QObject):
         clipboard = QApplication.clipboard()
         prev = self._previous_clipboard
         self._previous_clipboard = None
-        if clipboard is not None and prev is not None and prev != "":
+        self._initial_previous_clipboard = None
+        if clipboard is not None and prev is not None:
             try:
-                clipboard.setText(prev, QClipboard.Mode.Clipboard)
+                if prev != "":
+                    clipboard.setText(prev, QClipboard.Mode.Clipboard)
+                else:
+                    clipboard.clear(QClipboard.Mode.Clipboard)
             except Exception:
                 logger.debug("Could not restore previous clipboard text", exc_info=True)
 

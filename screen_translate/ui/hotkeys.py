@@ -26,6 +26,7 @@ HOTKEY_ACTIONS: tuple[tuple[str, str, str], ...] = (
     ("snip_ocr", "Snip OCR Only (Copy Text)", "snip-ocr"),
     ("quick_translate", "Translate Selected Text (Popup)", "quick-translate"),
     ("send_selection_to_main", "Send Selected Text to Main Window", "send-selection"),
+    ("send_selection_to_dictionary", "Look Up Selected Text in Dictionary", "send-selection-dict"),
     ("capture", "Capture Window: Capture and Translate", "capture"),
     ("capture_lens", "Capture Window: Lens Overlay", "capture-lens"),
     ("capture_ocr", "Capture Window: OCR Only (Copy Text)", "capture-ocr"),
@@ -45,7 +46,7 @@ HOTKEY_ACTIONS: tuple[tuple[str, str, str], ...] = (
 )
 HOTKEY_ACTION_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Snip & Region", ("snip", "snip_translate", "snip_lens", "snip_ocr")),
-    ("Selected Text (QTranslate)", ("quick_translate", "send_selection_to_main")),
+    ("Selected Text (QTranslate)", ("quick_translate", "send_selection_to_main", "send_selection_to_dictionary")),
     (
         "Capture Window",
         (
@@ -321,6 +322,7 @@ DEFAULT_ACTION_ICONS: dict[str, str] = {
     "snip_ocr": "mdi6.text-recognition",
     "quick_translate": "mdi6.tooltip-text-outline",
     "send_selection_to_main": "mdi6.text-box-plus-outline",
+    "send_selection_to_dictionary": "mdi6.book-open-page-variant-outline",
     "capture": "mdi6.camera-outline",
     "capture_lens": "mdi6.google-lens",
     "capture_ocr": "mdi6.text-recognition",
@@ -1091,6 +1093,7 @@ def dispatch_hotkey_action(
     elif action in {
         "quick_translate",
         "send_selection_to_main",
+        "send_selection_to_dictionary",
         "capture_toggle",
         "capture_live_toggle",
         "capture_live_capture",

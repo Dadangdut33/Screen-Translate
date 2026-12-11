@@ -15,6 +15,7 @@ from screen_translate.core.dictionary import (
     DictionarySense,
     clean_lookup_word,
     clear_dictionary_cache,
+    detect_word_language,
     lookup_dictionary,
     normalize_dict_lang,
     segment_word_at_index,
@@ -629,3 +630,23 @@ def test_capture_window_hold_to_dictionary_and_drag_cancel(app, monkeypatch, tmp
         ctrl.ocr._closed = True
         ctrl.deleteLater()
         app.processEvents()
+
+
+def test_detect_word_language_scripts():
+    assert detect_word_language("") == "auto"
+    assert detect_word_language("食べる") == "ja"
+    assert detect_word_language("カタカナ") == "ja"
+    assert detect_word_language("한국어") == "ko"
+    assert detect_word_language("漢字") == "auto"
+    assert detect_word_language("漢字", preferred_lang="ja") == "ja"
+    assert detect_word_language("汉字", preferred_lang="zh-CN") == "zh"
+    assert detect_word_language("สวัสดี") == "th"
+    assert detect_word_language("привет") == "ru"
+    assert detect_word_language("привіт") == "uk"
+    assert detect_word_language("مرحبا") == "ar"
+    assert detect_word_language("پنجره") == "fa"
+    assert detect_word_language("שלום") == "he"
+    assert detect_word_language("αλφα") == "el"
+    assert detect_word_language("नमस्ते") == "hi"
+    assert detect_word_language("tiếng") == "vi"
+    assert detect_word_language("bonjour") == "auto"

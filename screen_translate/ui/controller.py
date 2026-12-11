@@ -388,6 +388,7 @@ class AppController(QObject):
         self.quick_translate_popup: QuickTranslatePopup | None = None
         self.dictionary_popup: DictionaryPopup | None = None
         self._selection_grabber: Any = None
+        self._pending_grab_delay_ms: int = 0
         self.history_window: HistoryPage | None = None
         self.log_window: LogPage | None = None
         self.ocr_images_page: OCRImagesPage | None = None
@@ -2184,21 +2185,51 @@ class AppController(QObject):
         popup.lookup(cleaned, language=language, anchor_pos=anchor_pos)
         return True
 
+    def _hide_selection_popups_for_grab(self) -> bool:
+        """Hide visible selection popups before grabbing text so focus returns to the target app."""
+        hid_any = False
+        for popup in (self.quick_translate_popup, self.dictionary_popup):
+            if popup is not None and popup.isVisible():
+                popup.hide()
+                hid_any = True
+        if hid_any:
+            QApplication.processEvents()
+        return hid_any
+
     def _grab_selected_text_async(self, callback: Any) -> None:
         """Capture currently selected text from the active app and invoke *callback(text)*."""
         from screen_translate.core.selection_grab import SelectionGrabber
 
-        grabber = SelectionGrabber(self)
+        delay_ms = max(0, int(getattr(self, "_pending_grab_delay_ms", 0)))
+        self._pending_grab_delay_ms = 0
+
+        prev_clip: str | None = None
+        if self._selection_grabber is not None:
+            prev_grabber = self._selection_grabber
+            self._selection_grabber = None
+            if hasattr(prev_grabber, "cancel"):
+                prev_clip = prev_grabber.cancel()
+            prev_grabber.deleteLater()
+
+        grabber = SelectionGrabber(self, initial_previous_clipboard=prev_clip)
         self._selection_grabber = grabber
 
         def _on_captured(captured_text: str) -> None:
-            if self._selection_grabber is grabber:
-                self._selection_grabber = None
+            if self._selection_grabber is not grabber:
+                grabber.deleteLater()
+                return
+            self._selection_grabber = None
             grabber.deleteLater()
             callback(captured_text)
 
         grabber.captured.connect(_on_captured)
-        grabber.grab()
+        if delay_ms > 0:
+            QTimer.singleShot(
+                delay_ms,
+                lambda g=grabber: g.grab() if self._selection_grabber is g else None,
+            )
+        else:
+            grabber.grab()
 
     def quick_translate_selection(
         self,
@@ -2234,6 +2265,12 @@ class AppController(QObject):
         )
 
         def _show(captured: str) -> None:
+            if (
+                self.dictionary_popup is not None
+                and self.dictionary_popup.isVisible()
+                and not getattr(self.dictionary_popup, "_pinned", False)
+            ):
+                self.dictionary_popup.hide()
             popup = self._ensure_quick_translate_popup()
             popup.show_for_text(
                 captured,
@@ -2249,10 +2286,8 @@ class AppController(QObject):
             _show(text)
             return True
 
-        if was_popup_visible and self.quick_translate_popup is not None:
-            self.quick_translate_popup.hide()
-            QApplication.processEvents()
-
+        hid_any = self._hide_selection_popups_for_grab()
+        self._pending_grab_delay_ms = 40 if hid_any else 0
         self._grab_selected_text_async(_show)
         return True
 
@@ -2266,6 +2301,12 @@ class AppController(QObject):
         logger.info("Sending selected text to Main Window (has_inline_text=%s)", text is not None)
 
         def _deliver(captured: str) -> None:
+            if (
+                self.quick_translate_popup is not None
+                and self.quick_translate_popup.isVisible()
+                and not getattr(self.quick_translate_popup, "_pinned", False)
+            ):
+                self.quick_translate_popup.hide()
             cleaned = captured.strip()
             if self.main_window is not None:
                 if hasattr(self.main_window, "show_translate_page"):
@@ -2283,6 +2324,66 @@ class AppController(QObject):
             _deliver(text)
             return True
 
+        hid_any = self._hide_selection_popups_for_grab()
+        self._pending_grab_delay_ms = 40 if hid_any else 0
+        self._grab_selected_text_async(_deliver)
+        return True
+
+    def send_selection_to_dictionary(
+        self,
+        *,
+        text: str | None = None,
+        anchor_pos: Any = None,
+        task_context: dict[str, Any] | None = None,
+    ) -> bool:
+        """Grab selected text (or use *text*), detect its language, and open Dictionary popup."""
+        from PyQt6.QtGui import QCursor
+
+        from screen_translate.core.dictionary import detect_word_language, normalize_dict_lang
+
+        logger.info("Sending selected text to Dictionary (has_inline_text=%s)", text is not None)
+        pos = anchor_pos if anchor_pos is not None else QCursor.pos()
+        src_override = (
+            str(task_context.get("source_lang", "")).strip()
+            if task_context and task_context.get("override_languages")
+            else ""
+        )
+
+        def _deliver(captured: str) -> None:
+            if (
+                self.quick_translate_popup is not None
+                and self.quick_translate_popup.isVisible()
+                and not getattr(self.quick_translate_popup, "_pinned", False)
+            ):
+                self.quick_translate_popup.hide()
+            cleaned = captured.strip()
+            if not cleaned:
+                self._ensure_dictionary_popup().show_empty_hint(
+                    "No selected text was captured. Highlight a word in any application and press the shortcut again.",
+                    anchor_pos=pos,
+                )
+                return
+
+            preferred_lang = str(self.settings.get("sourceLang", "") or "")
+            if src_override and normalize_dict_lang(src_override) != "auto":
+                lang = normalize_dict_lang(src_override)
+            else:
+                lang = detect_word_language(cleaned, preferred_lang=preferred_lang)
+            logger.debug(
+                "Detected dictionary language for selection: lang=%s override=%r pref=%r",
+                lang,
+                src_override,
+                preferred_lang,
+            )
+            self.lookup_dictionary_word(cleaned, language=lang, anchor_pos=pos)
+            play_action_sound(self.settings, "quick_translate", task_context=task_context)
+
+        if text is not None:
+            _deliver(text)
+            return True
+
+        hid_any = self._hide_selection_popups_for_grab()
+        self._pending_grab_delay_ms = 40 if hid_any else 0
         self._grab_selected_text_async(_deliver)
         return True
 
@@ -2478,6 +2579,9 @@ class AppController(QObject):
 
         if action == "send_selection_to_main":
             return self.send_selection_to_main_window(task_context=task_settings)
+
+        if action == "send_selection_to_dictionary":
+            return self.send_selection_to_dictionary(task_context=task_settings)
 
         if task_settings.get("override_after_capture"):
             direct_mode = "menu" if task_settings.get("show_quick_menu", False) else str(

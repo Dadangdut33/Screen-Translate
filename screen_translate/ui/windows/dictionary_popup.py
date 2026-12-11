@@ -530,6 +530,37 @@ class DictionaryPopup(QWidget):
         worker.signals.error.connect(self._on_lookup_error)
         QThreadPool.globalInstance().start(worker)
 
+    def show_empty_hint(self, message: str, *, anchor_pos: QPoint | None = None) -> None:
+        """Show the popup with a short informational message when nothing was selected."""
+        self._request_id += 1
+        self._translate_req_id += 1
+        self._current_word = ""
+        self._current_lang = "auto"
+        self._entries = []
+        self._translated_entries = None
+        self._showing_translated = False
+
+        self.lbl_word.setText("Dictionary")
+        self.lbl_phonetic.hide()
+        self.lbl_subtitle.setText("No Selection")
+        self.btn_translate.blockSignals(True)
+        self.btn_translate.setChecked(False)
+        self.btn_translate.setEnabled(False)
+        self.btn_translate.blockSignals(False)
+        self._refresh_icons()
+
+        self._clear_body()
+        msg_lbl = QLabel(message, self._body)
+        msg_lbl.setObjectName("DictDefText")
+        msg_lbl.setWordWrap(True)
+        self._body_layout.addWidget(msg_lbl)
+        self._body_layout.addStretch(1)
+
+        self._position_near(anchor_pos or QCursor.pos())
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
     def _clear_body(self) -> None:
         while self._body_layout.count():
             item = self._body_layout.takeAt(0)

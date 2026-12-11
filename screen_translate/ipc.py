@@ -34,6 +34,7 @@ IPC_ACTIONS: tuple[str, ...] = (
     "snip-ocr",
     "quick-translate",
     "send-selection",
+    "send-selection-dict",
     "capture",
     "capture-lens",
     "capture-ocr",
@@ -63,6 +64,7 @@ _ACTION_TO_HOTKEY: dict[str, str] = {
     "snip-ocr": "snip_ocr",
     "quick-translate": "quick_translate",
     "send-selection": "send_selection_to_main",
+    "send-selection-dict": "send_selection_to_dictionary",
     "capture": "capture",
     "capture-lens": "capture_lens",
     "capture-ocr": "capture_ocr",
@@ -202,6 +204,7 @@ def handle_ipc_request(controller: AppController, request: dict[str, Any]) -> di
             not in {
                 "quick_translate",
                 "send_selection_to_main",
+                "send_selection_to_dictionary",
                 "grab_result",
                 "show_main",
                 "toggle_main",
@@ -293,6 +296,14 @@ def handle_ipc_request(controller: AppController, request: dict[str, Any]) -> di
             lambda t=selected_text: controller.send_selection_to_main_window(text=t),
         )
         return {"ok": True, "message": "Triggered send selection to main window."}
+
+    if action == "send-selection-dict":
+        selected_text = str(request.get("text", "")).strip() or None
+        QTimer.singleShot(
+            0,
+            lambda t=selected_text: controller.send_selection_to_dictionary(text=t),
+        )
+        return {"ok": True, "message": "Triggered send selection to dictionary."}
 
     if action == "grab-result":
         if hasattr(controller, "grab_latest_result_to_clipboard"):

@@ -5,7 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from PyQt6.QtCore import QPoint, QThreadPool
+from PyQt6.QtCore import QPoint, Qt, QThreadPool
 from PyQt6.QtGui import QClipboard
 from PyQt6.QtWidgets import QApplication
 
@@ -49,6 +49,9 @@ def test_default_hotkey_bindings_prioritize_lens_qtranslate_and_vn_mode():
 
     assert by_action["send_selection_to_main"]["shortcut"] == "shift+alt+w"
     assert by_action["send_selection_to_main"]["enabled"] is False
+
+    assert by_action["send_selection_to_dictionary"]["shortcut"] == "shift+alt+d"
+    assert by_action["send_selection_to_dictionary"]["enabled"] is False
 
     assert by_action["capture_toggle"]["shortcut"] == "shift+alt+c"
     assert by_action["capture_toggle"]["enabled"] is True
@@ -285,6 +288,7 @@ def test_ipc_quick_translate_and_send_selection_do_not_require_ocr(app, monkeypa
     settings = SettingsManager()
     quick_mock = Mock(return_value=True)
     send_mock = Mock(return_value=True)
+    dict_mock = Mock(return_value=True)
 
     ctrl = SimpleNamespace(
         settings=settings,
@@ -293,16 +297,20 @@ def test_ipc_quick_translate_and_send_selection_do_not_require_ocr(app, monkeypa
         capture_unavailable_reason=lambda: "No OCR engine ready",
         quick_translate_selection=quick_mock,
         send_selection_to_main_window=send_mock,
+        send_selection_to_dictionary=dict_mock,
     )
 
     resp1 = handle_ipc_request(ctrl, {"action": "quick-translate", "text": "Bonjour"})
     resp2 = handle_ipc_request(ctrl, {"action": "send-selection", "text": "Hallo"})
+    resp3 = handle_ipc_request(ctrl, {"action": "send-selection-dict", "text": "食べる"})
     assert resp1["ok"] is True
     assert resp2["ok"] is True
+    assert resp3["ok"] is True
 
     app.processEvents()
     quick_mock.assert_called_once_with(text="Bonjour")
     send_mock.assert_called_once_with(text="Hallo")
+    dict_mock.assert_called_once_with(text="食べる")
 
 
 def test_quick_translate_reuses_previous_result_when_triggered_twice(app, monkeypatch, tmp_path):
@@ -512,6 +520,240 @@ def test_quick_translate_and_send_to_main_ignore_ocr_only_mode_and_persist_chang
     finally:
         if ctrl.quick_translate_popup is not None:
             ctrl.quick_translate_popup.close()
+        ctrl.ocr._closed = True
+        ctrl.deleteLater()
+        app.processEvents()
+
+
+def test_quick_translate_popup_wrap_text_toggle_and_persistence(app, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    settings = SettingsManager()
+    stub = _StubBackend("translators-google", "G")
+    ctrl = SimpleNamespace(
+        settings=settings,
+        _backends={"translators-google": stub},
+        active_backend_name=lambda: "translators-google",
+        available_backend_names=lambda: ["translators-google"],
+        normalize_backend_language_code=lambda _e, code: code,
+        main_window=None,
+        capture_window=None,
+        history_window=None,
+        _last_translated_text="",
+    )
+
+    popup = QuickTranslatePopup(ctrl)
+    try:
+        assert settings.get("quick_translate_wrap_text", True) is True
+        assert popup.btn_wrap.isChecked() is True
+        assert popup.lbl_result.wordWrap() is True
+        assert popup.lbl_original.wordWrap() is True
+        assert popup._scroll.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+
+        popup.btn_wrap.click()
+        app.processEvents()
+        assert popup.btn_wrap.isChecked() is False
+        assert popup.lbl_result.wordWrap() is False
+        assert popup.lbl_original.wordWrap() is False
+        assert popup._scroll.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        assert settings.get("quick_translate_wrap_text") is False
+
+        popup2 = QuickTranslatePopup(ctrl)
+        try:
+            assert popup2.btn_wrap.isChecked() is False
+            assert popup2.lbl_result.wordWrap() is False
+            assert popup2._scroll.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        finally:
+            popup2.close()
+            popup2.deleteLater()
+    finally:
+        popup.close()
+        popup.deleteLater()
+        app.processEvents()
+
+
+def test_send_selection_to_dictionary_detects_language_and_handles_empty(app, monkeypatch, tmp_path):
+    from screen_translate.ui.controller import AppController
+    from screen_translate.ui.ocr_controller import OCRController
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
+    monkeypatch.setattr("screen_translate.ui.controller.play_action_sound", lambda *_a, **_kw: None)
+
+    settings = SettingsManager()
+    settings.set("sourceLang", "en")
+    ctrl = AppController(settings)
+    try:
+        lookups: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            ctrl,
+            "lookup_dictionary_word",
+            lambda word, language="auto", anchor_pos=None: lookups.append((word, language)) or True,
+        )
+
+        assert ctrl.send_selection_to_dictionary(text="おはようございます", anchor_pos=QPoint(100, 100)) is True
+        assert ctrl.send_selection_to_dictionary(text="안녕하세요", anchor_pos=QPoint(100, 100)) is True
+        assert ctrl.send_selection_to_dictionary(text="привет", anchor_pos=QPoint(100, 100)) is True
+        assert ctrl.send_selection_to_dictionary(text="hello", anchor_pos=QPoint(100, 100)) is True
+        assert ctrl.send_selection_to_dictionary(
+            text="漢字",
+            anchor_pos=QPoint(100, 100),
+            task_context={"override_languages": True, "source_lang": "zh-CN"},
+        ) is True
+
+        assert lookups == [
+            ("おはようございます", "ja"),
+            ("안녕하세요", "ko"),
+            ("привет", "ru"),
+            ("hello", "auto"),
+            ("漢字", "zh"),
+        ]
+
+        # Empty selection opens DictionaryPopup with a clean hint message
+        assert ctrl.send_selection_to_dictionary(text="   ", anchor_pos=QPoint(100, 100)) is True
+        app.processEvents()
+        assert ctrl.dictionary_popup is not None
+        assert ctrl.dictionary_popup.lbl_subtitle.text() == "No Selection"
+        assert ctrl.dictionary_popup.isVisible() is True
+    finally:
+        if ctrl.dictionary_popup is not None:
+            ctrl.dictionary_popup.close()
+        ctrl.ocr._closed = True
+        ctrl.deleteLater()
+        app.processEvents()
+
+
+def test_selection_grabber_cancel_and_empty_clipboard_restore(app):
+    from PyQt6.QtTest import QTest
+
+    clipboard = QApplication.clipboard()
+    assert clipboard is not None
+
+    # 1. Empty initial clipboard must be cleared (not left polluted with grabbed text)
+    clipboard.clear(QClipboard.Mode.Clipboard)
+    grabbed_empty_prev: list[str] = []
+    grabber1 = SelectionGrabber(
+        copy_trigger=lambda: clipboard.setText("dict word", QClipboard.Mode.Clipboard),
+        poll_interval_ms=10,
+        timeout_ms=200,
+    )
+    grabber1.captured.connect(grabbed_empty_prev.append)
+    grabber1.grab()
+    for _ in range(30):
+        app.processEvents()
+        if grabbed_empty_prev:
+            break
+        QTest.qWait(15)
+    assert grabbed_empty_prev == ["dict word"]
+    assert clipboard.text(QClipboard.Mode.Clipboard) == ""
+
+    # 2. Cancelling an active grabber prevents captured emission and preserves original clipboard
+    clipboard.setText("original clip", QClipboard.Mode.Clipboard)
+    cancelled_out: list[str] = []
+    second_out: list[str] = []
+    grabber2 = SelectionGrabber(
+        copy_trigger=lambda: None,
+        poll_interval_ms=20,
+        timeout_ms=300,
+    )
+    grabber2.captured.connect(cancelled_out.append)
+    grabber2.grab()
+    saved_prev = grabber2.cancel()
+    assert saved_prev == "original clip"
+
+    grabber3 = SelectionGrabber(
+        copy_trigger=lambda: clipboard.setText("new selection", QClipboard.Mode.Clipboard),
+        poll_interval_ms=10,
+        timeout_ms=200,
+        initial_previous_clipboard=saved_prev,
+    )
+    grabber3.captured.connect(second_out.append)
+    grabber3.grab()
+    for _ in range(30):
+        app.processEvents()
+        if second_out:
+            break
+        QTest.qWait(15)
+    assert cancelled_out == []
+    assert second_out == ["new selection"]
+    assert clipboard.text(QClipboard.Mode.Clipboard) == "original clip"
+
+
+def test_quick_translate_and_dictionary_popup_hide_sibling_and_avoid_stale_text(
+    app, monkeypatch, tmp_path
+):
+    from PyQt6.QtTest import QTest
+
+    from screen_translate.ui.controller import AppController
+    from screen_translate.ui.ocr_controller import OCRController
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
+    monkeypatch.setattr("screen_translate.ui.controller.play_action_sound", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        "screen_translate.ui.windows.dictionary_popup.lookup_dictionary",
+        lambda *_a, **_kw: [],
+    )
+
+    settings = SettingsManager()
+    settings.set("sourceLang", "en")
+    settings.set("targetLang", "es")
+    settings.set("save_history", False)
+
+    ctrl = AppController(settings)
+    google = _StubBackend("translators-google", prefix="G")
+    ctrl._backends = {"translators-google": google}
+    ctrl.set_active_backend("translators-google")
+    ctrl.normalize_backend_language_code = lambda _e, code: code  # type: ignore[method-assign]
+
+    try:
+        # Step 1: Open dictionary popup with an earlier word
+        assert ctrl.send_selection_to_dictionary(text="dictword", anchor_pos=QPoint(100, 100)) is True
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        assert ctrl.dictionary_popup is not None and ctrl.dictionary_popup.isVisible()
+
+        # Step 2: Trigger quick_translate_selection -> must hide dictionary_popup before grabbing
+        dict_visible_at_grab: list[bool] = []
+
+        def _grab_for_translate(callback) -> None:
+            assert ctrl.dictionary_popup is not None
+            dict_visible_at_grab.append(ctrl.dictionary_popup.isVisible())
+            callback("fresh_translate")
+
+        ctrl._grab_selected_text_async = _grab_for_translate  # type: ignore[method-assign]
+        ctrl.quick_translate_selection(anchor_pos=QPoint(120, 120))
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        QTest.qWait(20)
+        app.processEvents()
+
+        assert dict_visible_at_grab == [False]
+        assert not ctrl.dictionary_popup.isVisible()
+        assert ctrl.quick_translate_popup is not None and ctrl.quick_translate_popup.isVisible()
+        assert ctrl.quick_translate_popup.lbl_result.text() == "G[en->es]: fresh_translate"
+
+        # Step 3: Trigger send_selection_to_dictionary -> must hide quick_translate_popup before grabbing
+        qt_visible_at_grab: list[bool] = []
+
+        def _grab_for_dict(callback) -> None:
+            assert ctrl.quick_translate_popup is not None
+            qt_visible_at_grab.append(ctrl.quick_translate_popup.isVisible())
+            callback("fresh_dict")
+
+        ctrl._grab_selected_text_async = _grab_for_dict  # type: ignore[method-assign]
+        ctrl.send_selection_to_dictionary(anchor_pos=QPoint(140, 140))
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+
+        assert qt_visible_at_grab == [False]
+        assert not ctrl.quick_translate_popup.isVisible()
+        assert ctrl.dictionary_popup.isVisible()
+        assert ctrl.dictionary_popup._current_word == "fresh_dict"
+    finally:
+        if ctrl.quick_translate_popup is not None:
+            ctrl.quick_translate_popup.close()
+        if ctrl.dictionary_popup is not None:
+            ctrl.dictionary_popup.close()
         ctrl.ocr._closed = True
         ctrl.deleteLater()
         app.processEvents()
