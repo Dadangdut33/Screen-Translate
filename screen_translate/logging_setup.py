@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import sys
+from datetime import timedelta
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -24,6 +25,8 @@ _THIRD_PARTY_LOGGERS = (
 )
 
 _current_level_no: int = logging.INFO
+_file_sink_id: int | None = None
+LOG_FILE_TEMPLATE = "screen_translate_{time:YYYY-MM-DD}.log"
 
 
 class _InterceptHandler(logging.Handler):
@@ -47,18 +50,18 @@ class _InterceptHandler(logging.Handler):
         ).log(level, record.getMessage())
 
 
-def get_log_dir() -> Path:
+def get_log_dir(custom_directory: str | None = None) -> Path:
     """Return the directory containing application log files."""
-    from platformdirs import user_config_dir
+    from screen_translate.config.settings import resolve_log_directory
 
-    log_dir = Path(user_config_dir("screen-translate", "Dadangdut33")) / "logs"
+    log_dir = resolve_log_directory(custom_directory)
     log_dir.mkdir(parents=True, exist_ok=True)
     return log_dir
 
 
-def get_log_path() -> Path:
-    """Return the path to the application log file."""
-    return get_log_dir() / "screen_translate.log"
+def get_log_path(custom_directory: str | None = None) -> Path:
+    """Return the dated log-file path template for Screen Translate."""
+    return get_log_dir(custom_directory) / LOG_FILE_TEMPLATE
 
 
 def level_filter(record: Any) -> bool:
@@ -73,17 +76,54 @@ def set_suppress_third_party(enabled: bool) -> None:
         logging.getLogger(logger_name).setLevel(target_level)
 
 
+def reconfigure_file_logging(
+    *,
+    keep_log: bool,
+    max_log_rotation: int = 5,
+    log_directory: str | None = None,
+) -> Path | None:
+    """Update the rotating file sink without touching console or UI log sinks."""
+    global _file_sink_id
+    if _file_sink_id is not None:
+        try:
+            logger.remove(_file_sink_id)
+        except ValueError:
+            pass
+        _file_sink_id = None
+
+    if not keep_log:
+        return None
+
+    path = get_log_path() if log_directory is None else get_log_path(log_directory)
+    _file_sink_id = logger.add(
+        str(path),
+        level="DEBUG",
+        filter=level_filter,
+        format=_loguru_format(),
+        rotation="00:00",
+        retention=timedelta(days=max(1, max_log_rotation)),
+        encoding="utf-8",
+        enqueue=True,
+        backtrace=False,
+        diagnose=False,
+    )
+    return path
+
+
 def setup_logging(
     level: str = "INFO",
     keep_log: bool = False,
     suppress_third_party: bool = True,
     max_log_rotation: int = 5,
+    log_directory: str | None = None,
 ) -> None:
     """Initialise application logging through loguru."""
+    global _file_sink_id
     logger.configure(extra={"logger_name": "screen_translate"})
     _configure_stdlib_intercept()
     set_log_level(level)
     logger.remove()
+    _file_sink_id = None
     stream = sys.stdout if sys.stdout is not None else sys.stderr
     if stream is not None:
         logger.add(
@@ -96,19 +136,11 @@ def setup_logging(
             diagnose=False,
         )
 
-    if keep_log:
-        logger.add(
-            str(get_log_path()),
-            level="DEBUG",
-            filter=level_filter,
-            format=_loguru_format(),
-            rotation="00:00",
-            retention=max(1, max_log_rotation),
-            encoding="utf-8",
-            enqueue=True,
-            backtrace=False,
-            diagnose=False,
-        )
+    reconfigure_file_logging(
+        keep_log=keep_log,
+        max_log_rotation=max_log_rotation,
+        log_directory=log_directory,
+    )
 
     set_suppress_third_party(suppress_third_party)
 
@@ -155,6 +187,7 @@ __all__ = [
     "get_log_path",
     "level_filter",
     "logger",
+    "reconfigure_file_logging",
     "set_log_level",
     "set_suppress_third_party",
     "setup_logging",

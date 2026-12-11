@@ -134,11 +134,13 @@ def main() -> None:
         settings.get("suppress_third_party_loggers", True)
     )
     max_log_rotation_days: int = int(settings.get("max_log_rotation_days", 5))
+    log_directory: str | None = str(settings.get("log_directory", "") or "").strip() or None
     setup_logging(
         level=log_level,
         keep_log=keep_log,
         suppress_third_party=suppress_third_party_loggers,
         max_log_rotation=max_log_rotation_days,
+        log_directory=log_directory,
     )
     _apply_theme(app, settings)
 

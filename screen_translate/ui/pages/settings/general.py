@@ -12,6 +12,7 @@ from qfluentwidgets import InfoBar, InfoBarPosition, LineEdit, PushButton
 
 from screen_translate.config.settings import (
     DEFAULT_SETTINGS_DIR,
+    resolve_log_directory,
     resolve_saved_images_directory,
     resolve_settings_directory,
 )
@@ -26,7 +27,11 @@ from screen_translate.core.os_integration import (
     remove_desktop_entry,
     set_run_at_startup,
 )
-from screen_translate.logging_setup import set_log_level, set_suppress_third_party
+from screen_translate.logging_setup import (
+    reconfigure_file_logging,
+    set_log_level,
+    set_suppress_third_party,
+)
 from screen_translate.ui.pages.settings.translation_sections.shared import (
     confirm_directory_move,
     directory_has_content,
@@ -360,6 +365,8 @@ def build_general_page(dialog: Any) -> QWidget:
         grp_storage,
     )
 
+    _storage_refresh_hooks: list[Any] = []
+
     def _refresh_storage_ui() -> None:
         cur_settings_dir = resolve_settings_directory()
         is_default_settings = paths_equivalent(cur_settings_dir, DEFAULT_SETTINGS_DIR)
@@ -387,6 +394,8 @@ def build_general_page(dialog: Any) -> QWidget:
         gallery = getattr(dialog.controller, "ocr_images_page", None)
         if gallery is not None and hasattr(gallery, "refresh_gallery"):
             gallery.refresh_gallery()
+        for hook in _storage_refresh_hooks:
+            hook()
 
     def _apply_settings_dir_change(raw_value: str) -> None:
         cleaned = raw_value.strip()
@@ -569,6 +578,18 @@ def build_general_page(dialog: Any) -> QWidget:
     )
     vl.addWidget(grp_text)
 
+    def _apply_log_file_settings() -> None:
+        custom_dir = str(dialog.s.get("log_directory", "") or "").strip() or None
+        reconfigure_file_logging(
+            keep_log=bool(dialog.s.get("keep_log", True)),
+            max_log_rotation=int(dialog.s.get("max_log_rotation_days", 5)),
+            log_directory=custom_dir,
+        )
+
+    def _on_keep_log_changed(value: bool) -> None:
+        dialog.s.set("keep_log", value)
+        _apply_log_file_settings()
+
     def _on_suppress_third_party_changed(value: bool) -> None:
         dialog.s.set("suppress_third_party_loggers", value)
         set_suppress_third_party(bool(value))
@@ -581,21 +602,99 @@ def build_general_page(dialog: Any) -> QWidget:
             log_win.sync_level_from_settings()
 
     grp_logging = SettingsCardGroup("Logging", w)
+    ed_log_dir = LineEdit(grp_logging)
+    ed_log_dir.setObjectName("log_directory_edit")
+    ed_log_dir.setMinimumWidth(220)
+    btn_browse_log = PushButton("Browse…", grp_logging)
+    btn_open_log = PushButton("Open", grp_logging)
+    btn_open_log.setObjectName("btn_open_log_folder")
+    btn_reset_log = PushButton("Reset", grp_logging)
+
+    log_dir_card = WidgetSettingCard(
+        load_qta_icon("mdi6.folder-text-outline"),
+        "Log directory",
+        "",
+        make_row_widget(ed_log_dir, btn_browse_log, btn_open_log, btn_reset_log),
+        grp_logging,
+    )
+
+    def _refresh_log_dir_ui() -> None:
+        cur_settings_dir = resolve_settings_directory()
+        custom_log_dir = str(dialog.s.get("log_directory", "") or "").strip()
+        resolved_log_dir = resolve_log_directory(custom_log_dir)
+        ed_log_dir.blockSignals(True)
+        ed_log_dir.setText(custom_log_dir)
+        ed_log_dir.setPlaceholderText(f"Follows settings directory ({cur_settings_dir / 'logs'})")
+        ed_log_dir.blockSignals(False)
+        log_dir_card.setContent(
+            f"Current: {resolved_log_dir}"
+            + ("" if custom_log_dir else " (follows settings directory)")
+        )
+        btn_reset_log.setEnabled(bool(custom_log_dir))
+
+    def _apply_log_dir_change(raw_value: str) -> None:
+        cleaned = raw_value.strip()
+        old_dir = resolve_log_directory()
+        new_dir = Path(cleaned).expanduser() if cleaned else (resolve_settings_directory() / "logs")
+        if paths_equivalent(old_dir, new_dir):
+            dialog.s.set("log_directory", cleaned)
+            _refresh_log_dir_ui()
+            return
+        try:
+            new_dir.mkdir(parents=True, exist_ok=True)
+            dialog.s.set("log_directory", cleaned)
+            _apply_log_file_settings()
+            _refresh_log_dir_ui()
+            InfoBar.success(
+                "Log directory updated",
+                f"Log files will be written to:\n{resolve_log_directory()}",
+                parent=w.window(),
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=3000,
+            )
+        except Exception as exc:
+            _refresh_log_dir_ui()
+            InfoBar.error(
+                "Could not update log directory",
+                str(exc),
+                parent=w.window(),
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=4000,
+            )
+
+    def _browse_log_dir() -> None:
+        chosen = QFileDialog.getExistingDirectory(
+            w, "Choose Log Directory", str(resolve_log_directory())
+        )
+        if chosen:
+            _apply_log_dir_change(chosen)
+
+    ed_log_dir.editingFinished.connect(lambda: _apply_log_dir_change(ed_log_dir.text()))
+    btn_browse_log.clicked.connect(_browse_log_dir)
+    btn_open_log.clicked.connect(lambda: _open_folder(resolve_log_directory()))
+    btn_reset_log.clicked.connect(lambda: _apply_log_dir_change(""))
+    _storage_refresh_hooks.append(_refresh_log_dir_ui)
+    _refresh_log_dir_ui()
+
+    sb_log_rotation = bind_spin("max_log_rotation_days", dialog.s, 1, 365)
+    sb_log_rotation.valueChanged.connect(lambda _v: _apply_log_file_settings())
+
     grp_logging.addSettingCards(
         [
             make_switch_setting_card(
                 icon=load_qta_icon("mdi6.file-document-outline"),
                 title="Write log file to disk",
                 content="Store runtime logs so issues are easier to inspect later.",
-                checked=bool(dialog.s.get("keep_log", False)),
-                on_changed=lambda value: dialog.s.set("keep_log", value),
+                checked=bool(dialog.s.get("keep_log", True)),
+                on_changed=_on_keep_log_changed,
                 parent=grp_logging,
             ),
+            log_dir_card,
             make_switch_setting_card(
                 icon=load_qta_icon("mdi6.filter-minus-outline"),
                 title="Suppress third-party loggers",
                 content="Reduce noisy logs from external libraries.",
-                checked=bool(dialog.s.get("suppress_third_party_loggers", False)),
+                checked=bool(dialog.s.get("suppress_third_party_loggers", True)),
                 on_changed=_on_suppress_third_party_changed,
                 parent=grp_logging,
             ),
@@ -615,7 +714,7 @@ def build_general_page(dialog: Any) -> QWidget:
                 load_qta_icon("mdi6.calendar-clock"),
                 "Log rotation days",
                 "Automatically remove old log files after this many days.",
-                bind_spin("max_log_rotation_days", dialog.s, 1, 365),
+                sb_log_rotation,
                 grp_logging,
             ),
         ]

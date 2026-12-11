@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import qtawesome as qta
 from PyQt6.QtCore import QEvent, QSize, Qt, QTimer
-from PyQt6.QtGui import QBrush, QColor, QIcon, QPainter, QPalette
+from PyQt6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPalette
 from PyQt6.QtWidgets import (
     QFormLayout,
     QGroupBox,
@@ -20,7 +20,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import ListWidget, isDarkTheme
+from qfluentwidgets import CaptionLabel, ListWidget, TransparentToolButton, isDarkTheme
 from qfluentwidgets.components.widgets.list_view import ListItemDelegate
 
 from screen_translate.ui.pages.settings import (
@@ -54,10 +54,41 @@ logger = logging.getLogger(__name__)
 
 
 class _SettingsNavDelegate(ListItemDelegate):
-    """Centers the icon mathematically inside the item rect when in compact icon-only mode."""
+    """Draws compact icon-only items and muted category headers in the settings sidebar."""
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: object) -> None:
         text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")  # type: ignore[attr-defined]
+        if bool(index.data(_NAV_CATEGORY_ROLE)):  # type: ignore[attr-defined]
+            row = int(index.row())  # type: ignore[attr-defined]
+            rect = option.rect
+            dark = isDarkTheme()
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            if text:
+                if row > 0:
+                    sep_color = QColor(255, 255, 255, 20) if dark else QColor(0, 0, 0, 20)
+                    painter.fillRect(rect.left() + 10, rect.top() + 5, max(0, rect.width() - 20), 1, sep_color)
+                label_color = QColor(255, 255, 255, 118) if dark else QColor(0, 0, 0, 128)
+                painter.setPen(label_color)
+                font = QFont(painter.font())
+                font.setPixelSize(10)
+                font.setWeight(QFont.Weight.DemiBold)
+                painter.setFont(font)
+                text_rect = rect.adjusted(10, 8 if row > 0 else 2, -8, -2)
+                painter.drawText(
+                    text_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    text.upper(),
+                )
+            elif row > 0:
+                sep_color = QColor(255, 255, 255, 32) if dark else QColor(0, 0, 0, 28)
+                line_w = min(24, max(8, rect.width() - 16))
+                lx = rect.x() + (rect.width() - line_w) // 2
+                ly = rect.y() + rect.height() // 2
+                painter.fillRect(lx, ly, line_w, 1, sep_color)
+            painter.restore()
+            return
+
         if text:
             super().paint(painter, option, index)  # type: ignore[arg-type]
             return
@@ -76,7 +107,6 @@ class _SettingsNavDelegate(ListItemDelegate):
         row = index.row()  # type: ignore[attr-defined]
         is_hover = self.hoverRow == row
         is_pressed = self.pressedRow == row
-        from qfluentwidgets import isDarkTheme
 
         c = 255 if isDarkTheme() else 0
         if row not in self.selectedRows:
@@ -98,6 +128,19 @@ class _SettingsNavDelegate(ListItemDelegate):
             painter.drawPixmap(ix, iy, pm)
         painter.restore()
 
+
+_NAV_CATEGORY_ROLE = Qt.ItemDataRole.UserRole + 1
+_NAV_PAGE_INDEX_ROLE = Qt.ItemDataRole.UserRole + 2
+_NAV_CATEGORY_TITLE_ROLE = Qt.ItemDataRole.UserRole + 3
+
+_SETTINGS_NAV_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Core", ("General", "Appearance", "Sound")),
+    ("Capture & OCR", ("Capture", "OCR", "OCR Key Override")),
+    ("Translation & Lookup", ("Translation", "Dictionary")),
+    ("Network", ("Proxy",)),
+    ("Shortcuts & Menus", ("Hotkeys", "Quick Menu")),
+    ("Data & Diagnostics", ("Backup & Import", "Monitor Debug")),
+)
 
 _SETTINGS_NAV_ICONS: dict[str, str] = {
     "General": "mdi6.cog-outline",
@@ -149,6 +192,9 @@ class SettingsPage(QWidget):
         self.controller = controller
         self.s = controller.settings
         self._nav_panel: QWidget | None = None
+        self._nav_header_layout: QHBoxLayout | None = None
+        self._nav_header_label: CaptionLabel | None = None
+        self._btn_toggle_nav: TransparentToolButton | None = None
         self._nav_list: ListWidget | None = None
         self._nav_icon_cache: dict[tuple[str, str], QIcon] = {}
         self._nav_refresh_timer = QTimer(self)
@@ -158,7 +204,11 @@ class SettingsPage(QWidget):
         self._nav_resize_timer.setSingleShot(True)
         self._nav_resize_timer.timeout.connect(self._update_responsive_nav)
         self._watched_window: QWidget | None = None
-        self._nav_compact: bool = False
+        raw_mode = str(self.s.get("settings_sidebar_mode", "auto") or "auto").strip().lower()
+        self._nav_sidebar_mode: str = "collapsed" if raw_mode == "collapsed" else "auto"
+        self._nav_manual_override: bool | None = None
+        self._nav_last_auto_compact: bool | None = None
+        self._nav_compact: bool = self._nav_sidebar_mode == "collapsed"
         self._lazy_page_builders: dict[int, Callable[[], QWidget]] = {}
         self._lazy_page_labels: dict[int, str] = {}
 
@@ -175,7 +225,9 @@ class SettingsPage(QWidget):
             return
         for row in range(self._nav_list.count()):
             item = self._nav_list.item(row)
-            if item is not None and (item.data(Qt.ItemDataRole.UserRole) == label or item.text() == label):
+            if item is None or bool(item.data(_NAV_CATEGORY_ROLE)):
+                continue
+            if item.data(Qt.ItemDataRole.UserRole) == label or item.text() == label:
                 self._nav_list.setCurrentRow(row)
                 break
 
@@ -201,10 +253,26 @@ class SettingsPage(QWidget):
 
         self._nav_panel = QWidget()
         self._nav_panel.setObjectName("SettingsNavPanel")
-        self._nav_panel.setFixedWidth(220)
+        self._nav_panel.setFixedWidth(210)
         nav_layout = QVBoxLayout(self._nav_panel)
         nav_layout.setContentsMargins(6, 8, 6, 8)
         nav_layout.setSpacing(4)
+
+        self._nav_header_layout = QHBoxLayout()
+        self._nav_header_layout.setContentsMargins(6, 0, 2, 2)
+        self._nav_header_layout.setSpacing(4)
+        self._nav_header_label = CaptionLabel("Settings", self._nav_panel)
+        self._nav_header_label.setObjectName("SettingsNavHeaderLabel")
+        self._btn_toggle_nav = TransparentToolButton(self._nav_panel)
+        self._btn_toggle_nav.setObjectName("btn_toggle_settings_nav")
+        self._btn_toggle_nav.setFixedSize(32, 32)
+        self._btn_toggle_nav.setIconSize(QSize(16, 16))
+        self._btn_toggle_nav.clicked.connect(self._toggle_nav_collapsed)
+        self._nav_header_layout.addWidget(self._nav_header_label, 1)
+        self._nav_header_layout.addWidget(
+            self._btn_toggle_nav, 0, Qt.AlignmentFlag.AlignRight
+        )
+        nav_layout.addLayout(self._nav_header_layout)
 
         self._pages = CurrentPageStackedWidget()
         self._pages.setContentsMargins(0, 0, 0, 0)
@@ -216,45 +284,59 @@ class SettingsPage(QWidget):
         self._nav_list.setIconSize(QSize(18, 18))
         self._nav_list.setSpacing(2)
         self._nav_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._nav_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._nav_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self._nav_list.setItemDelegate(_SettingsNavDelegate(self._nav_list))
         self._nav_list.setObjectName("SettingsNavList")
         nav_layout.addWidget(self._nav_list, 1)
 
-        pages: list[tuple[str, QWidget | Callable[[], QWidget]]] = [
-            ("General", build_general_page(self)),
-            ("Capture", lambda: build_capture_page(self)),
-            ("OCR", lambda: build_ocr_page(self)),
-            ("OCR Key Override", build_ocr_overrides_page(self)),
-            ("Translation", lambda: build_translation_page(self)),
-            ("Proxy", lambda: build_proxy_page(self)),
-            ("Dictionary", build_dictionary_page(self)),
-            ("Hotkeys", lambda: build_hotkeys_page(self)),
-            ("Quick Menu", lambda: build_snip_menu_page(self)),
-            ("Sound", lambda: build_sound_page(self)),
-            ("Appearance", lambda: build_appearance_page(self)),
-            ("Backup & Import", lambda: build_backup_page(self)),
-            ("Monitor Debug", lambda: build_monitor_debug_page(self)),
-        ]
+        page_builders: dict[str, QWidget | Callable[[], QWidget]] = {
+            "General": build_general_page(self),
+            "Capture": lambda: build_capture_page(self),
+            "OCR": lambda: build_ocr_page(self),
+            "OCR Key Override": build_ocr_overrides_page(self),
+            "Translation": lambda: build_translation_page(self),
+            "Proxy": lambda: build_proxy_page(self),
+            "Dictionary": build_dictionary_page(self),
+            "Hotkeys": lambda: build_hotkeys_page(self),
+            "Quick Menu": lambda: build_snip_menu_page(self),
+            "Sound": lambda: build_sound_page(self),
+            "Appearance": lambda: build_appearance_page(self),
+            "Backup & Import": lambda: build_backup_page(self),
+            "Monitor Debug": lambda: build_monitor_debug_page(self),
+        }
 
-        for label, page_or_builder in pages:
-            if callable(page_or_builder):
-                page = self._create_lazy_placeholder_page(label)
-                page_index = self._pages.count()
-                self._lazy_page_builders[page_index] = page_or_builder
-                self._lazy_page_labels[page_index] = label
-            else:
-                page = page_or_builder
-                self._prepare_settings_subpage(page)
-            item = QListWidgetItem(self._nav_icon(label), label)
-            item.setToolTip(label)
-            item.setData(Qt.ItemDataRole.UserRole, label)
-            item.setSizeHint(QSize(0, 40))
-            self._nav_list.addItem(item)
-            self._pages.addWidget(page)
+        for cat_idx, (category_title, labels) in enumerate(_SETTINGS_NAV_GROUPS):
+            cat_item = QListWidgetItem(category_title)
+            cat_item.setFlags(Qt.ItemFlag.NoItemFlags)
+            cat_item.setData(Qt.ItemDataRole.UserRole, "")
+            cat_item.setData(_NAV_CATEGORY_ROLE, True)
+            cat_item.setData(_NAV_PAGE_INDEX_ROLE, -1)
+            cat_item.setData(_NAV_CATEGORY_TITLE_ROLE, category_title)
+            cat_item.setSizeHint(QSize(0, 28 if cat_idx > 0 else 22))
+            self._nav_list.addItem(cat_item)
+
+            for label in labels:
+                page_or_builder = page_builders[label]
+                if callable(page_or_builder):
+                    page = self._create_lazy_placeholder_page(label)
+                    page_index = self._pages.count()
+                    self._lazy_page_builders[page_index] = page_or_builder
+                    self._lazy_page_labels[page_index] = label
+                else:
+                    page = page_or_builder
+                    self._prepare_settings_subpage(page)
+                    page_index = self._pages.count()
+                self._pages.addWidget(page)
+                item = QListWidgetItem(self._nav_icon(label), label)
+                item.setToolTip(label)
+                item.setData(Qt.ItemDataRole.UserRole, label)
+                item.setData(_NAV_CATEGORY_ROLE, False)
+                item.setData(_NAV_PAGE_INDEX_ROLE, page_index)
+                item.setSizeHint(QSize(0, 38))
+                self._nav_list.addItem(item)
 
         self._nav_list.currentRowChanged.connect(self._on_nav_row_changed)
-        self._nav_list.setCurrentRow(0)
+        self.open_page("General")
         self._schedule_nav_style_refresh()
 
         content_row.addWidget(self._nav_panel)
@@ -292,23 +374,54 @@ class SettingsPage(QWidget):
             return max(0, win_w - 56)
         return self.width()
 
+    def _toggle_nav_collapsed(self) -> None:
+        """Toggle the settings sidebar between collapsed and expanded modes on demand."""
+        new_compact = not self._nav_compact
+        self._nav_manual_override = new_compact
+        w = self._effective_container_width()
+        if not self.isVisible() or w <= 0 or w >= 820:
+            self._nav_sidebar_mode = "collapsed" if new_compact else "auto"
+            self.s.set("settings_sidebar_mode", self._nav_sidebar_mode)
+        self._update_responsive_nav()
+
+    def _update_nav_toggle_button(self) -> None:
+        if self._nav_header_label is not None:
+            self._nav_header_label.setVisible(not self._nav_compact)
+        if self._nav_header_layout is not None:
+            if self._nav_compact:
+                self._nav_header_layout.setContentsMargins(6, 0, 6, 2)
+            else:
+                self._nav_header_layout.setContentsMargins(6, 0, 2, 2)
+        if self._btn_toggle_nav is not None:
+            self._btn_toggle_nav.setIcon(
+                load_qta_icon("mdi6.menu" if self._nav_compact else "mdi6.menu-open")
+            )
+            self._btn_toggle_nav.setToolTip(
+                "Expand settings sidebar" if self._nav_compact else "Collapse settings sidebar"
+            )
+
     def _update_responsive_nav(self) -> None:
-        """Shrink the settings sidebar to icon-only on narrow windows so content has more room."""
+        """Apply manual collapse override or auto-shrink the settings sidebar on narrow windows."""
         if self._nav_panel is None or self._nav_list is None:
             return
         w = self._effective_container_width()
-        if not self.isVisible() or w <= 0:
-            target_w = 200
-            compact = False
-        elif w < 820:
-            target_w = 56
+        auto_compact = bool(self.isVisible() and w > 0 and w < 820)
+        if self._nav_last_auto_compact is not None and auto_compact != self._nav_last_auto_compact:
+            self._nav_manual_override = None
+        self._nav_last_auto_compact = auto_compact
+
+        if self._nav_manual_override is not None:
+            compact = self._nav_manual_override
+            target_w = 56 if compact else (176 if (self.isVisible() and 0 < w < 960) else 210)
+        elif auto_compact or self._nav_sidebar_mode == "collapsed":
             compact = True
-        elif w < 960:
-            target_w = 166
+            target_w = 56
+        elif self.isVisible() and 0 < w < 960:
             compact = False
+            target_w = 176
         else:
-            target_w = 200
             compact = False
+            target_w = 210
 
         compact_changed = compact != self._nav_compact
         self._nav_compact = compact
@@ -317,9 +430,19 @@ class SettingsPage(QWidget):
             nav_layout.setContentsMargins(6, 8, 6, 8)
         if self._nav_panel.width() != target_w:
             self._nav_panel.setFixedWidth(target_w)
+        self._update_nav_toggle_button()
         for row in range(self._nav_list.count()):
             item = self._nav_list.item(row)
             if item is None:
+                continue
+            if bool(item.data(_NAV_CATEGORY_ROLE)):
+                cat_title = str(item.data(_NAV_CATEGORY_TITLE_ROLE) or "")
+                desired_cat = "" if compact else cat_title
+                if item.text() != desired_cat:
+                    item.setText(desired_cat)
+                desired_h = (12 if row > 0 else 4) if compact else (28 if row > 0 else 22)
+                if item.sizeHint().height() != desired_h:
+                    item.setSizeHint(QSize(0, desired_h))
                 continue
             label = str(item.data(Qt.ItemDataRole.UserRole) or item.text())
             desired = "" if compact else label
@@ -363,9 +486,10 @@ class SettingsPage(QWidget):
 
         for row in range(self._nav_list.count()):
             item = self._nav_list.item(row)
-            if item is not None:
+            if item is not None and not bool(item.data(_NAV_CATEGORY_ROLE)):
                 label = str(item.data(Qt.ItemDataRole.UserRole) or item.text())
                 item.setIcon(self._nav_icon(label))
+        self._update_nav_toggle_button()
 
         nav_palette = self._nav_list.palette()
         nav_palette.setColor(QPalette.ColorRole.Text, text_color)
@@ -427,7 +551,7 @@ class SettingsPage(QWidget):
         current_row = self._nav_list.currentRow()
         for row in range(self._nav_list.count()):
             item = self._nav_list.item(row)
-            if item is None:
+            if item is None or bool(item.data(_NAV_CATEGORY_ROLE)):
                 continue
             item.setForeground(
                 QBrush(active_text if row == current_row else text_color)
@@ -474,13 +598,22 @@ class SettingsPage(QWidget):
 
     def _on_nav_row_changed(self, row: int) -> None:
         """Switch page and lazily build expensive sections on first open."""
-        if row < 0:
+        if row < 0 or self._nav_list is None:
             return
-        self._ensure_page_built(row)
-        self._pages.setCurrentIndex(row)
+        item = self._nav_list.item(row)
+        if item is None or bool(item.data(_NAV_CATEGORY_ROLE)):
+            return
+        raw_page_idx = item.data(_NAV_PAGE_INDEX_ROLE)
+        if raw_page_idx is None:
+            return
+        page_index = int(raw_page_idx)
+        if page_index < 0:
+            return
+        self._ensure_page_built(page_index)
+        self._pages.setCurrentIndex(page_index)
         self._sync_nav_item_colors()
         self._sync_scroll_geometry()
-        if row == 3 and hasattr(self, "_override_loader"):
+        if item.data(Qt.ItemDataRole.UserRole) == "OCR Key Override" and hasattr(self, "_override_loader"):
             self._override_loader.refresh_if_dirty()
 
     def _sync_scroll_geometry(self) -> None:

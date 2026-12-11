@@ -19,6 +19,7 @@ SETTINGS_LOCATION_FILE: Path = DEFAULT_SETTINGS_DIR / "settings_location.json"
 
 SETTINGS_PATH: str = _DEFAULT_SETTINGS_PATH
 _SAVED_IMAGES_CUSTOM_DIR: str = ""
+_LOG_CUSTOM_DIR: str = ""
 
 
 def _read_custom_settings_dir() -> Path | None:
@@ -85,6 +86,20 @@ def resolve_saved_images_directory(custom_directory: str | None = None) -> Path:
         return Path(raw).expanduser()
     return resolve_settings_directory() / "captured"
 
+
+def set_log_directory_override(directory: str) -> None:
+    """Update the in-process cached custom log directory."""
+    global _LOG_CUSTOM_DIR
+    _LOG_CUSTOM_DIR = str(directory or "").strip()
+
+
+def resolve_log_directory(custom_directory: str | None = None) -> Path:
+    """Return the directory for application log files (defaults to ``<settings_dir>/logs``)."""
+    raw = _LOG_CUSTOM_DIR if custom_directory is None else str(custom_directory).strip()
+    if raw:
+        return Path(raw).expanduser()
+    return resolve_settings_directory() / "logs"
+
 # ---------------------------------------------------------------------------
 DEFAULTS: dict[str, Any] = {
     # App
@@ -120,6 +135,7 @@ DEFAULTS: dict[str, Any] = {
     "sound_feedback_actions": {},
     # Logging
     "keep_log": True,
+    "log_directory": "",
     "log_level": "INFO",
     "suppress_third_party_loggers": True,
     "max_log_rotation_days": 5,
@@ -127,6 +143,7 @@ DEFAULTS: dict[str, Any] = {
     "auto_refresh_log": True,
     "log_word_wrap": True,
     "log_font_family": "Courier New",
+    "settings_sidebar_mode": "auto",
     # Capture window offsets
     "offSetX": 0,
     "offSetY": 0,
@@ -504,6 +521,7 @@ class SettingsManager:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._qs = QSettings(str(self._path), QSettings.Format.IniFormat)
         set_saved_images_directory_override(str(self.get("saved_images_directory", "")))
+        set_log_directory_override(str(self.get("log_directory", "")))
 
     @property
     def settings_file_path(self) -> Path:
@@ -551,6 +569,7 @@ class SettingsManager:
         SETTINGS_PATH = str(target_ini) if cleaned else _DEFAULT_SETTINGS_PATH
         self._qs = QSettings(str(self._path), QSettings.Format.IniFormat)
         set_saved_images_directory_override(str(self.get("saved_images_directory", "")))
+        set_log_directory_override(str(self.get("log_directory", "")))
         return target_dir
 
     # ------------------------------------------------------------------
@@ -623,6 +642,8 @@ class SettingsManager:
         self._qs.sync()
         if key == "saved_images_directory":
             set_saved_images_directory_override(str(value or ""))
+        elif key == "log_directory":
+            set_log_directory_override(str(value or ""))
 
     def restore_defaults(self) -> None:
         """Wipe all stored settings and rewrite defaults."""

@@ -911,6 +911,7 @@ def test_main_window_saved_size_round_trips_through_qsettings_ini(
 
 
 def test_settings_sidebar_and_tabs_adapt_to_narrow_window(controller, app):
+    from PyQt6.QtCore import Qt
     from PyQt6.QtWidgets import QScrollArea
 
     from screen_translate.ui.pages.settings.common import ScrollableSegmentedWidget
@@ -929,20 +930,63 @@ def test_settings_sidebar_and_tabs_adapt_to_narrow_window(controller, app):
     ):
         tabs.addItem(key, text)
     try:
+        general_row = next(
+            i
+            for i in range(page._nav_list.count())
+            if page._nav_list.item(i).data(Qt.ItemDataRole.UserRole) == "General"
+        )
         host.resize(740, 600)
         host.show()
         app.processEvents()
         page._update_responsive_nav()
         app.processEvents()
         assert page._nav_panel.width() == 56
-        assert page._nav_list.item(0).text() == ""
+        assert page._nav_list.item(general_row).text() == ""
 
         host.resize(1100, 600)
         app.processEvents()
         page._update_responsive_nav()
         app.processEvents()
-        assert page._nav_panel.width() == 200
-        assert page._nav_list.item(0).text() == "General"
+        assert page._nav_panel.width() == 210
+        assert page._nav_list.item(general_row).text() == "General"
+
+        # Category headers exist and are non-selectable, including Network -> Proxy
+        cat_item = page._nav_list.item(0)
+        assert cat_item is not None
+        assert bool(cat_item.data(Qt.ItemDataRole.UserRole + 1)) is True
+        assert cat_item.flags() == Qt.ItemFlag.NoItemFlags
+        network_idx = next(
+            i
+            for i in range(page._nav_list.count())
+            if page._nav_list.item(i).data(Qt.ItemDataRole.UserRole + 3) == "Network"
+        )
+        assert page._nav_list.item(network_idx + 1).data(Qt.ItemDataRole.UserRole) == "Proxy"
+
+        # On-demand collapse/expand toggle persists mode on wide windows and expands/collapses
+        assert page._btn_toggle_nav is not None
+        page._btn_toggle_nav.click()
+        app.processEvents()
+        assert controller.settings.get("settings_sidebar_mode") == "collapsed"
+        assert page._nav_panel.width() == 56
+        assert page._nav_list.item(general_row).text() == ""
+
+        page._btn_toggle_nav.click()
+        app.processEvents()
+        assert controller.settings.get("settings_sidebar_mode") == "auto"
+        assert page._nav_panel.width() == 210
+        assert page._nav_list.item(general_row).text() == "General"
+
+        # Shrinking back to narrow automatically collapses even after clicking toggle while wide
+        host.resize(740, 600)
+        app.processEvents()
+        page._update_responsive_nav()
+        app.processEvents()
+        assert page._nav_panel.width() == 56
+
+        # Clicking toggle while narrow expands on demand
+        page._btn_toggle_nav.click()
+        app.processEvents()
+        assert page._nav_panel.width() > 56
 
         tabs.resize(260, 40)
         tabs.show()

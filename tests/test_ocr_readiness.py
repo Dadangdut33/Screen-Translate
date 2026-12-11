@@ -164,7 +164,7 @@ def test_override_editor_keeps_original_scope_during_tab_switch(app):
 
 
 def test_settings_setup_tabs_do_not_activate_unready_engines(controller, app, monkeypatch):
-    from PyQt6.QtCore import QThreadPool
+    from PyQt6.QtCore import Qt, QThreadPool
     from qfluentwidgets import Theme, setTheme
 
     from screen_translate.ui.pages.settings.ocr_overrides import select_override_engine
@@ -175,7 +175,7 @@ def test_settings_setup_tabs_do_not_activate_unready_engines(controller, app, mo
     page = SettingsPage(controller)
     try:
         page.open_ocr_setup("EasyOCR")
-        assert page._nav_list.currentRow() == 2
+        assert page._nav_list.currentItem().data(Qt.ItemDataRole.UserRole) == "OCR"
         assert page._ocr_stack.currentWidget().engine == "EasyOCR"
         assert controller.active_ocr_backend_name() == "Tesseract"
         assert page._cb_ocr_backend.count() == 0

@@ -210,3 +210,60 @@ def test_language_code_formatting_default_and_name_sorting(
     ordered = sort_language_codes(["de", "es", "auto", "ja", "fr"])
     # Must sort by language name (French, German, Japanese, Spanish), not by code (de, es, fr, ja)
     assert ordered == ["auto", "fr", "de", "ja", "es"]
+
+
+def test_custom_log_directory_and_open_button(
+    tmp_settings: SettingsManager, tmp_path, app
+) -> None:
+    """Custom log_directory resolves and reconfigures file logging without dropping UI sinks."""
+    from types import SimpleNamespace
+
+    from PyQt6.QtWidgets import QLineEdit, QPushButton
+
+    from screen_translate import logging_setup
+    from screen_translate.config.settings import resolve_log_directory, resolve_settings_directory
+    from screen_translate.ui.pages.settings.general import build_general_page
+
+    # Default follows settings directory / logs
+    assert resolve_log_directory() == resolve_settings_directory() / "logs"
+
+    custom_dir = tmp_path / "custom_logs"
+    captured_ui: list[str] = []
+    ui_sink_id = logging_setup.logger.add(lambda msg: captured_ui.append(str(msg)), level="INFO")
+    try:
+        tmp_settings.set("log_directory", str(custom_dir))
+        assert resolve_log_directory() == custom_dir
+
+        log_path = logging_setup.reconfigure_file_logging(
+            keep_log=True,
+            max_log_rotation=3,
+            log_directory=str(custom_dir),
+        )
+        assert log_path == custom_dir / logging_setup.LOG_FILE_TEMPLATE
+        logging_setup.logger.info("custom log folder check")
+        logging_setup.logger.complete()
+
+        dated_logs = list(custom_dir.glob("screen_translate_*.log"))
+        assert len(dated_logs) == 1
+        assert "custom log folder check" in dated_logs[0].read_text(encoding="utf-8")
+        assert any("custom log folder check" in line for line in captured_ui)
+
+        # General settings exposes Log directory editor + Open button
+        dialog = SimpleNamespace(s=tmp_settings, controller=None)
+        general_page = build_general_page(dialog)
+        try:
+            ed_log = general_page.findChild(QLineEdit, "log_directory_edit")
+            btn_open = general_page.findChild(QPushButton, "btn_open_log_folder")
+            assert ed_log is not None and ed_log.text() == str(custom_dir)
+            assert btn_open is not None and btn_open.isEnabled()
+        finally:
+            general_page.close()
+            general_page.deleteLater()
+            app.processEvents()
+    finally:
+        tmp_settings.set("log_directory", "")
+        logging_setup.reconfigure_file_logging(keep_log=False)
+        try:
+            logging_setup.logger.remove(ui_sink_id)
+        except ValueError:
+            pass

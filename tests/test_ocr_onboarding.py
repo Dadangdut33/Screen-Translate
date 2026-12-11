@@ -227,6 +227,8 @@ def test_tesseract_setup_install_and_language_download(controller, app, monkeypa
     from types import SimpleNamespace
     from unittest.mock import Mock
 
+    from PyQt6.QtCore import Qt
+
     from screen_translate.ui.pages.settings import ocr as ocr_settings
 
     if already_ready:
@@ -306,6 +308,8 @@ def test_tesseract_setup_install_and_language_download(controller, app, monkeypa
 def test_neural_setup_download_all_uninstall_and_folders(controller, app, monkeypatch, tmp_path):
     from types import SimpleNamespace
     from unittest.mock import Mock
+
+    from PyQt6.QtCore import Qt
 
     from screen_translate.ui.pages.settings import neural_ocr
 
@@ -466,13 +470,15 @@ def test_ocr_performance_reset_to_defaults_and_clean_titles(controller, app, mon
 def test_ocr_override_defers_refresh_when_tab_hidden(controller, app):
     from unittest.mock import Mock
 
+    from PyQt6.QtCore import Qt
+
     from screen_translate.ui.pages.settings_page import SettingsPage
 
     page = SettingsPage(controller)
     try:
         page.show()
         app.processEvents()
-        assert page._nav_list.currentRow() == 0
+        assert page._nav_list.currentItem().data(Qt.ItemDataRole.UserRole) == "General"
         spy = Mock(wraps=page._override_loader.refresh)
         page._override_loader.refresh = spy
 
@@ -481,7 +487,7 @@ def test_ocr_override_defers_refresh_when_tab_hidden(controller, app):
         assert page._override_loader.dirty is True
         spy.assert_not_called()
 
-        page._nav_list.setCurrentRow(3)
+        page.open_page("OCR Key Override")
         app.processEvents()
         assert page._override_loader.dirty is False
         spy.assert_called_once()
