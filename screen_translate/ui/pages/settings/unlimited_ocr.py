@@ -18,13 +18,16 @@ from qfluentwidgets import (
     PasswordLineEdit,
     PrimaryPushButton,
     PushButton,
+    SegmentedWidget,
     SpinBox,
 )
 
 from screen_translate.core.ocr.catalog import UNLIMITED_OCR_ENGINE, read_cached_versions
 from screen_translate.core.ocr.unlimited_ocr import (
     UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS,
+    installed_unlimited_ocr_models,
     read_unlimited_ocr_runtime_info,
+    unlimited_ocr_hf_cache_directory,
     unlimited_ocr_runtime_directory,
     unlimited_ocr_runtime_ready,
 )
@@ -102,119 +105,79 @@ class UnlimitedOCRSettings(QWidget):
         )
         layout.addWidget(self.requirements_card)
 
-        # Execution Mode & Model group
-        conn_group = QGroupBox("Connection && Model", self)
-        form = QFormLayout(conn_group)
+        # Execution mode selector sits first because server vs local switches Step 1.
+        mode_group = QGroupBox("Execution Mode", self)
+        mode_form = QFormLayout(mode_group)
 
-        self.mode_combo = ComboBox(conn_group)
+        self.mode_combo = ComboBox(mode_group)
         self.mode_combo.setObjectName("unlimited_ocr_mode")
         self.mode_combo.addItem("API Server (SGLang / vLLM / Cloud)", userData="server")
         self.mode_combo.addItem("Local Transformers (uv runtime)", userData="local")
         saved_mode = str(dialog.s.get("unlimited_ocr_mode", "server"))
         self.mode_combo.setCurrentIndex(max(0, self.mode_combo.findData(saved_mode)))
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
-        form.addRow("Execution mode:", self.mode_combo)
+        mode_form.addRow("Execution mode:", self.mode_combo)
         self.controls.append(self.mode_combo)
+        layout.addWidget(mode_group)
 
-        self.model_selector = OCRModelSelectorWidget(
-            UNLIMITED_OCR_ENGINE,
-            default_model_id="baidu/Unlimited-OCR-2",
-            parent=conn_group,
+        # Compute device selection sits BEFORE Step 1: Runtime (matching PaddleOCR / EasyOCR).
+        self.device_group = QGroupBox("Compute Device", self)
+        device_layout = QVBoxLayout(self.device_group)
+        device_layout.setSpacing(6)
+        self.device_tabs = SegmentedWidget(self.device_group)
+        self.device_tabs.setObjectName("unlimited_ocr_device_tabs")
+        self.device_tabs.addItem(
+            routeKey="cpu",
+            text="CPU",
+            onClick=lambda _checked=False: self._select_device("cpu", persist=True),
         )
-        saved_model = str(dialog.s.get("unlimited_ocr_model", "baidu/Unlimited-OCR-2") or "baidu/Unlimited-OCR-2")
-        self.model_selector.select_id(saved_model)
-        self.model_selector.model_changed.connect(lambda v: self.save("model", v.strip()))
-        self.model_selector.refresh_requested.connect(self.fetch_models)
-        self.model_selector.catalog_updated.connect(lambda: self.save("model", self.model_selector.selected_id()))
-        self.model_combo = self.model_selector.combo
-        self.model_combo.setObjectName("unlimited_ocr_model")
-        self.btn_fetch_models = self.model_selector.refresh_button
-        form.addRow("Model ID:", self.model_selector)
-        self.controls.extend([self.model_combo, self.model_selector.add_button])
+        self.device_tabs.addItem(
+            routeKey="cuda",
+            text="GPU (CUDA)",
+            onClick=lambda _checked=False: self._select_device("cuda", persist=True),
+        )
+        device_layout.addWidget(self.device_tabs)
+        self.device_hint = QLabel(self.device_group)
+        self.device_hint.setWordWrap(True)
+        device_layout.addWidget(self.device_hint)
+        saved_device = str(dialog.s.get("unlimited_ocr_device", "cuda") or "cuda").strip().lower()
+        self._selected_device = "cpu" if saved_device == "cpu" else "cuda"
+        self.device_tabs.setCurrentItem(self._selected_device)
+        self._update_device_hint()
+        self.controls.append(self.device_tabs)
+        layout.addWidget(self.device_group)
 
-        # Server-only fields
-        self.base_url = LineEdit(conn_group)
+        # Step 1 (Server mode): Server connection
+        self.server_group = QGroupBox("Step 1: Server Connection", self)
+        sform = QFormLayout(self.server_group)
+        self.base_url = LineEdit(self.server_group)
         self.base_url.setObjectName("unlimited_ocr_base_url")
         self.base_url.setText(str(dialog.s.get("unlimited_ocr_base_url", "http://127.0.0.1:10000")))
         self.base_url.setPlaceholderText("http://127.0.0.1:10000")
         self.base_url.textChanged.connect(lambda v: self.schedule_save("base_url", v.strip()))
         self.base_url.editingFinished.connect(self.flush_pending_saves)
-        self._row_url_lbl = QLabel("Server URL:", conn_group)
-        form.addRow(self._row_url_lbl, self.base_url)
+        self._row_url_lbl = QLabel("Server URL:", self.server_group)
+        sform.addRow(self._row_url_lbl, self.base_url)
         self.controls.append(self.base_url)
 
-        self.api_key = PasswordLineEdit(conn_group)
+        self.api_key = PasswordLineEdit(self.server_group)
         self.api_key.setObjectName("unlimited_ocr_api_key")
         self.api_key.setText(str(dialog.s.get("unlimited_ocr_api_key", "")))
         self.api_key.setPlaceholderText("Optional (leave empty for local SGLang / vLLM)")
         self.api_key.textChanged.connect(lambda v: self.schedule_save("api_key", v.strip()))
         self.api_key.editingFinished.connect(self.flush_pending_saves)
-        self._row_key_lbl = QLabel("API key:", conn_group)
-        form.addRow(self._row_key_lbl, self.api_key)
+        self._row_key_lbl = QLabel("API key:", self.server_group)
+        sform.addRow(self._row_key_lbl, self.api_key)
         self.controls.append(self.api_key)
+        layout.addWidget(self.server_group)
 
-        self.crop_mode = CheckBox("Enable Gundam dynamic tiling (crop_mode)", conn_group)
-        self.crop_mode.setChecked(bool(dialog.s.get("unlimited_ocr_crop_mode", True)))
-        self.crop_mode.toggled.connect(lambda v: self.save("crop_mode", bool(v)))
-        form.addRow("", self.crop_mode)
-        self.controls.append(self.crop_mode)
-
-        self.max_tokens = SpinBox(conn_group)
-        self.max_tokens.setRange(256, 32000)
-        self.max_tokens.setSingleStep(512)
-        self.max_tokens.setValue(int(dialog.s.get("unlimited_ocr_max_tokens", 8000)))
-        self.max_tokens.valueChanged.connect(lambda v: self.schedule_save("max_tokens", int(v)))
-        self.max_tokens.editingFinished.connect(self.flush_pending_saves)
-        form.addRow("Max tokens:", self.max_tokens)
-        self.controls.append(self.max_tokens)
-
-        self.timeout = SpinBox(conn_group)
-        self.timeout.setRange(10, 900)
-        self.timeout.setValue(int(dialog.s.get("unlimited_ocr_timeout", 120)))
-        self.timeout.valueChanged.connect(lambda v: self.schedule_save("timeout", int(v)))
-        self.timeout.editingFinished.connect(self.flush_pending_saves)
-        form.addRow("Timeout (seconds):", self.timeout)
-        self.controls.append(self.timeout)
-
-        links_row = QHBoxLayout()
-        gh_link = HyperlinkLabel("baidu/Unlimited-OCR on GitHub", conn_group)
-        gh_link.setUrl("https://github.com/baidu/Unlimited-OCR")
-        hf_link = HyperlinkLabel("Unlimited-OCR-2 on Hugging Face", conn_group)
-        hf_link.setUrl("https://huggingface.co/baidu/Unlimited-OCR-2")
-        links_row.addWidget(gh_link)
-        links_row.addWidget(hf_link)
-        links_row.addStretch(1)
-        form.addRow(links_row)
-        layout.addWidget(conn_group)
-
-        # Local uv runtime group (shown when mode == "local")
-        self.local_group = QGroupBox("Local Transformers Runtime (uv)", self)
+        # Step 1 (Local mode): Runtime (mirrors NeuralOCRSettings Step 1)
+        self.local_group = QGroupBox("Step 1: Runtime", self)
         lform = QFormLayout(self.local_group)
 
-        self.device_combo = ComboBox(self.local_group)
-        self.device_combo.addItems(["cuda", "cpu"])
-        self.device_combo.setCurrentText(str(dialog.s.get("unlimited_ocr_device", "cuda")))
-        self.device_combo.currentTextChanged.connect(lambda v: self.save("device", v))
-        lform.addRow("Device:", self.device_combo)
-        self.controls.append(self.device_combo)
-
-        self.version_combo = ComboBox(self.local_group)
-        self.version_combo.setObjectName("unlimited_ocr_runtime_version")
-        cached_versions, cached_latest, _ = read_cached_versions(UNLIMITED_OCR_ENGINE)
-        self._populate_versions(
-            cached_versions or [UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS],
-            latest_version=cached_latest,
-        )
-        saved_ver = str(
-            dialog.s.get("unlimited_ocr_runtime_version", UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS)
-            or UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS
-        )
-        if self.version_combo.findData(saved_ver) < 0:
-            self.version_combo.addItem(saved_ver, userData=saved_ver)
-        self.version_combo.setCurrentIndex(max(0, self.version_combo.findData(saved_ver)))
-        self.version_combo.currentIndexChanged.connect(self._on_version_changed)
-        lform.addRow("Runtime version (transformers):", self.version_combo)
-        self.controls.append(self.version_combo)
+        self.runtime_status = QLabel("Checking runtime…", self.local_group)
+        self.runtime_status.setWordWrap(True)
+        lform.addRow("Status:", self.runtime_status)
 
         self.runtime_dir = LineEdit(self.local_group)
         self.runtime_dir.setText(str(dialog.s.get("unlimited_ocr_runtime_directory", "")))
@@ -234,18 +197,44 @@ class UnlimitedOCRSettings(QWidget):
 
         self.runtime_path_label = QLabel("", self.local_group)
         self.runtime_path_label.setWordWrap(True)
-        lform.addRow("Download location:", self.runtime_path_label)
+        lform.addRow("Location:", self.runtime_path_label)
 
-        self.cache_path_label = QLabel("", self.local_group)
-        self.cache_path_label.setWordWrap(True)
-        lform.addRow("Model cache:", self.cache_path_label)
+        self.version_combo = ComboBox(self.local_group)
+        self.version_combo.setObjectName("unlimited_ocr_runtime_version")
+        cached_versions, cached_latest, _ = read_cached_versions(UNLIMITED_OCR_ENGINE)
+        self._populate_versions(
+            cached_versions or [UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS],
+            latest_version=cached_latest,
+        )
+        saved_ver = str(
+            dialog.s.get("unlimited_ocr_runtime_version", UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS)
+            or UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS
+        )
+        if self.version_combo.findData(saved_ver) < 0:
+            self.version_combo.addItem(saved_ver, userData=saved_ver)
+        self.version_combo.setCurrentIndex(max(0, self.version_combo.findData(saved_ver)))
+        self.version_combo.currentIndexChanged.connect(self._on_version_changed)
+        lform.addRow("Version (transformers):", self.version_combo)
+        self.controls.append(self.version_combo)
 
-        self.runtime_status = QLabel("", self.local_group)
-        self.runtime_status.setWordWrap(True)
-        lform.addRow("Runtime status:", self.runtime_status)
+        rt_btns = QHBoxLayout()
+        rt_btns.setContentsMargins(0, 0, 0, 0)
+        self.install_button = PushButton("Install runtime with uv", self.local_group)
+        self.install_button.clicked.connect(self.install_runtime)
+        self.check_updates_button = PushButton("Check for updates", self.local_group)
+        self.check_updates_button.clicked.connect(lambda: self.service.check_updates(UNLIMITED_OCR_ENGINE))
+        self.uninstall_button = PushButton("Uninstall runtime", self.local_group)
+        self.uninstall_button.clicked.connect(self.uninstall_runtime)
+        rt_btns.addWidget(self.install_button)
+        rt_btns.addWidget(self.check_updates_button)
+        rt_btns.addWidget(self.uninstall_button)
+        rt_btns.addStretch(1)
+        lform.addRow(rt_btns)
+        self.controls.append(self.check_updates_button)
 
         uv_row = QHBoxLayout()
         uv_row.setContentsMargins(0, 0, 0, 0)
+        uv_row.setSpacing(8)
         self.uv_status_label = QLabel("", self.local_group)
         self.uv_status_label.setWordWrap(True)
         self.uv_help_link = HyperlinkLabel("Install uv →", self.local_group)
@@ -253,29 +242,66 @@ class UnlimitedOCRSettings(QWidget):
         uv_row.addWidget(self.uv_status_label, 1)
         uv_row.addWidget(self.uv_help_link)
         lform.addRow("uv:", uv_row)
-
-        rt_btns = QHBoxLayout()
-        self.install_button = PushButton("Install runtime with uv", self.local_group)
-        self.install_button.clicked.connect(self.install_runtime)
-        self.check_updates_button = PushButton("Check for updates", self.local_group)
-        self.check_updates_button.clicked.connect(lambda: self.service.check_updates(UNLIMITED_OCR_ENGINE))
-        self.download_model_button = PushButton("Download model", self.local_group)
-        self.download_model_button.setToolTip(
-            "Pre-download the selected Hugging Face model into the local cache before capturing"
-        )
-        self.download_model_button.clicked.connect(self.download_model)
-        self.uninstall_button = PushButton("Uninstall runtime", self.local_group)
-        self.uninstall_button.clicked.connect(self.uninstall_runtime)
-        rt_btns.addWidget(self.install_button)
-        rt_btns.addWidget(self.check_updates_button)
-        rt_btns.addWidget(self.download_model_button)
-        rt_btns.addWidget(self.uninstall_button)
-        rt_btns.addStretch(1)
-        lform.addRow(rt_btns)
-        self.controls.append(self.check_updates_button)
         layout.addWidget(self.local_group)
 
-        # Setup status & console group (matching Tesseract and PaddleOCR/EasyOCR)
+        # Step 2: Model (mirrors NeuralOCRSettings Step 2)
+        self.models_group = QGroupBox("Step 2: Model", self)
+        mform = QFormLayout(self.models_group)
+        self.models_step_hint = QLabel("", self.models_group)
+        self.models_step_hint.setWordWrap(True)
+        self.models_step_hint.setStyleSheet("color: #f59e0b; font-weight: 600;")
+        self.models_step_hint.hide()
+        mform.addRow(self.models_step_hint)
+
+        self.model_selector = OCRModelSelectorWidget(
+            UNLIMITED_OCR_ENGINE,
+            default_model_id="baidu/Unlimited-OCR-2",
+            parent=self.models_group,
+        )
+        saved_model = str(dialog.s.get("unlimited_ocr_model", "baidu/Unlimited-OCR-2") or "baidu/Unlimited-OCR-2")
+        self.model_selector.select_id(saved_model)
+        self.model_selector.model_changed.connect(lambda v: self.save("model", v.strip()))
+        self.model_selector.refresh_requested.connect(self.fetch_models)
+        self.model_selector.catalog_updated.connect(lambda: self.save("model", self.model_selector.selected_id()))
+        self.model_combo = self.model_selector.combo
+        self.model_combo.setObjectName("unlimited_ocr_model")
+        self.btn_fetch_models = self.model_selector.refresh_button
+        mform.addRow("OCR model:", self.model_selector)
+        self.controls.extend([self.model_combo, self.model_selector.add_button])
+
+        self._row_downloaded_lbl = QLabel("Downloaded:", self.models_group)
+        self.models_status = QLabel("None", self.models_group)
+        self.models_status.setWordWrap(True)
+        mform.addRow(self._row_downloaded_lbl, self.models_status)
+
+        self._row_cache_lbl = QLabel("Model cache:", self.models_group)
+        cache_row = QWidget(self.models_group)
+        cache_layout = QHBoxLayout(cache_row)
+        cache_layout.setContentsMargins(0, 0, 0, 0)
+        self.cache_path_label = QLabel("", cache_row)
+        self.cache_path_label.setWordWrap(True)
+        self.open_cache_button = PushButton("Open folder", cache_row)
+        self.open_cache_button.clicked.connect(self._open_cache_dir)
+        cache_layout.addWidget(self.cache_path_label, 1)
+        cache_layout.addWidget(self.open_cache_button)
+        self._cache_row_widget = cache_row
+        mform.addRow(self._row_cache_lbl, cache_row)
+        self.controls.append(self.open_cache_button)
+
+        self._download_actions_row = QWidget(self.models_group)
+        dl_layout = QHBoxLayout(self._download_actions_row)
+        dl_layout.setContentsMargins(0, 0, 0, 0)
+        self.download_model_button = PushButton("Download model", self._download_actions_row)
+        self.download_model_button.setToolTip(
+            "Pre-download the selected Hugging Face model into the shared local cache before capturing"
+        )
+        self.download_model_button.clicked.connect(self.download_model)
+        dl_layout.addWidget(self.download_model_button)
+        dl_layout.addStretch(1)
+        mform.addRow(self._download_actions_row)
+        layout.addWidget(self.models_group)
+
+        # Setup status & console group (mirrors NeuralOCRSettings Setup status)
         activity_group = QGroupBox("Setup status", self)
         activity_layout = QVBoxLayout(activity_group)
         self.progress = IndeterminateProgressBar(activity_group)
@@ -290,15 +316,47 @@ class UnlimitedOCRSettings(QWidget):
         activity_layout.addWidget(self.console)
 
         actions = QHBoxLayout()
+        actions.setContentsMargins(0, 0, 0, 0)
         self.test_button = PrimaryPushButton("Test connection", activity_group)
         self.test_button.clicked.connect(self.test_connection)
+        self.refresh_button = PushButton("Refresh", activity_group)
+        self.refresh_button.clicked.connect(lambda: self.service.refresh(UNLIMITED_OCR_ENGINE))
         self.cancel_button = PushButton("Cancel", activity_group)
         self.cancel_button.clicked.connect(self.cancel)
         actions.addWidget(self.test_button)
+        actions.addWidget(self.refresh_button)
         actions.addWidget(self.cancel_button)
         actions.addStretch(1)
         activity_layout.addLayout(actions)
         layout.addWidget(activity_group)
+
+        # Performance and recognition (mirrors NeuralOCRSettings)
+        tuning_group = QGroupBox("Performance and recognition", self)
+        tform = QFormLayout(tuning_group)
+
+        self.max_tokens = SpinBox(tuning_group)
+        self.max_tokens.setRange(256, 32000)
+        self.max_tokens.setSingleStep(512)
+        self.max_tokens.setValue(int(dialog.s.get("unlimited_ocr_max_tokens", 8000)))
+        self.max_tokens.valueChanged.connect(lambda v: self.schedule_save("max_tokens", int(v)))
+        self.max_tokens.editingFinished.connect(self.flush_pending_saves)
+        tform.addRow("Max tokens:", self.max_tokens)
+        self.controls.append(self.max_tokens)
+
+        self.timeout = SpinBox(tuning_group)
+        self.timeout.setRange(10, 900)
+        self.timeout.setValue(int(dialog.s.get("unlimited_ocr_timeout", 120)))
+        self.timeout.valueChanged.connect(lambda v: self.schedule_save("timeout", int(v)))
+        self.timeout.editingFinished.connect(self.flush_pending_saves)
+        tform.addRow("Timeout (seconds):", self.timeout)
+        self.controls.append(self.timeout)
+
+        self.crop_mode = CheckBox("Enable Gundam dynamic tiling (crop_mode)", tuning_group)
+        self.crop_mode.setChecked(bool(dialog.s.get("unlimited_ocr_crop_mode", True)))
+        self.crop_mode.toggled.connect(lambda v: self.save("crop_mode", bool(v)))
+        tform.addRow("", self.crop_mode)
+        self.controls.append(self.crop_mode)
+        layout.addWidget(tuning_group)
         layout.addStretch(1)
 
         self.service.changed.connect(self.refresh)
@@ -381,6 +439,29 @@ class UnlimitedOCRSettings(QWidget):
         if hasattr(self.service, "ensure_models_loaded"):
             self.service.ensure_models_loaded(UNLIMITED_OCR_ENGINE, force=True)
 
+    def _update_device_hint(self) -> None:
+        if self._selected_device == "cpu":
+            self.device_hint.setText(
+                "CPU mode installs the CPU PyTorch + transformers runtime into its own folder "
+                "(no GPU required, much slower on 3B models). CPU and GPU runtimes can coexist side by side "
+                "and share downloaded Hugging Face model weights."
+            )
+        else:
+            self.device_hint.setText(
+                "GPU (CUDA) mode installs CUDA-enabled PyTorch + Triton into a separate GPU folder "
+                "(NVIDIA CUDA GPU required). CPU and GPU runtimes coexist independently and share model weights."
+            )
+
+    def _select_device(self, value: str, *, persist: bool = True) -> None:
+        normalized = "cpu" if str(value or "").strip().lower() == "cpu" else "cuda"
+        self._selected_device = normalized
+        self.device_tabs.setCurrentItem(normalized)
+        self._update_device_hint()
+        if persist:
+            self.save("device", normalized)
+            self.service.refresh(UNLIMITED_OCR_ENGINE)
+            self.refresh()
+
     def _on_mode_changed(self, _index: int) -> None:
         mode = str(self.mode_combo.currentData() or "server")
         self.save("mode", mode)
@@ -419,15 +500,25 @@ class UnlimitedOCRSettings(QWidget):
                 self.dialog.s.set("unlimited_ocr_verified_config", "")
             self.service.changed.emit()
 
+    def selected_device(self) -> str:
+        """Return the active compute device key ('cpu' or 'cuda')."""
+        return self._selected_device
+
     def _browse_runtime_dir(self) -> None:
-        current = str(unlimited_ocr_runtime_directory(self.runtime_dir.text().strip()).parent)
+        current = str(unlimited_ocr_runtime_directory(self.runtime_dir.text().strip(), self.selected_device()).parent)
         chosen = QFileDialog.getExistingDirectory(self, "Choose Unlimited OCR Runtime Directory", current)
         if chosen:
             self.runtime_dir.setText(chosen)
             self.save("runtime_directory", chosen)
 
     def _open_runtime_dir(self) -> None:
-        path = unlimited_ocr_runtime_directory(self.runtime_dir.text().strip())
+        path = unlimited_ocr_runtime_directory(self.runtime_dir.text().strip(), self.selected_device())
+        target = path if path.is_dir() else path.parent
+        target.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+    def _open_cache_dir(self) -> None:
+        path = unlimited_ocr_hf_cache_directory(self.runtime_dir.text().strip())
         path.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
@@ -451,11 +542,14 @@ class UnlimitedOCRSettings(QWidget):
         self.service.download_unlimited_ocr_model()
 
     def uninstall_runtime(self) -> None:
-        path = unlimited_ocr_runtime_directory(self.runtime_dir.text().strip())
+        dev = self.selected_device()
+        path = unlimited_ocr_runtime_directory(self.runtime_dir.text().strip(), dev)
+        dev_label = "GPU (CUDA)" if dev == "cuda" else "CPU"
         if not confirm_action(
             self,
-            "Uninstall Unlimited OCR runtime?",
-            f"Remove the isolated Unlimited OCR environment in:\n{path}",
+            f"Uninstall Unlimited OCR {dev_label} runtime?",
+            f"Remove the isolated Unlimited OCR {dev_label} environment in:\n{path}\n\n"
+            "Shared cached model weights will be preserved.",
             yes_text="Uninstall",
         ):
             return
@@ -476,28 +570,47 @@ class UnlimitedOCRSettings(QWidget):
         busy = self.service.busy
         mode = str(self.dialog.s.get("unlimited_ocr_mode", "server"))
         is_server = mode == "server"
+        self.device_group.setVisible(not is_server)
+        self.server_group.setVisible(is_server)
         self._row_url_lbl.setVisible(is_server)
         self.base_url.setVisible(is_server)
         self._row_key_lbl.setVisible(is_server)
         self.api_key.setVisible(is_server)
         self.local_group.setVisible(not is_server)
+        self._row_downloaded_lbl.setVisible(not is_server)
+        self.models_status.setVisible(not is_server)
+        self._row_cache_lbl.setVisible(not is_server)
+        self._cache_row_widget.setVisible(not is_server)
+        self._download_actions_row.setVisible(not is_server)
 
         custom_rt_dir = str(self.dialog.s.get("unlimited_ocr_runtime_directory", ""))
-        resolved_rt = unlimited_ocr_runtime_directory(custom_rt_dir)
-        rt_ready = unlimited_ocr_runtime_ready(custom_rt_dir)
-        rt_info = read_unlimited_ocr_runtime_info(custom_rt_dir) if rt_ready else {}
+        selected_dev = self.selected_device()
+        dev_label = "GPU (CUDA)" if selected_dev == "cuda" else "CPU"
+        resolved_rt = unlimited_ocr_runtime_directory(custom_rt_dir, selected_dev)
+        rt_ready = unlimited_ocr_runtime_ready(custom_rt_dir, selected_dev)
+        rt_info = read_unlimited_ocr_runtime_info(custom_rt_dir, selected_dev) if rt_ready else {}
+        hf_cache = unlimited_ocr_hf_cache_directory(custom_rt_dir)
         self.runtime_path_label.setText(str(resolved_rt))
-        self.cache_path_label.setText(str(resolved_rt / "hf_cache"))
+        self.cache_path_label.setText(str(hf_cache))
+        downloaded_models = installed_unlimited_ocr_models(custom_rt_dir) if not is_server else []
+        self.models_status.setText(", ".join(downloaded_models) or "None")
+        if not is_server and rt_ready and not downloaded_models:
+            self.models_step_hint.setText(
+                "⚠ Next step: Click Download model below to cache a Hugging Face model before capturing."
+            )
+            self.models_step_hint.show()
+        else:
+            self.models_step_hint.hide()
         if rt_ready:
-            details = []
+            details = [dev_label]
             if rt_info.get("version"):
                 details.append(f"transformers {rt_info['version']}")
             if rt_info.get("python"):
                 details.append(f"Python {rt_info['python']}")
-            suffix = f" ({' · '.join(details)})" if details else ""
+            suffix = f" ({' · '.join(details)})"
             self.runtime_status.setText(f"Installed{suffix}")
         else:
-            self.runtime_status.setText("Not installed")
+            self.runtime_status.setText(f"Not installed ({dev_label})")
         uv_exe = find_uv()
         if uv_exe:
             self.uv_status_label.setText(f"Installed ({uv_exe})")
@@ -508,12 +621,15 @@ class UnlimitedOCRSettings(QWidget):
             )
             self.uv_help_link.setText("Install uv →")
 
-        self.install_button.setText("Reinstall runtime with uv" if rt_ready else "Install runtime with uv")
+        self.install_button.setText(
+            f"Reinstall {dev_label} runtime with uv" if rt_ready else f"Install {dev_label} runtime with uv"
+        )
         self.install_button.setEnabled(not busy)
         self.download_model_button.setEnabled(not busy and rt_ready)
         self.uninstall_button.setEnabled(not busy and rt_ready)
         self.test_button.setText("Test server connection" if is_server else "Verify local runtime")
         self.test_button.setEnabled(not busy and not self.service.unlimited_ocr_config().validation_error())
+        self.refresh_button.setEnabled(not busy)
         self.cancel_button.setEnabled(busy)
         self.progress.setVisible(busy)
         other_notice = self.service.busy_notice_for(UNLIMITED_OCR_ENGINE)
@@ -556,8 +672,11 @@ class UnlimitedOCRSettings(QWidget):
                 f"Installed{ver_suffix}" if rt_ready else "Not installed",
                 "done" if rt_ready else "active",
             )
-            hf_cache = resolved_rt / "hf_cache"
-            has_cached_model = hf_cache.is_dir() and any(hf_cache.iterdir())
+            hf_cache = unlimited_ocr_hf_cache_directory(custom_rt_dir)
+            has_cached_model = (hf_cache / "hub").is_dir() and any((hf_cache / "hub").iterdir())
+            if not has_cached_model:
+                legacy_hub = resolved_rt / "hf_cache" / "hub"
+                has_cached_model = legacy_hub.is_dir() and any(legacy_hub.iterdir())
             step2 = (
                 "Step 2 · Model Weights",
                 f"Cached ({cfg.model.strip() or 'model'})"

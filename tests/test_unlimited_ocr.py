@@ -128,14 +128,32 @@ def test_unlimited_ocr_controller_readiness_and_settings_ui(app, monkeypatch, tm
         ctrl.settings.set("unlimited_ocr_verified_config", fp)
         assert ctrl.ocr.is_ready(UNLIMITED_OCR_ENGINE)
 
-        # Switching to local mode shows local uv runtime group and version selector
+        # Switching to local mode shows Compute Device, Step 1: Runtime, Step 2: Model, Setup status, Performance
+        from PyQt6.QtWidgets import QGroupBox
+
         page.mode_combo.setCurrentIndex(page.mode_combo.findData("local"))
         app.processEvents()
         assert ctrl.settings.get("unlimited_ocr_mode") == "local"
+        titles = [g.title() for g in page.findChildren(QGroupBox)]
+        assert titles.index("Compute Device") < titles.index("Step 1: Runtime")
+        assert titles.index("Step 1: Runtime") < titles.index("Step 2: Model")
+        assert titles.index("Step 2: Model") < titles.index("Setup status")
+        assert titles.index("Setup status") < titles.index("Performance and recognition")
         assert page.version_combo.findData("4.52.1") >= 0
         assert page.version_combo.findData("latest") >= 0
+        assert not page.device_group.isHidden()
         assert not page.local_group.isHidden()
+        assert page.server_group.isHidden()
         assert page.base_url.isHidden()
+
+        # Device SegmentedWidget switches between CPU and GPU (CUDA)
+        assert page.selected_device() == "cuda"
+        page._select_device("cpu", persist=True)
+        assert ctrl.settings.get("unlimited_ocr_device") == "cpu"
+        assert "CPU" in page.runtime_status.text()
+        page._select_device("cuda", persist=True)
+        assert ctrl.settings.get("unlimited_ocr_device") == "cuda"
+        assert "GPU (CUDA)" in page.runtime_status.text()
     finally:
         page.close()
         page.deleteLater()

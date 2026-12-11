@@ -2019,9 +2019,12 @@ class MainWindow(FluentWindow):
 
     @pyqtSlot(QSystemTrayIcon.ActivationReason)
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
-        """Show main window on tray icon double-click."""
-        if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
-            self.show_and_raise()
+        """Toggle main window visibility on plain tray icon left-click."""
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            if self.isVisible() and not self.isMinimized():
+                self._hide_to_tray()
+            else:
+                self.show_and_raise()
 
     def closeEvent(self, event: QCloseEvent) -> None:  # type: ignore[override]
         """Hide to tray instead of closing."""

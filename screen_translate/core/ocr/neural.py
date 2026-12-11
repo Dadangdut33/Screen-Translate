@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
@@ -31,7 +31,10 @@ from .catalog import (
     RUNTIME_PACKAGES,
     NeuralOCRConfig,
     PaddleModelSpec,
+    default_gpu_device,
+    device_bucket,
     engine_key,
+    get_paddle_ocr_models,
     language_codes,
     paddle_model_names,
     parse_easyocr_config_languages,
@@ -41,7 +44,13 @@ from .catalog import (
     write_cached_paddle_models,
     write_cached_versions,
 )
-from .model_catalog import OCRModelSpec, easyocr_model_names, parse_easyocr_config_models, write_cached_engine_models
+from .model_catalog import (
+    OCRModelSpec,
+    easyocr_model_names,
+    get_engine_models,
+    parse_easyocr_config_models,
+    write_cached_engine_models,
+)
 from .process import ManagedProcess, clean_worker_env, run_command
 from .uv_runtime import (
     default_runtime_base_directory,
@@ -85,22 +94,48 @@ def _baseline_version(engine: str) -> str:
     return RUNTIME_PACKAGES[engine][0].split("==")[1]
 
 
-def runtime_directory(engine: str, custom_directory: str = "") -> Path:
+def _legacy_runtime_device(engine: str, legacy_dir: Path) -> str:
+    marker = legacy_dir / "screen-translate-runtime.json"
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if isinstance(data, list) and data == list(RUNTIME_PACKAGES[engine]):
+        return "cpu"
+    if isinstance(data, dict) and data.get("engine") == engine:
+        return str(data.get("device", "")).strip() or "cpu"
+    return ""
+
+
+def runtime_directory(engine: str, custom_directory: str = "", device: str = "") -> Path:
     version = _baseline_version(engine)
     base = (
         Path(custom_directory).expanduser()
         if custom_directory.strip()
         else default_runtime_base_directory()
     )
-    return base / f"{engine_key(engine)}-{version}"
+    legacy = base / f"{engine_key(engine)}-{version}"
+    bucket = device_bucket(device)
+    if not bucket:
+        return legacy
+    scoped = base / f"{engine_key(engine)}-{version}-{bucket}"
+    if (scoped / "screen-translate-runtime.json").is_file() or (scoped / "pyvenv.cfg").is_file():
+        return scoped
+    if (legacy / "screen-translate-runtime.json").is_file():
+        legacy_dev = _legacy_runtime_device(engine, legacy)
+        if device_bucket(legacy_dev or "cpu") == bucket:
+            return legacy
+    return scoped
 
 
-def runtime_python(engine: str, custom_directory: str = "") -> Path:
-    return runtime_directory(engine, custom_directory) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+def runtime_python(engine: str, custom_directory: str = "", device: str = "") -> Path:
+    return runtime_directory(engine, custom_directory, device) / (
+        "Scripts/python.exe" if os.name == "nt" else "bin/python"
+    )
 
 
-def _read_runtime_marker(engine: str, custom_directory: str = "") -> tuple[str, list[str]] | None:
-    marker = runtime_directory(engine, custom_directory) / "screen-translate-runtime.json"
+def _read_runtime_marker_at(engine: str, directory: Path) -> tuple[str, list[str]] | None:
+    marker = directory / "screen-translate-runtime.json"
     try:
         data = json.loads(marker.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -118,38 +153,58 @@ def _read_runtime_marker(engine: str, custom_directory: str = "") -> tuple[str, 
     return None
 
 
-def installed_neural_runtime_version(engine: str, custom_directory: str = "") -> str:
+def _read_runtime_marker(engine: str, custom_directory: str = "", device: str = "") -> tuple[str, list[str]] | None:
+    return _read_runtime_marker_at(engine, runtime_directory(engine, custom_directory, device))
+
+
+def _probe_devices(engine: str, device: str) -> tuple[str, ...]:
+    if device.strip():
+        return (device.strip(),)
+    return ("", default_gpu_device(engine), "cpu")
+
+
+def installed_neural_runtime_version(engine: str, custom_directory: str = "", device: str = "") -> str:
     """Return the installed package version recorded for an app-managed neural runtime."""
-    if not runtime_python(engine, custom_directory).is_file():
-        return ""
-    parsed = _read_runtime_marker(engine, custom_directory)
-    return parsed[0] if parsed is not None else ""
-
-
-def installed_neural_runtime_device(engine: str, custom_directory: str = "") -> str:
-    """Return the compute device recorded for an installed neural runtime ('cpu' for legacy markers)."""
-    if not runtime_python(engine, custom_directory).is_file():
-        return ""
-    marker = runtime_directory(engine, custom_directory) / "screen-translate-runtime.json"
-    try:
-        data = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ""
-    if isinstance(data, dict) and data.get("engine") == engine:
-        device = str(data.get("device", "")).strip()
-        return device or "cpu"
-    if _read_runtime_marker(engine, custom_directory) is not None:
-        return "cpu"
+    for dev in _probe_devices(engine, device):
+        if not runtime_python(engine, custom_directory, dev).is_file():
+            continue
+        parsed = _read_runtime_marker(engine, custom_directory, dev)
+        if parsed is not None:
+            return parsed[0]
     return ""
 
 
-def runtime_ready(engine: str, custom_directory: str = "") -> bool:
-    return runtime_python(engine, custom_directory).is_file() and _read_runtime_marker(engine, custom_directory) is not None
+def installed_neural_runtime_device(engine: str, custom_directory: str = "", device: str = "") -> str:
+    """Return the compute device recorded for an installed neural runtime ('cpu' for legacy markers)."""
+    for dev in _probe_devices(engine, device):
+        if not runtime_python(engine, custom_directory, dev).is_file():
+            continue
+        marker_dir = runtime_directory(engine, custom_directory, dev)
+        marker = marker_dir / "screen-translate-runtime.json"
+        try:
+            data = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get("engine") == engine:
+            recorded = str(data.get("device", "")).strip()
+            return recorded or "cpu"
+        if _read_runtime_marker_at(engine, marker_dir) is not None:
+            return "cpu"
+    return ""
 
 
-def _worker_script(engine: str, custom_directory: str = "") -> Path:
+def runtime_ready(engine: str, custom_directory: str = "", device: str = "") -> bool:
+    for dev in _probe_devices(engine, device):
+        if runtime_python(engine, custom_directory, dev).is_file() and (
+            _read_runtime_marker(engine, custom_directory, dev) is not None
+        ):
+            return True
+    return False
+
+
+def _worker_script(engine: str, custom_directory: str = "", device: str = "") -> Path:
     """Copy the packaged standalone worker into the managed runtime (also in frozen apps)."""
-    target = runtime_directory(engine, custom_directory) / "screen_translate_ocr_worker.py"
+    target = runtime_directory(engine, custom_directory, device) / "screen_translate_ocr_worker.py"
     data = files("screen_translate.core.ocr").joinpath("runtime_worker.py").read_bytes()
     if not target.is_file() or target.read_bytes() != data:
         target.write_bytes(data)
@@ -316,11 +371,12 @@ def check_neural_runtime_update(
     *,
     custom_directory: str = "",
     target_version: str = "latest",
+    device: str = "",
 ) -> dict[str, object]:
     """Check PyPI for available versions and compare with the installed runtime."""
     progress(f"Checking PyPI for {engine} updates…")
     versions = fetch_available_neural_versions(engine, cancel)
-    installed = installed_neural_runtime_version(engine, custom_directory)
+    installed = installed_neural_runtime_version(engine, custom_directory, device)
     latest = versions[0] if versions else _baseline_version(engine)
     requested = target_version.strip() or "latest"
     target = latest if requested == "latest" else requested
@@ -400,13 +456,13 @@ def install_runtime(
     device: str = "cpu",
 ) -> None:
     """Install optional frameworks into an isolated Python environment matched to version and device."""
-    directory = runtime_directory(engine, custom_directory)
+    selected_device = device.strip() or "cpu"
+    wants_gpu = is_gpu_device(selected_device)
+    directory = runtime_directory(engine, custom_directory, selected_device)
     directory.parent.mkdir(parents=True, exist_ok=True)
     marker = directory / "screen-translate-runtime.json"
     marker.unlink(missing_ok=True)
     uv = find_uv()
-    selected_device = device.strip() or "cpu"
-    wants_gpu = is_gpu_device(selected_device)
 
     requested = version.strip() or "latest"
     if requested == "latest":
@@ -429,7 +485,7 @@ def install_runtime(
         directory,
     )
 
-    repair = runtime_python(engine, custom_directory).is_file()
+    repair = runtime_python(engine, custom_directory, selected_device).is_file()
     if not repair:
         if uv:
             specs: list[tuple[str, str | None]] = (
@@ -454,7 +510,7 @@ def install_runtime(
         f"Installing {engine} {resolved_version} ({device_label} runtime). "
         "The first installation may take several minutes…"
     )
-    python = str(runtime_python(engine, custom_directory))
+    python = str(runtime_python(engine, custom_directory, selected_device))
 
     if engine == "PaddleOCR" and wants_gpu and sys.platform != "darwin":
         if repair:
@@ -534,7 +590,11 @@ def install_runtime(
         )
 
     progress("Checking OCR runtime imports…")
-    run_command([python, str(_worker_script(engine, custom_directory)), "--check", engine], cancel, progress)
+    run_command(
+        [python, str(_worker_script(engine, custom_directory, selected_device)), "--check", engine],
+        cancel,
+        progress,
+    )
     if cancel.is_set():
         raise OCRError("OCR operation cancelled.")
     marker.write_text(
@@ -550,12 +610,13 @@ def install_runtime(
     )
 
 
-def uninstall_runtime(engine: str, custom_directory: str = "") -> None:
+def uninstall_runtime(engine: str, custom_directory: str = "", device: str = "") -> None:
     """Remove only this application's managed OCR runtime environment."""
-    directory = runtime_directory(engine, custom_directory).resolve()
+    directory = runtime_directory(engine, custom_directory, device).resolve()
     version = RUNTIME_PACKAGES[engine][0].split("==")[1]
-    expected_name = f"{engine_key(engine)}-{version}"
-    if directory.name != expected_name or directory == Path(directory.anchor):
+    base_name = f"{engine_key(engine)}-{version}"
+    allowed_names = {base_name, f"{base_name}-cpu", f"{base_name}-gpu"}
+    if directory.name not in allowed_names or directory == Path(directory.anchor):
         raise OCRError("Invalid runtime directory; no files were deleted.")
     if not directory.exists():
         return
@@ -592,6 +653,63 @@ def model_ready(config: NeuralOCRConfig, language: str) -> bool:
         return False
 
 
+def installed_neural_variants(config: NeuralOCRConfig) -> dict[str, list[str]]:
+    """Discover all installed model variants for *config.engine* at its active device/orientation."""
+    candidates: list[str] = []
+    if config.variant.strip():
+        candidates.append(config.variant.strip())
+
+    if config.engine == "PaddleOCR":
+        for p_spec in get_paddle_ocr_models():
+            if p_spec.id not in candidates:
+                candidates.append(p_spec.id)
+    elif config.engine == "EasyOCR":
+        for e_spec in get_engine_models("EasyOCR"):
+            if e_spec.id not in candidates:
+                candidates.append(e_spec.id)
+        for default_id in ("craft_standard", "mobile"):
+            if default_id not in candidates:
+                candidates.append(default_id)
+
+    ready_dir = config.model_root / "ready"
+    langs = language_codes(config.engine)
+    if ready_dir.is_dir():
+        device_tok = config.device.replace(":", "_")
+        ori_tok = "rotated" if config.orientation else "plain"
+        for marker_file in sorted(ready_dir.glob("*.json")):
+            stem = marker_file.stem
+            if config.engine == "PaddleOCR":
+                suffix = f"-{ori_tok}-{device_tok}"
+                if not stem.endswith(suffix):
+                    continue
+                head = stem[: -len(suffix)]
+                for lang in sorted(langs, key=len, reverse=True):
+                    if head.startswith(f"{lang}-"):
+                        var = head[len(lang) + 1 :].strip()
+                        if var and var not in candidates:
+                            candidates.append(var)
+                        break
+            elif config.engine == "EasyOCR":
+                suffix = f"-{device_tok}"
+                if not stem.endswith(suffix):
+                    continue
+                head = stem[: -len(suffix)]
+                for lang in sorted(langs, key=len, reverse=True):
+                    if head.startswith(f"{lang}-"):
+                        var = head[len(lang) + 1 :].strip()
+                        if var and var not in candidates:
+                            candidates.append(var)
+                        break
+
+    installed: dict[str, list[str]] = {}
+    for variant in candidates:
+        variant_cfg = replace(config, variant=variant)
+        ready_langs = [lang for lang in langs if model_ready(variant_cfg, lang)]
+        if ready_langs:
+            installed[variant] = ready_langs
+    return installed
+
+
 class NeuralOCRBackend(OCRBackend):
     """Lightweight proxy; all model imports, downloads and inference run in a child."""
 
@@ -612,15 +730,19 @@ class NeuralOCRBackend(OCRBackend):
             self._child.stop()
             self._child = None
 
+    def _runtime_ready(self) -> bool:
+        try:
+            return runtime_ready(self.name, self.config.runtime_directory, self.config.device)
+        except TypeError:
+            try:
+                return runtime_ready(self.name, self.config.runtime_directory)
+            except TypeError:
+                return runtime_ready(self.name)  # type: ignore[call-arg]
+
     def _request(
         self, operation: str, language: str, cancel: threading.Event, progress: Progress, image: Image | None = None
     ) -> dict[str, Any]:
-        ready = (
-            runtime_ready(self.name, self.config.runtime_directory)
-            if self.config.runtime_directory
-            else runtime_ready(self.name)
-        )
-        if not ready:
+        if not self._runtime_ready():
             raise OCRError(f"{self.name} runtime is not installed. Use Settings > OCR > {self.name} > Install runtime.")
         if operation in {"ocr", "ocr_blocks"} and not model_ready(self.config, language):
             raise OCRError(
@@ -654,9 +776,9 @@ class NeuralOCRBackend(OCRBackend):
             )
             self._child = ManagedProcess(
                 [
-                    str(runtime_python(self.name, self.config.runtime_directory)),
+                    str(runtime_python(self.name, self.config.runtime_directory, self.config.device)),
                     "-u",
-                    str(_worker_script(self.name, self.config.runtime_directory)),
+                    str(_worker_script(self.name, self.config.runtime_directory, self.config.device)),
                 ],
                 env=clean_worker_env(),
                 label=self.name,

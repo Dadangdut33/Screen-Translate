@@ -273,10 +273,12 @@ def test_install_runtime_gpu_uses_cuda_index_and_records_device(tmp_path, monkey
         # Simulate venv creation so runtime_python().is_file() returns True after venv step
         if "venv" in cmd:
             for engine in ("PaddleOCR", "EasyOCR"):
-                py = neural.runtime_python(engine, str(tmp_path))
-                if str(neural.runtime_directory(engine, str(tmp_path))) in cmd:
-                    py.parent.mkdir(parents=True, exist_ok=True)
-                    py.write_text("", encoding="utf-8")
+                for dev in ("cpu", "gpu:0", "cuda"):
+                    rt_dir = neural.runtime_directory(engine, str(tmp_path), dev)
+                    if str(rt_dir) in cmd:
+                        py = neural.runtime_python(engine, str(tmp_path), dev)
+                        py.parent.mkdir(parents=True, exist_ok=True)
+                        py.write_text("", encoding="utf-8")
 
     monkeypatch.setattr(neural, "find_uv", lambda: "uv")
     monkeypatch.setattr(neural, "resolve_compatible_python_version", lambda _specs, fallback="3.13": ("3.13", "Python 3.13"))
@@ -295,7 +297,22 @@ def test_install_runtime_gpu_uses_cuda_index_and_records_device(tmp_path, monkey
         neural.PADDLE_CUDA_INDEX_URL in cmd and any(pkg.startswith("paddlepaddle-gpu") for pkg in cmd)
         for cmd in commands
     )
+    assert neural.installed_neural_runtime_device("PaddleOCR", str(tmp_path), "gpu:0") == "gpu:0"
     assert neural.installed_neural_runtime_device("PaddleOCR", str(tmp_path)) == "gpu:0"
+
+    # Installing CPU runtime alongside GPU keeps both runtimes intact and independent
+    neural.install_runtime(
+        "PaddleOCR",
+        threading.Event(),
+        lambda _msg: None,
+        str(tmp_path),
+        version="3.4.0",
+        device="cpu",
+    )
+    assert neural.runtime_ready("PaddleOCR", str(tmp_path), "gpu:0")
+    assert neural.runtime_ready("PaddleOCR", str(tmp_path), "cpu")
+    assert neural.installed_neural_runtime_device("PaddleOCR", str(tmp_path), "gpu:0") == "gpu:0"
+    assert neural.installed_neural_runtime_device("PaddleOCR", str(tmp_path), "cpu") == "cpu"
 
     commands.clear()
     neural.install_runtime(
@@ -310,7 +327,85 @@ def test_install_runtime_gpu_uses_cuda_index_and_records_device(tmp_path, monkey
         neural.EASYOCR_CUDA_INDEX_URL in cmd and "torch" in cmd and "torchvision" in cmd
         for cmd in commands
     )
+    assert neural.installed_neural_runtime_device("EasyOCR", str(tmp_path), "cuda") == "cuda"
     assert neural.installed_neural_runtime_device("EasyOCR", str(tmp_path)) == "cuda"
+
+
+def test_neural_ocr_coexisting_cpu_and_gpu_tabs_and_legacy_fallback(tmp_path, app, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from screen_translate.config import settings as settings_module
+    from screen_translate.config.settings import SettingsManager
+    from screen_translate.ui.ocr_controller import OCRController
+    from screen_translate.ui.pages.settings import neural_ocr as neural_ocr_mod
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh", lambda self, _eng: None)
+    monkeypatch.setattr(OCRController, "ensure_versions_loaded", lambda self, _eng: None)
+    monkeypatch.setattr(neural_ocr_mod.sys, "platform", "win32")
+
+    # Legacy un-suffixed CPU runtime should resolve transparently for device='cpu'
+    legacy_dir = neural.runtime_directory("PaddleOCR", str(tmp_path))
+    py_rel = "Scripts/python.exe" if neural.os.name == "nt" else "bin/python"
+    (legacy_dir / py_rel).parent.mkdir(parents=True, exist_ok=True)
+    (legacy_dir / py_rel).write_text("", encoding="utf-8")
+    (legacy_dir / "screen-translate-runtime.json").write_text(
+        json.dumps({"engine": "PaddleOCR", "version": "3.7.0", "device": "cpu", "packages": []}),
+        encoding="utf-8",
+    )
+    assert neural.runtime_directory("PaddleOCR", str(tmp_path), "cpu") == legacy_dir
+    assert neural.runtime_directory("PaddleOCR", str(tmp_path), "gpu:0") != legacy_dir
+    assert neural.runtime_ready("PaddleOCR", str(tmp_path), "cpu")
+    assert not neural.runtime_ready("PaddleOCR", str(tmp_path), "gpu:0")
+
+    settings = SettingsManager()
+    ocr_ctrl = OCRController(settings)
+    ocr_ctrl.status["PaddleOCR"] = {
+        "runtime_ready": True,
+        "runtime_exists": True,
+        "installed_version": "3.7.0",
+        "installed_device": "cpu",
+        "downloaded": ["en"],
+        "runtimes": {
+            "cpu": {
+                "runtime_ready": True,
+                "runtime_exists": True,
+                "installed_version": "3.7.0",
+                "installed_device": "cpu",
+                "downloaded": ["en"],
+                "installed_variants": {"mobile": ["en"]},
+            },
+            "gpu": {
+                "runtime_ready": False,
+                "runtime_exists": False,
+                "installed_version": "",
+                "installed_device": "",
+                "downloaded": [],
+                "installed_variants": {},
+            },
+        },
+        "model_cache_exists": True,
+    }
+    controller = SimpleNamespace(settings=settings, ocr=ocr_ctrl)
+    page = neural_ocr_mod.NeuralOCRSettings(SimpleNamespace(controller=controller, s=settings), "PaddleOCR")
+    try:
+        assert page.selected_device() == "cpu"
+        assert "Installed" in page.runtime_status.text()
+        assert page.uninstall.isEnabled()
+
+        # Switching to GPU shows GPU's independent status without forcing overwrite of CPU
+        page._select_device("gpu:0", persist=True)
+        assert "Not installed" in page.runtime_status.text()
+        assert page.runtime_device_mismatch.isHidden()
+        assert "Install GPU (CUDA) runtime" in page.install.text()
+        assert not page.uninstall.isEnabled()
+    finally:
+        page.close()
+        page.deleteLater()
+        ocr_ctrl._closed = True
+        ocr_ctrl.deleteLater()
+        app.processEvents()
 
 
 def test_neural_ocr_device_tabs_before_runtime_and_mismatch_notice(tmp_path, app, monkeypatch):

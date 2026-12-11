@@ -773,11 +773,9 @@ class NeuralOCRConfig:
 
     @property
     def runtime_root(self) -> Path:
-        from screen_translate.core.ocr.uv_runtime import default_runtime_base_directory
+        from screen_translate.core.ocr.neural import runtime_directory
 
-        version = RUNTIME_PACKAGES[self.engine][0].split("==")[1]
-        base = Path(self.runtime_directory).expanduser() if self.runtime_directory else default_runtime_base_directory()
-        return base / f"{engine_key(self.engine)}-{version}"
+        return runtime_directory(self.engine, self.runtime_directory, self.device)
 
     @property
     def model_root(self) -> Path:
@@ -800,3 +798,113 @@ class NeuralOCRConfig:
         if device not in {"cpu", "cuda", "mps", "gpu_0"}:
             raise ValueError(f"Unsupported OCR device: {self.device}")
         return f"{language}{suffix}-{device}"
+
+
+_MULTI_MODEL_OCR_ENGINES: tuple[str, ...] = (*NEURAL_ENGINES, UNLIMITED_OCR_ENGINE)
+
+
+def device_bucket(device: str) -> str:
+    """Normalize an OCR compute device string to ``'cpu'``, ``'gpu'``, or ``''``."""
+    cleaned = str(device or "").strip().lower()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("gpu") or cleaned in {"cuda", "mps"}:
+        return "gpu"
+    return "cpu"
+
+
+def default_gpu_device(engine: str) -> str:
+    """Return the platform-appropriate GPU device key for *engine*."""
+    if engine == "PaddleOCR":
+        return "gpu:0"
+    if engine == "EasyOCR" and sys.platform == "darwin":
+        return "mps"
+    return "cuda"
+
+
+def device_display_tag(device: str) -> str:
+    """Return ``'CPU'`` or ``'GPU'`` for dropdown display, or ``''`` when unspecified."""
+    bucket = device_bucket(device)
+    if bucket == "gpu":
+        return "GPU"
+    if bucket == "cpu":
+        return "CPU"
+    return ""
+
+
+def format_ocr_model_entry(engine: str, model_label: str, device: str = "") -> str:
+    """Format an installed OCR model entry for dropdowns (``[Engine · GPU] Model`` or ``[Engine] Model``)."""
+    cleaned_engine = str(engine or "").strip()
+    cleaned_model = str(model_label or "").strip()
+    if not cleaned_model:
+        return cleaned_engine
+    tag = device_display_tag(device)
+    prefix = f"[{cleaned_engine} · {tag}]" if tag else f"[{cleaned_engine}]"
+    return f"{prefix} {cleaned_model}"
+
+
+def parse_ocr_model_selection(entry: str) -> tuple[str, str | None, str | None]:
+    """Parse ``[Engine · GPU] Model`` or ``[Engine] Model`` into ``(base, model, device_bucket)``."""
+    cleaned = str(entry or "").strip()
+    for base in _MULTI_MODEL_OCR_ENGINES:
+        for tag_fmt, bucket in (
+            (" · GPU", "gpu"),
+            (" · CPU", "cpu"),
+            (" (GPU)", "gpu"),
+            (" (CPU)", "cpu"),
+        ):
+            prefix = f"[{base}{tag_fmt}] "
+            if cleaned.startswith(prefix):
+                model_part = cleaned[len(prefix) :].strip()
+                return base, (model_part or None), bucket
+        plain_prefix = f"[{base}] "
+        if cleaned.startswith(plain_prefix):
+            model_part = cleaned[len(plain_prefix) :].strip()
+            return base, (model_part or None), None
+    return cleaned, None, None
+
+
+def parse_ocr_model_entry(entry: str) -> tuple[str, str | None]:
+    """Parse ``[Engine · GPU] Model`` or ``[Engine] Model`` into ``(base_engine, model_or_label)``."""
+    base, model_part, _bucket = parse_ocr_model_selection(entry)
+    return base, model_part
+
+
+def ocr_model_display_label(engine: str, variant_or_model: str) -> str:
+    """Return a clean human-readable display label for an OCR model variant/ID."""
+    cleaned = str(variant_or_model or "").strip()
+    if not cleaned:
+        return ""
+    if engine == "PaddleOCR":
+        for p_spec in get_paddle_ocr_models():
+            if p_spec.id == cleaned:
+                return p_spec.label or cleaned
+        return cleaned
+    if engine in {"EasyOCR", UNLIMITED_OCR_ENGINE}:
+        from .model_catalog import get_engine_models
+
+        for e_spec in get_engine_models(engine):
+            if e_spec.id == cleaned:
+                return e_spec.label or cleaned
+        return cleaned
+    return cleaned
+
+
+def resolve_ocr_variant_id(engine: str, model_or_label: str) -> str:
+    """Resolve a display label or model ID back to the canonical variant ID for *engine*."""
+    cleaned = str(model_or_label or "").strip()
+    if not cleaned:
+        return ""
+    if engine == "PaddleOCR":
+        for p_spec in get_paddle_ocr_models():
+            if cleaned in {p_spec.id, p_spec.label}:
+                return p_spec.id
+        return cleaned
+    if engine in {"EasyOCR", UNLIMITED_OCR_ENGINE}:
+        from .model_catalog import get_engine_models
+
+        for e_spec in get_engine_models(engine):
+            if cleaned in {e_spec.id, e_spec.label}:
+                return e_spec.id
+        return cleaned
+    return cleaned

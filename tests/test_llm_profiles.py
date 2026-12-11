@@ -504,3 +504,206 @@ def test_vision_settings_typing_coalesces_writes_and_changed_signal(app, monkeyp
         ocr_ctrl._closed = True
         ocr_ctrl.deleteLater()
         app.processEvents()
+
+
+def test_ocr_model_entry_format_parse_and_resolve() -> None:
+    from screen_translate.core.ocr.catalog import (
+        UNLIMITED_OCR_ENGINE,
+        format_ocr_model_entry,
+        parse_ocr_model_entry,
+        parse_ocr_model_selection,
+        resolve_ocr_variant_id,
+    )
+
+    formatted = format_ocr_model_entry("PaddleOCR", "PP-OCRv5 Mobile")
+    assert formatted == "[PaddleOCR] PP-OCRv5 Mobile"
+    assert parse_ocr_model_entry(formatted) == ("PaddleOCR", "PP-OCRv5 Mobile")
+    formatted_gpu = format_ocr_model_entry("PaddleOCR", "PP-OCRv5 Mobile", "gpu:0")
+    formatted_cpu = format_ocr_model_entry("PaddleOCR", "PP-OCRv5 Mobile", "cpu")
+    assert formatted_gpu == "[PaddleOCR · GPU] PP-OCRv5 Mobile"
+    assert formatted_cpu == "[PaddleOCR · CPU] PP-OCRv5 Mobile"
+    assert parse_ocr_model_selection(formatted_gpu) == ("PaddleOCR", "PP-OCRv5 Mobile", "gpu")
+    assert parse_ocr_model_selection(formatted_cpu) == ("PaddleOCR", "PP-OCRv5 Mobile", "cpu")
+    assert parse_ocr_model_entry(formatted_gpu) == ("PaddleOCR", "PP-OCRv5 Mobile")
+    assert parse_ocr_model_entry("PaddleOCR") == ("PaddleOCR", None)
+    assert parse_ocr_model_entry("[Unlimited OCR · GPU] baidu/Unlimited-OCR-2") == (
+        UNLIMITED_OCR_ENGINE,
+        "baidu/Unlimited-OCR-2",
+    )
+    assert resolve_ocr_variant_id("EasyOCR", "CRAFT + Standard") == "craft_standard"
+
+
+def test_installed_neural_variants_and_ocr_controller_expand_entries(app, monkeypatch, tmp_path) -> None:
+    from dataclasses import asdict, replace
+
+    from screen_translate.core.ocr import neural
+    from screen_translate.core.ocr.catalog import format_ocr_model_entry, ocr_model_display_label
+    from screen_translate.ui.ocr_controller import OCRController
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    settings = SettingsManager()
+    settings.set("paddleocr_model_directory", str(tmp_path / "paddle_models"))
+    ctrl = OCRController(settings)
+    try:
+        base_cfg = ctrl.config("PaddleOCR")
+        for var in ("mobile", "server"):
+            cfg = replace(base_cfg, variant=var)
+            weight_file = cfg.model_root / f"dummy_{var}.pdparams"
+            weight_file.parent.mkdir(parents=True, exist_ok=True)
+            weight_file.write_bytes(b"ok")
+            marker = neural.model_marker(cfg, "en")
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(f'["dummy_{var}.pdparams"]', encoding="utf-8")
+
+        variants = neural.installed_neural_variants(base_cfg)
+        assert "mobile" in variants and "en" in variants["mobile"]
+        assert "server" in variants and "en" in variants["server"]
+
+        ctrl.status["PaddleOCR"] = {
+            "languages": ["en"],
+            "runtime_ready": True,
+            "downloaded": ["en"],
+            "installed_variants": variants,
+            "config": asdict(base_cfg),
+        }
+        avail = ctrl.available_engines()
+        entry_mobile = format_ocr_model_entry("PaddleOCR", ocr_model_display_label("PaddleOCR", "mobile"))
+        entry_server = format_ocr_model_entry("PaddleOCR", ocr_model_display_label("PaddleOCR", "server"))
+        assert entry_mobile in avail
+        assert entry_server in avail
+        assert "PaddleOCR" not in avail
+        assert ctrl.is_ready(entry_mobile, "en") is True
+        assert ctrl.is_ready(entry_server, "en") is True
+        assert ctrl.config(entry_server).variant == "server"
+    finally:
+        ctrl._closed = True
+        ctrl.deleteLater()
+        app.processEvents()
+
+
+def test_coexisting_cpu_gpu_neural_entries_and_routing(app, monkeypatch, tmp_path) -> None:
+    from dataclasses import asdict, replace
+
+    from screen_translate.core.ocr import neural
+    from screen_translate.core.ocr.catalog import format_ocr_model_entry, ocr_model_display_label
+    from screen_translate.ui.ocr_controller import OCRController
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    settings = SettingsManager()
+    settings.set("paddleocr_model_directory", str(tmp_path / "paddle_models"))
+    settings.set("paddleocr_device", "gpu:0")
+    ctrl = OCRController(settings)
+    try:
+        gpu_cfg = replace(ctrl.config("PaddleOCR"), device="gpu:0", variant="mobile")
+        cpu_cfg = replace(ctrl.config("PaddleOCR"), device="cpu", variant="mobile")
+        for cfg, tag in ((gpu_cfg, "gpu"), (cpu_cfg, "cpu")):
+            wf = cfg.model_root / f"dummy_{tag}.pdparams"
+            wf.parent.mkdir(parents=True, exist_ok=True)
+            wf.write_bytes(b"ok")
+            marker = neural.model_marker(cfg, "en")
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(f'["dummy_{tag}.pdparams"]', encoding="utf-8")
+
+        ctrl.status["PaddleOCR"] = {
+            "languages": ["en"],
+            "runtime_ready": True,
+            "downloaded": ["en"],
+            "installed_variants": neural.installed_neural_variants(gpu_cfg),
+            "runtimes": {
+                "gpu": {
+                    "runtime_ready": True,
+                    "downloaded": ["en"],
+                    "installed_variants": neural.installed_neural_variants(gpu_cfg),
+                },
+                "cpu": {
+                    "runtime_ready": True,
+                    "downloaded": ["en"],
+                    "installed_variants": neural.installed_neural_variants(cpu_cfg),
+                },
+            },
+            "config": asdict(ctrl.config("PaddleOCR")),
+        }
+        avail = ctrl.available_engines()
+        gpu_entry = format_ocr_model_entry("PaddleOCR", ocr_model_display_label("PaddleOCR", "mobile"), "gpu:0")
+        cpu_entry = format_ocr_model_entry("PaddleOCR", ocr_model_display_label("PaddleOCR", "mobile"), "cpu")
+        assert gpu_entry in avail
+        assert cpu_entry in avail
+        assert ctrl.is_ready(gpu_entry, "en") is True
+        assert ctrl.is_ready(cpu_entry, "en") is True
+        assert ctrl.config(gpu_entry).device == "gpu:0"
+        assert ctrl.config(cpu_entry).device == "cpu"
+    finally:
+        ctrl._closed = True
+        ctrl.deleteLater()
+        app.processEvents()
+
+
+def test_installed_unlimited_ocr_models_and_controller_entries(app, monkeypatch, tmp_path) -> None:
+    from screen_translate.core.ocr import unlimited_ocr
+    from screen_translate.ui.ocr_controller import OCRController
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(unlimited_ocr, "unlimited_ocr_runtime_ready", lambda _d="", _dev="": True)
+    monkeypatch.setattr(
+        "screen_translate.ui.ocr_controller.unlimited_ocr_runtime_ready",
+        lambda _d="", dev="": dev in {"", "cuda", "cpu"},
+    )
+
+    rt_dir = tmp_path / "uocr_rt"
+    for repo in ("models--baidu--Unlimited-OCR-2", "models--org--Custom-OCR"):
+        snap = rt_dir / "hf_cache" / "hub" / repo / "snapshots" / "main"
+        snap.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(unlimited_ocr, "unlimited_ocr_runtime_directory", lambda _d="", _dev="": rt_dir)
+    assert unlimited_ocr.installed_unlimited_ocr_models() == [
+        "baidu/Unlimited-OCR-2",
+        "org/Custom-OCR",
+    ]
+
+    settings = SettingsManager()
+    settings.set("unlimited_ocr_mode", "local")
+    ctrl = OCRController(settings)
+    try:
+        ctrl.refresh("Unlimited OCR")
+        avail = ctrl.available_engines()
+        assert "[Unlimited OCR · GPU] baidu/Unlimited-OCR-2" in avail
+        assert "[Unlimited OCR · GPU] org/Custom-OCR" in avail
+        assert "[Unlimited OCR · CPU] baidu/Unlimited-OCR-2" in avail
+        assert "[Unlimited OCR · CPU] org/Custom-OCR" in avail
+        assert ctrl.unlimited_ocr_config("[Unlimited OCR · GPU] org/Custom-OCR").device == "cuda"
+        assert ctrl.unlimited_ocr_config("[Unlimited OCR · CPU] org/Custom-OCR").device == "cpu"
+        assert ctrl.unlimited_ocr_config("[Unlimited OCR · CPU] org/Custom-OCR").model == "org/Custom-OCR"
+        assert ctrl.is_ready("[Unlimited OCR · GPU] org/Custom-OCR") is True
+        assert ctrl.is_ready("[Unlimited OCR · CPU] org/Custom-OCR") is True
+    finally:
+        ctrl._closed = True
+        ctrl.deleteLater()
+        app.processEvents()
+
+
+def test_tray_left_click_toggles_main_window(app, monkeypatch, tmp_path) -> None:
+    from PyQt6.QtWidgets import QSystemTrayIcon
+
+    from screen_translate.ui.pages.main_window import MainWindow
+
+    calls: list[str] = []
+    visible_state = {"visible": False, "minimized": False}
+    fake_win = SimpleNamespace(
+        isVisible=lambda: visible_state["visible"],
+        isMinimized=lambda: visible_state["minimized"],
+        _hide_to_tray=lambda: (visible_state.__setitem__("visible", False), calls.append("hide")),
+        show_and_raise=lambda: (visible_state.__setitem__("visible", True), calls.append("show")),
+    )
+
+    # Hidden -> Trigger shows window
+    MainWindow._on_tray_activated(fake_win, QSystemTrayIcon.ActivationReason.Trigger)  # type: ignore[arg-type]
+    # Visible -> Trigger hides window
+    MainWindow._on_tray_activated(fake_win, QSystemTrayIcon.ActivationReason.Trigger)  # type: ignore[arg-type]
+    # Minimized -> Trigger shows window
+    visible_state["visible"] = True
+    visible_state["minimized"] = True
+    MainWindow._on_tray_activated(fake_win, QSystemTrayIcon.ActivationReason.Trigger)  # type: ignore[arg-type]
+    # Right-click Context does not toggle
+    MainWindow._on_tray_activated(fake_win, QSystemTrayIcon.ActivationReason.Context)  # type: ignore[arg-type]
+
+    assert calls == ["show", "hide", "show"]

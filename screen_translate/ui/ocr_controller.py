@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -29,20 +29,26 @@ from screen_translate.config.settings import SettingsManager
 from screen_translate.core.ocr.base import OCRError, OCRTextBlock
 from screen_translate.core.ocr.catalog import (
     DEFAULT_PADDLE_OCR_MODELS,
-    LOCAL_OCR_ENGINES,
     NEURAL_ENGINES,
     OCR_ENGINES,
     UNLIMITED_OCR_ENGINE,
     VISION_ENGINE,
     NeuralOCRConfig,
+    default_gpu_device,
+    device_bucket,
     engine_key,
+    format_ocr_model_entry,
     language_codes,
     merge_paddle_models,
+    ocr_model_display_label,
+    parse_ocr_model_entry,
+    parse_ocr_model_selection,
     read_cached_languages,
     read_cached_paddle_models,
     read_cached_versions,
     read_custom_paddle_models,
     resolve_neural_language,
+    resolve_ocr_variant_id,
 )
 from screen_translate.core.ocr.language_compat import resolve_tesseract_language_code
 from screen_translate.core.ocr.model_catalog import (
@@ -61,6 +67,7 @@ from screen_translate.core.ocr.neural import (
     install_runtime,
     installed_neural_runtime_device,
     installed_neural_runtime_version,
+    installed_neural_variants,
     model_ready,
     runtime_directory,
     runtime_ready,
@@ -95,6 +102,7 @@ from screen_translate.core.ocr.unlimited_ocr import (
     fetch_available_unlimited_ocr_versions,
     fetch_unlimited_ocr_model_specs,
     install_unlimited_ocr_runtime,
+    installed_unlimited_ocr_models,
     read_unlimited_ocr_runtime_info,
     uninstall_unlimited_ocr_runtime,
     unlimited_ocr_runtime_ready,
@@ -131,6 +139,20 @@ def _safe_url_target(url: str) -> str:
         return f"{parts.scheme}://{host}{parts.path or ''}"
     except ValueError:
         return "<invalid>"
+
+
+def _check_uocr_ready(custom_directory: str = "", device: str = "") -> bool:
+    try:
+        return unlimited_ocr_runtime_ready(custom_directory, device)
+    except TypeError:
+        return unlimited_ocr_runtime_ready(custom_directory)  # type: ignore[call-arg]
+
+
+def _read_uocr_info(custom_directory: str = "", device: str = "") -> dict[str, str]:
+    try:
+        return read_unlimited_ocr_runtime_info(custom_directory, device)
+    except TypeError:
+        return read_unlimited_ocr_runtime_info(custom_directory)  # type: ignore[call-arg]
 
 
 def _ocr_model_summary(
@@ -262,20 +284,33 @@ class OCRController(QObject):
         return self._start("uv", "uninstall_uv", remove)
 
     def config(self, engine: str) -> NeuralOCRConfig:
-        key = engine_key(engine)
+        base, model_part, dev_bucket = parse_ocr_model_selection(engine)
+        key = engine_key(base)
+        variant = (
+            str(self.settings.get("paddleocr_variant", "mobile"))
+            if base == "PaddleOCR"
+            else (
+                str(self.settings.get("easyocr_variant", "craft_standard"))
+                if base == "EasyOCR"
+                else "mobile"
+            )
+        )
+        if model_part:
+            variant = resolve_ocr_variant_id(base, model_part)
+        device = str(self.settings.get(f"{key}_device", "cpu"))
+        if dev_bucket == "cpu":
+            device = "cpu"
+        elif dev_bucket == "gpu":
+            device = default_gpu_device(base)
         return NeuralOCRConfig(
-            engine=engine,
+            engine=base,
             model_directory=str(self.settings.get(f"{key}_model_directory", "")),
             language=str(self.settings.get(f"{key}_language", "en")),
-            device=str(self.settings.get(f"{key}_device", "cpu")),
+            device=device,
             cpu_threads=int(self.settings.get(f"{key}_cpu_threads", 2)),
             max_image_size=int(self.settings.get(f"{key}_max_image_size", 1600)),
             confidence=float(self.settings.get(f"{key}_confidence", 0.3)),
-            variant=(
-                str(self.settings.get("paddleocr_variant", "mobile"))
-                if engine == "PaddleOCR"
-                else (str(self.settings.get("easyocr_variant", "craft_standard")) if engine == "EasyOCR" else "mobile")
-            ),
+            variant=variant,
             orientation=bool(self.settings.get(f"{key}_orientation", False)),
             timeout=int(self.settings.get("ocr_timeout", 120)),
             runtime_directory=str(self.settings.get(f"{key}_runtime_directory", "")),
@@ -299,11 +334,82 @@ class OCRController(QObject):
         return is_vision_engine_name(self.settings, target)
 
     def available_engines(self) -> list[str]:
-        """Return selectable OCR engine names, expanding Vision profiles when configured."""
+        """Return selectable OCR engine names, expanding installed models, compute devices, and Vision profiles."""
+        engines: list[str] = ["Tesseract"]
+        for eng in NEURAL_ENGINES:
+            state = self.status.get(eng, {})
+            runtimes = state.get("runtimes")
+            if isinstance(runtimes, dict) and any(isinstance(runtimes.get(b), dict) for b in ("gpu", "cpu")):
+                emitted = 0
+                for bucket in ("gpu", "cpu"):
+                    b_state = runtimes.get(bucket)
+                    if not isinstance(b_state, dict) or not b_state.get("runtime_ready"):
+                        continue
+                    variants_map = b_state.get("installed_variants")
+                    if isinstance(variants_map, dict) and variants_map:
+                        for variant_id in variants_map:
+                            engines.append(
+                                format_ocr_model_entry(
+                                    eng, ocr_model_display_label(eng, str(variant_id)), bucket
+                                )
+                            )
+                            emitted += 1
+                if emitted == 0:
+                    engines.append(eng)
+            else:
+                variants_map = state.get("installed_variants")
+                installed_dev = str(state.get("installed_device", "")).strip()
+                if isinstance(variants_map, dict) and variants_map:
+                    for variant_id in variants_map:
+                        engines.append(
+                            format_ocr_model_entry(
+                                eng, ocr_model_display_label(eng, str(variant_id)), installed_dev
+                            )
+                        )
+                else:
+                    engines.append(eng)
+
+        uconfig = self.unlimited_ocr_config()
+        if uconfig.mode == "local":
+            u_state = self.status.get(UNLIMITED_OCR_ENGINE, {})
+            cached_models = u_state.get("installed_models")
+            u_runtimes = u_state.get("runtimes")
+            if isinstance(cached_models, list) and cached_models:
+                if isinstance(u_runtimes, dict) and any(
+                    isinstance(u_runtimes.get(b), dict) for b in ("gpu", "cpu")
+                ):
+                    added = 0
+                    for bucket in ("gpu", "cpu"):
+                        b_state = u_runtimes.get(bucket)
+                        if not isinstance(b_state, dict) or not b_state.get("runtime_ready"):
+                            continue
+                        for model_id in cached_models:
+                            engines.append(
+                                format_ocr_model_entry(UNLIMITED_OCR_ENGINE, str(model_id), bucket)
+                            )
+                            added += 1
+                    if added == 0:
+                        engines.append(UNLIMITED_OCR_ENGINE)
+                else:
+                    for model_id in cached_models:
+                        engines.append(format_ocr_model_entry(UNLIMITED_OCR_ENGINE, str(model_id)))
+            else:
+                engines.append(UNLIMITED_OCR_ENGINE)
+        else:
+            if (
+                self.settings.get("unlimited_ocr_verified_config", "") == uconfig.fingerprint()
+                and uconfig.model.strip()
+            ):
+                engines.append(format_ocr_model_entry(UNLIMITED_OCR_ENGINE, uconfig.model.strip()))
+            else:
+                engines.append(UNLIMITED_OCR_ENGINE)
+
         v_names = vision_profile_names(self.settings)
         if v_names:
-            return [*LOCAL_OCR_ENGINES, UNLIMITED_OCR_ENGINE, *v_names]
-        return list(OCR_ENGINES)
+            engines.extend(v_names)
+        else:
+            engines.append(VISION_ENGINE)
+        return engines
 
     def _resolved_vision_profile(self, profile_name: str | None = None) -> dict[str, Any] | None:
         target = str(profile_name if profile_name is not None else self.settings.get("ocr_backend", "")).strip()
@@ -359,7 +465,19 @@ class OCRController(QObject):
             no_proxy=no_proxy,
         )
 
-    def unlimited_ocr_config(self) -> UnlimitedOCRConfig:
+    def unlimited_ocr_config(self, engine: str | None = None) -> UnlimitedOCRConfig:
+        base, model_part, dev_bucket = parse_ocr_model_selection(engine or "")
+        selected_model = (
+            model_part
+            if base == UNLIMITED_OCR_ENGINE and model_part
+            else str(self.settings.get("unlimited_ocr_model", "baidu/Unlimited-OCR-2"))
+        )
+        device = str(self.settings.get("unlimited_ocr_device", "cuda"))
+        if base == UNLIMITED_OCR_ENGINE:
+            if dev_bucket == "cpu":
+                device = "cpu"
+            elif dev_bucket == "gpu":
+                device = default_gpu_device(UNLIMITED_OCR_ENGINE)
         proxies, _ = resolve_proxy_for_target(
             self.settings, PROXY_TARGET_OCR_UNLIMITED, deterministic=True
         )
@@ -367,11 +485,11 @@ class OCRController(QObject):
             mode=str(self.settings.get("unlimited_ocr_mode", "server")),
             base_url=str(self.settings.get("unlimited_ocr_base_url", "http://127.0.0.1:10000")),
             api_key=str(self.settings.get("unlimited_ocr_api_key", "")),
-            model=str(self.settings.get("unlimited_ocr_model", "baidu/Unlimited-OCR-2")),
+            model=selected_model,
             crop_mode=bool(self.settings.get("unlimited_ocr_crop_mode", True)),
             max_tokens=int(self.settings.get("unlimited_ocr_max_tokens", 8000)),
             timeout=int(self.settings.get("unlimited_ocr_timeout", 120)),
-            device=str(self.settings.get("unlimited_ocr_device", "cuda")),
+            device=device,
             runtime_directory=str(self.settings.get("unlimited_ocr_runtime_directory", "")),
             proxy_enabled=bool(proxies),
             proxy_http=proxies.get("http", ""),
@@ -381,18 +499,21 @@ class OCRController(QObject):
     def _config_snapshot(self, engine: str) -> dict[str, Any]:
         if self.is_vision_engine(engine):
             return asdict(self.vision_config(engine))
-        if engine == UNLIMITED_OCR_ENGINE:
-            return asdict(self.unlimited_ocr_config())
-        return asdict(self.config(engine)) if engine in NEURAL_ENGINES else self._tesseract_options()
+        base, _ = parse_ocr_model_entry(engine)
+        if base == UNLIMITED_OCR_ENGINE:
+            return asdict(self.unlimited_ocr_config(engine))
+        return asdict(self.config(engine)) if base in NEURAL_ENGINES else self._tesseract_options()
 
     def languages(self, engine: str) -> list[str]:
-        if engine in NEURAL_ENGINES:
-            return language_codes(engine)
-        return list(self.status.get(engine, {}).get("languages", []))
+        base, _ = parse_ocr_model_entry(engine)
+        if base in NEURAL_ENGINES:
+            return language_codes(base)
+        return list(self.status.get(base, {}).get("languages", []))
 
     def readiness_reason(self, engine: str, language: str | None = None) -> str:
         """An empty reason means the selected runtime and model are ready for use."""
-        if engine not in self.available_engines():
+        base, model_part, dev_bucket = parse_ocr_model_selection(engine)
+        if engine not in self.available_engines() and base not in OCR_ENGINES:
             return "Choose a ready OCR engine, or use Set up OCR."
         if self.is_vision_engine(engine):
             config = self.vision_config(engine)
@@ -401,34 +522,53 @@ class OCRController(QObject):
             if self._vision_verified_fingerprint(engine) != config.fingerprint():
                 return "Test the image connection in LLM vision settings before capturing."
             return ""
-        if engine == UNLIMITED_OCR_ENGINE:
-            uconfig = self.unlimited_ocr_config()
+        if base == UNLIMITED_OCR_ENGINE:
+            uconfig = self.unlimited_ocr_config(engine)
             if error := uconfig.validation_error():
                 return error
             if uconfig.mode == "local":
-                if not unlimited_ocr_runtime_ready(uconfig.runtime_directory):
+                if not _check_uocr_ready(uconfig.runtime_directory, uconfig.device):
                     return "Install the Unlimited OCR local runtime with uv in OCR settings."
                 return ""
             if self.settings.get("unlimited_ocr_verified_config", "") != uconfig.fingerprint():
                 return "Test the Unlimited OCR server connection in OCR settings before capturing."
             return ""
-        state = self.status.get(engine)
+        state = self.status.get(base)
         if state is None:
-            return f"Checking {engine} readiness…"
+            return f"Checking {base} readiness…"
         expected = self._config_snapshot(engine)
-        if state.get("config") != expected:
-            return f"Checking the updated {engine} settings…"
-        if not state.get("runtime_ready"):
-            return str(state.get("error") or f"Install the {engine} runtime in OCR settings.")
-        if engine == "Tesseract":
+        recorded = state.get("config")
+        if isinstance(recorded, dict):
+            if model_part is not None:
+                expected = {**expected, "variant": recorded.get("variant")}
+            if dev_bucket is not None:
+                expected = {**expected, "device": recorded.get("device")}
+        if recorded != expected:
+            return f"Checking the updated {base} settings…"
+        runtimes = state.get("runtimes")
+        target_state: dict[str, Any] = state
+        if base in NEURAL_ENGINES and isinstance(runtimes, dict):
+            lookup_bucket = dev_bucket or device_bucket(self.config(engine).device) or "cpu"
+            bucket_state = runtimes.get(lookup_bucket)
+            if isinstance(bucket_state, dict):
+                target_state = bucket_state
+        if not target_state.get("runtime_ready"):
+            return str(target_state.get("error") or state.get("error") or f"Install the {base} runtime in OCR settings.")
+        if base == "Tesseract":
             if not state.get("languages"):
                 return "Download or install at least one Tesseract language pack, then refresh OCR status."
             if language is not None and language not in state["languages"]:
                 return f"The Tesseract language pack '{language}' is not installed."
         else:
-            language = language or self.config(engine).language
-            if language not in state.get("downloaded", []):
-                return f"Download {engine} models for '{language}' in OCR settings."
+            cfg = self.config(engine)
+            language = language or cfg.language
+            variants_map = target_state.get("installed_variants")
+            if model_part is not None and isinstance(variants_map, dict):
+                downloaded_langs = variants_map.get(cfg.variant, [])
+            else:
+                downloaded_langs = target_state.get("downloaded", [])
+            if language not in downloaded_langs:
+                return f"Download {base} models for '{language}' in OCR settings."
         return ""
 
     def is_ready(self, engine: str, language: str | None = None) -> bool:
@@ -436,15 +576,27 @@ class OCRController(QObject):
 
     def has_runtime_without_models(self, engine: str) -> bool:
         """Return True when *engine*'s runtime is installed but no language models are downloaded yet."""
-        if self.is_vision_engine(engine) or engine == UNLIMITED_OCR_ENGINE:
+        base, _model, dev_bucket = parse_ocr_model_selection(engine)
+        if self.is_vision_engine(engine) or base == UNLIMITED_OCR_ENGINE:
             return False
-        state = self.status.get(engine, {})
+        state = self.status.get(base, {})
         if not state:
             return False
-        if engine == "Tesseract":
+        if base == "Tesseract":
             return bool(state.get("runtime_ready", False)) and not bool(state.get("languages"))
-        if engine in NEURAL_ENGINES:
-            return bool(state.get("runtime_ready", False)) and not bool(state.get("downloaded"))
+        if base in NEURAL_ENGINES:
+            runtimes = state.get("runtimes")
+            target_state: dict[str, Any] = state
+            if isinstance(runtimes, dict):
+                lookup_bucket = dev_bucket or device_bucket(self.config(engine).device) or "cpu"
+                bucket_state = runtimes.get(lookup_bucket)
+                if isinstance(bucket_state, dict):
+                    target_state = bucket_state
+            variants_map = target_state.get("installed_variants")
+            has_any_models = bool(target_state.get("downloaded")) or (
+                isinstance(variants_map, dict) and bool(variants_map)
+            )
+            return bool(target_state.get("runtime_ready", False)) and not has_any_models
         return False
 
     def selectable_engines(self) -> list[tuple[str, str]]:
@@ -645,10 +797,29 @@ class OCRController(QObject):
         """Probe filesystem/runtime status without importing ML packages in the app."""
         if self._closed:
             return
-        if self.is_vision_engine(engine) or engine == UNLIMITED_OCR_ENGINE:
-            # Configuration/digest checks need no network probe or worker at startup.
+        if self.is_vision_engine(engine):
             self.changed.emit()
             return
+        base, _ = parse_ocr_model_entry(engine)
+        if base == UNLIMITED_OCR_ENGINE:
+            uconfig = self.unlimited_ocr_config()
+            u_runtimes = {
+                "gpu": {
+                    "runtime_ready": _check_uocr_ready(uconfig.runtime_directory, "cuda"),
+                    "info": _read_uocr_info(uconfig.runtime_directory, "cuda"),
+                },
+                "cpu": {
+                    "runtime_ready": _check_uocr_ready(uconfig.runtime_directory, "cpu"),
+                    "info": _read_uocr_info(uconfig.runtime_directory, "cpu"),
+                },
+            }
+            self.status[UNLIMITED_OCR_ENGINE] = {
+                "installed_models": installed_unlimited_ocr_models(uconfig.runtime_directory),
+                "runtimes": u_runtimes,
+            }
+            self.changed.emit()
+            return
+        engine = base
         if (engine, "status") in self._jobs:
             self._probe_again.add(engine)
             return
@@ -696,19 +867,43 @@ class OCRController(QObject):
             config = self.config(engine)
 
             def inspect(_cancel: threading.Event, _progress: Progress) -> dict[str, Any]:
-                rt_dir = runtime_directory(engine, config.runtime_directory)
-                rt_exists = (rt_dir / "screen-translate-runtime.json").is_file() or (rt_dir / "pyvenv.cfg").is_file()
+                langs = language_codes(engine)
+                gpu_dev = default_gpu_device(engine)
+
+                def _probe_bucket(dev: str) -> dict[str, Any]:
+                    dev_cfg = replace(config, device=dev)
+                    rt_dir = runtime_directory(engine, config.runtime_directory, dev)
+                    rt_exists = (rt_dir / "screen-translate-runtime.json").is_file() or (rt_dir / "pyvenv.cfg").is_file()
+                    ready = runtime_ready(engine, config.runtime_directory, dev)
+                    return {
+                        "runtime_ready": ready,
+                        "runtime_exists": rt_exists,
+                        "installed_version": installed_neural_runtime_version(engine, config.runtime_directory, dev),
+                        "installed_device": (
+                            installed_neural_runtime_device(engine, config.runtime_directory, dev) or dev
+                        )
+                        if ready
+                        else "",
+                        "downloaded": [language for language in langs if model_ready(dev_cfg, language)],
+                        "installed_variants": installed_neural_variants(dev_cfg),
+                        "runtime_dir": str(rt_dir),
+                    }
+
+                runtimes = {
+                    "cpu": _probe_bucket("cpu"),
+                    "gpu": _probe_bucket(gpu_dev),
+                }
+                active_bucket = device_bucket(config.device) or "cpu"
+                active = runtimes.get(active_bucket, runtimes["cpu"])
                 return {
-                    "languages": language_codes(engine),
-                    "runtime_ready": (
-                        runtime_ready(engine, config.runtime_directory)
-                        if config.runtime_directory
-                        else runtime_ready(engine)
-                    ),
-                    "runtime_exists": rt_exists,
-                    "installed_version": installed_neural_runtime_version(engine, config.runtime_directory),
-                    "installed_device": installed_neural_runtime_device(engine, config.runtime_directory),
-                    "downloaded": [language for language in language_codes(engine) if model_ready(config, language)],
+                    "languages": langs,
+                    "runtime_ready": active["runtime_ready"],
+                    "runtime_exists": active["runtime_exists"],
+                    "installed_version": active["installed_version"],
+                    "installed_device": active["installed_device"],
+                    "downloaded": active["downloaded"],
+                    "installed_variants": active["installed_variants"],
+                    "runtimes": runtimes,
                     "model_cache_exists": (config.model_root / ".screen-translate-models").is_file(),
                     "config": asdict(config),
                 }
@@ -887,11 +1082,12 @@ class OCRController(QObject):
         engine = str(self.settings.get("ocr_backend", "Tesseract"))
         if not self.is_ready(engine):
             return
+        base, _ = parse_ocr_model_entry(engine)
 
-        if engine in NEURAL_ENGINES:
+        if base in NEURAL_ENGINES:
             cfg = self.config(engine)
             lang = cfg.language
-            key = (engine, f"{cfg.runtime_root}:{cfg.model_root}:{cfg.device}:{lang}")
+            key = (base, f"{cfg.runtime_root}:{cfg.model_root}:{cfg.device}:{cfg.variant}:{lang}")
             if self._warmup_key == key:
                 return
             self._warmup_cancel.set()
@@ -901,28 +1097,28 @@ class OCRController(QObject):
 
             def _warm_neural() -> None:
                 started = time.perf_counter()
-                logger.debug("Warming up %s worker (model=%s, language=%s, device=%s)", engine, cfg.variant, lang, cfg.device)
+                logger.debug("Warming up %s worker (model=%s, language=%s, device=%s)", base, cfg.variant, lang, cfg.device)
                 try:
                     self._neural(cfg).warmup(lang, cancel)
                     logger.info(
                         "OCR worker warmed up: engine=%s model=%s language=%s device=%s elapsed=%.0fms",
-                        engine,
+                        base,
                         cfg.variant,
                         lang,
                         cfg.device,
                         (time.perf_counter() - started) * 1000.0,
                     )
                 except Exception:
-                    logger.debug("Background OCR warmup skipped for %s", engine, exc_info=True)
+                    logger.debug("Background OCR warmup skipped for %s", base, exc_info=True)
 
-            threading.Thread(target=_warm_neural, daemon=True, name=f"ocr-warmup-{engine}").start()
+            threading.Thread(target=_warm_neural, daemon=True, name=f"ocr-warmup-{base}").start()
             return
 
-        if engine == UNLIMITED_OCR_ENGINE:
-            u_cfg = self.unlimited_ocr_config()
+        if base == UNLIMITED_OCR_ENGINE:
+            u_cfg = self.unlimited_ocr_config(engine)
             if u_cfg.mode != "local":
                 return
-            key = (engine, u_cfg.fingerprint())
+            key = (base, u_cfg.fingerprint())
             if self._warmup_key == key:
                 return
             self._warmup_cancel.set()
@@ -966,11 +1162,12 @@ class OCRController(QObject):
             )
         if engine == UNLIMITED_OCR_ENGINE:
             uocr_runtime_dir = str(self.settings.get("unlimited_ocr_runtime_directory", ""))
+            uocr_device = str(self.settings.get("unlimited_ocr_device", "cuda"))
 
             def check_uocr(cancel: threading.Event, progress: Progress) -> dict[str, Any]:
                 progress("Checking transformers versions on PyPI…")
                 versions = fetch_available_unlimited_ocr_versions(cancel)
-                info = read_unlimited_ocr_runtime_info(uocr_runtime_dir)
+                info = _read_uocr_info(uocr_runtime_dir, uocr_device)
                 installed = info.get("version", "")
                 latest = versions[0] if versions else UNLIMITED_OCR_RECOMMENDED_TRANSFORMERS
                 return {
@@ -984,7 +1181,8 @@ class OCRController(QObject):
             return self._start(engine, "check_update", check_uocr)
         if engine in NEURAL_ENGINES:
             key = engine_key(engine)
-            runtime_dir = self.config(engine).runtime_directory
+            cfg = self.config(engine)
+            runtime_dir = cfg.runtime_directory
             target_version = str(self.settings.get(f"{key}_runtime_version", "latest"))
             return self._start(
                 engine,
@@ -995,6 +1193,7 @@ class OCRController(QObject):
                     progress,
                     custom_directory=runtime_dir,
                     target_version=target_version,
+                    device=cfg.device,
                 ),
             )
         return False
@@ -1094,25 +1293,28 @@ class OCRController(QObject):
 
         if engine == UNLIMITED_OCR_ENGINE:
             uocr_runtime_dir = str(self.settings.get("unlimited_ocr_runtime_directory", ""))
+            uocr_device = str(self.settings.get("unlimited_ocr_device", "cuda"))
 
             def remove_uocr(_cancel: threading.Event, progress: Progress) -> None:
-                progress("Removing Unlimited OCR runtime…")
-                uninstall_unlimited_ocr_runtime(custom_directory=uocr_runtime_dir)
+                progress(f"Removing Unlimited OCR ({uocr_device.upper()}) runtime…")
+                uninstall_unlimited_ocr_runtime(custom_directory=uocr_runtime_dir, device=uocr_device)
 
             return self._start(engine, "uninstall", remove_uocr)
 
-        runtime_dir = self.config(engine).runtime_directory
+        runtime_cfg = self.config(engine)
+        runtime_dir = runtime_cfg.runtime_directory
 
         def remove(_cancel: threading.Event, progress: Progress) -> None:
             self.close_worker()
             progress(f"Removing {engine} runtime…")
-            uninstall_runtime(engine, custom_directory=runtime_dir)
+            uninstall_runtime(engine, custom_directory=runtime_dir, device=runtime_cfg.device)
 
         return self._start(engine, "uninstall", remove)
 
     def download_unlimited_ocr_model(self) -> bool:
         """Pre-download the configured Unlimited OCR model into the local runtime cache."""
         uocr_runtime_dir = str(self.settings.get("unlimited_ocr_runtime_directory", ""))
+        uocr_device = str(self.settings.get("unlimited_ocr_device", "cuda"))
         model_id = str(self.settings.get("unlimited_ocr_model", "baidu/Unlimited-OCR-2")).strip()
         logger.info("Downloading Unlimited OCR model: model=%s", model_id)
         return self._start(
@@ -1123,6 +1325,7 @@ class OCRController(QObject):
                 cancel,
                 progress,
                 custom_directory=uocr_runtime_dir,
+                device=uocr_device,
             ),
         )
 
@@ -1379,9 +1582,10 @@ class OCRController(QObject):
         ocr_engine: str | None = None,
     ) -> bool:
         engine = ocr_engine or str(self.settings.get("ocr_backend", "Tesseract"))
+        base, _ = parse_ocr_model_entry(engine)
         psm5 = bool(self.settings.get("tesseract_psm5_vertical", True))
         options = self._tesseract_options()
-        config = self.config(engine) if engine in NEURAL_ENGINES else None
+        config = self.config(engine) if base in NEURAL_ENGINES else None
         save_image = bool(self.settings.get("save_cropped_image", False))
 
         def extract(cancel: threading.Event, progress: Progress) -> str:
@@ -1390,9 +1594,9 @@ class OCRController(QObject):
                 from screen_translate.ui.screen_capture import save_cropped_image
 
                 save_cropped_image(image, prefix="ocr_input", run_id=run_id, tag="ocr_input", source="ocr")
-            if engine == UNLIMITED_OCR_ENGINE:
-                u_cfg = self.unlimited_ocr_config()
-                model_name = _ocr_model_summary(engine, unlimited_cfg=u_cfg)
+            if base == UNLIMITED_OCR_ENGINE:
+                u_cfg = self.unlimited_ocr_config(engine)
+                model_name = _ocr_model_summary(base, unlimited_cfg=u_cfg)
                 logger.info(
                     "Running OCR: engine=%s model=%s device=%s mode=standard image=%dx%d run_id=%s",
                     engine,
@@ -1421,15 +1625,15 @@ class OCRController(QObject):
                 )
                 return text
             if config is not None:
-                language = resolve_neural_language(engine, selected, config.language, overrides)
+                language = resolve_neural_language(base, selected, config.language, overrides)
                 if language is None:
                     raise OCRError(
-                        f"Source language '{selected}' is incompatible with {engine}. Set an OCR Key Override."
+                        f"Source language '{selected}' is incompatible with {base}. Set an OCR Key Override."
                     )
-                model_name = _ocr_model_summary(engine, config=config)
+                model_name = _ocr_model_summary(base, config=config)
                 logger.info(
                     "Running OCR: engine=%s model=%s device=%s language=%s (selected=%s) mode=standard image=%dx%d run_id=%s",
-                    engine,
+                    base,
                     model_name,
                     config.device,
                     language,
@@ -1440,17 +1644,17 @@ class OCRController(QObject):
                 )
                 logger.debug(
                     "%s options: cpu_threads=%d max_image_size=%d confidence=%.2f orientation=%s",
-                    engine,
+                    base,
                     config.cpu_threads,
                     config.max_image_size,
                     config.confidence,
                     config.orientation,
                 )
-                progress(f"Recognizing text with {engine}…")
+                progress(f"Recognizing text with {base}…")
                 text = self._neural(config).recognize(image, language, cancel)
                 logger.info(
                     "OCR completed: engine=%s model=%s language=%s mode=standard chars=%d elapsed=%.0fms run_id=%s",
-                    engine,
+                    base,
                     model_name,
                     language,
                     len(text),
@@ -1458,7 +1662,7 @@ class OCRController(QObject):
                     run_id or "-",
                 )
                 return text
-            if engine != "Tesseract":
+            if base != "Tesseract":
                 raise OCRError(f"Unknown OCR engine: {engine}")
             if self._backend is not None:
                 self._backend.close()
@@ -1494,7 +1698,7 @@ class OCRController(QObject):
             )
             return text
 
-        return self._start(engine, "recognize", extract)
+        return self._start(base, "recognize", extract)
 
     def recognize_blocks(
         self,
@@ -1506,9 +1710,10 @@ class OCRController(QObject):
         ocr_engine: str | None = None,
     ) -> bool:
         engine = ocr_engine or str(self.settings.get("ocr_backend", "Tesseract"))
+        base, _ = parse_ocr_model_entry(engine)
         psm5 = bool(self.settings.get("tesseract_psm5_vertical", True))
         options = self._tesseract_options()
-        config = self.config(engine) if engine in NEURAL_ENGINES else None
+        config = self.config(engine) if base in NEURAL_ENGINES else None
         save_image = bool(self.settings.get("save_cropped_image", False))
 
         def extract(cancel: threading.Event, progress: Progress) -> list[OCRTextBlock]:
@@ -1517,9 +1722,9 @@ class OCRController(QObject):
                 from screen_translate.ui.screen_capture import save_cropped_image
 
                 save_cropped_image(image, prefix="ocr_input", run_id=run_id, tag="ocr_input", source="ocr-lens")
-            if engine == UNLIMITED_OCR_ENGINE:
-                u_cfg = self.unlimited_ocr_config()
-                model_name = _ocr_model_summary(engine, unlimited_cfg=u_cfg)
+            if base == UNLIMITED_OCR_ENGINE:
+                u_cfg = self.unlimited_ocr_config(engine)
+                model_name = _ocr_model_summary(base, unlimited_cfg=u_cfg)
                 logger.info(
                     "Running OCR: engine=%s model=%s device=%s mode=lens image=%dx%d run_id=%s",
                     engine,
@@ -1548,15 +1753,15 @@ class OCRController(QObject):
                 )
                 return blocks
             if config is not None:
-                language = resolve_neural_language(engine, selected, config.language, overrides)
+                language = resolve_neural_language(base, selected, config.language, overrides)
                 if language is None:
                     raise OCRError(
-                        f"Source language '{selected}' is incompatible with {engine}. Set an OCR Key Override."
+                        f"Source language '{selected}' is incompatible with {base}. Set an OCR Key Override."
                     )
-                model_name = _ocr_model_summary(engine, config=config)
+                model_name = _ocr_model_summary(base, config=config)
                 logger.info(
                     "Running OCR: engine=%s model=%s device=%s language=%s (selected=%s) mode=lens image=%dx%d run_id=%s",
-                    engine,
+                    base,
                     model_name,
                     config.device,
                     language,
@@ -1567,17 +1772,17 @@ class OCRController(QObject):
                 )
                 logger.debug(
                     "%s options: cpu_threads=%d max_image_size=%d confidence=%.2f orientation=%s",
-                    engine,
+                    base,
                     config.cpu_threads,
                     config.max_image_size,
                     config.confidence,
                     config.orientation,
                 )
-                progress(f"Detecting text blocks with {engine}…")
+                progress(f"Detecting text blocks with {base}…")
                 blocks = self._neural(config).recognize_blocks(image, language, cancel)
                 logger.info(
                     "OCR completed: engine=%s model=%s language=%s mode=lens blocks=%d elapsed=%.0fms run_id=%s",
-                    engine,
+                    base,
                     model_name,
                     language,
                     len(blocks),
@@ -1585,7 +1790,7 @@ class OCRController(QObject):
                     run_id or "-",
                 )
                 return blocks
-            if engine != "Tesseract":
+            if base != "Tesseract":
                 raise OCRError(f"Unknown OCR engine: {engine}")
             self.close_worker()
             backend = TesseractOCRBackend(**options)
@@ -1619,7 +1824,7 @@ class OCRController(QObject):
             )
             return blocks
 
-        return self._start(engine, "recognize_blocks", extract)
+        return self._start(base, "recognize_blocks", extract)
 
     def run_sync_ocr(
         self,
@@ -1633,12 +1838,13 @@ class OCRController(QObject):
     ) -> tuple[str, list[OCRTextBlock]]:
         """Run OCR synchronously (intended to be called from a background QRunnable)."""
         engine = ocr_engine or str(self.settings.get("ocr_backend", "Tesseract"))
+        base, _ = parse_ocr_model_entry(engine)
         cancel = threading.Event()
         started = time.perf_counter()
         mode_label = "sync-lens" if lens else "sync-standard"
-        if engine == UNLIMITED_OCR_ENGINE:
-            u_cfg = self.unlimited_ocr_config()
-            model_name = _ocr_model_summary(engine, unlimited_cfg=u_cfg)
+        if base == UNLIMITED_OCR_ENGINE:
+            u_cfg = self.unlimited_ocr_config(engine)
+            model_name = _ocr_model_summary(base, unlimited_cfg=u_cfg)
             logger.info(
                 "Running OCR: engine=%s model=%s device=%s mode=%s image=%dx%d run_id=%s",
                 engine,
@@ -1705,14 +1911,14 @@ class OCRController(QObject):
             )
             return cleaned_text, []
 
-        if engine in NEURAL_ENGINES:
+        if base in NEURAL_ENGINES:
             neural_cfg = self.config(engine)
-            language = resolve_neural_language(engine, selected, neural_cfg.language, overrides)
+            language = resolve_neural_language(base, selected, neural_cfg.language, overrides)
             if language is None:
                 raise OCRError(
-                    f"Source language '{selected}' is incompatible with {engine}. Set an OCR Key Override."
+                    f"Source language '{selected}' is incompatible with {base}. Set an OCR Key Override."
                 )
-            model_name = _ocr_model_summary(engine, config=neural_cfg)
+            model_name = _ocr_model_summary(base, config=neural_cfg)
             logger.info(
                 "Running OCR: engine=%s model=%s device=%s language=%s (selected=%s) mode=%s image=%dx%d run_id=%s",
                 engine,

@@ -35,7 +35,11 @@ from qfluentwidgets import (
 )
 
 from screen_translate.config.settings import DEFAULTS
-from screen_translate.core.ocr.catalog import OCR_ENGINES, read_cached_versions
+from screen_translate.core.ocr.catalog import (
+    OCR_ENGINES,
+    parse_ocr_model_entry,
+    read_cached_versions,
+)
 from screen_translate.core.ocr.tesseract_setup import (
     available_tessdata_languages,
     default_tessdata_directory,
@@ -83,14 +87,15 @@ def on_ocr_backend_changed(dialog: Any, name: str) -> None:
     """Persist OCR backend selection and refresh OCR-dependent UI."""
     if not name or not dialog.controller.ocr.is_ready(name):
         return
+    base_name, _ = parse_ocr_model_entry(name)
     dialog.controller.set_active_ocr_backend(name)
-    if hasattr(dialog, "_ocr_sections"):
-        dialog._ocr_sections.setCurrentItem(name)
-        dialog._ocr_stack.setCurrentIndex(OCR_ENGINES.index(name))
-    if hasattr(dialog, "_override_ocr_sections"):
+    if hasattr(dialog, "_ocr_sections") and base_name in OCR_ENGINES:
+        dialog._ocr_sections.setCurrentItem(base_name)
+        dialog._ocr_stack.setCurrentIndex(OCR_ENGINES.index(base_name))
+    if hasattr(dialog, "_override_ocr_sections") and base_name in OCR_ENGINES:
         from .ocr_overrides import select_override_engine
 
-        select_override_engine(dialog, name)
+        select_override_engine(dialog, base_name)
     if dialog.controller.main_window:
         dialog.controller.main_window.refresh_ocr_compatibility_state()
     if hasattr(dialog, "_cb_override_backend"):

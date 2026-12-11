@@ -41,6 +41,7 @@ from screen_translate.core.ocr.catalog import (
     NEURAL_ENGINES,
     OCR_ENGINES,
     UNLIMITED_OCR_ENGINE,
+    parse_ocr_model_entry,
     resolve_neural_language,
 )
 from screen_translate.core.ocr.language_compat import resolve_tesseract_language_code
@@ -367,6 +368,9 @@ def refresh_ocr_override_table(dialog: SettingsPage, backend_name: str) -> None:
 
 
 def select_override_engine(dialog: SettingsPage, engine: str) -> None:
+    base, _ = parse_ocr_model_entry(engine)
+    if base in OCR_ENGINES:
+        engine = base
     if not hasattr(dialog, "_tbl_ocr_overrides"):
         if hasattr(dialog, "_ensure_page_built"):
             dialog._ensure_page_built(3)

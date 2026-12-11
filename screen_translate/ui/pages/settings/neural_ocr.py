@@ -524,13 +524,13 @@ class NeuralOCRSettings(QWidget):
     def _update_device_hint(self) -> None:
         if not is_gpu_device(self._selected_device):
             self.device_hint.setText(
-                "CPU mode installs the standard CPU runtime (works on any machine, no GPU required). "
-                "Switching between CPU and GPU later requires reinstalling the runtime."
+                "CPU mode installs the standard CPU runtime into its own folder (works on any machine, no GPU required). "
+                "CPU and GPU runtimes can both be installed side by side."
             )
         elif self.engine == "PaddleOCR":
             self.device_hint.setText(
-                "GPU (CUDA) mode installs CUDA-enabled paddlepaddle-gpu (NVIDIA CUDA GPU required). "
-                "Switching between CPU and GPU requires reinstalling the runtime."
+                "GPU (CUDA) mode installs CUDA-enabled paddlepaddle-gpu into a separate GPU folder (NVIDIA CUDA GPU required). "
+                "CPU and GPU runtimes can coexist independently."
             )
         elif self._gpu_device == "mps":
             self.device_hint.setText(
@@ -538,8 +538,8 @@ class NeuralOCRSettings(QWidget):
             )
         else:
             self.device_hint.setText(
-                "GPU (CUDA) mode installs CUDA-enabled PyTorch (NVIDIA CUDA GPU required). "
-                "Switching between CPU and GPU requires reinstalling the runtime."
+                "GPU (CUDA) mode installs CUDA-enabled PyTorch into a separate GPU folder (NVIDIA CUDA GPU required). "
+                "CPU and GPU runtimes can coexist independently."
             )
 
     def _select_device(self, value: str, *, persist: bool = True) -> None:
@@ -853,8 +853,8 @@ class NeuralOCRSettings(QWidget):
     def apply_runtime_directory_change(self, raw_value: str) -> None:
         cleaned = raw_value.strip()
         old_raw = str(self.dialog.s.get(f"{self.key}_runtime_directory", ""))
-        old_root = runtime_directory(self.engine, old_raw)
-        new_root = runtime_directory(self.engine, cleaned)
+        old_root = runtime_directory(self.engine, old_raw, self._selected_device)
+        new_root = runtime_directory(self.engine, cleaned, self._selected_device)
 
         if paths_equivalent(old_root, new_root):
             self.runtime_dir.blockSignals(True)
@@ -969,18 +969,24 @@ class NeuralOCRSettings(QWidget):
         busy = self.service.busy
         raw_state = self.service.status.get(self.engine)
         state = raw_state if isinstance(raw_state, dict) else {}
-        ready = bool(state.get("runtime_ready", False))
-        runtime_exists = bool(state.get("runtime_exists", False))
-        downloaded = state.get("downloaded", [])
-        installed_ver = str(state.get("installed_version", "")).strip()
-        installed_device = str(state.get("installed_device", "")).strip()
         selected_device = self.selected_device()
         selected_is_gpu = is_gpu_device(selected_device)
+        selected_bucket = "gpu" if selected_is_gpu else "cpu"
+        runtimes = state.get("runtimes")
+        has_device_map = isinstance(runtimes, dict) and isinstance(runtimes.get(selected_bucket), dict)
+        effective_state = runtimes[selected_bucket] if has_device_map else state  # type: ignore[index]
+
+        ready = bool(effective_state.get("runtime_ready", False))
+        runtime_exists = bool(effective_state.get("runtime_exists", False))
+        downloaded = effective_state.get("downloaded", [])
+        installed_ver = str(effective_state.get("installed_version", "")).strip()
+        installed_device = str(effective_state.get("installed_device", "")).strip()
         selected_device_label = self._gpu_label if selected_is_gpu else "CPU"
         installed_is_gpu = is_gpu_device(installed_device)
         installed_device_label = (self._gpu_label if installed_is_gpu else "CPU") if installed_device else ""
-        # macOS EasyOCR uses the same PyPI PyTorch wheel for CPU and MPS; Windows/Linux CPU vs CUDA needs reinstall.
-        requires_separate_gpu_runtime = not (self.engine == "EasyOCR" and sys.platform == "darwin")
+        requires_separate_gpu_runtime = not has_device_map and not (
+            self.engine == "EasyOCR" and sys.platform == "darwin"
+        )
         device_mismatch = (
             ready
             and requires_separate_gpu_runtime
@@ -1022,7 +1028,8 @@ class NeuralOCRSettings(QWidget):
         self._refresh_language_table({str(code).casefold() for code in downloaded})
         self.status.setText(
             f"Runtime: {'installed' if ready else 'not installed'}. "
-            f"Downloaded languages: {', '.join(downloaded) or 'none'}. " + str(state.get("error", ""))
+            f"Downloaded languages: {', '.join(downloaded) or 'none'}. "
+            + str(effective_state.get("error", state.get("error", "")))
         )
         cfg = self.service.config(self.engine)
         self.runtime_path_label.setText(str(cfg.runtime_root))

@@ -32,7 +32,7 @@ import requests
 from PIL import Image
 
 from screen_translate.core.ocr.base import OCRError, OCRTextBlock
-from screen_translate.core.ocr.catalog import UNLIMITED_OCR_ENGINE, write_cached_versions
+from screen_translate.core.ocr.catalog import UNLIMITED_OCR_ENGINE, device_bucket, write_cached_versions
 from screen_translate.core.ocr.model_catalog import (
     OCRModelSpec,
     unlimited_model_specs_from_ids,
@@ -151,9 +151,8 @@ def fetch_available_unlimited_ocr_versions(cancel: threading.Event | None = None
     return result
 
 
-def read_unlimited_ocr_runtime_info(custom_directory: str = "") -> dict[str, str]:
-    """Read installed transformers/python version metadata from the Unlimited OCR marker."""
-    marker = unlimited_ocr_runtime_directory(custom_directory) / ".uocr_ready"
+def _read_uocr_marker(root: Path) -> dict[str, str]:
+    marker = root / ".uocr_ready"
     if not marker.is_file():
         return {}
     try:
@@ -164,6 +163,24 @@ def read_unlimited_ocr_runtime_info(custom_directory: str = "") -> dict[str, str
                 return {str(k): str(v) for k, v in data.items()}
     except Exception:
         pass
+    return {}
+
+
+def _uocr_probe_devices(device: str) -> tuple[str, ...]:
+    if str(device or "").strip():
+        return (str(device).strip(),)
+    return ("", "cuda", "cpu")
+
+
+def read_unlimited_ocr_runtime_info(custom_directory: str = "", device: str = "") -> dict[str, str]:
+    """Read installed transformers/python version metadata from the Unlimited OCR marker."""
+    for dev in _uocr_probe_devices(device):
+        root = _call_uocr_dir(custom_directory, dev)
+        if not _venv_python(root).is_file():
+            continue
+        info = _read_uocr_marker(root)
+        if info:
+            return info
     return {}
 
 _GROUNDING_RE = re.compile(
@@ -181,12 +198,53 @@ _CONTROL_TAG_RE = re.compile(
 _PAGE_TAG_RE = re.compile(r"<PAGE>", re.IGNORECASE)
 
 
-def unlimited_ocr_runtime_directory(custom_directory: str = "") -> Path:
-    """Return the isolated virtualenv directory for local Unlimited OCR."""
+def _runtime_base(custom_directory: str = "") -> Path:
     cleaned = str(custom_directory or "").strip()
     if cleaned:
-        return Path(cleaned).expanduser() / "unlimited_ocr"
-    return default_runtime_base_directory() / "unlimited_ocr"
+        return Path(cleaned).expanduser()
+    return default_runtime_base_directory()
+
+
+def unlimited_ocr_runtime_directory(custom_directory: str = "", device: str = "") -> Path:
+    """Return the isolated virtualenv directory for local Unlimited OCR."""
+    base = _runtime_base(custom_directory)
+    legacy = base / "unlimited_ocr"
+    bucket = device_bucket(device)
+    if not bucket:
+        return legacy
+    scoped = base / f"unlimited_ocr-{bucket}"
+    if (scoped / ".uocr_ready").is_file() or (scoped / "pyvenv.cfg").is_file():
+        return scoped
+    if (legacy / ".uocr_ready").is_file():
+        info = _read_uocr_marker(legacy)
+        legacy_dev = str(info.get("device", "")).strip() or "cuda"
+        if device_bucket(legacy_dev) == bucket:
+            return legacy
+    return scoped
+
+
+def unlimited_ocr_hf_cache_directory(custom_directory: str = "") -> Path:
+    """Return the shared Hugging Face cache directory reused across CPU and GPU runtimes."""
+    base = _runtime_base(custom_directory)
+    shared = base / "unlimited_ocr_hf_cache"
+    legacy_cache = base / "unlimited_ocr" / "hf_cache"
+    if not (shared / "hub").is_dir() and (legacy_cache / "hub").is_dir():
+        return legacy_cache
+    return shared
+
+
+def _call_uocr_dir(custom_directory: str = "", device: str = "") -> Path:
+    try:
+        return unlimited_ocr_runtime_directory(custom_directory, device)
+    except TypeError:
+        return unlimited_ocr_runtime_directory(custom_directory)
+
+
+def _call_uocr_ready(custom_directory: str = "", device: str = "") -> bool:
+    try:
+        return unlimited_ocr_runtime_ready(custom_directory, device)
+    except TypeError:
+        return unlimited_ocr_runtime_ready(custom_directory)
 
 
 def fetch_unlimited_ocr_models(config: UnlimitedOCRConfig) -> list[str]:
@@ -265,10 +323,48 @@ def _venv_python(root: Path) -> Path:
     return root / "bin" / "python"
 
 
-def unlimited_ocr_runtime_ready(custom_directory: str = "") -> bool:
+def unlimited_ocr_runtime_ready(custom_directory: str = "", device: str = "") -> bool:
     """Return True when the local uv runtime virtualenv exists with its marker."""
-    root = unlimited_ocr_runtime_directory(custom_directory)
-    return _venv_python(root).is_file() and (root / ".uocr_ready").is_file()
+    for dev in _uocr_probe_devices(device):
+        root = _call_uocr_dir(custom_directory, dev)
+        if _venv_python(root).is_file() and (root / ".uocr_ready").is_file():
+            return True
+    return False
+
+
+def installed_unlimited_ocr_models(custom_directory: str = "") -> list[str]:
+    """Discover downloaded Hugging Face model IDs in the local Unlimited OCR cache."""
+    hub_candidates = [
+        unlimited_ocr_hf_cache_directory(custom_directory) / "hub",
+        _call_uocr_dir(custom_directory) / "hf_cache" / "hub",
+        _call_uocr_dir(custom_directory, "cuda") / "hf_cache" / "hub",
+        _call_uocr_dir(custom_directory, "cpu") / "hf_cache" / "hub",
+    ]
+    models: list[str] = []
+    seen_hubs: set[Path] = set()
+    for hub_dir in hub_candidates:
+        resolved_hub = hub_dir.resolve()
+        if resolved_hub in seen_hubs or not hub_dir.is_dir():
+            continue
+        seen_hubs.add(resolved_hub)
+        for entry in sorted(hub_dir.glob("models--*")):
+            if not entry.is_dir():
+                continue
+            snapshots = entry / "snapshots"
+            try:
+                has_snapshot = snapshots.is_dir() and any(snapshots.iterdir())
+            except OSError:
+                has_snapshot = False
+            if not has_snapshot:
+                continue
+            raw = entry.name.removeprefix("models--")
+            if "--" in raw:
+                model_id = raw.replace("--", "/")
+            else:
+                model_id = raw
+            if model_id and model_id not in models:
+                models.append(model_id)
+    return models
 
 
 def install_unlimited_ocr_runtime(
@@ -284,7 +380,7 @@ def install_unlimited_ocr_runtime(
     uv = find_uv() or install_uv(cancel, progress)
     if cancel.is_set():
         raise OCRError("Installation cancelled.")
-    root = unlimited_ocr_runtime_directory(custom_directory)
+    root = unlimited_ocr_runtime_directory(custom_directory, device)
     root.parent.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "UV_CACHE_DIR": str(uv_directory() / "cache")}
 
@@ -403,20 +499,35 @@ def install_unlimited_ocr_runtime(
     return root
 
 
+def _resolved_uocr_hf_cache(root: Path, custom_directory: str = "") -> Path:
+    shared = unlimited_ocr_hf_cache_directory(custom_directory)
+    if (shared / "hub").is_dir():
+        return shared
+    local_cache = root / "hf_cache"
+    if (local_cache / "hub").is_dir():
+        return local_cache
+    return shared
+
+
 def download_unlimited_ocr_model(
     model_id: str,
     cancel: threading.Event,
     progress: Progress,
     *,
     custom_directory: str = "",
+    device: str = "",
 ) -> None:
     """Pre-download the Hugging Face model into the Unlimited OCR runtime cache."""
-    if not unlimited_ocr_runtime_ready(custom_directory):
+    root: Path | None = None
+    for dev in _uocr_probe_devices(device):
+        if _call_uocr_ready(custom_directory, dev):
+            root = _call_uocr_dir(custom_directory, dev)
+            break
+    if root is None:
         raise OCRError("Install the Unlimited OCR local runtime with uv first.")
     cleaned_model = str(model_id or "").strip() or "baidu/Unlimited-OCR-2"
-    root = unlimited_ocr_runtime_directory(custom_directory)
     py = _venv_python(root)
-    hf_cache = root / "hf_cache"
+    hf_cache = unlimited_ocr_hf_cache_directory(custom_directory)
     hf_cache.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "HF_HOME": str(hf_cache), "PYTHONUNBUFFERED": "1"}
     logger.info("Downloading Unlimited OCR model '%s' into %s", cleaned_model, hf_cache)
@@ -431,13 +542,16 @@ def download_unlimited_ocr_model(
     progress(f"Model '{cleaned_model}' downloaded and ready.")
 
 
-def uninstall_unlimited_ocr_runtime(custom_directory: str = "") -> None:
+def uninstall_unlimited_ocr_runtime(custom_directory: str = "", device: str = "") -> None:
     """Remove the isolated Unlimited OCR virtualenv."""
     close_unlimited_ocr_worker()
-    root = unlimited_ocr_runtime_directory(custom_directory)
-    if root.exists():
-        logger.info("Uninstalling Unlimited OCR local runtime at %s", root)
-        shutil.rmtree(root, ignore_errors=True)
+    for dev in _uocr_probe_devices(device):
+        root = _call_uocr_dir(custom_directory, dev)
+        if root.exists():
+            logger.info("Uninstalling Unlimited OCR local runtime at %s", root)
+            shutil.rmtree(root, ignore_errors=True)
+        if device.strip():
+            break
 
 
 def parse_unlimited_ocr_output(
@@ -765,14 +879,14 @@ class _UnlimitedLocalWorker:
         config: UnlimitedOCRConfig,
         cancel: threading.Event,
     ) -> subprocess.Popen[str]:
-        root = unlimited_ocr_runtime_directory(config.runtime_directory)
+        root = _call_uocr_dir(config.runtime_directory, config.device)
         py = _venv_python(root)
         key = (str(py), config.model.strip(), config.device)
         if self._proc is not None and self._proc.poll() is None and self._key == key:
             return self._proc
 
         self._terminate_locked()
-        hf_cache = root / "hf_cache"
+        hf_cache = _resolved_uocr_hf_cache(root, config.runtime_directory)
         hf_cache.mkdir(parents=True, exist_ok=True)
         env = {
             **os.environ,
@@ -920,9 +1034,10 @@ def close_unlimited_ocr_worker() -> None:
 
 def warmup_unlimited_ocr_worker(config: UnlimitedOCRConfig, cancel: threading.Event) -> None:
     """Pre-load the local Unlimited OCR model into VRAM only when already cached on disk."""
-    if config.mode != "local" or not unlimited_ocr_runtime_ready(config.runtime_directory):
+    if config.mode != "local" or not _call_uocr_ready(config.runtime_directory, config.device):
         return
-    hf_cache = unlimited_ocr_runtime_directory(config.runtime_directory) / "hf_cache"
+    root = _call_uocr_dir(config.runtime_directory, config.device)
+    hf_cache = _resolved_uocr_hf_cache(root, config.runtime_directory)
     if not hf_cache.is_dir() or not any(hf_cache.iterdir()):
         return
     with _LOCAL_WORKER._lock:
@@ -1018,7 +1133,7 @@ class UnlimitedOCRBackend:
         return str(content)
 
     def _infer_via_local(self, image: Image.Image, cancel: threading.Event) -> str:
-        if not unlimited_ocr_runtime_ready(self.config.runtime_directory):
+        if not _call_uocr_ready(self.config.runtime_directory, self.config.device):
             raise OCRError("Install the Unlimited OCR local runtime with uv in OCR settings first.")
         if cancel.is_set():
             raise OCRError("OCR cancelled.")
@@ -1057,7 +1172,7 @@ class UnlimitedOCRBackend:
         if err := self.config.validation_error():
             raise OCRError(err)
         if self.config.mode == "local":
-            if not unlimited_ocr_runtime_ready(self.config.runtime_directory):
+            if not _call_uocr_ready(self.config.runtime_directory, self.config.device):
                 raise OCRError("Install the Unlimited OCR local runtime with uv first.")
             return self.config.fingerprint()
         sample = Image.new("RGB", (64, 32), (255, 255, 255))
