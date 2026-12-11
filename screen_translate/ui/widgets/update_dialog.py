@@ -584,6 +584,7 @@ class UpgradeProgressCard(CardWidget):
     @pyqtSlot(str, int, int, float)
     def update_download(self, stage: str, downloaded: int, total: int, speed_bps: float) -> None:
         """Update progress bar, stage badge, and transfer metrics from worker telemetry."""
+        needs_theme = self._state != "active"
         self._state = "active"
         norm = str(stage or "").strip().lower()
         if norm == "downloading":
@@ -614,7 +615,8 @@ class UpgradeProgressCard(CardWidget):
             self._badge_label.setText("Installing")
             self._set_bar_mode(determinate=False)
             self._metrics_label.setText("")
-        self._apply_theme()
+        if needs_theme:
+            self._apply_theme()
 
     @pyqtSlot(str)
     def append_log(self, line: str) -> None:

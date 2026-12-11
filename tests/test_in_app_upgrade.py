@@ -277,6 +277,60 @@ def test_about_page_upgrade_ui_flow(app, monkeypatch):
         app.processEvents()
 
 
+def test_about_page_updater_follows_window_width_and_stays_aligned(app, monkeypatch):
+    from qfluentwidgets import CardWidget
+
+    monkeypatch.setattr(
+        "screen_translate.ui.pages.about_page.UpdateAvailableDialog",
+        lambda *_a, **_kw: Mock(exec=lambda: False),
+    )
+    page = AboutPage()
+    try:
+        page.resize(980, 720)
+        page.show()
+        app.processEvents()
+
+        # None of the updater widgets are locked to a 760px max width cap
+        assert page._update_status.maximumWidth() > 760
+        assert page._update_banner.maximumWidth() > 760
+        assert page._upgrade_card.maximumWidth() > 760
+        assert isinstance(page._update_banner, CardWidget)
+
+        assets = [{"name": "screen_translate-9.9.9-py3-none-any.whl", "download_url": "https://example.com/st.whl"}]
+        page._on_update_check_finished(
+            "v9.9.9",
+            "https://example.com/rel",
+            "Release 9.9.9",
+            assets,
+            release_body="- Highlights",
+        )
+        page._upgrade_card.start("v9.9.9", "screen_translate-9.9.9-py3-none-any.whl")
+        page._upgrade_card.show()
+        app.processEvents()
+
+        banner_x_before = page._update_banner.x()
+        banner_w_before = page._update_banner.width()
+        assert banner_w_before > 760
+
+        # Repeated download progress ticks must not shift the banner horizontally or shrink it
+        for pct in (10, 35, 70, 99):
+            page._upgrade_card.update_download("downloading", pct * 1024, 100 * 1024, 512_000.0)
+            app.processEvents()
+            assert page._update_banner.x() == banner_x_before
+            assert page._update_banner.width() == banner_w_before
+
+        # Narrowing the window updates both the banner and progress card widths
+        page.resize(540, 720)
+        app.processEvents()
+        assert page._update_banner.width() < banner_w_before
+        assert page._upgrade_card.width() < banner_w_before
+    finally:
+        page.close()
+        page.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
 def test_os_integration_desktop_entry_and_startup_linux_and_macos(monkeypatch, tmp_path):
     from pathlib import Path
 

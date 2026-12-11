@@ -34,19 +34,23 @@ from PyQt6.QtWidgets import (
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
+    CardWidget,
     FlowLayout,
     HyperlinkLabel,
     IndeterminateProgressBar,
     InfoBar,
-    InfoBarIcon,
     InfoBarPosition,
     PrimaryPushButton,
     PushButton,
     RoundMenu,
     SegmentedWidget,
+    StrongBodyLabel,
     SubtitleLabel,
     TableWidget,
     TitleLabel,
+    isDarkTheme,
+    qconfig,
+    themeColor,
 )
 
 from screen_translate import __version__
@@ -68,7 +72,7 @@ from screen_translate.ui.update_check import (
     select_release_asset,
 )
 from screen_translate.ui.widgets import UpdateAvailableDialog, UpgradeProgressCard
-from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
+from screen_translate.ui.widgets.icons import load_colored_qta_icon, load_primary_qta_icon, load_qta_icon
 
 _SOURCE_FUNDING_FILE = Path(__file__).resolve().parents[3] / ".github" / "FUNDING.yml"
 _SOURCE_PYPROJECT_FILE = Path(__file__).resolve().parents[3] / "pyproject.toml"
@@ -670,6 +674,74 @@ class RepoActivityDialog(QDialog):
         self._status_label.setText(f"Could not fetch GitHub repository data: {error}")
 
 
+class _UpdateAvailableBanner(CardWidget):
+    """Stable full-width Fluent banner for update availability and actions."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("AboutUpdateBanner")
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        self.content = "A newer version is available."
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 12, 16, 12)
+        root.setSpacing(8)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(8)
+        header.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+
+        self._icon_label = QLabel(self)
+        self._icon_label.setFixedSize(18, 18)
+        self._icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        header.addWidget(self._icon_label, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.titleLabel = StrongBodyLabel("Update Available", self)
+        self.titleLabel.setWordWrap(True)
+        self.titleLabel.setMinimumWidth(0)
+        header.addWidget(self.titleLabel, 1)
+        root.addLayout(header)
+
+        self.contentLabel = BodyLabel(self.content, self)
+        self.contentLabel.setWordWrap(True)
+        self.contentLabel.setMinimumWidth(0)
+        root.addWidget(self.contentLabel)
+
+        self.actions_layout = FlowLayout(needAni=False)
+        self.actions_layout.setContentsMargins(0, 2, 0, 0)
+        self.actions_layout.setHorizontalSpacing(8)
+        self.actions_layout.setVerticalSpacing(6)
+        root.addLayout(self.actions_layout)
+
+        self._apply_theme()
+        qconfig.themeChanged.connect(self._apply_theme)
+
+    @pyqtSlot()
+    def _apply_theme(self) -> None:
+        dark = isDarkTheme()
+        accent = themeColor()
+        accent_hex = accent.name()
+        bg = "rgba(255, 255, 255, 0.04)" if dark else "rgba(255, 255, 255, 0.88)"
+        border = f"rgba({accent.red()}, {accent.green()}, {accent.blue()}, 110)"
+        title_fg = "#f4f4f5" if dark else "#18181b"
+        body_fg = "#d4d4d8" if dark else "#3f3f46"
+        self.setStyleSheet(
+            f"CardWidget#AboutUpdateBanner {{ background-color: {bg}; "
+            f"border: 1px solid {border}; border-radius: 10px; }}"
+        )
+        self.titleLabel.setStyleSheet(f"color: {title_fg}; background: transparent;")
+        self.contentLabel.setStyleSheet(f"color: {body_fg}; background: transparent;")
+        self._icon_label.setPixmap(
+            load_colored_qta_icon("mdi6.information-outline", accent_hex).pixmap(18, 18)
+        )
+
+    def set_content(self, text: str) -> None:
+        self.content = text
+        self.contentLabel.setText(text)
+
+
 class AboutPage(QWidget):
     """Embedded About page showing app metadata, update status, and paths."""
 
@@ -761,63 +833,34 @@ class AboutPage(QWidget):
         self._update_status.setObjectName("AboutUpdateStatus")
         self._update_status.setWordWrap(True)
         self._update_status.setMinimumWidth(0)
-        self._update_status.setMaximumWidth(760)
         self._update_status.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
         )
         hero_layout.addWidget(self._update_status)
 
-        self._update_banner = InfoBar(
-            InfoBarIcon.INFORMATION,
-            "Update Available",
-            "A newer version is available.",
-            orient=Qt.Orientation.Vertical,
-            duration=-1,
-            position=InfoBarPosition.NONE,
-            parent=hero,
-            isClosable=False,
-        )
-        self._update_banner.setMinimumWidth(0)
-        self._update_banner.setMaximumWidth(760)
-        self._update_banner.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum
-        )
-        if hasattr(self._update_banner, "titleLabel"):
-            self._update_banner.titleLabel.setWordWrap(True)
-            self._update_banner.titleLabel.setMinimumWidth(0)
-        if hasattr(self._update_banner, "contentLabel"):
-            self._update_banner.contentLabel.setWordWrap(True)
-            self._update_banner.contentLabel.setMinimumWidth(0)
+        self._update_banner = _UpdateAvailableBanner(hero)
 
-        banner_actions = QWidget(self._update_banner)
-        banner_actions_layout = QHBoxLayout(banner_actions)
-        banner_actions_layout.setContentsMargins(0, 4, 0, 0)
-        banner_actions_layout.setSpacing(8)
-
-        self._btn_upgrade_now = PrimaryPushButton("Upgrade Now", banner_actions)
+        self._btn_upgrade_now = PrimaryPushButton("Upgrade Now", self._update_banner)
         self._btn_upgrade_now.setObjectName("btn_upgrade_now")
         self._btn_upgrade_now.setIcon(load_primary_qta_icon("mdi6.download-circle-outline"))
         self._btn_upgrade_now.clicked.connect(self._start_in_app_upgrade)
-        banner_actions_layout.addWidget(self._btn_upgrade_now)
+        self._update_banner.actions_layout.addWidget(self._btn_upgrade_now)
 
-        self._btn_restart_now = PrimaryPushButton("Restart Now", banner_actions)
+        self._btn_restart_now = PrimaryPushButton("Restart Now", self._update_banner)
         self._btn_restart_now.setObjectName("btn_restart_after_upgrade")
         self._btn_restart_now.setIcon(load_primary_qta_icon("mdi6.restart"))
         self._btn_restart_now.clicked.connect(self._restart_now)
         self._btn_restart_now.hide()
-        banner_actions_layout.addWidget(self._btn_restart_now)
+        self._update_banner.actions_layout.addWidget(self._btn_restart_now)
 
-        self._btn_open_release = PushButton("Open Release Page", banner_actions)
+        self._btn_open_release = PushButton("Open Release Page", self._update_banner)
         self._btn_open_release.clicked.connect(self._open_release_page)
-        banner_actions_layout.addWidget(self._btn_open_release)
-        banner_actions_layout.addStretch(1)
+        self._update_banner.actions_layout.addWidget(self._btn_open_release)
 
-        self._update_banner.addWidget(banner_actions)
         self._update_banner.hide()
         hero_layout.addWidget(self._update_banner)
 
         self._upgrade_card = UpgradeProgressCard(hero)
-        self._upgrade_card.setMaximumWidth(760)
         self._upgrade_card.hide()
         self._upgrade_progress = self._upgrade_card.indeterminate_bar
         self._upgrade_console = self._upgrade_card.console
