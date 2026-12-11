@@ -22,6 +22,7 @@ _LANGUAGE_CACHE: dict[
 class LibreTranslateConfig:
     """Configuration for a LibreTranslate endpoint."""
 
+    name: str = "LibreTranslate"
     use_local: bool = False
     local_port: str = "5000"
     host: str = "translate.argosopentech.com"
@@ -78,7 +79,7 @@ class LibreTranslateBackend(TranslationBackend):
     @property
     def name(self) -> str:
         """Return backend name."""
-        return "LibreTranslate"
+        return str(self._config.name or "").strip() or "LibreTranslate"
 
     def available_languages(self) -> list[str]:
         """Return supported language codes from the configured endpoint."""
@@ -198,6 +199,7 @@ class LibreTranslateBackend(TranslationBackend):
 
 def load_libretranslate_backend(
     *,
+    name: str = "LibreTranslate",
     use_local: bool = False,
     local_port: str = "5000",
     host: str = "translate.argosopentech.com",
@@ -208,6 +210,7 @@ def load_libretranslate_backend(
 ) -> LibreTranslateBackend:
     """Create a configured LibreTranslate backend."""
     config = LibreTranslateConfig(
+        name=str(name or "").strip() or "LibreTranslate",
         use_local=use_local,
         local_port=local_port,
         host=host,

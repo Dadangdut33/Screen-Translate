@@ -483,9 +483,15 @@ def argos_worker_script(custom_directory: str = "") -> Path:
 class ArgosTranslateBackend(TranslationBackend):
     """Offline neural translation via language packs in the isolated Argos runtime."""
 
-    def __init__(self, package_dir: str = "", custom_directory: str = "") -> None:
+    def __init__(
+        self,
+        package_dir: str = "",
+        custom_directory: str = "",
+        name: str = "Argos Translate",
+    ) -> None:
         self.package_dir = package_dir
         self.custom_directory = custom_directory
+        self._name = str(name or "").strip() or "Argos Translate"
         self._child: ManagedProcess | None = None
         self._lock = threading.Lock()
         self._language_info: dict[str, Any] | None = None
@@ -493,7 +499,7 @@ class ArgosTranslateBackend(TranslationBackend):
     @property
     def name(self) -> str:
         """Return backend name."""
-        return "Argos Translate"
+        return self._name
 
     def available_languages(self) -> list[str]:
         """Return language codes from installed Argos packs."""
@@ -635,11 +641,16 @@ class ArgosTranslateBackend(TranslationBackend):
             self._child = None
 
 
-def load_argos_backend(package_dir: str = "", custom_directory: str = "") -> ArgosTranslateBackend | None:
+def load_argos_backend(
+    package_dir: str = "",
+    custom_directory: str = "",
+    *,
+    name: str = "Argos Translate",
+) -> ArgosTranslateBackend | None:
     """Return the Argos backend only when the managed runtime is installed."""
     if not argos_runtime_ready(custom_directory):
         return None
-    return ArgosTranslateBackend(package_dir, custom_directory)
+    return ArgosTranslateBackend(package_dir, custom_directory, name=name)
 
 
 def run_argos_install_cli(

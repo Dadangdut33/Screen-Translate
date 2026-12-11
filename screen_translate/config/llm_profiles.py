@@ -18,6 +18,8 @@ RESERVED_TRANSLATION_NAMES: set[str] = {
     "Argos Translate",
     "LibreTranslate",
     "DeepL (official)",
+    "DeepL (official · Chain)",
+    "DeepL (official · Random)",
     "OpenRouter",
     "OpenAI-compatible",
 }
@@ -163,6 +165,81 @@ def normalize_openai_compatible_profiles(raw: Any) -> list[dict[str, Any]]:
                 "timeout": _safe_int(row.get("timeout", 60), 60, minimum=1, maximum=3600),
                 "system_prompt_template": str(sys_prompt if sys_prompt is not None else default_sys),
                 "user_prompt_template": str(user_prompt if user_prompt is not None else default_user),
+            }
+        )
+    return normalized
+
+
+def normalize_argos_profiles(raw: Any) -> list[dict[str, Any]]:
+    """Normalize saved Argos Translate profiles from QSettings."""
+    reserved_cf = {n.casefold() for n in RESERVED_TRANSLATION_NAMES}
+    seen_names: set[str] = set()
+    normalized: list[dict[str, Any]] = []
+    for row in _clean_rows(raw):
+        name = str(row.get("name", "")).strip()
+        if not name or name.casefold() in reserved_cf or name.casefold() in seen_names:
+            continue
+        seen_names.add(name.casefold())
+        pid = str(row.get("id", "")).strip() or uuid.uuid4().hex[:12]
+        normalized.append(
+            {
+                "id": pid,
+                "name": name,
+                "package_dir": str(row.get("package_dir", "")).strip(),
+                "runtime_directory": str(row.get("runtime_directory", "")).strip(),
+            }
+        )
+    return normalized
+
+
+def normalize_libre_profiles(raw: Any) -> list[dict[str, Any]]:
+    """Normalize saved LibreTranslate profiles from QSettings."""
+    from screen_translate.config.settings import DEFAULTS
+
+    reserved_cf = {n.casefold() for n in RESERVED_TRANSLATION_NAMES}
+    seen_names: set[str] = set()
+    normalized: list[dict[str, Any]] = []
+    default_host = str(DEFAULTS.get("libre_host", "translate.argosopentech.com"))
+    for row in _clean_rows(raw):
+        name = str(row.get("name", "")).strip()
+        if not name or name.casefold() in reserved_cf or name.casefold() in seen_names:
+            continue
+        seen_names.add(name.casefold())
+        pid = str(row.get("id", "")).strip() or uuid.uuid4().hex[:12]
+        normalized.append(
+            {
+                "id": pid,
+                "name": name,
+                "use_local": bool(row.get("use_local", False)),
+                "local_port": str(row.get("local_port", DEFAULTS.get("libre_local_port", "5000"))).strip() or "5000",
+                "local_dir": str(row.get("local_dir", "")).strip(),
+                "local_package_dir": str(row.get("local_package_dir", "")).strip(),
+                "host": str(row.get("host", default_host)).strip() or default_host,
+                "port": str(row.get("port", "")).strip(),
+                "use_https": bool(row.get("use_https", True)),
+                "api_key": str(row.get("api_key", "")),
+            }
+        )
+    return normalized
+
+
+def normalize_deepl_profiles(raw: Any) -> list[dict[str, Any]]:
+    """Normalize saved DeepL (official) account profiles from QSettings."""
+    reserved_cf = {n.casefold() for n in RESERVED_TRANSLATION_NAMES}
+    seen_names: set[str] = set()
+    normalized: list[dict[str, Any]] = []
+    for row in _clean_rows(raw):
+        name = str(row.get("name", "")).strip()
+        if not name or name.casefold() in reserved_cf or name.casefold() in seen_names:
+            continue
+        seen_names.add(name.casefold())
+        pid = str(row.get("id", "")).strip() or uuid.uuid4().hex[:12]
+        normalized.append(
+            {
+                "id": pid,
+                "name": name,
+                "api_key": str(row.get("api_key", "")).strip(),
+                "enabled": bool(row.get("enabled", True)),
             }
         )
     return normalized

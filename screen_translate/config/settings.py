@@ -373,12 +373,17 @@ DEFAULTS: dict[str, Any] = {
     "libre_local_dir": "",
     "libre_local_port": "5000",
     "libre_local_package_dir": "",
+    "libre_profiles": [],
     # Argos Translate
     "argos_package_dir": "",
     "argos_runtime_directory": "",
     "argos_runtime_version": "latest",
+    "argos_profiles": [],
     # DeepL official
     "deepl_api_key": "",
+    "deepl_profiles": [],
+    "deepl_account_mode": "single",
+    "deepl_auto_switch_quota": True,
     # OpenRouter
     "openrouter_api_key": "",
     "openrouter_base_url": "https://openrouter.ai/api/v1",

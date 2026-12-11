@@ -24,6 +24,9 @@ from PyQt6.QtCore import (
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
 from screen_translate.config.llm_profiles import (
+    normalize_argos_profiles,
+    normalize_deepl_profiles,
+    normalize_libre_profiles,
     normalize_openai_compatible_profiles,
     normalize_openrouter_profiles,
     unique_profile_name,
@@ -55,9 +58,11 @@ from screen_translate.core.translation.argos_backend import (
 )
 from screen_translate.core.translation.base import TranslationBackend, TranslationError
 from screen_translate.core.translation.deepl_official_backend import (
+    DeepLPooledBackend,
     load_deepl_official_backend,
 )
 from screen_translate.core.translation.libretranslate_backend import (
+    LibreTranslateBackend,
     load_libretranslate_backend,
 )
 from screen_translate.core.translation.libretranslate_local import (
@@ -538,27 +543,74 @@ class AppController(QObject):
         if cached_translators and cached_translators_key == key:
             backends: list[TranslationBackend] = list(cached_translators)
         else:
-            backends = get_all_translators_backends(proxies=translators_proxies)
-
-        argos = load_argos_backend(
-            package_dir=str(settings.get("argos_package_dir", "")),
-            custom_directory=str(settings.get("argos_runtime_directory", "")),
-        )
-        if argos:
-            backends.append(argos)
-
-        libre = load_libretranslate_backend(
-            use_local=bool(settings.get("libre_use_local", False)),
-            local_port=str(settings.get("libre_local_port", "5000")),
-            host=str(settings.get("libre_host", "translate.argosopentech.com")),
-            port=str(settings.get("libre_port", "")),
-            use_https=bool(settings.get("libre_https", True)),
-            api_key=str(settings.get("libre_api_key", "")),
-            proxies=libre_proxies,
-        )
-        backends.append(libre)
+            global_opts, provider_opts = AppController._translators_options_from_snapshot(snapshot)
+            try:
+                backends = get_all_translators_backends(
+                    proxies=translators_proxies,
+                    global_options=global_opts,
+                    provider_options=provider_opts,
+                )
+            except TypeError:
+                backends = get_all_translators_backends(proxies=translators_proxies)
 
         used_names = {b.name for b in backends}
+
+        argos_profiles = normalize_argos_profiles(settings.get("argos_profiles", []))
+        if argos_profiles:
+            for profile in argos_profiles:
+                profile_name = unique_profile_name(
+                    str(profile.get("name", "Argos Translate")),
+                    [{"name": n} for n in used_names],
+                )
+                argos = load_argos_backend(
+                    package_dir=str(profile.get("package_dir", "")),
+                    custom_directory=str(profile.get("runtime_directory", "")),
+                    name=profile_name,
+                )
+                if argos:
+                    backends.append(argos)
+                    used_names.add(profile_name)
+        else:
+            argos = load_argos_backend(
+                package_dir=str(settings.get("argos_package_dir", "")),
+                custom_directory=str(settings.get("argos_runtime_directory", "")),
+            )
+            if argos:
+                backends.append(argos)
+                used_names.add(argos.name)
+
+        libre_profiles = normalize_libre_profiles(settings.get("libre_profiles", []))
+        if libre_profiles:
+            for profile in libre_profiles:
+                profile_name = unique_profile_name(
+                    str(profile.get("name", "LibreTranslate")),
+                    [{"name": n} for n in used_names],
+                )
+                used_names.add(profile_name)
+                backends.append(
+                    load_libretranslate_backend(
+                        name=profile_name,
+                        use_local=bool(profile.get("use_local", False)),
+                        local_port=str(profile.get("local_port", "5000")),
+                        host=str(profile.get("host", "translate.argosopentech.com")),
+                        port=str(profile.get("port", "")),
+                        use_https=bool(profile.get("use_https", True)),
+                        api_key=str(profile.get("api_key", "")),
+                        proxies=libre_proxies,
+                    )
+                )
+        else:
+            libre = load_libretranslate_backend(
+                use_local=bool(settings.get("libre_use_local", False)),
+                local_port=str(settings.get("libre_local_port", "5000")),
+                host=str(settings.get("libre_host", "translate.argosopentech.com")),
+                port=str(settings.get("libre_port", "")),
+                use_https=bool(settings.get("libre_https", True)),
+                api_key=str(settings.get("libre_api_key", "")),
+                proxies=libre_proxies,
+            )
+            backends.append(libre)
+            used_names.add(libre.name)
 
         timeout_raw = settings.get("openrouter_timeout", 60)
         timeout_val = (
@@ -649,14 +701,59 @@ class AppController(QObject):
             ))
             backends.append(openai_compatible_backend)
 
-        deepl_key = str(settings.get("deepl_api_key", ""))
-        deepl_official = load_deepl_official_backend(
-            api_key=deepl_key,
-            proxies=deepl_proxies,
-            no_proxy=deepl_no_proxy,
-        )
-        if deepl_official:
-            backends.append(deepl_official)
+        deepl_profiles = normalize_deepl_profiles(settings.get("deepl_profiles", []))
+        deepl_mode = str(settings.get("deepl_account_mode", "single")).strip().lower()
+        deepl_auto_switch = bool(settings.get("deepl_auto_switch_quota", True))
+        if deepl_profiles:
+            enabled_accounts: list[tuple[str, str]] = [
+                (str(p.get("name", "DeepL")), str(p.get("api_key", "")).strip())
+                for p in deepl_profiles
+                if bool(p.get("enabled", True)) and str(p.get("api_key", "")).strip()
+            ]
+            if deepl_mode in {"chain", "random"} and enabled_accounts:
+                try:
+                    pooled = DeepLPooledBackend(
+                        enabled_accounts,
+                        mode=deepl_mode,
+                        auto_switch_quota=deepl_auto_switch,
+                        proxies=deepl_proxies,
+                        no_proxy=deepl_no_proxy,
+                    )
+                    backends.append(pooled)
+                    used_names.add(pooled.name)
+                except TranslationError as exc:
+                    logger.debug("DeepL pooled backend not loaded: %s", exc)
+            for profile in deepl_profiles:
+                profile_name = unique_profile_name(
+                    str(profile.get("name", "DeepL (official)")),
+                    [{"name": n} for n in used_names],
+                )
+                p_key = str(profile.get("api_key", "")).strip()
+                fallbacks = (
+                    [(n, k) for n, k in enabled_accounts if k != p_key]
+                    if (deepl_auto_switch and bool(profile.get("enabled", True)))
+                    else None
+                )
+                deepl_official = load_deepl_official_backend(
+                    api_key=p_key,
+                    proxies=deepl_proxies,
+                    no_proxy=deepl_no_proxy,
+                    name=profile_name,
+                    fallback_accounts=fallbacks,
+                    auto_switch_quota=deepl_auto_switch,
+                )
+                if deepl_official:
+                    backends.append(deepl_official)
+                    used_names.add(profile_name)
+        else:
+            deepl_key = str(settings.get("deepl_api_key", ""))
+            deepl_official = load_deepl_official_backend(
+                api_key=deepl_key,
+                proxies=deepl_proxies,
+                no_proxy=deepl_no_proxy,
+            )
+            if deepl_official:
+                backends.append(deepl_official)
 
         return backends
 
@@ -671,13 +768,18 @@ class AppController(QObject):
             "proxy_assignments",
             "argos_package_dir",
             "argos_runtime_directory",
+            "argos_profiles",
             "libre_use_local",
             "libre_local_port",
             "libre_host",
             "libre_port",
             "libre_https",
             "libre_api_key",
+            "libre_profiles",
             "deepl_api_key",
+            "deepl_profiles",
+            "deepl_account_mode",
+            "deepl_auto_switch_quota",
             "openrouter_api_key",
             "openrouter_base_url",
             "openrouter_model",
@@ -931,10 +1033,14 @@ class AppController(QObject):
 
     def ensure_backend_ready(self, backend_name: str) -> bool:
         """Prepare a backend for use if it requires runtime setup."""
-        if backend_name == "LibreTranslate" and self.local_libretranslate_enabled():
+        backend = self._backends.get(backend_name)
+        is_local_libre = (
+            isinstance(backend, LibreTranslateBackend) and bool(backend._config.use_local)
+        ) or (backend_name == "LibreTranslate" and self.local_libretranslate_enabled())
+        if is_local_libre:
             ready = self.ensure_local_libretranslate_server_started()
             if ready:
-                self.invalidate_translation_backend_languages("LibreTranslate")
+                self.invalidate_translation_backend_languages(backend_name)
             return ready
         return True
 
