@@ -27,7 +27,7 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import QColor, QDesktopServices, QPainter, QPixmap
 from PyQt6.QtWidgets import QApplication, QSplashScreen
-from qfluentwidgets import Dialog, IndeterminateProgressBar, Theme, isDarkTheme, setTheme
+from qfluentwidgets import IndeterminateProgressBar, Theme, isDarkTheme, setTheme
 
 from screen_translate import __version__
 from screen_translate.config.settings import SettingsManager
@@ -54,6 +54,7 @@ from screen_translate.ui.pages import (
 from screen_translate.ui.pages.main_window import _APP_NAME
 from screen_translate.ui.theme.utils import install_table_cell_hover_fix, load_icon
 from screen_translate.ui.update_check import (
+    ReleaseMetadata,
     UpdateCheckWorker,
     detect_git_install_info,
     detect_install_method,
@@ -63,6 +64,7 @@ from screen_translate.ui.update_check import (
 )
 from screen_translate.ui.widgets import (
     ChangelogDialog,
+    UpdateAvailableDialog,
     mark_changelog_seen,
     should_show_update_changelog,
 )
@@ -383,14 +385,14 @@ def _check_for_updates_on_startup(app: QApplication, main_win: MainWindow) -> No
     def _cleanup() -> None:
         app.setProperty("_startup_update_worker", None)
 
-    def _on_finished(
-        latest_version: str,
-        release_url: str,
-        release_title: str,
-        assets: object = None,
-    ) -> None:
+    def _on_finished(meta_obj: object) -> None:
         _cleanup()
-        asset_list = list(assets) if isinstance(assets, list) else None
+        if not isinstance(meta_obj, ReleaseMetadata):
+            return
+        latest_version = meta_obj.version
+        release_url = meta_obj.url
+        release_title = meta_obj.title
+        asset_list = list(meta_obj.assets)
         if not is_update_available(latest_version, __version__, assets=asset_list):
             logger.debug("Startup update check: app is up to date")
             return
@@ -410,27 +412,20 @@ def _check_for_updates_on_startup(app: QApplication, main_win: MainWindow) -> No
             )
 
         git_info = detect_git_install_info()
-        headline = (
-            f"A newer commit is available: {latest_version}"
-            if latest_version.startswith("commit-")
-            else f"A newer version is available: {latest_version}"
-        )
-        message = (
-            headline
-            + (f" ({release_title})" if release_title else "")
-            + "\n\nDetected install method:\n"
-            + detect_install_method()
-            + "\n\nHow to update:\n"
-            + update_instructions(git_info)
-            + f"\n\nTarget page:\n{release_url or releases_url()}"
-        )
-        dialog = Dialog(
-            "Update Available",
-            message,
+        dialog = UpdateAvailableDialog(
             main_win,
+            current_version=__version__,
+            latest_version=latest_version,
+            release_title=release_title,
+            release_body=meta_obj.body,
+            release_url=release_url or releases_url(),
+            published_at=meta_obj.published_at,
+            install_method=detect_install_method(),
+            upgrade_action=update_instructions(git_info),
+            primary_button_text="Open Release Page" if git_info is None else "Open Commit Page",
+            show_view_on_github=False,
+            is_commit=meta_obj.is_commit,
         )
-        dialog.yesButton.setText("Open Release Page" if git_info is None else "Open Commit Page")
-        dialog.cancelButton.setText("Later")
         if dialog.exec():
             QDesktopServices.openUrl(QUrl(release_url or releases_url()))
 
@@ -438,7 +433,7 @@ def _check_for_updates_on_startup(app: QApplication, main_win: MainWindow) -> No
         _cleanup()
         logger.debug("Startup update check failed: %s", error)
 
-    worker.signals.finished_with_assets.connect(_on_finished)
+    worker.signals.finished_with_metadata.connect(_on_finished)
     worker.signals.error.connect(_on_error)
     app.setProperty("_startup_update_worker", worker)
     QThreadPool.globalInstance().start(worker)

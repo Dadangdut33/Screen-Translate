@@ -25,6 +25,7 @@ from .setting_cards import (
     make_switch_setting_card,
 )
 from .suggestion_combo import SuggestionComboBox
+from .update_dialog import UpdateAvailableDialog, UpgradeProgressCard, parse_release_changelog
 
 __all__ = [
     "AddOCRModelDialog",
@@ -42,6 +43,8 @@ __all__ = [
     "OCRSystemRequirementsCard",
     "SettingsCardGroup",
     "SuggestionComboBox",
+    "UpdateAvailableDialog",
+    "UpgradeProgressCard",
     "WidgetSettingCard",
     "load_changelog_text",
     "load_colored_qta_icon",
@@ -50,5 +53,6 @@ __all__ = [
     "make_switch_setting_card",
     "mark_changelog_seen",
     "parse_changelog_sections",
+    "parse_release_changelog",
     "should_show_update_changelog",
 ]

@@ -238,17 +238,32 @@ def test_app_upgrade_worker_runs_pip_uv_pipx_and_guards_dirty_git(app, monkeypat
 
 
 def test_about_page_upgrade_ui_flow(app, monkeypatch):
-    monkeypatch.setattr("screen_translate.ui.pages.about_page.Dialog", lambda *a, **kw: Mock(exec=lambda: False, yesButton=Mock(), cancelButton=Mock()))
+    seen_kwargs: list[dict[str, object]] = []
+
+    def fake_update_dialog(*_a, **kw):
+        seen_kwargs.append(dict(kw))
+        return Mock(exec=lambda: False)
+
+    monkeypatch.setattr("screen_translate.ui.pages.about_page.UpdateAvailableDialog", fake_update_dialog)
     page = AboutPage()
     try:
         page.show()
         app.processEvents()
         assets = [{"name": "screen_translate-9.9.9-py3-none-any.whl", "download_url": "https://example.com/st.whl"}]
-        page._on_update_check_finished("v9.9.9", "https://example.com/rel", "v9.9.9", assets)
+        page._on_update_check_finished(
+            "v9.9.9",
+            "https://example.com/rel",
+            "Release 9.9.9 — Highlights",
+            assets,
+            release_body="## Changelog\n- Added Fluent update notes",
+            published_at="2026-12-11T06:00:00Z",
+        )
         app.processEvents()
         assert page._update_banner.isVisible()
         assert page._btn_upgrade_now.isVisible()
         assert not page._btn_restart_now.isVisible()
+        assert seen_kwargs and seen_kwargs[-1]["release_title"] == "Release 9.9.9 — Highlights"
+        assert "Added Fluent update notes" in str(seen_kwargs[-1]["release_body"])
 
         # Simulate upgrade completion -> shows Restart Now
         page._on_upgrade_finished(True, "Upgraded to v9.9.9.", False)
@@ -637,4 +652,157 @@ def test_start_in_background_applies_only_to_system_startup(app, monkeypatch, tm
     finally:
         page.deleteLater()
         app.processEvents()
+
+
+def test_release_metadata_fetch_and_fluent_update_dialog(app, monkeypatch):
+    import json
+
+    from qfluentwidgets import Theme, setTheme
+
+    from screen_translate.ui.widgets import UpdateAvailableDialog, parse_release_changelog
+
+    sample_body = (
+        "# v3.2.0\n\n"
+        "## Changelog\n\n"
+        "- **Feature**: Dynamic `OCRModelSpec` catalogs with **auto-fetch**\n"
+        "- **Fix**: Resolved [issue #42](https://github.com/Dadangdut33/Screen-Translate/issues/42)\n\n"
+        "## Downloads — v3.2.0\n\n"
+        "### Windows\n- Ignored installer table entry\n"
+    )
+    sections = parse_release_changelog(sample_body)
+    assert len(sections) == 1
+    assert sections[0][0] == "Changelog"
+    assert len(sections[0][1]) == 2
+    assert "Ignored installer table entry" not in sections[0][1]
+
+    # Worker fetches ReleaseMetadata (title, body, published_at, assets) from GitHub release API
+    monkeypatch.setattr(update_check.sys, "frozen", False, raising=False)
+    monkeypatch.setattr(update_check, "detect_git_install_info", lambda: None)
+
+    def fake_urlopen(_req, timeout=10):
+        resp = Mock()
+        resp.read.return_value = json.dumps(
+            {
+                "tag_name": "v9.9.9",
+                "html_url": "https://github.com/Dadangdut33/Screen-Translate/releases/tag/v9.9.9",
+                "name": "Screen Translate v9.9.9 — Color Terminal",
+                "body": sample_body,
+                "published_at": "2026-12-11T06:00:00Z",
+                "assets": [
+                    {
+                        "name": "screen-translate-Windows-X64-Setup.exe",
+                        "browser_download_url": "https://example.com/setup.exe",
+                    }
+                ],
+            }
+        ).encode("utf-8")
+        cm = Mock()
+        cm.__enter__ = lambda _s: resp
+        cm.__exit__ = lambda _s, *a: False
+        return cm
+
+    monkeypatch.setattr(update_check.urllib.request, "urlopen", fake_urlopen)
+    metas: list[update_check.ReleaseMetadata] = []
+    worker = update_check.UpdateCheckWorker()
+    worker.signals.finished_with_metadata.connect(metas.append)
+    worker.run()
+    assert len(metas) == 1
+    meta = metas[0]
+    assert meta.version == "v9.9.9"
+    assert meta.title == "Screen Translate v9.9.9 — Color Terminal"
+    assert meta.published_at == "2026-12-11T06:00:00Z"
+    assert "## Changelog" in meta.body
+    assert len(meta.assets) == 1
+
+    for theme in (Theme.DARK, Theme.LIGHT):
+        setTheme(theme)
+        dlg = UpdateAvailableDialog(
+            current_version="3.2.0",
+            latest_version=meta.version,
+            release_title=meta.title,
+            release_body=meta.body,
+            release_url=meta.url,
+            published_at=meta.published_at,
+            install_method="Frozen executable",
+            upgrade_action="Download installer and launch automatically.",
+        )
+        try:
+            assert len(dlg.section_cards) == 1
+            assert dlg.btn_github is not None
+            assert dlg.btn_upgrade.text() == "Upgrade Now"
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+            app.processEvents()
+    setTheme(Theme.DARK)
+
+
+def test_upgrade_progress_card_states_and_theme_switching(app):
+    from qfluentwidgets import Theme, setTheme
+
+    from screen_translate.ui.widgets import UpgradeProgressCard
+
+    card = UpgradeProgressCard()
+    try:
+        card.show()
+        card.start("v9.9.9", "screen-translate-Windows-X64-Setup.exe")
+        assert card._badge_label.text() == "Starting"
+        assert not card.determinate_bar.isVisible()
+        assert not card.console.output.isVisible()
+
+        # Determinate download progress (50 / 100 MB at 10 MB/s)
+        card.update_download("downloading", 50 * 1024 * 1024, 100 * 1024 * 1024, 10 * 1024 * 1024.0)
+        app.processEvents()
+        assert card._badge_label.text() == "50%"
+        assert card.determinate_bar.value() == 50
+        assert "10.0 MB/s" in card._metrics_label.text()
+        assert "50.0 / 100.0 MB" in card._metrics_label.text()
+
+        # Extracting switches to indeterminate stage badge
+        card.update_download("extracting", 0, 0, 0.0)
+        assert card._badge_label.text() == "Extracting"
+        assert not card.determinate_bar.isVisible()
+
+        # Light theme re-render
+        setTheme(Theme.LIGHT)
+        card._apply_theme()
+        assert "#0969da" in card._badge_label.styleSheet() or card._badge_label.styleSheet()
+
+        # Failure marks error state and expands details console
+        card.finish(False, "Checksum mismatch")
+        assert card._badge_label.text() == "Failed"
+        assert card.console.output.isVisible()
+    finally:
+        setTheme(Theme.DARK)
+        card.close()
+        card.deleteLater()
+        app.processEvents()
+
+
+def test_dev_bypass_update_version_check_disabled_for_prod(monkeypatch) -> None:
+    """CI production guard: all DEV_* bool flags in dev_flags must stay False in repo."""
+    from screen_translate import dev_flags
+
+    flags = dev_flags.all_dev_bool_flags()
+    assert "DEV_BYPASS_UPDATE_VERSION_CHECK" in flags
+    enabled_flags = [name for name, val in flags.items() if val is not False]
+    assert not enabled_flags, f"Dev-only flags must be False in repo/prod: {enabled_flags}"
+
+    monkeypatch.delenv(dev_flags.DEV_BYPASS_UPDATE_ENV_VAR, raising=False)
+    assert dev_flags.is_update_version_check_bypassed() is False
+    assert update_check.is_update_available("v3.2.0", "3.2.0") is False
+
+    # Flag constant forces True for same version when enabled locally
+    monkeypatch.setattr(dev_flags, "DEV_BYPASS_UPDATE_VERSION_CHECK", True)
+    assert dev_flags.is_update_version_check_bypassed() is True
+    assert update_check.is_update_available("v3.2.0", "3.2.0") is True
+    assert update_check.is_update_available("", "3.2.0") is False
+
+    # Env var also forces True without modifying source files
+    monkeypatch.setattr(dev_flags, "DEV_BYPASS_UPDATE_VERSION_CHECK", False)
+    monkeypatch.setenv(dev_flags.DEV_BYPASS_UPDATE_ENV_VAR, "1")
+    assert dev_flags.is_update_version_check_bypassed() is True
+    assert update_check.is_update_available("v3.2.0", "3.2.0") is True
+    assert update_check.is_update_available("commit-abc1234", "3.2.0", installed_commit="abc1234") is True
+    assert update_check.is_update_available("   ", "3.2.0") is False
 

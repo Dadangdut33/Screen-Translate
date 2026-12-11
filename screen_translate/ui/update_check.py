@@ -24,6 +24,8 @@ import requests
 import semver
 from PyQt6.QtCore import QObject, QProcess, QRunnable, pyqtSignal, pyqtSlot
 
+from screen_translate import dev_flags
+
 _RELEASES_URL = "https://github.com/Dadangdut33/Screen-Translate/releases"
 _LATEST_RELEASE_API = (
     "https://api.github.com/repos/Dadangdut33/Screen-Translate/releases/latest"
@@ -152,6 +154,19 @@ class GitInstallInfo:
         return self.commit_id[:7]
 
 
+@dataclass(frozen=True)
+class ReleaseMetadata:
+    """Full metadata fetched for the latest GitHub release or commit."""
+
+    version: str
+    url: str
+    title: str
+    body: str = ""
+    published_at: str = ""
+    assets: tuple[dict[str, Any], ...] = ()
+    is_commit: bool = False
+
+
 def _github_owner_repo(repo_url: str) -> str:
     """Extract ``owner/repo`` from a GitHub HTTPS or SSH URL."""
     cleaned = repo_url.strip().rstrip("/")
@@ -211,6 +226,7 @@ class UpdateCheckSignals(QObject):
 
     finished = pyqtSignal(str, str, str)  # version, url, release title
     finished_with_assets = pyqtSignal(str, str, str, object)  # version, url, title, assets list
+    finished_with_metadata = pyqtSignal(object)  # ReleaseMetadata
     error = pyqtSignal(str)
 
 
@@ -260,6 +276,14 @@ class UpdateCheckWorker(QRunnable):
         commit_obj = payload.get("commit")
         raw_msg = str(commit_obj.get("message", "")) if isinstance(commit_obj, dict) else ""
         summary = raw_msg.splitlines()[0].strip() if raw_msg.strip() else sha[:7]
+        published_at = ""
+        if isinstance(commit_obj, dict):
+            committer = commit_obj.get("committer")
+            author = commit_obj.get("author")
+            if isinstance(committer, dict) and committer.get("date"):
+                published_at = str(committer.get("date", "")).strip()
+            elif isinstance(author, dict) and author.get("date"):
+                published_at = str(author.get("date", "")).strip()
         if not sha:
             raise RuntimeError("Latest commit metadata was incomplete.")
 
@@ -275,8 +299,18 @@ class UpdateCheckWorker(QRunnable):
                 "branch": ref,
             }
         ]
+        meta = ReleaseMetadata(
+            version=version,
+            url=url,
+            title=summary,
+            body=raw_msg.strip(),
+            published_at=published_at,
+            assets=tuple(dict(a) for a in assets),
+            is_commit=True,
+        )
         self.signals.finished.emit(version, url, summary)
         self.signals.finished_with_assets.emit(version, url, summary, assets)
+        self.signals.finished_with_metadata.emit(meta)
 
     @pyqtSlot()
     def run(self) -> None:
@@ -290,6 +324,8 @@ class UpdateCheckWorker(QRunnable):
             version = str(payload.get("tag_name", "")).strip()
             url = str(payload.get("html_url", "")).strip()
             title = str(payload.get("name", "") or version).strip()
+            body = str(payload.get("body", "") or "").strip()
+            published_at = str(payload.get("published_at", "") or "").strip()
             if not version or not url:
                 raise RuntimeError("Latest release metadata was incomplete.")
 
@@ -302,8 +338,18 @@ class UpdateCheckWorker(QRunnable):
                 if name and dl:
                     assets.append({"name": name, "download_url": dl})
 
+            meta = ReleaseMetadata(
+                version=version,
+                url=url,
+                title=title,
+                body=body,
+                published_at=published_at,
+                assets=tuple(dict(a) for a in assets),
+                is_commit=False,
+            )
             self.signals.finished.emit(version, url, title)
             self.signals.finished_with_assets.emit(version, url, title, assets)
+            self.signals.finished_with_metadata.emit(meta)
         except urllib.error.URLError as exc:
             self.signals.error.emit(f"Could not reach GitHub: {exc.reason}")
         except Exception as exc:
@@ -340,6 +386,14 @@ def is_update_available(
     assets: Sequence[Mapping[str, Any]] | None = None,
 ) -> bool:
     """Return True when *candidate* represents a newer release version or commit."""
+    if dev_flags.is_update_version_check_bypassed() and candidate.strip():
+        logger.warning(
+            "DEV_BYPASS_UPDATE_VERSION_CHECK (%s) is active; bypassing update check for %r vs %r",
+            dev_flags.__name__,
+            candidate,
+            current,
+        )
+        return True
     if assets:
         for item in assets:
             if item.get("kind") == "git_commit":
@@ -550,6 +604,7 @@ class AppUpgradeSignals(QObject):
     """Signals emitted by AppUpgradeWorker."""
 
     progress = pyqtSignal(str)
+    download_progress = pyqtSignal(str, int, int, float)  # stage, downloaded_bytes, total_bytes, speed_bps
     finished = pyqtSignal(bool, str, bool)  # ok, message, needs_exit_to_apply
 
 
@@ -611,6 +666,8 @@ class AppUpgradeWorker(QRunnable):
 
         logger.info("Downloading release asset for upgrade: %s", asset_name)
         self.signals.progress.emit(f"Downloading {asset_name}…")
+        self.signals.download_progress.emit("downloading", 0, 0, 0.0)
+        dl_started = time.monotonic()
         with requests.get(download_url, stream=True, timeout=(15, 60), allow_redirects=True) as resp:
             resp.raise_for_status()
             total = int(resp.headers.get("content-length") or 0)
@@ -623,23 +680,27 @@ class AppUpgradeWorker(QRunnable):
                     out.write(chunk)
                     downloaded += len(chunk)
                     now = time.monotonic()
-                    if now - last_report >= 0.35:
+                    if now - last_report >= 0.15:
                         last_report = now
-                        if total > 0:
-                            pct = min(100, round(downloaded * 100 / total))
-                            self.signals.progress.emit(
-                                f"Downloading {asset_name}… {downloaded / (1024 * 1024):.1f} / "
-                                f"{total / (1024 * 1024):.1f} MB ({pct}%)"
-                            )
-                        else:
-                            self.signals.progress.emit(f"Downloading {asset_name}… {downloaded / (1024 * 1024):.1f} MB")
+                        elapsed = max(0.05, now - dl_started)
+                        speed_bps = downloaded / elapsed
+                        self.signals.download_progress.emit("downloading", downloaded, total, speed_bps)
 
         if not archive_path.is_file() or archive_path.stat().st_size == 0:
             raise RuntimeError(f"Downloaded asset '{asset_name}' is empty. Please retry.")
+        final_size = int(archive_path.stat().st_size)
+        elapsed_total = max(0.05, time.monotonic() - dl_started)
+        self.signals.download_progress.emit(
+            "downloading",
+            final_size,
+            total or final_size,
+            final_size / elapsed_total,
+        )
+        self.signals.progress.emit(f"Downloaded {asset_name} ({final_size / (1024 * 1024):.1f} MB).")
         logger.info(
             "Downloaded release asset %s (%d bytes)",
             asset_name,
-            archive_path.stat().st_size,
+            final_size,
         )
 
         current_exe = Path(sys.executable).resolve()
@@ -659,6 +720,7 @@ class AppUpgradeWorker(QRunnable):
                 bat_action=bat_action,
                 done_log="Installer process finished.",
             )
+            self.signals.download_progress.emit("staging", 0, 0, 0.0)
             self.signals.progress.emit(f"Launching installer {asset_name} and closing app…")
             _launch_windows_updater_script(
                 staging_root,
@@ -668,6 +730,7 @@ class AppUpgradeWorker(QRunnable):
             )
             return "installer"
 
+        self.signals.download_progress.emit("extracting", 0, 0, 0.0)
         self.signals.progress.emit("Extracting release archive…")
         lower_asset = asset_name.lower()
         if lower_asset.endswith(".zip"):
@@ -729,6 +792,7 @@ class AppUpgradeWorker(QRunnable):
                 bat_action=bat_apply,
                 done_log="Portable update applied and relaunched.",
             )
+            self.signals.download_progress.emit("staging", 0, 0, 0.0)
             self.signals.progress.emit("Launching updater script and closing app to apply update…")
             _launch_windows_updater_script(
                 staging_root,
@@ -784,6 +848,7 @@ class AppUpgradeWorker(QRunnable):
                 )
         script_path.write_text(script, encoding="utf-8")
         script_path.chmod(0o755)
+        self.signals.download_progress.emit("staging", 0, 0, 0.0)
         self.signals.progress.emit("Launching updater script and closing app to apply update…")
         subprocess.Popen(["/bin/sh", str(script_path)], start_new_session=True, close_fds=True)
         return "archive"
@@ -803,6 +868,7 @@ class AppUpgradeWorker(QRunnable):
                 return
 
             if method == "Source checkout / editable install":
+                self.signals.download_progress.emit("installing", 0, 0, 0.0)
                 repo_root = Path(__file__).resolve().parents[2]
                 git = shutil.which("git")
                 if not git:
@@ -834,6 +900,7 @@ class AppUpgradeWorker(QRunnable):
             asset = select_release_asset(self.assets, method)
             wheel_url = asset[1] if asset else None
             is_git_target = bool(wheel_url and wheel_url.startswith("git+"))
+            self.signals.download_progress.emit("installing", 0, 0, 0.0)
 
             if method == "uv tool-managed package":
                 from screen_translate.core.ocr.uv_runtime import find_uv

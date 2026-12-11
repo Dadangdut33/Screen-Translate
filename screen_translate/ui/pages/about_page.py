@@ -33,7 +33,6 @@ from PyQt6.QtWidgets import (
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
-    Dialog,
     HyperlinkLabel,
     IndeterminateProgressBar,
     InfoBar,
@@ -50,12 +49,12 @@ from qfluentwidgets import (
 
 from screen_translate import __version__
 from screen_translate.config.settings import resolve_settings_directory
-from screen_translate.ui.pages.settings.common import confirm_action
 from screen_translate.ui.screen_capture import captured_dir
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
 from screen_translate.ui.update_check import (
     AppUpgradeWorker,
+    ReleaseMetadata,
     UpdateCheckWorker,
     describe_upgrade_action,
     detect_git_install_info,
@@ -66,7 +65,7 @@ from screen_translate.ui.update_check import (
     restart_application,
     select_release_asset,
 )
-from screen_translate.ui.widgets import OCRSetupConsole
+from screen_translate.ui.widgets import UpdateAvailableDialog, UpgradeProgressCard
 from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
 
 _SOURCE_FUNDING_FILE = Path(__file__).resolve().parents[3] / ".github" / "FUNDING.yml"
@@ -676,6 +675,9 @@ class AboutPage(QWidget):
         super().__init__(parent)
         self._latest_version = ""
         self._latest_release_url = releases_url()
+        self._latest_release_title = ""
+        self._latest_release_body = ""
+        self._latest_release_published_at = ""
         self._latest_release_assets: list[dict[str, str]] = []
         self._update_worker_running = False
         self._upgrade_worker_running = False
@@ -781,13 +783,11 @@ class AboutPage(QWidget):
         self._update_banner.hide()
         hero_layout.addWidget(self._update_banner)
 
-        self._upgrade_progress = IndeterminateProgressBar(hero)
-        self._upgrade_progress.hide()
-        hero_layout.addWidget(self._upgrade_progress)
-
-        self._upgrade_console = OCRSetupConsole("Upgrade output", hero)
-        self._upgrade_console.hide()
-        hero_layout.addWidget(self._upgrade_console)
+        self._upgrade_card = UpgradeProgressCard(hero)
+        self._upgrade_card.hide()
+        self._upgrade_progress = self._upgrade_card.indeterminate_bar
+        self._upgrade_console = self._upgrade_card.console
+        hero_layout.addWidget(self._upgrade_card)
 
         outer.addWidget(hero)
 
@@ -994,9 +994,23 @@ class AboutPage(QWidget):
             self._update_status.setText("Checking GitHub releases...")
 
         worker = UpdateCheckWorker()
-        worker.signals.finished_with_assets.connect(self._on_update_check_finished)
+        worker.signals.finished_with_metadata.connect(self._on_update_metadata_finished)
         worker.signals.error.connect(self._on_update_check_error)
         QThreadPool.globalInstance().start(worker)
+
+    @pyqtSlot(object)
+    def _on_update_metadata_finished(self, meta_obj: object) -> None:
+        """Forward full :class:`ReleaseMetadata` from background worker to the UI handler."""
+        if not isinstance(meta_obj, ReleaseMetadata):
+            return
+        self._on_update_check_finished(
+            meta_obj.version,
+            meta_obj.url,
+            meta_obj.title,
+            list(meta_obj.assets),
+            release_body=meta_obj.body,
+            published_at=meta_obj.published_at,
+        )
 
     @pyqtSlot(str, str, str, object)
     def _on_update_check_finished(
@@ -1005,12 +1019,18 @@ class AboutPage(QWidget):
         release_url: str,
         release_title: str,
         assets: object = None,
+        *,
+        release_body: str = "",
+        published_at: str = "",
     ) -> None:
         """Handle a completed update check."""
         self._update_worker_running = False
         self._btn_check_update.setEnabled(True)
         self._latest_version = latest_version
         self._latest_release_url = release_url
+        self._latest_release_title = release_title
+        self._latest_release_body = release_body
+        self._latest_release_published_at = published_at
         self._latest_release_assets = list(assets) if isinstance(assets, list) else []
 
         if is_update_available(
@@ -1035,22 +1055,20 @@ class AboutPage(QWidget):
             self._update_banner.show()
             method = detect_install_method()
             asset = select_release_asset(self._latest_release_assets, method)
-            summary_label = (
-                f"A newer commit is available: {latest_version} ({release_title})"
-                if is_commit_update
-                else f"A newer version is available: {latest_version}"
-            )
-            dialog = Dialog(
-                "Update Available",
-                (
-                    f"{summary_label}\n\n"
-                    f"Detected install method:\n{method}\n\n"
-                    f"In-app upgrade action:\n{describe_upgrade_action(method, latest_version, asset)}"
-                ),
+            dialog = UpdateAvailableDialog(
                 self.window(),
+                current_version=__version__,
+                latest_version=latest_version,
+                release_title=release_title,
+                release_body=release_body,
+                release_url=release_url,
+                published_at=published_at,
+                install_method=method,
+                upgrade_action=describe_upgrade_action(method, latest_version, asset),
+                primary_button_text="Upgrade Now",
+                show_view_on_github=True,
+                is_commit=is_commit_update,
             )
-            dialog.yesButton.setText("Upgrade Now")
-            dialog.cancelButton.setText("Later")
             if dialog.exec():
                 self._start_in_app_upgrade(skip_confirm=True)
             return
@@ -1077,22 +1095,30 @@ class AboutPage(QWidget):
             return
         method = detect_install_method()
         asset = select_release_asset(self._latest_release_assets, method)
-        if not skip_confirm and not confirm_action(
-            self,
-            f"Upgrade to {self._latest_version}?",
-            f"Detected install method: {method}\n\n{describe_upgrade_action(method, self._latest_version, asset)}",
-            yes_text="Upgrade Now",
-        ):
-            return
+        if not skip_confirm:
+            dialog = UpdateAvailableDialog(
+                self.window(),
+                current_version=__version__,
+                latest_version=self._latest_version,
+                release_title=self._latest_release_title,
+                release_body=self._latest_release_body,
+                release_url=self._latest_release_url,
+                published_at=self._latest_release_published_at,
+                install_method=method,
+                upgrade_action=describe_upgrade_action(method, self._latest_version, asset),
+                primary_button_text="Upgrade Now",
+                show_view_on_github=True,
+                is_commit=self._latest_version.startswith("commit-"),
+            )
+            if not dialog.exec():
+                return
 
         self._upgrade_worker_running = True
         self._btn_check_update.setEnabled(False)
         self._btn_upgrade_now.setEnabled(False)
         self._btn_restart_now.hide()
-        self._upgrade_progress.show()
-        self._upgrade_console.clear()
-        self._upgrade_console.show()
-        self._upgrade_console.set_expanded(True)
+        self._upgrade_card.start(self._latest_version, asset[0] if asset else method)
+        self._upgrade_card.show()
         self._update_status.setText(f"Upgrading to {self._latest_version}…")
 
         worker = AppUpgradeWorker(
@@ -1101,13 +1127,14 @@ class AboutPage(QWidget):
             install_method=method,
         )
         worker.signals.progress.connect(self._on_upgrade_progress)
+        worker.signals.download_progress.connect(self._upgrade_card.update_download)
         worker.signals.finished.connect(self._on_upgrade_finished)
         QThreadPool.globalInstance().start(worker)
 
     @pyqtSlot(str)
     def _on_upgrade_progress(self, message: str) -> None:
         self._update_status.setText(message)
-        self._upgrade_console.append_line(message)
+        self._upgrade_card.append_log(message)
 
     def _quit_application(self) -> None:
         """Close workers, tray, and auxiliary windows cleanly before exiting Qt."""
@@ -1122,11 +1149,10 @@ class AboutPage(QWidget):
     @pyqtSlot(bool, str, bool)
     def _on_upgrade_finished(self, ok: bool, message: str, needs_exit_to_apply: bool) -> None:
         self._upgrade_worker_running = False
-        self._upgrade_progress.hide()
         self._btn_check_update.setEnabled(True)
         self._btn_upgrade_now.setEnabled(True)
         self._update_status.setText(message)
-        self._upgrade_console.append_line(f"✓ {message}" if ok else f"ERROR: {message}")
+        self._upgrade_card.finish(ok, message)
 
         if ok and needs_exit_to_apply:
             InfoBar.success(
