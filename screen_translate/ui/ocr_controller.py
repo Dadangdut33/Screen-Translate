@@ -168,10 +168,11 @@ class _Job(QRunnable):
         except Exception as exc:
             error = str(exc)
             if not isinstance(exc, OCRError):
-                logger.opt(exception=True).debug(
+                logger.debug(
                     "Unexpected OCR job exception: engine=%s action=%s",
                     self.engine,
                     self.action,
+                    exc_info=True,
                 )
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         logger.debug(
