@@ -42,7 +42,7 @@ from .catalog import (
     write_cached_versions,
 )
 from .model_catalog import OCRModelSpec, easyocr_model_names, parse_easyocr_config_models, write_cached_engine_models
-from .process import ManagedProcess, run_command
+from .process import ManagedProcess, clean_worker_env, run_command
 from .uv_runtime import (
     default_runtime_base_directory,
     find_uv,
@@ -150,7 +150,9 @@ def runtime_ready(engine: str, custom_directory: str = "") -> bool:
 def _worker_script(engine: str, custom_directory: str = "") -> Path:
     """Copy the packaged standalone worker into the managed runtime (also in frozen apps)."""
     target = runtime_directory(engine, custom_directory) / "screen_translate_ocr_worker.py"
-    target.write_bytes(files("screen_translate.core.ocr").joinpath("runtime_worker.py").read_bytes())
+    data = files("screen_translate.core.ocr").joinpath("runtime_worker.py").read_bytes()
+    if not target.is_file() or target.read_bytes() != data:
+        target.write_bytes(data)
     return target
 
 
@@ -655,7 +657,9 @@ class NeuralOCRBackend(OCRBackend):
                     str(runtime_python(self.name, self.config.runtime_directory)),
                     "-u",
                     str(_worker_script(self.name, self.config.runtime_directory)),
-                ]
+                ],
+                env=clean_worker_env(),
+                label=self.name,
             )
         started = time.perf_counter()
         logger.debug(
@@ -692,9 +696,11 @@ class NeuralOCRBackend(OCRBackend):
                     (time.perf_counter() - started) * 1000.0,
                 )
                 return response
+            code = self._child.process.poll()
+            code_info = f" (exit code {code})" if code is not None else ""
             detail = f" Last output: {' | '.join(output_tail[-3:])}" if output_tail else ""
             raise OCRError(
-                f"{self.name} worker exited unexpectedly. Check runtime installation and device settings.{detail}"
+                f"{self.name} worker exited unexpectedly{code_info}. Check runtime installation and device settings.{detail}"
             )
         except Exception:
             self.close()

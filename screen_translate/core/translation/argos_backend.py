@@ -20,7 +20,7 @@ import requests
 from screen_translate.core.ocr.base import OCRError
 from screen_translate.core.ocr.catalog import write_cached_versions
 from screen_translate.core.ocr.neural import _compare_versions, _stable_version_tuple
-from screen_translate.core.ocr.process import ManagedProcess
+from screen_translate.core.ocr.process import ManagedProcess, clean_worker_env
 
 from .base import TranslationBackend, TranslationError
 
@@ -545,6 +545,7 @@ class ArgosTranslateBackend(TranslationBackend):
                     "-u",
                     str(_argos_worker_script(self.custom_directory)),
                 ],
+                env=clean_worker_env(),
                 label="Argos",
             )
         return self._child

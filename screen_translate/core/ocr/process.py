@@ -15,6 +15,21 @@ from pathlib import Path
 from .base import OCRError
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_PARENT_PYTHON_ENV_VARS = (
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONNOUSERSITE",
+    "_MEIPASS2",
+)
+
+
+def clean_worker_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of *base_env* stripped of parent/frozen Python env overrides."""
+    env = dict(base_env) if base_env is not None else dict(os.environ)
+    for var in _PARENT_PYTHON_ENV_VARS:
+        env.pop(var, None)
+    return env
 
 
 def _directory_size_bytes(path: Path) -> int:
@@ -94,11 +109,43 @@ class ManagedProcess:
         finally:
             self.lines.put(None)
 
+    def drain_output(self, max_lines: int = 8, wait_seconds: float = 0.5) -> list[str]:
+        """Drain buffered stdout/stderr lines from the reader thread."""
+        if wait_seconds > 0:
+            self.thread.join(timeout=wait_seconds)
+        collected: list[str] = []
+        while True:
+            try:
+                item = self.lines.get_nowait()
+            except queue.Empty:
+                break
+            if item is None:
+                break
+            cleaned = item.strip()
+            if cleaned:
+                collected.append(cleaned)
+        if max_lines > 0 and len(collected) > max_lines:
+            return collected[-max_lines:]
+        return collected
+
     def send(self, line: str) -> None:
         if self.process.poll() is not None or self.process.stdin is None:
             raise OCRError(f"{self.label} worker stopped. Retry the operation to restart it.")
-        self.process.stdin.write(line + "\n")
-        self.process.stdin.flush()
+        try:
+            self.process.stdin.write(line + "\n")
+            self.process.stdin.flush()
+        except OSError as exc:
+            try:
+                self.process.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+            tail = self.drain_output(max_lines=5, wait_seconds=0.5)
+            code = self.process.poll()
+            exit_info = f" (exit code {code})" if code is not None else f" ({exc})"
+            detail = f" Last output: {' | '.join(tail[-3:])}" if tail else ""
+            raise OCRError(
+                f"{self.label} worker exited before accepting the request{exit_info}.{detail}"
+            ) from exc
 
     def receive(self, cancel: threading.Event, timeout: float) -> Iterator[str]:
         deadline = time.monotonic() + timeout
@@ -146,7 +193,10 @@ class ManagedProcess:
         self.thread.join(timeout=1)
         for stream in (self.process.stdin, self.process.stdout):
             if stream is not None:
-                stream.close()
+                try:
+                    stream.close()
+                except (OSError, ValueError):
+                    pass
 
 
 def run_command(

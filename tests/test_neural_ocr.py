@@ -915,3 +915,47 @@ def test_unified_model_selectors_and_language_table_updates_enabled(tmp_path, ap
         ocr_ctrl._closed = True
         ocr_ctrl.deleteLater()
         app.processEvents()
+
+
+def test_managed_process_send_broken_pipe_reports_worker_output_instead_of_errno22():
+    proc = ManagedProcess(
+        [sys.executable, "-c", "import sys; print('worker startup boom', file=sys.stderr); sys.exit(3)"],
+        label="PaddleOCR",
+    )
+    try:
+        # Either poll() catches the early exit or a large write hits broken-pipe Errno 22.
+        with pytest.raises(OCRError) as exc_info:
+            proc.send("x" * 20000)
+        msg = str(exc_info.value)
+        assert "Invalid argument" not in msg
+        assert ("exit code 3" in msg) or ("worker startup boom" in msg) or ("worker stopped" in msg)
+    finally:
+        proc.stop()
+
+
+def test_managed_process_stop_ignores_broken_stdin_close_error():
+    import time
+
+    proc = ManagedProcess([sys.executable, "-c", "import sys; sys.exit(1)"], label="PaddleOCR")
+    for _ in range(40):
+        if proc.process.poll() is not None:
+            break
+        time.sleep(0.025)
+    proc.stop()
+
+
+def test_clean_worker_env_strips_parent_python_vars():
+    from screen_translate.core.ocr.process import clean_worker_env
+
+    cleaned = clean_worker_env(
+        {
+            "PATH": "C:\\Windows\\System32",
+            "PYTHONHOME": "C:\\FrozenApp",
+            "PYTHONPATH": "C:\\FrozenApp\\lib",
+            "PYTHONSTARTUP": "hook.py",
+            "PYTHONNOUSERSITE": "1",
+            "_MEIPASS2": "C:\\Temp\\_MEI123",
+            "KEEP_ME": "yes",
+        }
+    )
+    assert cleaned == {"PATH": "C:\\Windows\\System32", "KEEP_ME": "yes"}

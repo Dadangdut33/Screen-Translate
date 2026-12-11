@@ -167,6 +167,12 @@ class _Job(QRunnable):
             result = self.fn(self.cancel, lambda message: self.signals.progress.emit(self.engine, message))
         except Exception as exc:
             error = str(exc)
+            if not isinstance(exc, OCRError):
+                logger.opt(exception=True).debug(
+                    "Unexpected OCR job exception: engine=%s action=%s",
+                    self.engine,
+                    self.action,
+                )
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         logger.debug(
             "OCR job finished: engine=%s action=%s elapsed=%.0fms error=%s",
