@@ -1,5 +1,12 @@
 # Changelog
-Latest V3.4.0
+Latest V3.5.0
+
+[V3.5.0 Lens Overlay Customization & Windows Reliability]
+- Added new option to not show background in overlay mode which is enabled by default
+- Added customizable Lens overlay appearance settings with live preview (font, sizing, quality, alignment, colors, opacity, border styles, shape, and text outline)
+- Updated the Windows in-app updater to wait for Upgrade Now confirmation before launching the installer
+- Fixed Windows post-install OCR worker launch issues and improved neural OCR startup warmup speed
+- Added a local PyInstaller and Inno Setup build helper script for developers
 
 [V3.4.0 Support multi profiles for OCR and Translation]
 - Added multi-profile support across LLM Vision, OpenRouter, OpenAI-compatible, DeepL (official), LibreTranslate, and Argos Translate so saved profiles appear directly in OCR and translation dropdowns
