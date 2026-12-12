@@ -130,6 +130,8 @@ def test_windows_frozen_installer_and_zip_detection_and_launch(monkeypatch, tmp_
     assert "Start-Process" in ps_text
     assert "Get-Process -Id" in ps_text
     assert "screen-translate-Windows-X64-Setup.exe" in ps_text
+    for flag in update_check.INNO_SILENT_UPGRADE_ARGS:
+        assert flag in ps_text
     assert kw.get("stdin") == subprocess.DEVNULL
     assert kw.get("stdout") == subprocess.DEVNULL
     assert kw.get("stderr") == subprocess.DEVNULL
@@ -152,6 +154,8 @@ def test_windows_frozen_installer_and_zip_detection_and_launch(monkeypatch, tmp_
     assert cmd2[:2] == ["cmd.exe", "/c"]
     assert cmd2[2].endswith("run_installer.bat")
     assert "screen-translate-Windows-X64-Setup.exe" in bat_text
+    for flag in update_check.INNO_SILENT_UPGRADE_ARGS:
+        assert flag in bat_text
     assert "ping -n 2" in bat_text
     assert "timeout /t" not in bat_text
     assert not (int(kw2.get("creationflags", 0)) & getattr(subprocess, "DETACHED_PROCESS", 0x8))
@@ -860,3 +864,73 @@ def test_dev_bypass_update_version_check_disabled_for_prod(monkeypatch) -> None:
     assert update_check.is_update_available("commit-abc1234", "3.2.0", installed_commit="abc1234") is True
     assert update_check.is_update_available("   ", "3.2.0") is False
 
+
+
+def test_deferred_installer_waits_for_upgrade_now_click(app, monkeypatch, tmp_path):
+    from contextlib import nullcontext
+
+    fake_exe = tmp_path / "app" / "screen-translate.exe"
+    fake_exe.parent.mkdir(parents=True)
+    fake_exe.write_bytes(b"exe")
+    (fake_exe.parent / "unins000.exe").write_bytes(b"unins")
+
+    monkeypatch.setattr(update_check.sys, "platform", "win32")
+    monkeypatch.setattr(update_check.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(update_check.sys, "executable", str(fake_exe))
+
+    assets = [
+        {"name": "screen-translate-Windows-X64-Setup.exe", "download_url": "https://example.com/setup.exe"},
+    ]
+
+    class _FakeResp:
+        def __init__(self) -> None:
+            self.headers = {"content-length": "4"}
+
+        def raise_for_status(self) -> None:
+            pass
+
+        def iter_content(self, _size: int):
+            yield b"MZ\x90\x00"
+
+    monkeypatch.setattr(update_check.requests, "get", lambda *a, **kw: nullcontext(_FakeResp()))
+    launched: list[dict[str, object]] = []
+    monkeypatch.setattr("screen_translate.ui.pages.about_page.launch_staged_upgrade", lambda st: launched.append(dict(st)))
+
+    worker = update_check.AppUpgradeWorker(
+        "v3.4.1",
+        assets,
+        install_method="Frozen executable",
+        defer_launch=True,
+    )
+    outcomes: list[tuple[bool, str, bool]] = []
+    worker.signals.finished.connect(lambda ok, msg, ex: outcomes.append((ok, msg, ex)))
+    worker.run()
+
+    assert outcomes and outcomes[0][0] is True and outcomes[0][2] is True
+    assert worker.staged_upgrade is not None
+    assert worker.staged_upgrade["kind"] == "installer"
+    assert not launched  # Must not launch before user clicks Upgrade Now
+
+    page = AboutPage()
+    quit_calls: list[str] = []
+    monkeypatch.setattr(page, "_quit_application", lambda: quit_calls.append("quit"))
+    try:
+        page.show()
+        page._active_upgrade_worker = worker
+        page._on_upgrade_finished(outcomes[0][0], outcomes[0][1], outcomes[0][2])
+        app.processEvents()
+        assert page._pending_staged_upgrade is not None
+        assert page._btn_upgrade_now.isVisible()
+        assert page._btn_upgrade_now.isEnabled()
+        assert not launched
+        assert not quit_calls
+
+        page._btn_upgrade_now.click()
+        assert len(launched) == 1
+        assert launched[0]["kind"] == "installer"
+        app.processEvents()
+    finally:
+        page.close()
+        page.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()

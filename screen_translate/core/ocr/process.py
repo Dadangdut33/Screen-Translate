@@ -33,6 +33,98 @@ def clean_worker_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+def _resolve_windows_venv_base(venv_python: Path) -> tuple[Path, Path, Path] | None:
+    """Resolve ``(base_python, venv_dir, site_packages)`` for a Windows uv/venv interpreter.
+
+    Bypassing ``<venv>/Scripts/python.exe`` avoids ``uv trampoline`` spawn failures
+    (``os error 2``) when launched from restricted installer/UAC tokens.
+    """
+    if os.name != "nt":
+        return None
+    venv_dir = venv_python.parent.parent
+    cfg_path = venv_dir / "pyvenv.cfg"
+    site_pkg = (venv_dir / "Lib" / "site-packages").resolve()
+    if not cfg_path.is_file() or not site_pkg.is_dir():
+        return None
+    try:
+        home_dir = ""
+        for raw_line in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if "=" not in raw_line:
+                continue
+            k, v = raw_line.split("=", 1)
+            if k.strip().lower() == "home":
+                home_dir = v.strip()
+                break
+        if not home_dir:
+            return None
+        real_py = (Path(home_dir) / "python.exe").resolve()
+        if real_py.is_file():
+            return real_py, venv_dir.resolve(), site_pkg
+    except OSError:
+        return None
+    return None
+
+
+def _venv_runtime_env(
+    venv_dir: Path,
+    real_py: Path,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    env = clean_worker_env(base_env)
+    env["VIRTUAL_ENV"] = str(venv_dir)
+    extra_bins = f"{venv_dir / 'Scripts'}{os.pathsep}{real_py.parent}"
+    existing_path = env.get("PATH", "")
+    env["PATH"] = f"{extra_bins}{os.pathsep}{existing_path}" if existing_path else extra_bins
+    return env
+
+
+def venv_worker_command(
+    venv_python: Path,
+    script: Path,
+    *script_args: str,
+    base_env: dict[str, str] | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Build ``(cmd, env)`` to execute *script* in an isolated runtime without uv trampoline issues."""
+    resolved = _resolve_windows_venv_base(venv_python)
+    if resolved is None:
+        return [str(venv_python), "-u", str(script), *script_args], clean_worker_env(base_env)
+    real_py, venv_dir, site_pkg = resolved
+    bootstrap = (
+        "import runpy, site, sys; "
+        f"venv = {str(venv_dir)!r}; "
+        "sys.prefix = sys.exec_prefix = venv; "
+        f"site.addsitedir({str(site_pkg)!r}); "
+        f"sys.argv = [{str(script)!r}, *sys.argv[1:]]; "
+        f"runpy.run_path({str(script)!r}, run_name='__main__')"
+    )
+    return (
+        [str(real_py), "-u", "-c", bootstrap, *script_args],
+        _venv_runtime_env(venv_dir, real_py, base_env),
+    )
+
+
+def venv_inline_command(
+    venv_python: Path,
+    code: str,
+    *script_args: str,
+    base_env: dict[str, str] | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Build ``(cmd, env)`` to execute inline Python *code* in an isolated runtime."""
+    resolved = _resolve_windows_venv_base(venv_python)
+    if resolved is None:
+        return [str(venv_python), "-c", code, *script_args], clean_worker_env(base_env)
+    real_py, venv_dir, site_pkg = resolved
+    prefix_setup = (
+        "import site, sys\n"
+        f"sys.prefix = sys.exec_prefix = {str(venv_dir)!r}\n"
+        f"site.addsitedir({str(site_pkg)!r})\n"
+    )
+    return (
+        [str(real_py), "-c", prefix_setup + code, *script_args],
+        _venv_runtime_env(venv_dir, real_py, base_env),
+    )
+
+
 def _directory_size_bytes(path: Path) -> int:
     """Best-effort total size in bytes of files under *path* (non-blocking, skips errors)."""
     total = 0

@@ -1055,3 +1055,42 @@ def test_clean_worker_env_strips_parent_python_vars():
         }
     )
     assert cleaned == {"PATH": "C:\\Windows\\System32", "KEEP_ME": "yes"}
+
+
+def test_venv_worker_command_bypasses_windows_trampoline(tmp_path, monkeypatch):
+    from screen_translate.core.ocr import process as ocr_proc
+
+    monkeypatch.setattr(ocr_proc.os, "name", "nt")
+    base_dir = tmp_path / "base_py"
+    base_dir.mkdir()
+    real_py = base_dir / "python.exe"
+    real_py.write_bytes(b"py")
+
+    venv_dir = tmp_path / "venv"
+    venv_py = venv_dir / "Scripts" / "python.exe"
+    venv_py.parent.mkdir(parents=True)
+    venv_py.write_bytes(b"trampoline")
+    site_pkg = venv_dir / "Lib" / "site-packages"
+    site_pkg.mkdir(parents=True)
+    (venv_dir / "pyvenv.cfg").write_text(f"home = {base_dir}\n", encoding="utf-8")
+
+    script = tmp_path / "worker.py"
+    script.write_text("print('ok')\n", encoding="utf-8")
+
+    cmd, env = ocr_proc.venv_worker_command(
+        venv_py,
+        script,
+        "--check",
+        base_env={"PATH": "C:\\Windows", "__COMPAT_LAYER": "RunAsInvoker"},
+    )
+    assert cmd[0] == str(real_py.resolve())
+    assert cmd[1:3] == ["-u", "-c"]
+    assert "site.addsitedir" in cmd[3]
+    assert cmd[-1] == "--check"
+    assert env["VIRTUAL_ENV"] == str(venv_dir.resolve())
+    assert "__COMPAT_LAYER" not in env
+
+    # Without pyvenv.cfg, falls back to direct executable invocation
+    (venv_dir / "pyvenv.cfg").unlink()
+    cmd_fb, _ = ocr_proc.venv_worker_command(venv_py, script, "--check")
+    assert cmd_fb == [str(venv_py), "-u", str(script), "--check"]

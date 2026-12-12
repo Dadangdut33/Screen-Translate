@@ -20,7 +20,7 @@ import requests
 from screen_translate.core.ocr.base import OCRError
 from screen_translate.core.ocr.catalog import write_cached_versions
 from screen_translate.core.ocr.neural import _compare_versions, _stable_version_tuple
-from screen_translate.core.ocr.process import ManagedProcess, clean_worker_env
+from screen_translate.core.ocr.process import ManagedProcess, venv_worker_command
 
 from .base import TranslationBackend, TranslationError
 
@@ -234,14 +234,19 @@ def _run_argos_worker(
     timeout: float,
 ) -> dict[str, Any]:
     """Run one JSON request using a selected Python runtime."""
+    worker_cmd, worker_env = venv_worker_command(
+        python_executable,
+        worker_script,
+        json.dumps(request),
+    )
     try:
         completed = subprocess.run(
-            [str(python_executable), "-u", str(worker_script), json.dumps(request)],
+            worker_cmd,
             capture_output=True,
             text=True,
             check=False,
             timeout=timeout,
-            env=os.environ.copy(),
+            env=worker_env,
             creationflags=(
                 int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if os.name == "nt" else 0
             ),
@@ -545,13 +550,13 @@ class ArgosTranslateBackend(TranslationBackend):
         if self._child is None or self._child.process.poll() is not None:
             self.close()
             logger.info("Starting isolated Argos Translate worker process")
+            worker_cmd, worker_env = venv_worker_command(
+                argos_runtime_python(self.custom_directory),
+                Path(str(_argos_worker_script(self.custom_directory))),
+            )
             self._child = ManagedProcess(
-                [
-                    str(argos_runtime_python(self.custom_directory)),
-                    "-u",
-                    str(_argos_worker_script(self.custom_directory)),
-                ],
-                env=clean_worker_env(),
+                worker_cmd,
+                env=worker_env,
                 label="Argos",
             )
         return self._child

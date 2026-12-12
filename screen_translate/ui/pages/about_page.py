@@ -67,6 +67,7 @@ from screen_translate.ui.update_check import (
     detect_install_method,
     detect_run_method,
     is_update_available,
+    launch_staged_upgrade,
     releases_url,
     restart_application,
     select_release_asset,
@@ -755,6 +756,8 @@ class AboutPage(QWidget):
         self._latest_release_assets: list[dict[str, str]] = []
         self._update_worker_running = False
         self._upgrade_worker_running = False
+        self._pending_staged_upgrade: dict[str, Any] | None = None
+        self._active_upgrade_worker: AppUpgradeWorker | None = None
         self._funding_links = _load_funding_links()
 
         self._dependency_credits = load_dependency_credits()
@@ -1170,8 +1173,34 @@ class AboutPage(QWidget):
                 "You are already running the latest available version.",
             )
 
+    def _apply_staged_upgrade(self) -> None:
+        """Launch the staged OS installer/updater and exit Screen Translate cleanly."""
+        staged = self._pending_staged_upgrade
+        if staged is None:
+            return
+        self._pending_staged_upgrade = None
+        self._btn_upgrade_now.setEnabled(False)
+        self._update_status.setText("Launching installer and closing Screen Translate…")
+        try:
+            launch_staged_upgrade(staged)
+        except Exception as exc:
+            self._pending_staged_upgrade = staged
+            self._btn_upgrade_now.setEnabled(True)
+            InfoBar.error(
+                "Could Not Start Installer",
+                str(exc),
+                parent=self.window(),
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=5000,
+            )
+            return
+        QTimer.singleShot(150, self._quit_application)
+
     def _start_in_app_upgrade(self, *, skip_confirm: bool = False) -> None:
         """Run the install-method-aware in-app upgrade off the GUI thread."""
+        if self._pending_staged_upgrade is not None:
+            self._apply_staged_upgrade()
+            return
         if self._upgrade_worker_running or not self._latest_version:
             return
         method = detect_install_method()
@@ -1206,7 +1235,10 @@ class AboutPage(QWidget):
             self._latest_version,
             self._latest_release_assets,
             install_method=method,
+            defer_launch=True,
         )
+        worker.setAutoDelete(False)
+        self._active_upgrade_worker = worker
         worker.signals.progress.connect(self._on_upgrade_progress)
         worker.signals.download_progress.connect(self._upgrade_card.update_download)
         worker.signals.finished.connect(self._on_upgrade_finished)
@@ -1229,6 +1261,9 @@ class AboutPage(QWidget):
 
     @pyqtSlot(bool, str, bool)
     def _on_upgrade_finished(self, ok: bool, message: str, needs_exit_to_apply: bool) -> None:
+        worker = self._active_upgrade_worker
+        self._active_upgrade_worker = None
+        staged = getattr(worker, "staged_upgrade", None) if worker is not None else None
         self._upgrade_worker_running = False
         self._btn_check_update.setEnabled(True)
         self._btn_upgrade_now.setEnabled(True)
@@ -1236,6 +1271,19 @@ class AboutPage(QWidget):
         self._upgrade_card.finish(ok, message)
 
         if ok and needs_exit_to_apply:
+            if isinstance(staged, dict):
+                self._pending_staged_upgrade = staged
+                self._update_banner.show()
+                self._btn_upgrade_now.setText("Upgrade Now")
+                self._btn_upgrade_now.show()
+                InfoBar.success(
+                    "Update Ready to Install",
+                    message,
+                    parent=self.window(),
+                    position=InfoBarPosition.TOP_RIGHT,
+                    duration=6000,
+                )
+                return
             InfoBar.success(
                 "Applying Update",
                 message,

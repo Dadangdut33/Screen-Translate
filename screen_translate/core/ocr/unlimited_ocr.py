@@ -38,7 +38,7 @@ from screen_translate.core.ocr.model_catalog import (
     unlimited_model_specs_from_ids,
     write_cached_engine_models,
 )
-from screen_translate.core.ocr.process import run_command
+from screen_translate.core.ocr.process import run_command, venv_inline_command
 from screen_translate.core.ocr.uv_runtime import (
     default_runtime_base_directory,
     find_uv,
@@ -895,8 +895,15 @@ class _UnlimitedLocalWorker:
             "PYTHONUTF8": "1",
             "PYTHONIOENCODING": "utf-8",
         }
+        worker_cmd, worker_env = venv_inline_command(
+            py,
+            _LOCAL_WORKER_SCRIPT,
+            config.model.strip(),
+            config.device,
+            base_env=env,
+        )
         kwargs: dict[str, Any] = {
-            "env": env,
+            "env": worker_env,
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
@@ -913,10 +920,7 @@ class _UnlimitedLocalWorker:
             config.model.strip(),
             config.device,
         )
-        proc = subprocess.Popen(
-            [str(py), "-c", _LOCAL_WORKER_SCRIPT, config.model.strip(), config.device],
-            **kwargs,
-        )
+        proc = subprocess.Popen(worker_cmd, **kwargs)
         # Allow generous time for initial model load (especially first load from disk/cache).
         startup_timeout = max(180.0, float(config.timeout))
         line = self._readline_with_timeout(proc, startup_timeout, cancel)

@@ -51,7 +51,7 @@ from .model_catalog import (
     parse_easyocr_config_models,
     write_cached_engine_models,
 )
-from .process import ManagedProcess, clean_worker_env, run_command
+from .process import ManagedProcess, run_command, venv_worker_command
 from .uv_runtime import (
     default_runtime_base_directory,
     find_uv,
@@ -774,13 +774,13 @@ class NeuralOCRBackend(OCRBackend):
                 self.config.device,
                 self.config.variant,
             )
+            worker_cmd, worker_env = venv_worker_command(
+                runtime_python(self.name, self.config.runtime_directory, self.config.device),
+                _worker_script(self.name, self.config.runtime_directory, self.config.device),
+            )
             self._child = ManagedProcess(
-                [
-                    str(runtime_python(self.name, self.config.runtime_directory, self.config.device)),
-                    "-u",
-                    str(_worker_script(self.name, self.config.runtime_directory, self.config.device)),
-                ],
-                env=clean_worker_env(),
+                worker_cmd,
+                env=worker_env,
                 label=self.name,
             )
         started = time.perf_counter()

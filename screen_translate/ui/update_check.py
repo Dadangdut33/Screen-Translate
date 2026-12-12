@@ -140,6 +140,29 @@ def _launch_windows_updater_script(
     return cmd, script_path
 
 
+INNO_SILENT_UPGRADE_ARGS: tuple[str, ...] = (
+    "/SP-",
+    "/SILENT",
+    "/SUPPRESSMSGBOXES",
+    "/NORESTART",
+    "/CLOSEAPPLICATIONS",
+)
+
+
+def launch_staged_upgrade(staged: Mapping[str, Any]) -> None:
+    """Spawn a previously staged updater script outside the running application directory."""
+    if staged.get("platform") == "win32":
+        _launch_windows_updater_script(
+            Path(staged["staging_root"]),
+            ps_body=str(staged["ps_body"]),
+            bat_body=str(staged["bat_body"]),
+            stem=str(staged["stem"]),
+        )
+        return
+    script_path = Path(staged["script_path"])
+    subprocess.Popen(["/bin/sh", str(script_path)], start_new_session=True, close_fds=True)
+
+
 @dataclass(frozen=True)
 class GitInstallInfo:
     """Metadata describing a package installed directly from a git repository."""
@@ -617,11 +640,14 @@ class AppUpgradeWorker(QRunnable):
         assets: Sequence[Mapping[str, Any]],
         *,
         install_method: str | None = None,
+        defer_launch: bool = False,
     ) -> None:
         super().__init__()
         self.latest_version = latest_version
         self.assets: list[dict[str, Any]] = [dict(a) for a in assets]
         self.install_method = install_method or detect_install_method()
+        self.defer_launch = bool(defer_launch)
+        self.staged_upgrade: dict[str, Any] | None = None
         self.signals = AppUpgradeSignals()
         self.setAutoDelete(True)
 
@@ -707,11 +733,21 @@ class AppUpgradeWorker(QRunnable):
         pid = os.getpid()
 
         if sys.platform == "win32" and asset_name.lower().endswith(".exe"):
+            args_ps = ", ".join(_ps_quote(arg) for arg in INNO_SILENT_UPGRADE_ARGS)
+            args_bat = " ".join(INNO_SILENT_UPGRADE_ARGS)
             ps_action = (
-                f"    Write-Log {_ps_quote(f'Launching installer: {archive_path.name}')}\n"
-                f"    Start-Process -FilePath {_ps_quote(str(archive_path))} -WorkingDirectory {_ps_quote(str(staging_root))} -Wait\n"
+                f"    Write-Log {_ps_quote(f'Launching silent installer: {archive_path.name}')}\n"
+                f"    $inst = Start-Process -FilePath {_ps_quote(str(archive_path))} "
+                f"-ArgumentList {args_ps} -WorkingDirectory {_ps_quote(str(staging_root))} -Wait -PassThru\n"
+                "    Write-Log \"Installer exit code: $($inst.ExitCode)\"\n"
+                "    if ($inst.ExitCode -eq 0) {\n"
+                f"        Start-Process -FilePath {_ps_quote(str(current_exe))} -WorkingDirectory {_ps_quote(str(current_exe.parent))}\n"
+                "    }\n"
             )
-            bat_action = f"start /wait \"\" \"{archive_path}\"\r\n"
+            bat_action = (
+                f"start /wait \"\" \"{archive_path}\" {args_bat}\r\n"
+                f"if not errorlevel 1 start \"\" \"{current_exe}\"\r\n"
+            )
             ps_body, bat_body = _build_windows_updater_scripts(
                 pid=pid,
                 staging_root=staging_root,
@@ -720,14 +756,22 @@ class AppUpgradeWorker(QRunnable):
                 bat_action=bat_action,
                 done_log="Installer process finished.",
             )
+            self.staged_upgrade = {
+                "kind": "installer",
+                "platform": "win32",
+                "staging_root": staging_root,
+                "ps_body": ps_body,
+                "bat_body": bat_body,
+                "stem": "run_installer",
+            }
             self.signals.download_progress.emit("staging", 0, 0, 0.0)
-            self.signals.progress.emit(f"Launching installer {asset_name} and closing app…")
-            _launch_windows_updater_script(
-                staging_root,
-                ps_body=ps_body,
-                bat_body=bat_body,
-                stem="run_installer",
-            )
+            if self.defer_launch:
+                self.signals.progress.emit(
+                    f"Installer {asset_name} downloaded and ready. Click Upgrade Now to install."
+                )
+            else:
+                self.signals.progress.emit(f"Launching installer {asset_name} and closing app…")
+                launch_staged_upgrade(self.staged_upgrade)
             return "installer"
 
         self.signals.download_progress.emit("extracting", 0, 0, 0.0)
@@ -792,14 +836,22 @@ class AppUpgradeWorker(QRunnable):
                 bat_action=bat_apply,
                 done_log="Portable update applied and relaunched.",
             )
+            self.staged_upgrade = {
+                "kind": "archive",
+                "platform": "win32",
+                "staging_root": staging_root,
+                "ps_body": ps_body,
+                "bat_body": bat_body,
+                "stem": "apply_update",
+            }
             self.signals.download_progress.emit("staging", 0, 0, 0.0)
-            self.signals.progress.emit("Launching updater script and closing app to apply update…")
-            _launch_windows_updater_script(
-                staging_root,
-                ps_body=ps_body,
-                bat_body=bat_body,
-                stem="apply_update",
-            )
+            if self.defer_launch:
+                self.signals.progress.emit(
+                    "Update extracted and ready. Click Upgrade Now to close app and apply update."
+                )
+            else:
+                self.signals.progress.emit("Launching updater script and closing app to apply update…")
+                launch_staged_upgrade(self.staged_upgrade)
             return "archive"
 
         # macOS (.app bundle) or Linux (--onedir / --onefile)
@@ -848,9 +900,20 @@ class AppUpgradeWorker(QRunnable):
                 )
         script_path.write_text(script, encoding="utf-8")
         script_path.chmod(0o755)
+        self.staged_upgrade = {
+            "kind": "archive",
+            "platform": sys.platform,
+            "staging_root": staging_root,
+            "script_path": script_path,
+        }
         self.signals.download_progress.emit("staging", 0, 0, 0.0)
-        self.signals.progress.emit("Launching updater script and closing app to apply update…")
-        subprocess.Popen(["/bin/sh", str(script_path)], start_new_session=True, close_fds=True)
+        if self.defer_launch:
+            self.signals.progress.emit(
+                "Update extracted and ready. Click Upgrade Now to close app and apply update."
+            )
+        else:
+            self.signals.progress.emit("Launching updater script and closing app to apply update…")
+            launch_staged_upgrade(self.staged_upgrade)
         return "archive"
 
     @pyqtSlot()
@@ -859,11 +922,18 @@ class AppUpgradeWorker(QRunnable):
             method = self.install_method
             if method == "Frozen executable":
                 kind = self._upgrade_frozen()
-                msg = (
-                    f"Installer for {self.latest_version} is launching. Screen Translate will close now."
-                    if kind == "installer"
-                    else f"Update {self.latest_version} staged. Screen Translate will close and relaunch automatically."
-                )
+                if self.defer_launch:
+                    msg = (
+                        f"Installer for {self.latest_version} is ready. Click Upgrade Now to close Screen Translate and install."
+                        if kind == "installer"
+                        else f"Update {self.latest_version} is ready. Click Upgrade Now to close and relaunch."
+                    )
+                else:
+                    msg = (
+                        f"Installer for {self.latest_version} is launching. Screen Translate will close now."
+                        if kind == "installer"
+                        else f"Update {self.latest_version} staged. Screen Translate will close and relaunch automatically."
+                    )
                 self.signals.finished.emit(True, msg, True)
                 return
 
