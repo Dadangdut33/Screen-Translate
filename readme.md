@@ -422,7 +422,15 @@ Project guidance for coding agents lives in [AGENTS.md](AGENTS.md), with imports
   uv build
   ```
 - **Standalone PyInstaller bundle (`--onedir`)**:
-  See [`.github/workflows/build.yml`](.github/workflows/build.yml) for the exact CI build matrix (Windows, macOS, Linux), which bundles `screen_translate/__main__.py` with `pyproject.toml`, `screen_translate/assets`, `screen_translate/ui/qss`, and `screen_translate/core/ocr/runtime_worker.py`.
+  Use [`scripts/build_exe.py`](scripts/build_exe.py) to bundle the app locally with the same PyInstaller flags as [`.github/workflows/build.yml`](.github/workflows/build.yml):
+  ```bash
+  uv run python scripts/build_exe.py               # Build dist/screen-translate/
+  uv run python scripts/build_exe.py --clean       # Clean build before bundling
+  uv run python scripts/build_exe.py --zip             # Also create portable ZIP in release/
+  uv run python scripts/build_exe.py --installer       # Also build Windows Inno Setup installer (requires ISCC.exe)
+  uv run python scripts/build_exe.py --installer-only  # Package existing dist/screen-translate/ with Inno Setup only
+  uv run python scripts/build_exe.py --all             # Build bundle, ZIP archive, and installer
+  ```
 - **Platform installers**:
   - **Windows**: [Inno Setup](https://jrsoftware.org/isdl.php) script at [`packaging/windows/screen_translate.iss`](packaging/windows/screen_translate.iss).
   - **macOS / Linux**: `.dmg` and `.deb` packaging steps are defined in [`.github/workflows/build.yml`](.github/workflows/build.yml).

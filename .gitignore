@@ -6,6 +6,7 @@ captured/
 user/
 log/
 ignore/
+release/
 
 # virtual environment
 venv/
