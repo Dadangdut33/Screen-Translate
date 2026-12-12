@@ -186,7 +186,8 @@ class EngineSession:
                             "confidence": float(score),
                         }
                     )
-                return {"blocks": _merge_adjacent_blocks(blocks)}
+                grouping = str(config.get("block_grouping", "paragraph") or "paragraph")
+                return {"blocks": _merge_adjacent_blocks(blocks, grouping)}
             lines = [str(text) for _box, text, score in results if float(score) >= confidence]
         else:
             lines = []
@@ -230,28 +231,43 @@ class EngineSession:
                         }
                     )
             if want_blocks:
-                return {"blocks": _merge_adjacent_blocks(blocks)}
+                grouping = str(config.get("block_grouping", "paragraph") or "paragraph")
+                return {"blocks": _merge_adjacent_blocks(blocks, grouping)}
         return {"text": "\n".join(lines).strip()}
 
 
-def _merge_adjacent_blocks(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Merge vertically stacked lines that belong to the same paragraph/column."""
+def _merge_adjacent_blocks(
+    blocks: list[dict[str, Any]],
+    mode: str = "paragraph",
+) -> list[dict[str, Any]]:
+    """Group detected OCR boxes according to *mode* (``paragraph``, ``tight``, or ``line``)."""
     if len(blocks) <= 1:
         return blocks
     sorted_blocks = sorted(blocks, key=lambda b: (int(b["y"]), int(b["x"])))
+    cleaned_mode = str(mode or "paragraph").strip().lower()
+    if cleaned_mode == "line":
+        return [dict(blk) for blk in sorted_blocks]
+    tight = cleaned_mode == "tight"
     merged: list[dict[str, Any]] = []
     for blk in sorted_blocks:
         placed = False
         for prev in reversed(merged):
             prev_x1, prev_y1 = int(prev["x"]), int(prev["y"])
-            prev_x2, prev_y2 = prev_x1 + int(prev["width"]), prev_y1 + int(prev["height"])
+            prev_h = max(1, int(prev["height"]))
+            prev_x2, prev_y2 = prev_x1 + int(prev["width"]), prev_y1 + prev_h
             cur_x1, cur_y1 = int(blk["x"]), int(blk["y"])
-            cur_x2, cur_y2 = cur_x1 + int(blk["width"]), cur_y1 + int(blk["height"])
-            line_h = max(12, min(int(prev["height"]), int(blk["height"])))
+            cur_h = max(1, int(blk["height"]))
+            cur_x2, cur_y2 = cur_x1 + int(blk["width"]), cur_y1 + cur_h
+            line_h = max(12, min(prev_h, cur_h))
             v_gap = cur_y1 - prev_y2
             horiz_overlap = min(prev_x2, cur_x2) - max(prev_x1, cur_x1)
             aligned_left = abs(cur_x1 - prev_x1) <= line_h * 1.5
-            if -line_h * 0.3 <= v_gap <= line_h * 0.75 and (horiz_overlap > 0 or aligned_left):
+            if tight:
+                same_scale = max(prev_h, cur_h) <= min(prev_h, cur_h) * 1.35
+                should_merge = -line_h * 0.2 <= v_gap <= line_h * 0.25 and same_scale and horiz_overlap > 0
+            else:
+                should_merge = -line_h * 0.3 <= v_gap <= line_h * 0.75 and (horiz_overlap > 0 or aligned_left)
+            if should_merge:
                 nx1 = min(prev_x1, cur_x1)
                 ny1 = min(prev_y1, cur_y1)
                 nx2 = max(prev_x2, cur_x2)

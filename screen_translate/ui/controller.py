@@ -437,6 +437,8 @@ class AppController(QObject):
         self._last_unavail_notice: tuple[str, float] = ("", 0.0)
         self._active_custom_runners: list[Any] = []
         self._lens_overlays: list[LensOverlayWindow] = []
+        self._snip_hidden_capture_window: bool = False
+        self._snip_hidden_lens_overlays: list[LensOverlayWindow] = []
         self._libre_server_process: QProcess | None = None
         self._libre_server_port: str = ""
 
@@ -2948,6 +2950,54 @@ class AppController(QObject):
             self.execute_snip_action(direct_mode, pil_image, anchor_rect=rect, run_id=run_id, task_context=task_context)
         return True
 
+    def _hide_overlays_for_snip(self) -> bool:
+        """Hide Capture Window and active Lens overlays during snip capture when enabled."""
+        self._snip_hidden_capture_window = False
+        self._snip_hidden_lens_overlays.clear()
+        hid_any = False
+
+        if (
+            bool(self.settings.get("hide_capture_window_on_snip", True))
+            and self.capture_window is not None
+            and self.capture_window.isVisible()
+        ):
+            self._snip_hidden_capture_window = True
+            self.capture_window.hide()
+            controls_bar = getattr(self.capture_window, "_controls_bar", None)
+            if controls_bar is not None:
+                controls_bar.hide()
+            hid_any = True
+
+        if bool(self.settings.get("hide_lens_overlay_on_snip", True)):
+            for overlay in list(self._lens_overlays):
+                if overlay.isVisible():
+                    overlay.hide()
+                    toolbar = getattr(overlay, "_toolbar", None)
+                    if toolbar is not None:
+                        toolbar.hide()
+                    self._snip_hidden_lens_overlays.append(overlay)
+                    hid_any = True
+
+        return hid_any
+
+    def on_snip_cancelled(self) -> None:
+        """Restore Capture Window and Lens overlays hidden when snip started."""
+        if self._snip_hidden_capture_window and self.capture_window is not None:
+            self.capture_window.show()
+        self._snip_hidden_capture_window = False
+        for overlay in list(self._snip_hidden_lens_overlays):
+            if overlay in self._lens_overlays:
+                overlay.show()
+        self._snip_hidden_lens_overlays.clear()
+
+    def on_snip_completed(self) -> None:
+        """Finalize hidden overlay state after a snip capture completes."""
+        self._snip_hidden_capture_window = False
+        for overlay in list(self._snip_hidden_lens_overlays):
+            if overlay in self._lens_overlays:
+                overlay.close()
+        self._snip_hidden_lens_overlays.clear()
+
     def start_snip_capture(
         self,
         *,
@@ -2966,13 +3016,26 @@ class AppController(QObject):
             mode,
             native_backend or "qt-overlay",
         )
-        if native_backend is not None:
-            return self._start_native_snip_capture(native_backend, mode=mode, task_context=task_context)
+        hid_any = self._hide_overlays_for_snip()
 
-        self.sync_screen_overlays()
-        for overlay in self.snip_overlays:
-            overlay.start_snip(mode=mode, task_context=task_context)
-        return True
+        def _launch() -> bool:
+            if native_backend is not None:
+                started = self._start_native_snip_capture(
+                    native_backend, mode=mode, task_context=task_context
+                )
+                if not started:
+                    self.on_snip_cancelled()
+                return started
+            self.sync_screen_overlays()
+            for overlay in self.snip_overlays:
+                overlay.start_snip(mode=mode, task_context=task_context)
+            return True
+
+        if hid_any:
+            QApplication.processEvents()
+            QTimer.singleShot(60, _launch)
+            return True
+        return _launch()
 
     def start_capture_window_ocr(
         self,
@@ -3012,6 +3075,8 @@ class AppController(QObject):
     ) -> None:
         """Dispatch a chosen quick-menu action for a captured snip region."""
         from screen_translate.ui.hotkeys import find_custom_action, is_custom_action_id
+
+        self.on_snip_completed()
 
         ctx = dict(task_context) if task_context is not None else (
             dict(self._active_task_context) if self._active_task_context is not None else None

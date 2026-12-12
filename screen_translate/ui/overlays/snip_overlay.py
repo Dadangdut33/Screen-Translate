@@ -854,7 +854,7 @@ class SnipOverlay(QWidget):
             pil_image = pixmap_to_pil(cropped)
 
         effective_ctx = task_context if task_context is not None else self._task_context
-        self._cancel_all()
+        self._cancel_all(notify_cancelled=False)
         QApplication.processEvents()
 
         captured_from_pixmap = pil_image is not None
@@ -897,8 +897,12 @@ class SnipOverlay(QWidget):
             )
         else:
             logger.error("Snip capture failed for rect %s", capture_rect.getRect())
+            if hasattr(self.controller, "on_snip_cancelled"):
+                self.controller.on_snip_cancelled()
 
-    def _cancel_all(self) -> None:
+    def _cancel_all(self, *, notify_cancelled: bool = True) -> None:
         """Hide all overlays managed by the controller."""
         for overlay in self.controller.snip_overlays:
             overlay.cancel()
+        if notify_cancelled and hasattr(self.controller, "on_snip_cancelled"):
+            self.controller.on_snip_cancelled()

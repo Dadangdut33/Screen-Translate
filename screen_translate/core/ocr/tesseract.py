@@ -448,20 +448,22 @@ class TesseractOCRBackend(OCRBackend):
         extra_config: str = "",
         psm5_vertical: bool = True,
         run_id: str | None = None,
+        block_grouping: str = "paragraph",
     ) -> list[OCRTextBlock]:
-        """Run OCR with bounding boxes grouped by paragraph."""
+        """Run OCR with bounding boxes grouped according to *block_grouping*."""
         config = extra_config or self._config
         if "--psm" not in config and psm5_vertical and "_vert" in lang_code:
             config = (config + " --psm 5").strip()
 
         started = time.perf_counter()
         logger.debug(
-            "Tesseract block OCR: lang=%s config=%r grayscale=%s contour=%s background=%s image=%dx%d",
+            "Tesseract block OCR: lang=%s config=%r grayscale=%s contour=%s background=%s grouping=%s image=%dx%d",
             lang_code,
             config,
             self._grayscale,
             self._use_cv2_contour,
             self._background_mode,
+            block_grouping,
             image.width,
             image.height,
         )
@@ -469,7 +471,9 @@ class TesseractOCRBackend(OCRBackend):
             output_dict = getattr(self._pytesseract.Output, "DICT", "dict")
             with self._tessdata_env(lang_code, config):
                 if self._use_cv2_contour:
-                    blocks = self._extract_cv2_blocks(image, lang_code, config, output_dict, run_id)
+                    blocks = self._extract_cv2_blocks(
+                        image, lang_code, config, output_dict, run_id, block_grouping=block_grouping
+                    )
                 else:
                     processed = _preprocess(image, grayscale=self._grayscale)
                     data = self._pytesseract.image_to_data(
@@ -478,7 +482,9 @@ class TesseractOCRBackend(OCRBackend):
                         config=config,
                         output_type=output_dict,
                     )
-                    blocks = _group_tesseract_data_blocks(data, image.width, image.height)
+                    blocks = _group_tesseract_data_blocks(
+                        data, image.width, image.height, block_grouping=block_grouping
+                    )
             logger.debug(
                 "Tesseract block OCR finished: lang=%s blocks=%d elapsed=%.0fms",
                 lang_code,
@@ -496,6 +502,8 @@ class TesseractOCRBackend(OCRBackend):
         config: str,
         output_dict: object,
         run_id: str | None = None,
+        *,
+        block_grouping: str = "paragraph",
     ) -> list[OCRTextBlock]:
         try:
             import cv2
@@ -519,7 +527,9 @@ class TesseractOCRBackend(OCRBackend):
             data = self._pytesseract.image_to_data(
                 processed, lang=lang_code, config=config, output_type=output_dict
             )
-            return _group_tesseract_data_blocks(data, image.width, image.height)
+            return _group_tesseract_data_blocks(
+                data, image.width, image.height, block_grouping=block_grouping
+            )
 
         base_img = gray_img if self._grayscale else open_cv_image
         blocks: list[OCRTextBlock] = []
@@ -529,7 +539,7 @@ class TesseractOCRBackend(OCRBackend):
             data = self._pytesseract.image_to_data(
                 cropped, lang=lang_code, config=config, output_type=output_dict
             )
-            for block in _group_tesseract_data_blocks(data, cw, ch):
+            for block in _group_tesseract_data_blocks(data, cw, ch, block_grouping=block_grouping):
                 blocks.append(
                     OCRTextBlock(
                         x=max(0, min(image.width - 1, cx + block.x)),
@@ -544,9 +554,13 @@ class TesseractOCRBackend(OCRBackend):
 
 
 def _group_tesseract_data_blocks(
-    data: dict[str, list[object]], max_width: int, max_height: int
+    data: dict[str, list[object]],
+    max_width: int,
+    max_height: int,
+    *,
+    block_grouping: str = "paragraph",
 ) -> list[OCRTextBlock]:
-    """Group pytesseract image_to_data word records into paragraph bounding blocks."""
+    """Group pytesseract image_to_data word records into bounding blocks."""
     texts = data.get("text", [])
     lefts = data.get("left", [])
     tops = data.get("top", [])
@@ -557,7 +571,9 @@ def _group_tesseract_data_blocks(
     par_nums = data.get("par_num", [])
     line_nums = data.get("line_num", [])
 
-    grouped: dict[tuple[int, int], dict[str, object]] = {}
+    cleaned_mode = str(block_grouping or "paragraph").strip().lower()
+    per_line_keys = cleaned_mode in {"line", "tight"}
+    grouped: dict[tuple[int, ...], dict[str, object]] = {}
     count = min(len(texts), len(lefts), len(tops), len(widths), len(heights))
     for i in range(count):
         word = str(texts[i]).strip()
@@ -577,10 +593,11 @@ def _group_tesseract_data_blocks(
         pnum = int(par_nums[i]) if i < len(par_nums) else 0  # type: ignore[call-overload]
         lnum = int(line_nums[i]) if i < len(line_nums) else i  # type: ignore[call-overload]
 
-        key = (bnum, pnum)
+        key: tuple[int, ...] = (bnum, pnum, lnum) if per_line_keys else (bnum, pnum)
         entry = grouped.get(key)
         if entry is None:
             grouped[key] = {
+                "par_key": (bnum, pnum),
                 "x1": x,
                 "y1": y,
                 "x2": x + w,
@@ -600,8 +617,42 @@ def _group_tesseract_data_blocks(
             assert isinstance(confs_list, list)
             confs_list.append(conf_val)
 
+    entries: list[dict[str, object]] = list(grouped.values())
+    if cleaned_mode == "tight" and len(entries) > 1:
+        entries.sort(key=lambda e: (int(e["y1"]), int(e["x1"])))  # type: ignore[call-overload]
+        tight_merged: list[dict[str, object]] = []
+        for entry in entries:
+            merged_with_prev = False
+            for prev in reversed(tight_merged):
+                if prev["par_key"] != entry["par_key"]:
+                    continue
+                prev_h = max(1, int(prev["y2"]) - int(prev["y1"]))  # type: ignore[call-overload]
+                cur_h = max(1, int(entry["y2"]) - int(entry["y1"]))  # type: ignore[call-overload]
+                line_h = max(12, min(prev_h, cur_h))
+                v_gap = int(entry["y1"]) - int(prev["y2"])  # type: ignore[call-overload]
+                same_scale = max(prev_h, cur_h) <= min(prev_h, cur_h) * 1.35
+                if -line_h * 0.2 <= v_gap <= line_h * 0.25 and same_scale:
+                    prev["x1"] = min(int(prev["x1"]), int(entry["x1"]))  # type: ignore[call-overload]
+                    prev["y1"] = min(int(prev["y1"]), int(entry["y1"]))  # type: ignore[call-overload]
+                    prev["x2"] = max(int(prev["x2"]), int(entry["x2"]))  # type: ignore[call-overload]
+                    prev["y2"] = max(int(prev["y2"]), int(entry["y2"]))  # type: ignore[call-overload]
+                    prev_lines = prev["lines"]
+                    cur_lines = entry["lines"]
+                    assert isinstance(prev_lines, dict) and isinstance(cur_lines, dict)
+                    for ln_k, ln_words in cur_lines.items():
+                        prev_lines.setdefault(ln_k, []).extend(ln_words)
+                    prev_confs = prev["confs"]
+                    cur_confs = entry["confs"]
+                    assert isinstance(prev_confs, list) and isinstance(cur_confs, list)
+                    prev_confs.extend(cur_confs)
+                    merged_with_prev = True
+                    break
+            if not merged_with_prev:
+                tight_merged.append(entry)
+        entries = tight_merged
+
     blocks: list[OCRTextBlock] = []
-    for entry in grouped.values():
+    for entry in entries:
         lines_map = entry["lines"]
         assert isinstance(lines_map, dict)
         text = "\n".join(" ".join(lines_map[ln]) for ln in sorted(lines_map)).strip()

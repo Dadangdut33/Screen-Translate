@@ -1719,6 +1719,7 @@ class OCRController(QObject):
         options = self._tesseract_options()
         config = self.config(engine) if base in NEURAL_ENGINES else None
         save_image = bool(self.settings.get("save_cropped_image", False))
+        block_grouping = str(self.settings.get("lens_block_grouping", "paragraph") or "paragraph")
 
         def extract(cancel: threading.Event, progress: Progress) -> list[OCRTextBlock]:
             started = time.perf_counter()
@@ -1783,7 +1784,9 @@ class OCRController(QObject):
                     config.orientation,
                 )
                 progress(f"Detecting text blocks with {base}…")
-                blocks = self._neural(config).recognize_blocks(image, language, cancel)
+                blocks = self._neural(config).recognize_blocks(
+                    image, language, cancel, block_grouping=block_grouping
+                )
                 logger.info(
                     "OCR completed: engine=%s model=%s language=%s mode=lens blocks=%d elapsed=%.0fms run_id=%s",
                     base,
@@ -1818,7 +1821,13 @@ class OCRController(QObject):
                 options.get("use_cv2_contour"),
                 options.get("background_mode"),
             )
-            blocks = backend.extract_blocks_with_lang(image, language, psm5_vertical=psm5, run_id=run_id)
+            blocks = backend.extract_blocks_with_lang(
+                image,
+                language,
+                psm5_vertical=psm5,
+                run_id=run_id,
+                block_grouping=block_grouping,
+            )
             logger.info(
                 "OCR completed: engine=Tesseract model=tessdata language=%s mode=lens blocks=%d elapsed=%.0fms run_id=%s",
                 language,
@@ -1936,7 +1945,10 @@ class OCRController(QObject):
                 run_id or "-",
             )
             if lens:
-                blocks = self._neural(neural_cfg).recognize_blocks(image, language, cancel)
+                block_grouping = str(self.settings.get("lens_block_grouping", "paragraph") or "paragraph")
+                blocks = self._neural(neural_cfg).recognize_blocks(
+                    image, language, cancel, block_grouping=block_grouping
+                )
                 text = "\n".join(b.text for b in blocks if b.text.strip()).strip()
                 logger.info(
                     "OCR completed: engine=%s model=%s language=%s mode=%s blocks=%d chars=%d elapsed=%.0fms run_id=%s",
@@ -1983,7 +1995,14 @@ class OCRController(QObject):
             run_id or "-",
         )
         if lens:
-            blocks = backend.extract_blocks_with_lang(image, language, psm5_vertical=psm5, run_id=run_id)
+            block_grouping = str(self.settings.get("lens_block_grouping", "paragraph") or "paragraph")
+            blocks = backend.extract_blocks_with_lang(
+                image,
+                language,
+                psm5_vertical=psm5,
+                run_id=run_id,
+                block_grouping=block_grouping,
+            )
             text = "\n".join(b.text for b in blocks if b.text.strip()).strip()
             logger.info(
                 "OCR completed: engine=Tesseract model=tessdata language=%s mode=%s blocks=%d chars=%d elapsed=%.0fms run_id=%s",

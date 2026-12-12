@@ -760,7 +760,14 @@ class NeuralOCRBackend(OCRBackend):
                 return runtime_ready(self.name)  # type: ignore[call-arg]
 
     def _request(
-        self, operation: str, language: str, cancel: threading.Event, progress: Progress, image: Image | None = None
+        self,
+        operation: str,
+        language: str,
+        cancel: threading.Event,
+        progress: Progress,
+        image: Image | None = None,
+        *,
+        block_grouping: str = "paragraph",
     ) -> dict[str, Any]:
         if not self._runtime_ready():
             raise OCRError(f"{self.name} runtime is not installed. Use Settings > OCR > {self.name} > Install runtime.")
@@ -770,6 +777,7 @@ class NeuralOCRBackend(OCRBackend):
             )
         config = asdict(self.config)
         config["language"] = language
+        config["block_grouping"] = block_grouping
         config["model_root"] = str(self.config.model_root.resolve())
         config["paddle_models"] = (
             paddle_model_names(language, self.config.variant, self.config.orientation)
@@ -944,9 +952,23 @@ class NeuralOCRBackend(OCRBackend):
             result = self._request("ocr", language, cancel, lambda _message: None, image)
             return str(result["text"])
 
-    def recognize_blocks(self, image: Image, language: str, cancel: threading.Event) -> list[OCRTextBlock]:
+    def recognize_blocks(
+        self,
+        image: Image,
+        language: str,
+        cancel: threading.Event,
+        *,
+        block_grouping: str = "paragraph",
+    ) -> list[OCRTextBlock]:
         with self._lock:
-            result = self._request("ocr_blocks", language, cancel, lambda _message: None, image)
+            result = self._request(
+                "ocr_blocks",
+                language,
+                cancel,
+                lambda _message: None,
+                image,
+                block_grouping=block_grouping,
+            )
             blocks: list[OCRTextBlock] = []
             for item in result.get("blocks", []):
                 if not isinstance(item, dict):

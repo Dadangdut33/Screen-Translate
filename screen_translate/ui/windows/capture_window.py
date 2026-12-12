@@ -1972,6 +1972,7 @@ class CaptureWindow(QWidget):
                 else self._lens_original_pixmap
             )
             if active_pm is not None and not active_pm.isNull():
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
                 painter.drawPixmap(self.rect(), active_pm)
             if self._lens_hover_word_rect is not None:
                 y = min(float(self.height() - 2), self._lens_hover_word_rect.bottom())

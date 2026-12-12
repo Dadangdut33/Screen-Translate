@@ -551,6 +551,12 @@ DEFAULTS: dict[str, Any] = {
     "lens_text_outline": False,
     "lens_text_outline_color": "#000000",
     "lens_text_outline_width": 2,
+    "lens_render_quality": "high",
+    "lens_min_font_size": 12,
+    "lens_expand_boxes": True,
+    "lens_block_grouping": "paragraph",
+    "hide_capture_window_on_snip": True,
+    "hide_lens_overlay_on_snip": True,
 }
 
 

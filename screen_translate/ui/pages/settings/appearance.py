@@ -354,9 +354,10 @@ class _LensStylePreview(QFrame):
             ],
             style=style,
         )
-        dest_x = max(0, (self.width() - pm.width()) // 2)
-        dest_y = max(0, (self.height() - pm.height()) // 2)
-        painter.drawPixmap(QRect(dest_x, dest_y, pm.width(), pm.height()), pm)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        dest_x = max(0, (self.width() - sample_w) // 2)
+        dest_y = max(0, (self.height() - sample_h) // 2)
+        painter.drawPixmap(QRect(dest_x, dest_y, sample_w, sample_h), pm)
         border_col = QColor(255, 255, 255, 26) if dark else QColor(0, 0, 0, 24)
         painter.setPen(QPen(border_col, 1))
         painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -483,6 +484,35 @@ def _build_lens_appearance_group(dialog: SettingsPage, parent: QWidget) -> Setti
         parent=grp,
     )
 
+    combo_block_grouping = _make_choice_combo(
+        "lens_block_grouping",
+        (
+            ("Paragraphs (merge nearby lines)", "paragraph"),
+            ("Tight (separate nearby labels)", "tight"),
+            ("Separate each line / box", "line"),
+        ),
+        "paragraph",
+    )
+
+    combo_render_quality = _make_choice_combo(
+        "lens_render_quality",
+        (
+            ("Standard (1x)", "standard"),
+            ("High — Crisp HiDPI (2x)", "high"),
+            ("Ultra (3x)", "ultra"),
+        ),
+        "high",
+    )
+
+    card_expand_boxes = make_switch_setting_card(
+        icon=load_qta_icon("mdi6.arrow-expand-horizontal"),
+        title="Expand small boxes to fit text",
+        content="Allow narrow or short detected text boxes to expand cleanly so translated labels stay readable instead of shrinking or clipping.",
+        checked=bool(dialog.s.get("lens_expand_boxes", True)),
+        on_changed=lambda value: _set_bool("lens_expand_boxes", value),
+        parent=grp,
+    )
+
     # Font family + clear button
     font_row = QWidget(grp)
     font_layout = QHBoxLayout(font_row)
@@ -513,9 +543,11 @@ def _build_lens_appearance_group(dialog: SettingsPage, parent: QWidget) -> Setti
     font_layout.addWidget(btn_font_clear)
 
     spin_font_size = _make_int_spin("lens_font_size", 8, 72, 14)
+    spin_min_font_size = _make_int_spin("lens_min_font_size", 8, 36, 12)
 
     def _sync_font_size_enabled(mode: str) -> None:
         spin_font_size.setEnabled(mode == "fixed")
+        spin_min_font_size.setEnabled(mode != "fixed")
 
     combo_font_mode = _make_choice_combo(
         "lens_font_size_mode",
@@ -689,8 +721,14 @@ def _build_lens_appearance_group(dialog: SettingsPage, parent: QWidget) -> Setti
         card_text_only.setChecked(bool(DEFAULTS["lens_text_only_overlay"]))
         card_text_only.blockSignals(False)
 
+        card_expand_boxes.blockSignals(True)
+        card_expand_boxes.setChecked(bool(DEFAULTS["lens_expand_boxes"]))
+        card_expand_boxes.blockSignals(False)
+
         btn_font.setText(str(DEFAULTS["lens_font_family"]) or "Default (System)")
         for combo, key in (
+            (combo_render_quality, "lens_render_quality"),
+            (combo_block_grouping, "lens_block_grouping"),
             (combo_font_mode, "lens_font_size_mode"),
             (combo_align, "lens_text_align"),
             (combo_text_color_mode, "lens_text_color_mode"),
@@ -713,6 +751,7 @@ def _build_lens_appearance_group(dialog: SettingsPage, parent: QWidget) -> Setti
 
         for spin, val in (
             (spin_font_size, int(DEFAULTS["lens_font_size"])),
+            (spin_min_font_size, int(DEFAULTS["lens_min_font_size"])),
             (spin_bg_opacity, round(float(DEFAULTS["lens_bg_opacity"]) * 100)),
             (spin_border_width, int(DEFAULTS["lens_border_width"])),
             (spin_border_opacity, round(float(DEFAULTS["lens_border_opacity"]) * 100)),
@@ -747,6 +786,21 @@ def _build_lens_appearance_group(dialog: SettingsPage, parent: QWidget) -> Setti
         [
             card_text_only,
             WidgetSettingCard(
+                load_qta_icon("mdi6.format-list-group"),
+                "Text block grouping",
+                "Control whether nearby lines merge into one box or render as separate overlay boxes on the next Lens capture.",
+                combo_block_grouping,
+                grp,
+            ),
+            WidgetSettingCard(
+                load_qta_icon("mdi6.high-definition"),
+                "Render quality",
+                "Supersample Lens overlays at 2x or 3x resolution so small separated lines stay sharp instead of blurry.",
+                combo_render_quality,
+                grp,
+            ),
+            card_expand_boxes,
+            WidgetSettingCard(
                 load_qta_icon("mdi6.format-font"),
                 "Font family",
                 "Choose the font family used for translated text blocks in Lens mode.",
@@ -758,6 +812,13 @@ def _build_lens_appearance_group(dialog: SettingsPage, parent: QWidget) -> Setti
                 "Font sizing",
                 "Automatically fit each block to its box or use a fixed pixel size.",
                 combo_font_mode,
+                grp,
+            ),
+            WidgetSettingCard(
+                load_qta_icon("mdi6.format-font-size-increase"),
+                "Minimum auto-fit font size",
+                "Smallest pixel size used in Auto-fit mode so small separated lines stay crisp and readable.",
+                spin_min_font_size,
                 grp,
             ),
             WidgetSettingCard(

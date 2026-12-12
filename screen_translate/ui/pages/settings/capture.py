@@ -544,6 +544,22 @@ def build_capture_page(dialog: Any) -> QWidget:
                 ),
                 parent=grp_visibility,
             ),
+            make_switch_setting_card(
+                icon=load_qta_icon("mdi6.dock-window"),
+                title="Hide capture window during snip",
+                content="Hide the floating capture window when starting snip capture (Ctrl+Alt+S / Ctrl+Alt+T).",
+                checked=bool(dialog.s.get("hide_capture_window_on_snip", True)),
+                on_changed=lambda value: dialog.s.set("hide_capture_window_on_snip", bool(value)),
+                parent=grp_visibility,
+            ),
+            make_switch_setting_card(
+                icon=load_qta_icon("mdi6.google-lens"),
+                title="Hide Lens overlay during snip",
+                content="Hide open Lens overlay windows when starting a new snip capture so they do not cover the target region.",
+                checked=bool(dialog.s.get("hide_lens_overlay_on_snip", True)),
+                on_changed=lambda value: dialog.s.set("hide_lens_overlay_on_snip", bool(value)),
+                parent=grp_visibility,
+            ),
         ]
     )
     vl.addWidget(grp_visibility)
