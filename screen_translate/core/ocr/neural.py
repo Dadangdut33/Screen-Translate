@@ -655,6 +655,10 @@ def model_ready(config: NeuralOCRConfig, language: str) -> bool:
 
 def installed_neural_variants(config: NeuralOCRConfig) -> dict[str, list[str]]:
     """Discover all installed model variants for *config.engine* at its active device/orientation."""
+    ready_dir = config.model_root / "ready"
+    if not ready_dir.is_dir():
+        return {}
+
     candidates: list[str] = []
     if config.variant.strip():
         candidates.append(config.variant.strip())
@@ -671,40 +675,56 @@ def installed_neural_variants(config: NeuralOCRConfig) -> dict[str, list[str]]:
             if default_id not in candidates:
                 candidates.append(default_id)
 
-    ready_dir = config.model_root / "ready"
     langs = language_codes(config.engine)
-    if ready_dir.is_dir():
-        device_tok = config.device.replace(":", "_")
-        ori_tok = "rotated" if config.orientation else "plain"
-        for marker_file in sorted(ready_dir.glob("*.json")):
-            stem = marker_file.stem
-            if config.engine == "PaddleOCR":
-                suffix = f"-{ori_tok}-{device_tok}"
-                if not stem.endswith(suffix):
-                    continue
-                head = stem[: -len(suffix)]
-                for lang in sorted(langs, key=len, reverse=True):
-                    if head.startswith(f"{lang}-"):
-                        var = head[len(lang) + 1 :].strip()
-                        if var and var not in candidates:
+    langs_set = set(langs)
+    langs_by_len = sorted(langs, key=len, reverse=True)
+    device_tok = config.device.replace(":", "_")
+    ori_tok = "rotated" if config.orientation else "plain"
+
+    variant_to_langs: dict[str, set[str]] = {}
+    bare_easyocr_langs: set[str] = set()
+    for marker_file in sorted(ready_dir.glob("*.json")):
+        stem = marker_file.stem
+        if config.engine == "PaddleOCR":
+            suffix = f"-{ori_tok}-{device_tok}"
+            if not stem.endswith(suffix):
+                continue
+            head = stem[: -len(suffix)]
+            for lang in langs_by_len:
+                if head.startswith(f"{lang}-"):
+                    var = head[len(lang) + 1 :].strip()
+                    if var:
+                        variant_to_langs.setdefault(var, set()).add(lang)
+                        if var not in candidates:
                             candidates.append(var)
-                        break
-            elif config.engine == "EasyOCR":
-                suffix = f"-{device_tok}"
-                if not stem.endswith(suffix):
-                    continue
-                head = stem[: -len(suffix)]
-                for lang in sorted(langs, key=len, reverse=True):
-                    if head.startswith(f"{lang}-"):
-                        var = head[len(lang) + 1 :].strip()
-                        if var and var not in candidates:
+                    break
+        elif config.engine == "EasyOCR":
+            suffix = f"-{device_tok}"
+            if not stem.endswith(suffix):
+                continue
+            head = stem[: -len(suffix)]
+            if head in langs_set:
+                bare_easyocr_langs.add(head)
+                continue
+            for lang in langs_by_len:
+                if head.startswith(f"{lang}-"):
+                    var = head[len(lang) + 1 :].strip()
+                    if var:
+                        variant_to_langs.setdefault(var, set()).add(lang)
+                        if var not in candidates:
                             candidates.append(var)
-                        break
+                    break
 
     installed: dict[str, list[str]] = {}
     for variant in candidates:
+        if config.engine == "EasyOCR" and variant in {"", "mobile", "craft_standard"}:
+            matched_langs = bare_easyocr_langs | variant_to_langs.get(variant, set())
+        else:
+            matched_langs = variant_to_langs.get(variant, set())
+        if not matched_langs:
+            continue
         variant_cfg = replace(config, variant=variant)
-        ready_langs = [lang for lang in langs if model_ready(variant_cfg, lang)]
+        ready_langs = [lang for lang in langs if lang in matched_langs and model_ready(variant_cfg, lang)]
         if ready_langs:
             installed[variant] = ready_langs
     return installed

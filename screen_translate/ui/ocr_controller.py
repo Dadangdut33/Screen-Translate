@@ -68,7 +68,6 @@ from screen_translate.core.ocr.neural import (
     installed_neural_runtime_device,
     installed_neural_runtime_version,
     installed_neural_variants,
-    model_ready,
     runtime_directory,
     runtime_ready,
     uninstall_runtime,
@@ -739,7 +738,8 @@ class OCRController(QObject):
                 self.status[engine].get("error") or "none",
             )
             self.changed.emit()
-            if engine == str(self.settings.get("ocr_backend", "Tesseract")):
+            active_base, _ = parse_ocr_model_entry(str(self.settings.get("ocr_backend", "Tesseract")))
+            if engine == active_base:
                 self.warmup_active_engine()
             return
         if self.cancel_event.is_set() and not error:
@@ -818,6 +818,9 @@ class OCRController(QObject):
                 "runtimes": u_runtimes,
             }
             self.changed.emit()
+            active_base, _ = parse_ocr_model_entry(str(self.settings.get("ocr_backend", "Tesseract")))
+            if active_base == UNLIMITED_OCR_ENGINE:
+                self.warmup_active_engine()
             return
         engine = base
         if (engine, "status") in self._jobs:
@@ -875,6 +878,7 @@ class OCRController(QObject):
                     rt_dir = runtime_directory(engine, config.runtime_directory, dev)
                     rt_exists = (rt_dir / "screen-translate-runtime.json").is_file() or (rt_dir / "pyvenv.cfg").is_file()
                     ready = runtime_ready(engine, config.runtime_directory, dev)
+                    installed_variants = installed_neural_variants(dev_cfg)
                     return {
                         "runtime_ready": ready,
                         "runtime_exists": rt_exists,
@@ -884,8 +888,8 @@ class OCRController(QObject):
                         )
                         if ready
                         else "",
-                        "downloaded": [language for language in langs if model_ready(dev_cfg, language)],
-                        "installed_variants": installed_neural_variants(dev_cfg),
+                        "downloaded": list(installed_variants.get(dev_cfg.variant, [])),
+                        "installed_variants": installed_variants,
                         "runtime_dir": str(rt_dir),
                     }
 

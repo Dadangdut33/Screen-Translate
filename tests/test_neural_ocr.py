@@ -1094,3 +1094,58 @@ def test_venv_worker_command_bypasses_windows_trampoline(tmp_path, monkeypatch):
     (venv_dir / "pyvenv.cfg").unlink()
     cmd_fb, _ = ocr_proc.venv_worker_command(venv_py, script, "--check")
     assert cmd_fb == [str(venv_py), "-u", str(script), "--check"]
+
+
+def test_resolve_windows_venv_base_falls_back_to_concrete_uv_sibling(tmp_path, monkeypatch):
+    from screen_translate.core.ocr import process as ocr_proc
+
+    monkeypatch.setattr(ocr_proc.os, "name", "nt")
+    uv_py_root = tmp_path / "uv_python"
+    uv_py_root.mkdir()
+    # Missing/untraversable junction target in pyvenv.cfg, with concrete sibling dirs present.
+    junction_home = uv_py_root / "cpython-3.13-windows-x86_64-none"
+    older = uv_py_root / "cpython-3.13.9-windows-x86_64-none"
+    older.mkdir()
+    (older / "python.exe").write_bytes(b"old")
+    newer = uv_py_root / "cpython-3.13.11-windows-x86_64-none"
+    newer.mkdir()
+    (newer / "python.exe").write_bytes(b"new")
+
+    venv_dir = tmp_path / "venv"
+    venv_py = venv_dir / "Scripts" / "python.exe"
+    venv_py.parent.mkdir(parents=True)
+    venv_py.write_bytes(b"trampoline")
+    (venv_dir / "Lib" / "site-packages").mkdir(parents=True)
+    (venv_dir / "pyvenv.cfg").write_text(f"home = {junction_home}\n", encoding="utf-8")
+
+    resolved = ocr_proc._resolve_windows_venv_base(venv_py)
+    assert resolved is not None
+    assert resolved[0] == (newer / "python.exe").resolve()
+
+
+def test_installed_neural_variants_only_probes_existing_markers(tmp_path, monkeypatch):
+    cfg = NeuralOCRConfig("PaddleOCR", model_directory=str(tmp_path / "models"), device="cpu", variant="mobile")
+    calls: list[str] = []
+    orig_ready = neural.model_ready
+
+    def spy_ready(c: NeuralOCRConfig, lang: str) -> bool:
+        calls.append(f"{c.variant}:{lang}")
+        return orig_ready(c, lang)
+
+    monkeypatch.setattr(neural, "model_ready", spy_ready)
+
+    # No ready/ directory -> zero model_ready calls
+    assert neural.installed_neural_variants(cfg) == {}
+    assert calls == []
+
+    # One marker file -> only that variant/language is checked via model_ready
+    weight = cfg.model_root / "dummy.pdparams"
+    weight.parent.mkdir(parents=True, exist_ok=True)
+    weight.write_bytes(b"ok")
+    marker = neural.model_marker(cfg, "en")
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text('["dummy.pdparams"]', encoding="utf-8")
+
+    result = neural.installed_neural_variants(cfg)
+    assert result == {"mobile": ["en"]}
+    assert calls == ["mobile:en"]

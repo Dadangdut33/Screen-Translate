@@ -46,4 +46,4 @@ Name: "{autodesktop}\Screen Translate"; Filename: "{app}\screen-translate.exe"; 
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ScreenTranslate"; ValueData: """{app}\screen-translate.exe"" -s"; Flags: uninsdeletevalue; Tasks: startup
 
 [Run]
-Filename: "{app}\screen-translate.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,Screen Translate}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\screen-translate.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,Screen Translate}"; Flags: nowait postinstall skipifsilent shellexec runasoriginaluser

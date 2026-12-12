@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import queue
 import re
@@ -14,7 +15,10 @@ from pathlib import Path
 
 from .base import OCRError
 
+logger = logging.getLogger(__name__)
+
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_UV_PY_JUNCTION_RE = re.compile(r"^(cpython-\d+\.\d+)-(.+)$", re.IGNORECASE)
 _PARENT_PYTHON_ENV_VARS = (
     "PYTHONHOME",
     "PYTHONPATH",
@@ -33,6 +37,83 @@ def clean_worker_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+def _safe_resolve(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except OSError:
+        return path
+
+
+def _parse_patch_key(patch_text: str) -> tuple[int, ...] | None:
+    if not patch_text:
+        return None
+    parts = patch_text.split(".")
+    nums: list[int] = []
+    for part in parts:
+        if not part.isdigit():
+            return None
+        nums.append(int(part))
+    return tuple(nums)
+
+
+def _resolve_python_in_home(home_dir: str) -> Path | None:
+    if not home_dir:
+        return None
+    home_path = Path(home_dir)
+    # 1. Resolved path inside home_dir
+    try:
+        resolved_py = (home_path / "python.exe").resolve()
+        if resolved_py.is_file():
+            return resolved_py
+    except OSError:
+        pass
+    # 2. Unresolved path inside home_dir
+    try:
+        direct_py = home_path / "python.exe"
+        if direct_py.is_file():
+            return direct_py
+    except OSError:
+        pass
+    # 3. Direct junction/symlink readlink fallback
+    try:
+        link_target = os.readlink(home_dir)
+        if link_target.startswith("\\\\?\\"):
+            link_target = link_target[4:]
+        target_py = Path(link_target) / "python.exe"
+        if target_py.is_file():
+            return _safe_resolve(target_py)
+    except OSError:
+        pass
+    # 4. Scan sibling concrete uv python directories (bypassing directory junction)
+    match = _UV_PY_JUNCTION_RE.match(home_path.name)
+    if match:
+        prefix, suffix = match.group(1), match.group(2)
+        head_prefix = f"{prefix}."
+        tail_suffix = f"-{suffix}"
+        candidates: list[tuple[tuple[int, ...], Path]] = []
+        try:
+            for entry in home_path.parent.iterdir():
+                name = entry.name
+                if not (name.lower().startswith(head_prefix.lower()) and name.lower().endswith(tail_suffix.lower())):
+                    continue
+                patch_part = name[len(head_prefix) : len(name) - len(tail_suffix)]
+                patch_key = _parse_patch_key(patch_part)
+                if patch_key is None:
+                    continue
+                try:
+                    py_candidate = entry / "python.exe"
+                    if py_candidate.is_file():
+                        candidates.append((patch_key, py_candidate))
+                except OSError:
+                    continue
+        except OSError:
+            return None
+        if candidates:
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            return _safe_resolve(candidates[0][1])
+    return None
+
+
 def _resolve_windows_venv_base(venv_python: Path) -> tuple[Path, Path, Path] | None:
     """Resolve ``(base_python, venv_dir, site_packages)`` for a Windows uv/venv interpreter.
 
@@ -43,24 +124,66 @@ def _resolve_windows_venv_base(venv_python: Path) -> tuple[Path, Path, Path] | N
         return None
     venv_dir = venv_python.parent.parent
     cfg_path = venv_dir / "pyvenv.cfg"
-    site_pkg = (venv_dir / "Lib" / "site-packages").resolve()
-    if not cfg_path.is_file() or not site_pkg.is_dir():
+    site_pkg_raw = venv_dir / "Lib" / "site-packages"
+    site_pkg = _safe_resolve(site_pkg_raw)
+    try:
+        has_cfg = cfg_path.is_file()
+    except OSError:
+        has_cfg = False
+    if not has_cfg:
+        logger.debug("Cannot bypass uv trampoline: missing pyvenv.cfg at %s", cfg_path)
         return None
     try:
+        has_site = site_pkg.is_dir()
+    except OSError:
+        has_site = False
+    if not has_site:
+        try:
+            has_site = site_pkg_raw.is_dir()
+        except OSError:
+            has_site = False
+        if has_site:
+            site_pkg = site_pkg_raw
+        else:
+            logger.debug("Cannot bypass uv trampoline: missing site-packages at %s", site_pkg)
+            return None
+    try:
         home_dir = ""
+        base_executable = ""
         for raw_line in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
             if "=" not in raw_line:
                 continue
             k, v = raw_line.split("=", 1)
-            if k.strip().lower() == "home":
-                home_dir = v.strip()
-                break
-        if not home_dir:
+            key = k.strip().lower()
+            val = v.strip()
+            if key == "home" and not home_dir:
+                home_dir = val
+            elif key == "base-executable" and not base_executable:
+                base_executable = val
+        if not home_dir and not base_executable:
+            logger.debug("Cannot bypass uv trampoline: pyvenv.cfg missing home and base-executable (%s)", cfg_path)
             return None
-        real_py = (Path(home_dir) / "python.exe").resolve()
-        if real_py.is_file():
-            return real_py, venv_dir.resolve(), site_pkg
-    except OSError:
+        real_py = _resolve_python_in_home(home_dir)
+        if real_py is None and base_executable:
+            base_exe_path = Path(base_executable)
+            for candidate in (_safe_resolve(base_exe_path), base_exe_path):
+                try:
+                    if candidate.is_file():
+                        real_py = candidate
+                        break
+                except OSError:
+                    continue
+            if real_py is None:
+                real_py = _resolve_python_in_home(str(base_exe_path.parent))
+        if real_py is not None:
+            return real_py, _safe_resolve(venv_dir), site_pkg
+        logger.debug(
+            "Cannot bypass uv trampoline: python.exe not resolved (home=%r, base_executable=%r)",
+            home_dir,
+            base_executable,
+        )
+    except OSError as exc:
+        logger.debug("Cannot bypass uv trampoline: error reading %s (%s)", cfg_path, exc)
         return None
     return None
 
@@ -87,8 +210,10 @@ def venv_worker_command(
     """Build ``(cmd, env)`` to execute *script* in an isolated runtime without uv trampoline issues."""
     resolved = _resolve_windows_venv_base(venv_python)
     if resolved is None:
+        logger.debug("Using venv python directly: %s", venv_python)
         return [str(venv_python), "-u", str(script), *script_args], clean_worker_env(base_env)
     real_py, venv_dir, site_pkg = resolved
+    logger.debug("Resolved Windows venv worker: base=%s venv=%s", real_py, venv_dir)
     bootstrap = (
         "import runpy, site, sys; "
         f"venv = {str(venv_dir)!r}; "
@@ -112,8 +237,10 @@ def venv_inline_command(
     """Build ``(cmd, env)`` to execute inline Python *code* in an isolated runtime."""
     resolved = _resolve_windows_venv_base(venv_python)
     if resolved is None:
+        logger.debug("Using venv python directly: %s", venv_python)
         return [str(venv_python), "-c", code, *script_args], clean_worker_env(base_env)
     real_py, venv_dir, site_pkg = resolved
+    logger.debug("Resolved Windows venv worker: base=%s venv=%s", real_py, venv_dir)
     prefix_setup = (
         "import site, sys\n"
         f"sys.prefix = sys.exec_prefix = {str(venv_dir)!r}\n"

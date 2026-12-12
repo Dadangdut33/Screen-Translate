@@ -707,3 +707,26 @@ def test_tray_left_click_toggles_main_window(app, monkeypatch, tmp_path) -> None
     MainWindow._on_tray_activated(fake_win, QSystemTrayIcon.ActivationReason.Context)  # type: ignore[arg-type]
 
     assert calls == ["show", "hide", "show"]
+
+
+def test_status_finished_triggers_warmup_for_model_entry(app, monkeypatch, tmp_path) -> None:
+    from screen_translate.ui.ocr_controller import OCRController
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    settings = SettingsManager()
+    settings.set("ocr_backend", "[PaddleOCR · GPU] PP-OCRv6 Medium")
+    ctrl = OCRController(settings)
+    warmed: list[str] = []
+    monkeypatch.setattr(ctrl, "warmup_active_engine", lambda: warmed.append("called"))
+    try:
+        ctrl._finished(
+            "PaddleOCR",
+            "status",
+            {"languages": ["en"], "runtime_ready": True, "downloaded": ["en"]},
+            "",
+        )
+        assert warmed == ["called"]
+    finally:
+        ctrl._closed = True
+        ctrl.deleteLater()
+        app.processEvents()
