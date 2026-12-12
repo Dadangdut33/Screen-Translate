@@ -81,7 +81,11 @@ def set_saved_images_directory_override(directory: str) -> None:
 
 def resolve_saved_images_directory(custom_directory: str | None = None) -> Path:
     """Return the directory for saved captured images (defaults to ``<settings_dir>/captured``)."""
-    raw = _SAVED_IMAGES_CUSTOM_DIR if custom_directory is None else str(custom_directory).strip()
+    raw = (
+        _SAVED_IMAGES_CUSTOM_DIR
+        if custom_directory is None
+        else str(custom_directory).strip()
+    )
     if raw:
         return Path(raw).expanduser()
     return resolve_settings_directory() / "captured"
@@ -99,6 +103,7 @@ def resolve_log_directory(custom_directory: str | None = None) -> Path:
     if raw:
         return Path(raw).expanduser()
     return resolve_settings_directory() / "logs"
+
 
 # ---------------------------------------------------------------------------
 DEFAULTS: dict[str, Any] = {
@@ -523,6 +528,29 @@ DEFAULTS: dict[str, Any] = {
     "ex_qw_geometry": "",
     "ex_resw_geometry": "",
     "quick_translate_wrap_text": True,
+    # Lens overlay appearance
+    "lens_text_only_overlay": True,
+    "lens_font_family": "",
+    "lens_font_size_mode": "auto",
+    "lens_font_size": 14,
+    "lens_font_bold": False,
+    "lens_font_italic": False,
+    "lens_text_align": "left",
+    "lens_text_color_mode": "auto",
+    "lens_text_color": "#f6f6f6",
+    "lens_bg_color_mode": "auto",
+    "lens_bg_color": "#181818",
+    "lens_bg_opacity": 0.94,
+    "lens_border_style": "solid",
+    "lens_border_width": 1,
+    "lens_border_color_mode": "auto",
+    "lens_border_color": "#38bdf8",
+    "lens_border_opacity": 0.25,
+    "lens_corner_radius": 4,
+    "lens_box_padding": 3,
+    "lens_text_outline": False,
+    "lens_text_outline_color": "#000000",
+    "lens_text_outline_width": 2,
 }
 
 

@@ -93,6 +93,15 @@ def _build_snip_menu_editor_button(dialog: Any) -> PushButton:
     return btn
 
 
+def _build_lens_appearance_button(dialog: Any) -> PushButton:
+    btn = PushButton("Customize Lens style…")
+    btn.setIcon(load_qta_icon("mdi6.palette-outline"))
+    btn.clicked.connect(
+        lambda: dialog.open_page("Appearance") if hasattr(dialog, "open_page") else None
+    )
+    return btn
+
+
 def _build_snip_default_action_combo(dialog: Any) -> ComboBox:
     combo = ComboBox()
     for label, action_id in _SNIP_ACTION_ITEMS:
@@ -294,6 +303,13 @@ def build_capture_page(dialog: Any) -> QWidget:
                     "#000000",
                     "Choose Capture Window Background Color",
                 ),
+                grp_overlay,
+            ),
+            WidgetSettingCard(
+                load_qta_icon("mdi6.google-lens"),
+                "Lens overlay appearance",
+                "Enable text-only mode and customize Lens translated text fonts, colors, borders, and outlines.",
+                _build_lens_appearance_button(dialog),
                 grp_overlay,
             ),
         ]

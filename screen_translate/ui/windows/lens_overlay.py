@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from PIL import Image
 from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer
@@ -46,6 +46,115 @@ if TYPE_CHECKING:
     from screen_translate.ui.controller import AppController
 
 logger = logging.getLogger(__name__)
+
+_LENS_FONT_SIZE_MODES = {"auto", "fixed"}
+_LENS_TEXT_ALIGNS = {"left", "center", "right"}
+_LENS_COLOR_MODES = {"auto", "custom"}
+_LENS_BORDER_STYLES = {"none", "solid", "dashed", "dotted", "dash_dot"}
+
+
+def _clean_choice(value: object, choices: set[str], default: str) -> str:
+    val = str(value or "").strip().lower()
+    return val if val in choices else default
+
+
+def _clean_hex(value: object, default: str) -> str:
+    raw = str(value or "").strip()
+    col = QColor(raw)
+    return col.name() if col.isValid() else default
+
+
+def _clamp_int(value: object, lo: int, hi: int, default: int) -> int:
+    try:
+        return max(lo, min(hi, round(float(str(value)))))
+    except (TypeError, ValueError):
+        return default
+
+
+def _clamp_float(value: object, lo: float, hi: float, default: float) -> float:
+    try:
+        return max(lo, min(hi, float(str(value))))
+    except (TypeError, ValueError):
+        return default
+
+
+def _border_pen_style(style_name: str) -> Qt.PenStyle:
+    mapping = {
+        "none": Qt.PenStyle.NoPen,
+        "solid": Qt.PenStyle.SolidLine,
+        "dashed": Qt.PenStyle.DashLine,
+        "dotted": Qt.PenStyle.DotLine,
+        "dash_dot": Qt.PenStyle.DashDotLine,
+    }
+    return mapping.get(style_name.strip().lower(), Qt.PenStyle.SolidLine)
+
+
+def _text_align_flag(align: str) -> Qt.AlignmentFlag:
+    mapping = {
+        "left": Qt.AlignmentFlag.AlignLeft,
+        "center": Qt.AlignmentFlag.AlignHCenter,
+        "right": Qt.AlignmentFlag.AlignRight,
+    }
+    return mapping.get(align.strip().lower(), Qt.AlignmentFlag.AlignLeft)
+
+
+@dataclass(frozen=True, slots=True)
+class LensStyle:
+    """Visual styling configuration for rendered Lens overlay blocks."""
+
+    text_only_overlay: bool = False
+    font_family: str = ""
+    font_size_mode: str = "auto"
+    font_size: int = 14
+    font_bold: bool = False
+    font_italic: bool = False
+    text_align: str = "left"
+    text_color_mode: str = "auto"
+    text_color: str = "#f6f6f6"
+    bg_color_mode: str = "auto"
+    bg_color: str = "#181818"
+    bg_opacity: float = 0.94
+    border_style: str = "solid"
+    border_width: int = 1
+    border_color_mode: str = "auto"
+    border_color: str = "#38bdf8"
+    border_opacity: float = 0.25
+    corner_radius: int = 4
+    box_padding: int = 3
+    text_outline: bool = False
+    text_outline_color: str = "#000000"
+    text_outline_width: int = 2
+
+    @classmethod
+    def from_settings(cls, settings: Any) -> LensStyle:
+        """Build a validated ``LensStyle`` from a ``SettingsManager`` or mapping."""
+        if settings is None:
+            return cls()
+        get = settings.get
+        return cls(
+            text_only_overlay=bool(get("lens_text_only_overlay", False)),
+            font_family=str(get("lens_font_family", "") or "").strip(),
+            font_size_mode=_clean_choice(get("lens_font_size_mode", "auto"), _LENS_FONT_SIZE_MODES, "auto"),
+            font_size=_clamp_int(get("lens_font_size", 14), 8, 72, 14),
+            font_bold=bool(get("lens_font_bold", False)),
+            font_italic=bool(get("lens_font_italic", False)),
+            text_align=_clean_choice(get("lens_text_align", "left"), _LENS_TEXT_ALIGNS, "left"),
+            text_color_mode=_clean_choice(get("lens_text_color_mode", "auto"), _LENS_COLOR_MODES, "auto"),
+            text_color=_clean_hex(get("lens_text_color", "#f6f6f6"), "#f6f6f6"),
+            bg_color_mode=_clean_choice(get("lens_bg_color_mode", "auto"), _LENS_COLOR_MODES, "auto"),
+            bg_color=_clean_hex(get("lens_bg_color", "#181818"), "#181818"),
+            bg_opacity=_clamp_float(get("lens_bg_opacity", 0.94), 0.0, 1.0, 0.94),
+            border_style=_clean_choice(get("lens_border_style", "solid"), _LENS_BORDER_STYLES, "solid"),
+            border_width=_clamp_int(get("lens_border_width", 1), 0, 8, 1),
+            border_color_mode=_clean_choice(get("lens_border_color_mode", "auto"), _LENS_COLOR_MODES, "auto"),
+            border_color=_clean_hex(get("lens_border_color", "#38bdf8"), "#38bdf8"),
+            border_opacity=_clamp_float(get("lens_border_opacity", 0.25), 0.0, 1.0, 0.25),
+            corner_radius=_clamp_int(get("lens_corner_radius", 4), 0, 24, 4),
+            box_padding=_clamp_int(get("lens_box_padding", 3), 0, 20, 3),
+            text_outline=bool(get("lens_text_outline", False)),
+            text_outline_color=_clean_hex(get("lens_text_outline_color", "#000000"), "#000000"),
+            text_outline_width=_clamp_int(get("lens_text_outline_width", 2), 1, 6, 2),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,21 +220,64 @@ def pil_to_qpixmap(image: Image.Image) -> QPixmap:
     return QPixmap.fromImage(qimg.copy())
 
 
-def _fit_font_size(text: str, rect: QRect, family: str) -> QFont:
+def _fit_font_size(
+    text: str,
+    rect: QRect,
+    family: str,
+    *,
+    bold: bool = False,
+    italic: bool = False,
+) -> QFont:
     """Choose the largest readable font pixel size fitting inside *rect*."""
     max_px = max(10, min(42, int(rect.height() * 0.72)))
     min_px = 9
     flags = int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
     for size in range(max_px, min_px - 1, -1):
         font = QFont(family)
+        font.setBold(bold)
+        font.setItalic(italic)
         font.setPixelSize(size)
         metrics = QFontMetrics(font)
         bounds = metrics.boundingRect(QRect(0, 0, max(12, rect.width()), max(12, rect.height() * 2)), flags, text)
         if bounds.width() <= rect.width() + 2 and bounds.height() <= rect.height() + 2:
             return font
     font = QFont(family)
+    font.setBold(bold)
+    font.setItalic(italic)
     font.setPixelSize(min_px)
     return font
+
+
+def _resolve_block_font(text: str, inner: QRect, family: str, style: LensStyle) -> QFont:
+    if style.font_size_mode == "fixed":
+        font = QFont(family)
+        font.setBold(style.font_bold)
+        font.setItalic(style.font_italic)
+        font.setPixelSize(max(8, min(72, style.font_size)))
+        return font
+    return _fit_font_size(text, inner, family, bold=style.font_bold, italic=style.font_italic)
+
+
+def _block_outer_and_inner_rects(
+    blk: OCRTextBlock,
+    img_w: int,
+    img_h: int,
+    pad: int,
+) -> tuple[QRect, QRect]:
+    outer_expand = max(0, pad - 1) if pad > 2 else max(0, pad)
+    x = max(0, blk.x - outer_expand)
+    y = max(0, blk.y - outer_expand)
+    rect = QRect(
+        x,
+        y,
+        max(4, min(img_w - x, blk.width + outer_expand * 2)),
+        max(4, min(img_h - y, blk.height + outer_expand * 2)),
+    )
+    pad_y = max(0, pad - 1) if pad > 1 else max(0, pad)
+    inner = rect.adjusted(pad, pad_y, -pad, -pad_y)
+    if inner.width() < 4 or inner.height() < 4:
+        inner = rect
+    return rect, inner
 
 
 def render_lens_pixmap(
@@ -133,44 +285,99 @@ def render_lens_pixmap(
     blocks: list[TranslatedBlock],
     *,
     font_family: str = "",
+    style: LensStyle | None = None,
 ) -> QPixmap:
-    """Render original image with translated text blocks painted over detected text regions."""
-    pixmap = pil_to_qpixmap(source_image)
+    """Render translated text blocks either over *source_image* or onto a transparent text-only canvas."""
+    resolved_style = style or LensStyle()
+    if resolved_style.text_only_overlay:
+        pixmap = QPixmap(max(1, source_image.width), max(1, source_image.height))
+        pixmap.fill(Qt.GlobalColor.transparent)
+    else:
+        pixmap = pil_to_qpixmap(source_image)
     if pixmap.isNull() or not blocks:
         return pixmap
 
-    family = font_family or QFont().family()
+    family = font_family or resolved_style.font_family or QFont().family()
     painter = QPainter(pixmap)
     painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
-    flags = int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    align_flag = _text_align_flag(resolved_style.text_align)
+    flags = int(Qt.TextFlag.TextWordWrap | align_flag | Qt.AlignmentFlag.AlignVCenter)
+    pad = resolved_style.box_padding
+    pad_y = max(0, pad - 1) if pad > 1 else max(0, pad)
 
     for item in blocks:
         blk = item.block
         text = item.translated_text.strip()
         if not text:
             continue
-        rect = QRect(
-            max(0, blk.x - 2),
-            max(0, blk.y - 2),
-            min(pixmap.width() - max(0, blk.x - 2), blk.width + 4),
-            min(pixmap.height() - max(0, blk.y - 2), blk.height + 4),
-        )
-        font = _fit_font_size(text, rect.adjusted(3, 2, -3, -2), family)
+        rect, inner = _block_outer_and_inner_rects(blk, pixmap.width(), pixmap.height(), pad)
+        font = _resolve_block_font(text, inner, family, resolved_style)
         painter.setFont(font)
         metrics = QFontMetrics(font)
-        needed = metrics.boundingRect(QRect(0, 0, max(20, rect.width() - 6), 2000), flags, text)
+        needed = metrics.boundingRect(QRect(0, 0, max(20, inner.width()), 2000), flags, text)
         draw_rect = QRect(rect)
-        if needed.height() + 4 > draw_rect.height():
-            draw_rect.setHeight(min(pixmap.height() - draw_rect.y(), needed.height() + 6))
+        if needed.height() + pad_y * 2 > draw_rect.height():
+            draw_rect.setHeight(min(pixmap.height() - draw_rect.y(), needed.height() + pad_y * 2 + 2))
+        if needed.width() + pad * 2 > draw_rect.width() and resolved_style.font_size_mode == "fixed":
+            draw_rect.setWidth(min(pixmap.width() - draw_rect.x(), needed.width() + pad * 2 + 2))
+        text_rect = draw_rect.adjusted(pad, pad_y, -pad, -pad_y)
+        if text_rect.width() < 4 or text_rect.height() < 4:
+            text_rect = draw_rect
 
-        bg = QColor(*item.bg_rgb, 240)
-        border = QColor(*item.fg_rgb, 45)
-        painter.setBrush(bg)
-        painter.setPen(QPen(border, 1))
-        painter.drawRoundedRect(draw_rect, 4, 4)
+        bg_alpha = round(255 * resolved_style.bg_opacity)
+        if bg_alpha <= 0:
+            if resolved_style.text_only_overlay:
+                painter.setBrush(QColor(0, 0, 0, 1))
+            else:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+        else:
+            bg_col = (
+                QColor(resolved_style.bg_color)
+                if resolved_style.bg_color_mode == "custom"
+                else QColor(*item.bg_rgb)
+            )
+            bg_col.setAlpha(bg_alpha)
+            painter.setBrush(bg_col)
 
-        painter.setPen(QColor(*item.fg_rgb))
-        painter.drawText(draw_rect.adjusted(3, 2, -3, -2), flags, text)
+        border_alpha = round(255 * resolved_style.border_opacity)
+        pen_style = _border_pen_style(resolved_style.border_style)
+        if pen_style != Qt.PenStyle.NoPen and resolved_style.border_width > 0 and border_alpha > 0:
+            border_col = (
+                QColor(resolved_style.border_color)
+                if resolved_style.border_color_mode == "custom"
+                else QColor(*item.fg_rgb)
+            )
+            border_col.setAlpha(border_alpha)
+            pen = QPen(border_col, resolved_style.border_width, pen_style)
+            painter.setPen(pen)
+        else:
+            painter.setPen(Qt.PenStyle.NoPen)
+
+        painter.drawRoundedRect(draw_rect, resolved_style.corner_radius, resolved_style.corner_radius)
+
+        if resolved_style.text_outline and resolved_style.text_outline_width > 0:
+            outline_col = QColor(resolved_style.text_outline_color)
+            painter.setPen(outline_col)
+            ow = resolved_style.text_outline_width
+            for dx, dy in (
+                (-ow, 0),
+                (ow, 0),
+                (0, -ow),
+                (0, ow),
+                (-ow, -ow),
+                (ow, -ow),
+                (-ow, ow),
+                (ow, ow),
+            ):
+                painter.drawText(text_rect.translated(dx, dy), flags, text)
+
+        fg_col = (
+            QColor(resolved_style.text_color)
+            if resolved_style.text_color_mode == "custom"
+            else QColor(*item.fg_rgb)
+        )
+        painter.setPen(fg_col)
+        painter.drawText(text_rect, flags, text)
 
     painter.end()
     return pixmap
@@ -191,13 +398,18 @@ def compute_lens_word_hits(
     *,
     original: bool = False,
     font_family: str = "",
+    style: LensStyle | None = None,
 ) -> list[LensWordHit]:
-    """Compute normalized ``0..1`` word hit-boxes for Lens overlay text without altering rendering."""
+    """Compute normalized ``0..1`` word hit-boxes for Lens overlay text."""
     if image_width <= 0 or image_height <= 0 or not blocks:
         return []
 
-    family = font_family or QFont().family()
-    flags = int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    resolved_style = style or LensStyle()
+    family = font_family or resolved_style.font_family or QFont().family()
+    align_flag = _text_align_flag("left" if original else resolved_style.text_align)
+    flags = int(Qt.TextFlag.TextWordWrap | align_flag | Qt.AlignmentFlag.AlignVCenter)
+    pad = 3 if original else resolved_style.box_padding
+    pad_y = max(0, pad - 1) if pad > 1 else max(0, pad)
     hits: list[LensWordHit] = []
 
     for item in blocks:
@@ -206,25 +418,28 @@ def compute_lens_word_hits(
         if not text:
             continue
 
-        rect = QRect(
-            max(0, blk.x - 2),
-            max(0, blk.y - 2),
-            min(image_width - max(0, blk.x - 2), blk.width + 4),
-            min(image_height - max(0, blk.y - 2), blk.height + 4),
-        )
-        inner = rect.adjusted(3, 2, -3, -2)
+        rect, inner = _block_outer_and_inner_rects(blk, image_width, image_height, pad)
         if inner.width() <= 2 or inner.height() <= 2:
             continue
 
-        font = _fit_font_size(text, inner, family)
+        font = (
+            _fit_font_size(text, inner, family)
+            if original
+            else _resolve_block_font(text, inner, family, resolved_style)
+        )
         metrics = QFontMetrics(font)
-        needed = metrics.boundingRect(QRect(0, 0, max(20, rect.width() - 6), 2000), flags, text)
+        needed = metrics.boundingRect(QRect(0, 0, max(20, inner.width()), 2000), flags, text)
         draw_rect = QRect(rect)
-        if not original and needed.height() + 4 > draw_rect.height():
-            draw_rect.setHeight(min(image_height - draw_rect.y(), needed.height() + 6))
-        text_rect = draw_rect.adjusted(3, 2, -3, -2)
+        if not original:
+            if needed.height() + pad_y * 2 > draw_rect.height():
+                draw_rect.setHeight(min(image_height - draw_rect.y(), needed.height() + pad_y * 2 + 2))
+            if needed.width() + pad * 2 > draw_rect.width() and resolved_style.font_size_mode == "fixed":
+                draw_rect.setWidth(min(image_width - draw_rect.x(), needed.width() + pad * 2 + 2))
+        text_rect = draw_rect.adjusted(pad, pad_y, -pad, -pad_y)
+        if text_rect.width() < 4 or text_rect.height() < 4:
+            text_rect = draw_rect
 
-        # Lay out wrapped lines identically to drawText(AlignLeft | AlignVCenter)
+        # Lay out wrapped lines identically to drawText(AlignLeft/HCenter/Right | AlignVCenter)
         tokens = split_text_tokens(text)
         lines: list[list[tuple[str, int]]] = []
         current_line: list[tuple[str, int]] = []
@@ -256,9 +471,16 @@ def compute_lens_word_hits(
         line_h = max(10, metrics.lineSpacing())
         total_h = line_h * len(lines)
         start_y = text_rect.y() + max(0.0, (text_rect.height() - total_h) / 2.0)
+        align_mode = "left" if original else resolved_style.text_align
 
         for row_idx, line_tokens in enumerate(lines):
-            x_cursor = float(text_rect.x())
+            line_w = sum(tok_w for _tok, tok_w in line_tokens)
+            if align_mode == "center":
+                x_cursor = float(text_rect.x()) + max(0.0, (text_rect.width() - line_w) / 2.0)
+            elif align_mode == "right":
+                x_cursor = float(text_rect.x()) + max(0.0, float(text_rect.width() - line_w))
+            else:
+                x_cursor = float(text_rect.x())
             y_top = start_y + row_idx * line_h
             for tok, tok_w in line_tokens:
                 cleaned = clean_lookup_word(tok)
@@ -345,15 +567,27 @@ class LensOverlayWindow(QWidget):
 
         self.setObjectName("LensOverlayWindow")
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setMouseTracking(True)
 
+        self._style = LensStyle.from_settings(getattr(self.controller, "settings", None))
         self._original_pixmap = pil_to_qpixmap(self._source_image)
-        self._translated_pixmap = render_lens_pixmap(self._source_image, self._blocks)
+        self._translated_pixmap = render_lens_pixmap(
+            self._source_image, self._blocks, style=self._style
+        )
         self._word_hits_translated = compute_lens_word_hits(
-            self._source_image.width, self._source_image.height, self._blocks, original=False
+            self._source_image.width,
+            self._source_image.height,
+            self._blocks,
+            original=False,
+            style=self._style,
         )
         self._word_hits_original = compute_lens_word_hits(
-            self._source_image.width, self._source_image.height, self._blocks, original=True
+            self._source_image.width,
+            self._source_image.height,
+            self._blocks,
+            original=True,
+            style=self._style,
         )
         self._press_global_pos: QPoint | None = None
         self._press_word_hit: LensWordHit | None = None
@@ -387,6 +621,8 @@ class LensOverlayWindow(QWidget):
         layout.setSpacing(0)
 
         self._image_label = _LensImageLabel(self)
+        self._image_label.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._image_label.setStyleSheet("background: transparent;")
         self._image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._image_label.setMouseTracking(True)
         self._image_label.setCursor(Qt.CursorShape.OpenHandCursor)
@@ -459,6 +695,34 @@ class LensOverlayWindow(QWidget):
         bar_layout.addWidget(self._btn_close)
         toolbar.adjustSize()
         toolbar.hide()
+
+    def refresh_style(self) -> None:
+        """Re-render translated overlay pixmap and hit-boxes using updated Lens settings."""
+        self._style = LensStyle.from_settings(getattr(self.controller, "settings", None))
+        self._translated_pixmap = render_lens_pixmap(
+            self._source_image, self._blocks, style=self._style
+        )
+        dpr = self._original_pixmap.devicePixelRatio()
+        if dpr and dpr != 1.0:
+            self._translated_pixmap.setDevicePixelRatio(dpr)
+        self._word_hits_translated = compute_lens_word_hits(
+            self._source_image.width,
+            self._source_image.height,
+            self._blocks,
+            original=False,
+            style=self._style,
+        )
+        self._refresh_canvas()
+
+    def _toggle_text_only_overlay(self, enabled: bool) -> None:
+        if getattr(self.controller, "settings", None) is not None:
+            self.controller.settings.set("lens_text_only_overlay", bool(enabled))
+        for overlay in getattr(self.controller, "_lens_overlays", []):
+            if hasattr(overlay, "refresh_style"):
+                overlay.refresh_style()
+        cw = getattr(self.controller, "capture_window", None)
+        if cw is not None and hasattr(cw, "refresh_lens_style"):
+            cw.refresh_lens_style()
 
     def _refresh_canvas(self) -> None:
         pixmap = self._original_pixmap if self._show_original else self._translated_pixmap
@@ -580,6 +844,10 @@ class LensOverlayWindow(QWidget):
             "Show translated" if self._show_original else "Show original",
             self._btn_toggle.toggle,
         )
+        if (act_text_only := menu.addAction("Text-only overlay (hide background)")) is not None:
+            act_text_only.setCheckable(True)
+            act_text_only.setChecked(self._style.text_only_overlay)
+            act_text_only.triggered.connect(self._toggle_text_only_overlay)
         if (act_dict := menu.addAction("Dictionary Hover Mode")) is not None:
             act_dict.setCheckable(True)
             act_dict.setChecked(self._dictionary_hover_enabled())

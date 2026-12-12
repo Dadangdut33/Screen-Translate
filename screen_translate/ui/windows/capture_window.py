@@ -189,6 +189,8 @@ class CaptureWindow(QWidget):
         self._is_wayland = os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
         self._lens_translated_pixmap: QPixmap | None = None
         self._lens_original_pixmap: QPixmap | None = None
+        self._lens_source_image: Any = None
+        self._lens_blocks: list[Any] = []
         self._lens_translated_text: str = ""
         self._lens_showing_translated: bool = True
         self._lens_word_hits_translated: list[Any] = []
@@ -622,6 +624,7 @@ class CaptureWindow(QWidget):
     ) -> None:
         """Render the Lens translated overlay directly inside this CaptureWindow."""
         from screen_translate.ui.windows.lens_overlay import (
+            LensStyle,
             compute_lens_word_hits,
             pil_to_qpixmap,
             render_lens_pixmap,
@@ -634,13 +637,17 @@ class CaptureWindow(QWidget):
             and not anchor_rect.isEmpty()
         ):
             self.setGeometry(anchor_rect)
+        style = LensStyle.from_settings(self.controller.settings)
+        self._lens_source_image = image
+        self._lens_blocks = list(blocks)
+        self._lens_translated_text = str(translated_text or "")
         self._lens_original_pixmap = pil_to_qpixmap(image)
-        self._lens_translated_pixmap = render_lens_pixmap(image, blocks)
+        self._lens_translated_pixmap = render_lens_pixmap(image, blocks, style=style)
         self._lens_word_hits_translated = compute_lens_word_hits(
-            image.width, image.height, blocks, original=False
+            image.width, image.height, blocks, original=False, style=style
         )
         self._lens_word_hits_original = compute_lens_word_hits(
-            image.width, image.height, blocks, original=True
+            image.width, image.height, blocks, original=True, style=style
         )
         self._cancel_lens_hold()
         self._lens_hover_word_rect = None
@@ -648,6 +655,37 @@ class CaptureWindow(QWidget):
         self._update_controls_visibility()
         self._show_overlay_preserving_focus(activate=activate)
         self.update()
+
+    def refresh_lens_style(self) -> None:
+        """Re-render the embedded Lens overlay using the latest appearance settings."""
+        if self._lens_source_image is None or not self.has_lens_result():
+            return
+        from screen_translate.ui.windows.lens_overlay import (
+            LensStyle,
+            compute_lens_word_hits,
+            render_lens_pixmap,
+        )
+
+        style = LensStyle.from_settings(self.controller.settings)
+        self._lens_translated_pixmap = render_lens_pixmap(
+            self._lens_source_image, self._lens_blocks, style=style
+        )
+        self._lens_word_hits_translated = compute_lens_word_hits(
+            self._lens_source_image.width,
+            self._lens_source_image.height,
+            self._lens_blocks,
+            original=False,
+            style=style,
+        )
+        self._lens_hover_word_rect = None
+        self.update()
+
+    def _toggle_lens_text_only(self, enabled: bool) -> None:
+        self.controller.settings.set("lens_text_only_overlay", bool(enabled))
+        self.refresh_lens_style()
+        for overlay in getattr(self.controller, "_lens_overlays", []):
+            if hasattr(overlay, "refresh_style"):
+                overlay.refresh_style()
 
     def toggle_lens_original(self) -> None:
         """Switch between translated Lens overlay and original captured screenshot."""
@@ -1157,6 +1195,8 @@ class CaptureWindow(QWidget):
         self._cancel_lens_hold()
         self._lens_translated_pixmap = None
         self._lens_original_pixmap = None
+        self._lens_source_image = None
+        self._lens_blocks = []
         self._lens_translated_text = ""
         self._lens_showing_translated = True
         self._lens_word_hits_translated = []
@@ -1826,6 +1866,10 @@ class CaptureWindow(QWidget):
                 ),
                 self.toggle_lens_original,
             )
+            if (act_text_only := menu.addAction("Text-only overlay (hide background)")) is not None:
+                act_text_only.setCheckable(True)
+                act_text_only.setChecked(bool(self.controller.settings.get("lens_text_only_overlay", False)))
+                act_text_only.triggered.connect(self._toggle_lens_text_only)
             if self._lens_translated_text:
                 menu.addAction("Copy Lens Text", self.copy_lens_text)
             menu.addAction("Clear Lens Overlay", self.clear_lens_result)
@@ -1915,6 +1959,13 @@ class CaptureWindow(QWidget):
             1.5, 1.5, max(1.0, self.width() - 3.0), max(1.0, self.height() - 3.0)
         )
         if self.has_lens_result():
+            if self._lens_showing_translated and bool(
+                self.controller.settings.get("lens_text_only_overlay", False)
+            ):
+                # Keep alpha >= 1 so Windows/Qt still hit-test the capture frame for hover/drag/dict.
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(0, 0, 0, 1))
+                painter.drawRoundedRect(outer, 6.0, 6.0)
             active_pm = (
                 self._lens_translated_pixmap
                 if self._lens_showing_translated
