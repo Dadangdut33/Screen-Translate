@@ -1,5 +1,11 @@
 # Changelog
-Latest V3.5.0
+Latest V3.5.1
+
+[V3.5.1 OCR Model Language Fixes]
+- Modernize splash screen ui and improved the download UI for OCR setup
+- Improved how PaddleOCR and EasyOCR match languages to models, with optional fallback to another recognizer in the same engine
+- Sped up and cached model availability checks
+- Fixed accidental setting changes when scrolling over unfocused controls
 
 [V3.5.0 Lens Overlay Customization & Windows Reliability]
 - Added new option to not show background in overlay mode which is enabled by default
