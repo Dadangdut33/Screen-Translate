@@ -122,7 +122,7 @@ def test_uninstall_runtime_uses_custom_dir_and_refuses_unmarked(tmp_path):
 
 
 def test_prepare_all_skips_ready_and_respects_cancel(config, monkeypatch):
-    monkeypatch.setattr(neural, "language_codes", lambda _engine: ["en", "ja", "fr"])
+    monkeypatch.setattr(NeuralOCRConfig, "supported_languages", lambda _cfg: ["en", "ja", "fr"])
     monkeypatch.setattr(neural, "model_ready", lambda _cfg, lang: lang == "en")
     prepared: list[str] = []
     cancel = threading.Event()
@@ -209,7 +209,8 @@ def test_paddle_prepare_fails_when_recognition_model_files_missing(tmp_path, mon
     # Detection model exists from a previous language, but Russian recognition model did NOT download.
     det_dir = tmp_path / "paddlex" / "official_models" / models["text_detection"]
     det_dir.mkdir(parents=True)
-    (det_dir / "inference.pdmodel").write_bytes(b"ok")
+    for filename in ("inference.yml", "inference.pdmodel", "inference.pdiparams"):
+        (det_dir / filename).write_bytes(b"ok")
 
     session = runtime_worker.EngineSession()
     monkeypatch.setattr(session, "load", lambda _req: object())
@@ -553,6 +554,34 @@ def test_paddle_model_catalog_and_names(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="Unsupported PaddleOCR model"):
         ocr_catalog.paddle_model_names("en", variant="unknown_model")
+
+
+def test_paddle_recognizer_prefers_latest_previous_generation(tmp_path, monkeypatch):
+    from screen_translate.core.ocr import catalog
+
+    monkeypatch.setattr(catalog, "default_ocr_directory", lambda: tmp_path)
+    models = catalog.parse_paddle_hf_models([
+        "PP-OCRv3_mobile_det", "PP-OCRv3_mobile_rec",
+        "PP-OCRv4_mobile_det", "PP-OCRv4_mobile_rec",
+        "PP-OCRv6_medium_det", "PP-OCRv6_medium_rec",
+        "PP-OCRv7_small_det", "PP-OCRv7_small_rec",
+        "korean_PP-OCRv4_mobile_rec",
+        "korean_PP-OCRv7_small_rec",
+        "ka_PP-OCRv4_mobile_rec",
+        "ka_PP-OCRv4_server_rec",
+        "ka_PP-OCRv7_small_rec",
+    ])
+    catalog.write_cached_paddle_models(models)
+    medium = NeuralOCRConfig("PaddleOCR", variant="ppocrv6_medium")
+    assert "korean" not in medium.supported_languages()
+    assert replace(medium, allow_other_recognizers=True).other_paddle_recognizer("korean") == "korean_PP-OCRv5_mobile_rec"
+    assert medium.other_paddle_recognizer("ka") == "ka_PP-OCRv4_mobile_rec"
+    assert medium.other_paddle_recognizer("ru") == "eslav_PP-OCRv5_mobile_rec"
+    assert medium.other_paddle_recognizer("en") is None
+    assert catalog.paddle_model_names("korean", "ppocrv4_mobile")["text_recognition"] == "korean_PP-OCRv4_mobile_rec"
+    assert catalog.paddle_model_names("ka", "ppocrv3_mobile")["text_recognition"] == "ka_PP-OCRv3_mobile_rec"
+    with pytest.raises(ValueError, match="No PaddleOCR recognition model"):
+        catalog.paddle_model_names("unknown_script", "ppocrv6_medium")
 
 
 def test_paddle_dynamic_hf_model_discovery_and_cache(tmp_path, monkeypatch):
@@ -1126,19 +1155,19 @@ def test_resolve_windows_venv_base_falls_back_to_concrete_uv_sibling(tmp_path, m
 def test_installed_neural_variants_only_probes_existing_markers(tmp_path, monkeypatch):
     cfg = NeuralOCRConfig("PaddleOCR", model_directory=str(tmp_path / "models"), device="cpu", variant="mobile")
     calls: list[str] = []
-    orig_ready = neural.model_ready
+    orig_check = neural._marker_files_ready_at
 
-    def spy_ready(c: NeuralOCRConfig, lang: str) -> bool:
-        calls.append(f"{c.variant}:{lang}")
-        return orig_ready(c, lang)
+    def spy_check(root, marker_path, recognizer=""):
+        calls.append(marker_path.name)
+        return orig_check(root, marker_path, recognizer)
 
-    monkeypatch.setattr(neural, "model_ready", spy_ready)
+    monkeypatch.setattr(neural, "_marker_files_ready_at", spy_check)
 
-    # No ready/ directory -> zero model_ready calls
+    # No ready/ directory -> zero marker file reads
     assert neural.installed_neural_variants(cfg) == {}
     assert calls == []
 
-    # One marker file -> only that variant/language is checked via model_ready
+    # One marker file -> only that marker file is read
     weight = cfg.model_root / "dummy.pdparams"
     weight.parent.mkdir(parents=True, exist_ok=True)
     weight.write_bytes(b"ok")
@@ -1148,4 +1177,296 @@ def test_installed_neural_variants_only_probes_existing_markers(tmp_path, monkey
 
     result = neural.installed_neural_variants(cfg)
     assert result == {"mobile": ["en"]}
-    assert calls == ["mobile:en"]
+    assert calls == [marker.name]
+
+
+def test_paddle_prepare_repairs_incomplete_russian_model(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from screen_translate.core.ocr import runtime_worker
+
+    models = neural.paddle_model_names("ru")
+    official = tmp_path / "paddlex" / "official_models"
+    det_dir = official / models["text_detection"]
+    rec_dir = official / models["text_recognition"]
+    det_dir.mkdir(parents=True)
+    lock = rec_dir / ".cache" / "huggingface" / "download" / "inference.json.lock"
+    lock.parent.mkdir(parents=True)
+    lock.touch()
+    filenames = ("inference.yml", "inference.json", "inference.pdiparams")
+    for filename in filenames:
+        (det_dir / filename).write_bytes(b"ok")
+    (rec_dir / "inference.yml").write_bytes(b"partial")
+    (rec_dir / "inference.pdiparams").touch()
+
+    def download(**options):
+        assert options["text_recognition_model_name"] == "eslav_PP-OCRv5_mobile_rec"
+        assert "text_recognition_model_dir" not in options
+        assert options["text_detection_model_dir"] == str(det_dir)
+        assert not rec_dir.exists()
+        lock.parent.mkdir(parents=True)
+        lock.touch()
+        for filename in filenames:
+            (rec_dir / filename).write_bytes(b"ok")
+
+    paddle = Mock(side_effect=download)
+    monkeypatch.setitem(sys.modules, "paddleocr", SimpleNamespace(PaddleOCR=paddle))
+    request = {
+        "operation": "prepare",
+        "config": {
+            "engine": "PaddleOCR", "model_root": str(tmp_path), "paddle_models": models,
+            "cpu_threads": 2, "device": "cpu", "orientation": False,
+        },
+    }
+    result = runtime_worker.EngineSession().run(request)
+    paddle.assert_called_once()
+    assert set(result["files"]) == {
+        str((directory / filename).relative_to(tmp_path))
+        for directory in (det_dir, rec_dir) for filename in filenames
+    }
+
+
+def test_paddle_manifest_ignores_hf_lock_files_and_shares_unified_languages(tmp_path, monkeypatch):
+    from screen_translate.core.ocr import catalog
+
+    monkeypatch.setattr(catalog, "default_ocr_directory", lambda: tmp_path)
+    catalog.write_cached_paddle_models(catalog.parse_paddle_hf_models(
+        ["PP-OCRv6_medium_det", "PP-OCRv6_medium_rec"]
+    ))
+
+    cfg_v6 = NeuralOCRConfig("PaddleOCR", model_directory=str(tmp_path), device="cpu", variant="ppocrv6_medium")
+    model_dir = cfg_v6.model_root / "paddlex" / "official_models" / "eslav_PP-OCRv5_mobile_rec"
+    cache_lock = model_dir / ".cache" / "huggingface" / "download" / "inference.json.lock"
+    cache_lock.parent.mkdir(parents=True)
+    cache_lock.write_bytes(b"")
+    real_weight = model_dir / "inference.pdiparams"
+    real_weight.write_bytes(b"weights")
+
+    # Legacy manifest with 0-byte .cache/*.lock entry + real weight stays ready for ru/uk/be
+    rel_lock = str(cache_lock.relative_to(cfg_v6.model_root))
+    rel_weight = str(real_weight.relative_to(cfg_v6.model_root))
+    ru_marker = neural.model_marker(cfg_v6, "ru")
+    ru_marker.parent.mkdir(parents=True, exist_ok=True)
+    ru_marker.write_text(json.dumps([rel_lock, rel_weight]), encoding="utf-8")
+
+    assert neural.model_ready(cfg_v6, "ru") is True
+    assert neural.model_ready(cfg_v6, "uk") is True
+    assert neural.model_ready(cfg_v6, "be") is True
+    assert neural.model_ready(cfg_v6, "korean") is False
+
+    # Unified PP-OCRv6 en download covers sibling unified languages (japan/fr) without enabling mobile
+    en_marker = neural.model_marker(cfg_v6, "en")
+    unified_weight = model_dir.parent / "PP-OCRv6_medium_rec" / "inference.pdiparams"
+    unified_weight.parent.mkdir()
+    unified_weight.write_bytes(b"weights")
+    en_marker.write_text(json.dumps([str(unified_weight.relative_to(cfg_v6.model_root))]), encoding="utf-8")
+    neural.model_marker(cfg_v6, "korean").write_text(json.dumps(["missing.pdiparams"]), encoding="utf-8")
+    neural.model_marker(cfg_v6, "pi").write_text(en_marker.read_text(encoding="utf-8"), encoding="utf-8")
+    assert neural.model_ready(cfg_v6, "japan") is True
+    assert neural.model_ready(cfg_v6, "fr") is True
+    cfg_mobile = replace(cfg_v6, variant="mobile")
+    assert neural.model_ready(cfg_mobile, "en") is False
+    variants = neural.installed_neural_variants(cfg_v6)
+    assert "ru" in variants["ppocrv6_medium"]
+    assert "fr" in variants["ppocrv6_medium"]
+    assert "korean" not in variants["ppocrv6_medium"]
+    assert "pi" not in variants["ppocrv6_medium"]
+    assert "mobile" not in variants
+
+    (cfg_v6.model_root / ".screen-translate-models").touch()
+    neural.NeuralOCRBackend(cfg_v6).delete_language("uk")
+    assert not ru_marker.exists()
+    assert not real_weight.exists()
+    assert neural.model_ready(cfg_v6, "fr")
+
+
+@pytest.mark.parametrize("theme_name", ["LIGHT", "DARK"])
+def test_paddle_language_table_updates_dynamically_with_model_selection(app, monkeypatch, tmp_path, theme_name):
+    from types import SimpleNamespace
+
+    from qfluentwidgets import Theme, qconfig, setTheme
+
+    from screen_translate.config import settings as settings_module
+    from screen_translate.config.settings import SettingsManager
+    from screen_translate.core.ocr import catalog
+    from screen_translate.ui.ocr_controller import OCRController
+    from screen_translate.ui.pages.settings import neural_ocr as settings_page
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(catalog, "default_ocr_directory", lambda: tmp_path)
+    catalog.write_cached_paddle_models(catalog.parse_paddle_hf_models([
+        "PP-OCRv6_medium_det", "PP-OCRv6_medium_rec", "PP-OCRv5_mobile_det", "PP-OCRv5_mobile_rec",
+    ]))
+    monkeypatch.setattr(OCRController, "refresh", lambda *_args: None)
+    s = SettingsManager()
+    s.set("paddleocr_variant", "ppocrv6_medium")
+    s.set("paddleocr_model_directory", str(tmp_path / "models"))
+    ctrl = OCRController(s)
+    ctrl.status["PaddleOCR"] = {
+        "languages": ["en", "ru", "korean"],
+        "runtime_ready": True,
+        "downloaded": ["en"],
+        "installed_variants": {"ppocrv6_medium": ["en"], "mobile": []},
+        "runtimes": {
+            "cpu": {
+                "runtime_ready": True,
+                "downloaded": ["en"],
+                "installed_variants": {"ppocrv6_medium": ["en"], "mobile": []},
+            },
+            "gpu": {"runtime_ready": False, "downloaded": [], "installed_variants": {}},
+        },
+        "config": {},
+    }
+    dummy_dialog = SimpleNamespace(s=s, controller=SimpleNamespace(settings=s, ocr=ctrl))
+    original_theme = qconfig.theme
+    setTheme(getattr(Theme, theme_name), save=False)
+    page = settings_page.NeuralOCRSettings(dummy_dialog, "PaddleOCR")
+    try:
+        from PyQt6.QtCore import Qt
+
+        assert page.language_table.columnCount() == 5
+        table = page.language_table
+
+        def rows():
+            return {table.item(row, 1).data(Qt.ItemDataRole.UserRole): row for row in range(table.rowCount())}
+
+        assert table.item(rows()["en"], 2).text() == "PP-OCRv6_medium_rec"
+        assert "japan" in rows()
+        assert "ru" not in rows()
+        assert "ru" not in ctrl.languages("PaddleOCR")
+        page.language_search.setText("Russian")
+        page._refresh_language_table()
+        russian = rows()["ru"]
+        assert table.item(russian, 2).text() == "eslav_PP-OCRv5_mobile_rec"
+        assert table.item(russian, 3).text() == "Requires another model"
+        assert not table.item(russian, 0).flags() & Qt.ItemFlag.ItemIsUserCheckable
+        assert not page.download.isEnabled()
+
+        assert page.allow_other_recognizers is not None
+        page.allow_other_recognizers.setChecked(True)
+        assert "ru" in ctrl.languages("PaddleOCR")
+        table.item(rows()["ru"], 0).setCheckState(Qt.CheckState.Checked)
+        box = Mock()
+        prompt = Mock(return_value=box)
+        download = Mock()
+        monkeypatch.setattr(settings_page, "MessageBox", prompt)
+        monkeypatch.setattr(ctrl, "download_languages", download)
+        box.exec.return_value = False
+        page.download_models()
+        title, body, _ = prompt.call_args.args
+        assert "other recognition models" in title
+        assert "eslav_PP-OCRv5_mobile_rec" in body and "Russian" in body
+        assert "text detection" in body
+        download.assert_not_called()
+        box.exec.return_value = True
+        page.download_models()
+        download.assert_called_once_with("PaddleOCR", ["ru"])
+
+        page.language_search.clear()
+        page.model_selector.select_id("mobile", emit=True)
+        assert not page.allow_other_recognizers.isChecked()
+        assert table.item(rows()["en"], 2).text() == "en_PP-OCRv5_mobile_rec"
+        assert table.item(rows()["ru"], 3).text() == "Not downloaded"
+        page.model_selector.select_id("ppocrv6_medium", emit=True)
+        assert page.allow_other_recognizers.isChecked()
+        page.allow_other_recognizers.setChecked(False)
+        assert "ru" not in rows()
+    finally:
+        ctrl._closed = True
+        page.deleteLater()
+        ctrl.deleteLater()
+        app.processEvents()
+        setTheme(original_theme, save=False)
+
+
+@pytest.mark.parametrize("theme_name", ["LIGHT", "DARK"])
+def test_easyocr_language_table_and_resolution_follow_recognizer(app, monkeypatch, tmp_path, theme_name):
+    from types import SimpleNamespace
+
+    from PIL import Image
+    from PyQt6.QtCore import Qt
+    from qfluentwidgets import Theme, qconfig, setTheme
+
+    from screen_translate.config import settings as settings_module
+    from screen_translate.core.ocr import catalog, model_catalog
+    from screen_translate.ui.ocr_controller import OCRController
+    from screen_translate.ui.pages.settings.neural_ocr import NeuralOCRSettings
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(catalog, "default_ocr_directory", lambda: tmp_path)
+    monkeypatch.setattr(model_catalog, "default_ocr_directory", lambda: tmp_path)
+    monkeypatch.setattr(OCRController, "refresh", lambda *_args: None)
+    models = model_catalog.parse_easyocr_config_models(
+        "detection_models = {'craft': {}, 'dbnet18': {}}\n"
+        "recognition_models = {'gen2': {'english_g2': {}, 'cyrillic_g2': {}}}\n"
+    )
+    model_catalog.write_cached_engine_models("EasyOCR", models)
+    settings = settings_module.SettingsManager()
+    settings.set("easyocr_model_directory", str(tmp_path / "models"))
+    ctrl = OCRController(settings)
+    dialog = SimpleNamespace(s=settings, controller=SimpleNamespace(ocr=ctrl))
+    original_theme = qconfig.theme
+    setTheme(getattr(Theme, theme_name), save=False)
+    page = NeuralOCRSettings(dialog, "EasyOCR")
+    try:
+        def visible_codes() -> set[str]:
+            table = page.language_table
+            return {table.item(row, 1).data(Qt.ItemDataRole.UserRole) for row in range(table.rowCount())}
+
+        assert {"en", "fr", "ru"} <= visible_codes()
+        assert page.allow_other_recognizers.isHidden()
+        page.model_selector.select_id("dbnet18_standard", emit=True)
+        assert {"en", "fr", "ru"} <= visible_codes()
+        page.model_selector.select_id("craft_english_g2", emit=True)
+        assert visible_codes() == {"en"} == set(ctrl.languages("EasyOCR"))
+        with pytest.raises(ValueError, match="supported languages"):
+            ctrl.download_languages("EasyOCR", ["ru"])
+        page.language_search.setText("Russian")
+        page._refresh_language_table()
+        assert visible_codes() == {"ru"}
+        assert page.language_table.item(0, 2).text() == "cyrillic_g2"
+        assert page.language_table.item(0, 3).text() == "Requires another model"
+        page.allow_other_recognizers.setChecked(True)
+        assert "ru" in ctrl.languages("EasyOCR")
+        cfg = ctrl.config("EasyOCR")
+        backend = neural.NeuralOCRBackend(cfg)
+        weight = cfg.model_root / "weights" / "cyrillic_g2.pth"
+        weight.parent.mkdir(parents=True)
+        weight.write_bytes(b"weights")
+        child = Mock()
+        child.process.poll.return_value = None
+        backend._child = child
+        monkeypatch.setattr(backend, "_runtime_ready", lambda: True)
+        child.receive.return_value = iter(['SCREEN_TRANSLATE_OCR:{"ok": true, "files": ["weights/cyrillic_g2.pth"]}'])
+        backend.prepare("ru", threading.Event(), lambda _message: None)
+        request = json.loads(child.send.call_args.args[0])
+        assert request["config"]["easyocr_models"] == {"detect_network": "craft", "recog_network": "standard"}
+        assert neural.installed_neural_variants(cfg)[cfg.variant] == ["ru"]
+
+        child.receive.return_value = iter(['SCREEN_TRANSLATE_OCR:{"ok": true, "text": "Привет"}'])
+        assert backend.recognize(Image.new("RGB", (1, 1)), "ru", threading.Event()) == "Привет"
+        request = json.loads(child.send.call_args.args[0])
+        assert request["config"]["easyocr_models"] == {"detect_network": "craft", "recog_network": "standard"}
+
+        child.receive.return_value = iter(['SCREEN_TRANSLATE_OCR:{"ok": true, "files": ["weights/english_g2.pth"]}'])
+        backend.prepare("en", threading.Event(), lambda _message: None)
+        request = json.loads(child.send.call_args.args[0])
+        assert request["config"]["easyocr_models"]["recog_network"] == "english_g2"
+        page.language_search.clear()
+        page.model_selector.select_id("craft_cyrillic_g2", emit=True)
+        assert not page.allow_other_recognizers.isChecked()
+        assert {"en", "ru", "uk"} <= visible_codes()
+        assert "fr" not in visible_codes()
+        config = ctrl.config("EasyOCR")
+        supported = config.supported_languages()
+        assert catalog.resolve_neural_language("EasyOCR", "ru", config.language, {}, supported=supported) == "ru"
+        assert catalog.resolve_neural_language("EasyOCR", "fr", config.language, {}, supported=supported) is None
+        page.model_selector.select_id("craft_english_g2", emit=True)
+        assert page.allow_other_recognizers.isChecked()
+        page.allow_other_recognizers.setChecked(False)
+        assert "ru" not in ctrl.languages("EasyOCR")
+    finally:
+        page.deleteLater()
+        ctrl.deleteLater()
+        app.processEvents()
+        setTheme(original_theme, save=False)

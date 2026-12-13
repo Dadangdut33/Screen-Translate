@@ -37,7 +37,9 @@ from .catalog import (
     get_paddle_ocr_models,
     language_codes,
     paddle_model_names,
-    parse_easyocr_config_languages,
+    paddle_model_spec,
+    paddle_recognition_models,
+    parse_easyocr_language_groups,
     parse_paddle_hf_models,
     parse_paddle_upstream_languages,
     write_cached_languages,
@@ -329,10 +331,11 @@ def fetch_available_neural_languages(engine: str, cancel: threading.Event | None
             raise OCRError(f"Could not fetch EasyOCR language list: {exc}") from None
         if cancel is not None and cancel.is_set():
             raise OCRError("OCR operation cancelled.")
-        langs = parse_easyocr_config_languages(source)
+        groups = parse_easyocr_language_groups(source)
+        langs = sorted({code for codes in groups.values() for code in codes})
         if not langs:
             raise OCRError("No languages parsed from upstream EasyOCR config.")
-        write_cached_languages("EasyOCR", langs)
+        write_cached_languages("EasyOCR", langs, groups=groups)
         logger.debug("Fetched %d EasyOCR languages from upstream config", len(langs))
         return langs
 
@@ -632,22 +635,77 @@ def model_marker(config: NeuralOCRConfig, language: str) -> Path:
     return config.model_root / "ready" / f"{config.model_id(language)}.json"
 
 
+def _is_ignorable_manifest_path(relative: str) -> bool:
+    """Return True for transient HuggingFace/cache lock entries stored in legacy manifests."""
+    rel = Path(relative)
+    if any(part.startswith(".") for part in rel.parts):
+        return True
+    return rel.suffix.lower() in {".lock", ".tmp", ".part"}
+
+
+def _marker_files_ready_at(root: Path, marker_path: Path, recognizer: str = "") -> bool:
+    try:
+        paths = json.loads(marker_path.read_text(encoding="utf-8"))
+        if not paths or not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+            return False
+        required_files = [path for path in paths if not _is_ignorable_manifest_path(path)]
+        if not required_files:
+            return False
+        if recognizer:
+            # A catalog refresh can change which recognizer a language uses.
+            model_root = Path("paddlex", "official_models")
+            saved_models = {
+                relative.parts[2] for path in required_files
+                if (relative := Path(path)).is_relative_to(model_root) and len(relative.parts) > 3
+            }
+            if saved_models and recognizer not in saved_models:
+                return False
+        return all(
+            (root / path).resolve().is_relative_to(root)
+            and (root / path).is_file()
+            and (root / path).stat().st_size > 0
+            for path in required_files
+        )
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _matching_paddle_markers(config: NeuralOCRConfig, language: str) -> list[Path]:
+    """Find markers for languages that share a recognizer in this profile and device."""
+    ready_dir = config.model_root / "ready"
+    if not ready_dir.is_dir():
+        return []
+    device_tok = config.device.replace(":", "_")
+    ori_tok = "rotated" if config.orientation else "plain"
+    suffix = f"-{config.variant}-{ori_tok}-{device_tok}"
+    recognizers = paddle_recognition_models(language_codes("PaddleOCR"), paddle_model_spec(config.variant))
+    target_model = recognizers.get(language)
+    if target_model is None:
+        return []
+    matched: list[Path] = []
+    for marker_file in sorted(ready_dir.glob("*.json")):
+        stem = marker_file.stem
+        if not stem.endswith(suffix):
+            continue
+        lang = stem[: -len(suffix)]
+        if recognizers.get(lang) == target_model:
+            matched.append(marker_file)
+    return matched
+
+
 def model_ready(config: NeuralOCRConfig, language: str) -> bool:
     """Check both the completion marker and its files; partial downloads are not ready."""
     try:
-        paths = json.loads(model_marker(config, language).read_text(encoding="utf-8"))
         root = config.model_root.resolve()
-        return (
-            bool(paths)
-            and isinstance(paths, list)
-            and all(
-                (root / path).resolve().is_relative_to(root)
-                and (root / path).is_file()
-                and (root / path).stat().st_size > 0
-                for path in paths
-                if isinstance(path, str)
-            )
-            and all(isinstance(path, str) for path in paths)
+        marker = model_marker(config, language)
+        if config.engine != "PaddleOCR":
+            return _marker_files_ready_at(root, marker)
+        recognizer = paddle_model_names(language, config.variant)["text_recognition"]
+        if _marker_files_ready_at(root, marker, recognizer):
+            return True
+        return any(
+            sibling != marker and _marker_files_ready_at(root, sibling, recognizer)
+            for sibling in _matching_paddle_markers(config, language)
         )
     except (OSError, ValueError, TypeError):
         return False
@@ -716,6 +774,7 @@ def installed_neural_variants(config: NeuralOCRConfig) -> dict[str, list[str]]:
                     break
 
     installed: dict[str, list[str]] = {}
+    root = config.model_root.resolve()
     for variant in candidates:
         if config.engine == "EasyOCR" and variant in {"", "mobile", "craft_standard"}:
             matched_langs = bare_easyocr_langs | variant_to_langs.get(variant, set())
@@ -724,7 +783,22 @@ def installed_neural_variants(config: NeuralOCRConfig) -> dict[str, list[str]]:
         if not matched_langs:
             continue
         variant_cfg = replace(config, variant=variant)
-        ready_langs = [lang for lang in langs if lang in matched_langs and model_ready(variant_cfg, lang)]
+        if config.engine == "PaddleOCR":
+            try:
+                spec = paddle_model_spec(variant)
+            except ValueError:
+                continue
+            recognizers = paddle_recognition_models(langs, spec)
+            ready_models = {
+                recognizers[lang] for lang in matched_langs
+                if lang in recognizers and _marker_files_ready_at(root, model_marker(variant_cfg, lang), recognizers[lang])
+            }
+            ready_langs = [lang for lang, model in recognizers.items() if model in ready_models]
+        else:
+            ready_langs = [
+                lang for lang in langs
+                if lang in matched_langs and model_ready(variant_cfg, lang)
+            ]
         if ready_langs:
             installed[variant] = ready_langs
     return installed
@@ -769,6 +843,8 @@ class NeuralOCRBackend(OCRBackend):
         *,
         block_grouping: str = "paragraph",
     ) -> dict[str, Any]:
+        if language not in self.config.supported_languages():
+            raise OCRError(f"Language '{language}' is incompatible with the selected {self.name} model.")
         if not self._runtime_ready():
             raise OCRError(f"{self.name} runtime is not installed. Use Settings > OCR > {self.name} > Install runtime.")
         if operation in {"ocr", "ocr_blocks"} and not model_ready(self.config, language):
@@ -789,6 +865,8 @@ class NeuralOCRBackend(OCRBackend):
             if self.name == "EasyOCR"
             else {}
         )
+        if self.name == "EasyOCR" and self.config.allow_other_recognizers and self.config.alternate_recognizer(language):
+            config["easyocr_models"]["recog_network"] = "standard"
         request = {"operation": operation, "config": config}
         if image is not None:
             buffer = io.BytesIO()
@@ -857,6 +935,8 @@ class NeuralOCRBackend(OCRBackend):
             raise
 
     def _prepare_one(self, language: str, cancel: threading.Event, progress: Progress) -> None:
+        if language not in self.config.supported_languages():
+            raise OCRError(f"Language '{language}' is incompatible with the selected {self.name} model.")
         marker = model_marker(self.config, language)
         marker.parent.mkdir(parents=True, exist_ok=True)
         (self.config.model_root / ".screen-translate-models").touch()
@@ -871,13 +951,17 @@ class NeuralOCRBackend(OCRBackend):
     def prepare(self, language: str, cancel: threading.Event, progress: Progress) -> None:
         """Download models and record the worker-reported files for later readiness checks."""
         with self._lock:
+            if cancel.is_set():
+                raise OCRError("OCR operation cancelled.")
+            if self.name == "PaddleOCR" and model_ready(self.config, language):
+                return
             progress(f"Downloading {self.name} models for {language}…")
             self._prepare_one(language, cancel, progress)
 
     def prepare_all(self, cancel: threading.Event, progress: Progress) -> None:
         """Download all supported language models that are not already ready."""
         with self._lock:
-            languages = language_codes(self.name)
+            languages = self.config.supported_languages()
             total = len(languages)
             for idx, language in enumerate(languages, start=1):
                 if cancel.is_set():
@@ -906,20 +990,33 @@ class NeuralOCRBackend(OCRBackend):
             self.close()
             root = self.config.model_root.resolve()
             marker_root = root / ".screen-translate-models"
-            marker = model_marker(self.config, language)
             if not marker_root.is_file() or root.name != engine_key(self.name) or root == Path(root.anchor):
                 raise OCRError("This directory is not an app-managed model cache; no files were deleted.")
-            try:
-                paths = json.loads(marker.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise OCRError(f"No valid downloaded model was found for '{language}'.") from exc
-            if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
-                raise OCRError(f"The model manifest for '{language}' is invalid; no files were deleted.")
-            for relative in paths:
-                model_file = (root / relative).resolve()
-                if not model_file.is_relative_to(root):
-                    raise OCRError("Model manifest contains an unsafe path; no files were deleted.")
-            marker.unlink()
+            target_markers = (
+                _matching_paddle_markers(self.config, language)
+                if self.name == "PaddleOCR"
+                else [model_marker(self.config, language)]
+            )
+            target_markers = [marker for marker in target_markers if marker.is_file()]
+            if not target_markers:
+                raise OCRError(f"No valid downloaded model was found for '{language}'.")
+            collected_paths: set[Path] = set()
+            for marker in target_markers:
+                try:
+                    raw_paths = json.loads(marker.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise OCRError(f"No valid downloaded model was found for '{language}'.") from exc
+                if not isinstance(raw_paths, list) or not all(isinstance(path, str) for path in raw_paths):
+                    raise OCRError(f"The model manifest for '{language}' is invalid; no files were deleted.")
+                for relative in raw_paths:
+                    model_file = (root / relative).resolve()
+                    if not model_file.is_relative_to(root):
+                        raise OCRError("Model manifest contains an unsafe path; no files were deleted.")
+                    if not _is_ignorable_manifest_path(relative):
+                        collected_paths.add(model_file)
+            for marker in target_markers:
+                marker.unlink()
+
             referenced_elsewhere: set[Path] = set()
             for other_marker in (root / "ready").glob("*.json"):
                 try:
@@ -932,10 +1029,8 @@ class NeuralOCRBackend(OCRBackend):
                         for item in other_paths
                         if isinstance(item, str)
                     )
-            for relative in paths:
-                model_file = (root / relative).resolve()
-                if model_file not in referenced_elsewhere:
-                    model_file.unlink(missing_ok=True)
+            for model_file in collected_paths - referenced_elsewhere:
+                model_file.unlink(missing_ok=True)
 
     def extract_text(self, image: Image) -> str:
         return self.recognize(image, self.config.language, threading.Event())

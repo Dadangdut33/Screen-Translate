@@ -18,6 +18,7 @@ import requests
 from screen_translate.core.ocr.base import OCRError
 from screen_translate.core.ocr.catalog import (
     DEFAULT_VERSION_CACHE_TTL_SECONDS,
+    EASYOCR_LANGUAGE_GROUPS,
     PADDLE_HF_MODEL_BASE_URL,
     PADDLE_PIPELINE_DOCS_URL,
     PADDLE_V6_DOCS_URL,
@@ -25,6 +26,8 @@ from screen_translate.core.ocr.catalog import (
     PaddleModelSpec,
     default_ocr_directory,
     get_paddle_ocr_models,
+    language_codes,
+    read_cached_languages,
 )
 
 EASYOCR_DOCS_URL = "https://www.jaided.ai/easyocr/modelhub/"
@@ -459,6 +462,43 @@ def easyocr_model_names(variant: str = "craft_standard") -> dict[str, str]:
         "detect_network": spec.primary_model or "craft",
         "recog_network": spec.secondary_model or "standard",
     }
+
+
+def easyocr_model_languages(variant: str) -> list[str]:
+    """Return language keys supported by the selected EasyOCR recognizer."""
+    network = easyocr_model_names(variant)["recog_network"]
+    supported = language_codes("EasyOCR")
+    script, separator, generation = network.rpartition("_")
+    if not separator or generation not in {"g1", "g2"}:
+        return supported
+    aliases = {
+        "english": "en", "zh_sim": "ch_sim", "zh_tra": "ch_tra", "japanese": "ja",
+        "korean": "ko", "thai": "th", "tamil": "ta", "telugu": "te", "kannada": "kn",
+    }
+    if script in aliases:
+        codes = {aliases[script], "en"}
+    elif script in EASYOCR_LANGUAGE_GROUPS:
+        _, groups, _ = read_cached_languages("EasyOCR", max_age_seconds=None)
+        codes = {*groups.get(script, EASYOCR_LANGUAGE_GROUPS[script]), "en"}
+    else:
+        return supported
+    return [code for code in supported if code in codes]
+
+
+def easyocr_standard_recognizers() -> dict[str, str]:
+    """Map language keys to the recognizer EasyOCR 1.7.2 selects in Standard mode."""
+    _, groups, _ = read_cached_languages("EasyOCR", max_age_seconds=None)
+    models = dict.fromkeys(language_codes("EasyOCR"), "latin_g2")
+    for script, network in (
+        ("cyrillic", "cyrillic_g2"), ("devanagari", "devanagari_g1"),
+        ("arabic", "arabic_g1"), ("bengali", "bengali_g1"),
+    ):
+        models.update(dict.fromkeys(groups.get(script, EASYOCR_LANGUAGE_GROUPS[script]), network))
+    models.update({
+        "en": "english_g2", "th": "thai_g1", "ch_tra": "zh_tra_g1", "ch_sim": "zh_sim_g2",
+        "ja": "japanese_g2", "ko": "korean_g2", "ta": "tamil_g1", "te": "telugu_g2", "kn": "kannada_g2",
+    })
+    return models
 
 
 def unlimited_model_specs_from_ids(

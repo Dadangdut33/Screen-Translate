@@ -1196,8 +1196,19 @@ class AppController(QObject):
         selected = selected or str(self.settings.get("sourceLang", "auto"))
         language = self.resolve_ocr_language_for_backend(self.active_backend_name(), selected)
         if language is None:
+            if notice := self.ocr_source_model_notice(selected):
+                return notice
             return f"The source language is incompatible with {engine}. Choose another language or set an OCR Key Override."
         return self.ocr.readiness_reason(engine, language)
+
+    def ocr_source_model_notice(self, selected: str) -> str:
+        engine = self.active_ocr_backend_name()
+        if parse_ocr_model_entry(engine)[0] not in NEURAL_ENGINES:
+            return ""
+        language = self.resolve_ocr_language_for_backend(
+            self.active_backend_name(), selected, engine, check_profile=False
+        )
+        return self.ocr.recognizer_notice(self.ocr.config(engine), language) if language else ""
 
     def ocr_language_overrides(self, ocr_engine: str | None = None) -> dict[str, dict[str, str]]:
         """Return the configured per-backend OCR language overrides."""
@@ -1274,7 +1285,9 @@ class AppController(QObject):
             self.settings.set("ocr_language_overrides_by_engine", by_engine)
         self.ocr.changed.emit()
 
-    def resolve_ocr_language_for_backend(self, backend_name: str, selected: str, ocr_engine: str | None = None) -> str | None:
+    def resolve_ocr_language_for_backend(
+        self, backend_name: str, selected: str, ocr_engine: str | None = None, *, check_profile: bool = True
+    ) -> str | None:
         """Apply the exact selection override before normalizing translation aliases."""
         raw_engine = ocr_engine or self.active_ocr_backend_name()
         engine, _ = parse_ocr_model_entry(raw_engine)
@@ -1285,7 +1298,11 @@ class AppController(QObject):
         if selected in overrides:
             overrides[normalized] = overrides[selected]
         if engine in NEURAL_ENGINES:
-            return resolve_neural_language(engine, normalized, self.ocr.config(raw_engine).language, overrides)
+            config = self.ocr.config(raw_engine)
+            return resolve_neural_language(
+                engine, normalized, config.language, overrides,
+                supported=config.supported_languages() if check_profile else None,
+            )
         return resolve_tesseract_language_code(normalized, self.installed_ocr_languages(engine), overrides)
 
     def incompatible_languages_for_backend(self, backend_name: str) -> list[tuple[str, str | None]]:

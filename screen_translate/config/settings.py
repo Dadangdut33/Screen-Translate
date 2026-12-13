@@ -320,6 +320,7 @@ DEFAULTS: dict[str, Any] = {
     "paddleocr_max_image_size": 1600,
     "paddleocr_confidence": 0.3,
     "paddleocr_variant": "mobile",
+    "paddleocr_allow_other_recognizers": {},
     "paddleocr_orientation": False,
     "easyocr_runtime_directory": "",
     "easyocr_runtime_version": "latest",
@@ -330,6 +331,7 @@ DEFAULTS: dict[str, Any] = {
     "easyocr_max_image_size": 1600,
     "easyocr_confidence": 0.3,
     "easyocr_variant": "craft_standard",
+    "easyocr_allow_other_recognizers": {},
     "easyocr_orientation": False,
     # OCR / Tesseract
     "tesseract_loc": "",

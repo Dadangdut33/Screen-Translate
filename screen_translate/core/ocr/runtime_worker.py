@@ -13,6 +13,8 @@ import io
 import json
 import os
 import sys
+import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -67,44 +69,35 @@ class EngineSession:
             os.environ["FLAGS_use_mkldnn"] = "0"
             os.environ["FLAGS_enable_pir_api"] = "0"
             os.environ["PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT"] = "False"
-            # BOS supports anonymous direct downloads and needs no account/token;
-            # fall back to HuggingFace during model downloads if BOS fails.
-            sources = ("BOS", "huggingface") if download else ("BOS",)
-            last_exc: Exception | None = None
-            for idx, source in enumerate(sources):
-                os.environ["PADDLE_PDX_MODEL_SOURCE"] = source
-                from paddleocr import PaddleOCR
+            # PaddleX reads the source at import and handles host fallback itself.
+            os.environ.setdefault("PADDLE_PDX_MODEL_SOURCE", "bos")
+            from paddleocr import PaddleOCR
 
-                models = config["paddle_models"]
+            with ExitStack() as cleanup:
                 options = {}
-                for role, name in models.items():
+                for role, name in config["paddle_models"].items():
                     options[f"{role}_model_name"] = name
                     directory = root / "paddlex" / "official_models" / name
-                    if not download:
-                        if not directory.is_dir():
-                            raise RuntimeError("Model files are missing. Download this language again in OCR settings.")
+                    if _paddle_model_files(directory):
                         options[f"{role}_model_dir"] = str(directory)
-                try:
-                    self.reader = PaddleOCR(
-                        **options,
-                        device=config["device"],
-                        cpu_threads=threads,
-                        use_doc_orientation_classify=False,
-                        use_doc_unwarping=False,
-                        use_textline_orientation=config["orientation"],
-                        enable_mkldnn=False,
-                    )
-                    last_exc = None
-                    break
-                except Exception as exc:
-                    last_exc = exc
-                    if idx + 1 < len(sources):
-                        print(
-                            f"Download from {source} failed ({exc}); retrying from {sources[idx + 1]}…",
-                            flush=True,
+                    elif not download:
+                        raise RuntimeError(
+                            f"Model files for '{name}' are incomplete. Download the model in OCR settings."
                         )
-            if last_exc is not None:
-                raise last_exc
+                    elif directory.is_dir():
+                        # PaddleX treats any existing directory as a cache hit.
+                        print(f"Retrying incomplete PaddleOCR model '{name}'…", flush=True)
+                        staging = Path(cleanup.enter_context(tempfile.TemporaryDirectory(dir=directory.parent)))
+                        directory.rename(staging / directory.name)
+                self.reader = PaddleOCR(
+                    **options,
+                    device=config["device"],
+                    cpu_threads=threads,
+                    use_doc_orientation_classify=False,
+                    use_doc_unwarping=False,
+                    use_textline_orientation=config["orientation"],
+                    enable_mkldnn=False,
+                )
         else:
             raise ValueError("Unknown OCR engine")
         self.key = key
@@ -123,15 +116,7 @@ class EngineSession:
                 paths = []
                 for name in config["paddle_models"].values():
                     model_dir = root / "paddlex" / "official_models" / name
-                    model_files = (
-                        [
-                            path
-                            for path in model_dir.rglob("*")
-                            if path.is_file() and not path.name.startswith(".")
-                        ]
-                        if model_dir.is_dir()
-                        else []
-                    )
+                    model_files = _paddle_model_files(model_dir)
                     if not model_files:
                         raise RuntimeError(
                             f"Model files for '{name}' were not downloaded. Check your network connection and retry."
@@ -234,6 +219,30 @@ class EngineSession:
                 grouping = str(config.get("block_grouping", "paragraph") or "paragraph")
                 return {"blocks": _merge_adjacent_blocks(blocks, grouping)}
         return {"text": "\n".join(lines).strip()}
+
+
+def _paddle_model_files(model_dir: Path) -> list[Path]:
+    """Return the files required by a complete PaddleX inference model."""
+    config = model_dir / "inference.yml"
+    if not _nonempty_file(config):
+        return []
+    for filenames in (
+        ("inference.json", "inference.pdiparams"),
+        ("inference.pdmodel", "inference.pdiparams"),
+        ("inference.onnx",),
+        ("model.safetensors", "config.json"),
+    ):
+        files = [model_dir / name for name in filenames]
+        if all(_nonempty_file(path) for path in files):
+            return [config, *files]
+    return []
+
+
+def _nonempty_file(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
 
 
 def _merge_adjacent_blocks(

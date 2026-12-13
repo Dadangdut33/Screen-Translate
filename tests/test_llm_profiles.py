@@ -573,6 +573,8 @@ def test_installed_neural_variants_and_ocr_controller_expand_entries(app, monkey
         assert entry_server in avail
         assert "PaddleOCR" not in avail
         assert ctrl.is_ready(entry_mobile, "en") is True
+        assert ctrl.is_ready(entry_server, "en") is False
+        settings.set("paddleocr_allow_other_recognizers", {"server": True})
         assert ctrl.is_ready(entry_server, "en") is True
         assert ctrl.config(entry_server).variant == "server"
     finally:

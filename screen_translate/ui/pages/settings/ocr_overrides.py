@@ -171,7 +171,9 @@ class _OverrideJob(QRunnable):
                 if code in overrides:
                     overrides[normalized] = overrides[code]
                 if self.engine in NEURAL_ENGINES:
-                    resolved = resolve_neural_language(self.engine, normalized, self.default, overrides)
+                    resolved = resolve_neural_language(
+                        self.engine, normalized, self.default, overrides, supported=self.codes
+                    )
                 else:
                     resolved = resolve_tesseract_language_code(normalized, self.codes, overrides)
                 rows.append(

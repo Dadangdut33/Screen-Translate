@@ -57,6 +57,59 @@ def test_paddle_model_size_does_not_invalidate_easyocr(controller):
     assert controller.ocr.is_ready("EasyOCR")
 
 
+def test_paddle_source_requires_profile_permission(controller, monkeypatch, tmp_path):
+    from screen_translate.core.ocr import catalog
+
+    monkeypatch.setattr(catalog, "default_ocr_directory", lambda: tmp_path)
+    catalog.write_cached_paddle_models(catalog.parse_paddle_hf_models(["PP-OCRv6_medium_det", "PP-OCRv6_medium_rec"]))
+    controller.settings.set("ocr_backend", "PaddleOCR")
+    controller.settings.set("paddleocr_variant", "ppocrv6_medium")
+    ready(controller, "PaddleOCR", ["en", "ru"])
+    assert not controller.capture_unavailable_reason("en")
+    assert "eslav_PP-OCRv5_mobile_rec" in controller.capture_unavailable_reason("ru")
+    assert "Allow other recognition models" in controller.capture_unavailable_reason("ru")
+    assert not controller.ocr.is_ready("PaddleOCR", "ru")
+    with pytest.raises(ValueError, match="supported languages"):
+        controller.ocr.download_languages("PaddleOCR", ["ru"])
+
+    controller.settings.set("paddleocr_allow_other_recognizers", {"ppocrv6_medium": True})
+    assert not controller.capture_unavailable_reason("ru")
+    assert "will read 'ru' with eslav_PP-OCRv5_mobile_rec" in controller.ocr_source_model_notice("ru")
+    assert controller.ocr_source_model_notice("en") == ""
+    controller.settings.set("paddleocr_allow_other_recognizers", {})
+    assert controller.capture_unavailable_reason("ru")
+
+
+def test_easyocr_fallback_download_is_usable_only_when_enabled(controller, monkeypatch, tmp_path):
+    from screen_translate.core.ocr import catalog, model_catalog
+
+    monkeypatch.setattr(catalog, "default_ocr_directory", lambda: tmp_path)
+    monkeypatch.setattr(model_catalog, "default_ocr_directory", lambda: tmp_path)
+    models = model_catalog.parse_easyocr_config_models(
+        "detection_models = {'craft': {}}\nrecognition_models = {'gen2': {'english_g2': {}}}\n"
+    )
+    model_catalog.write_cached_engine_models("EasyOCR", models)
+    variant = "craft_english_g2"
+    controller.settings.set("ocr_backend", "EasyOCR")
+    controller.settings.set("easyocr_variant", variant)
+    ready(controller, "EasyOCR", ["ru"])
+
+    service = controller.ocr
+    assert service.has_runtime_without_models("EasyOCR")
+    assert controller.capture_unavailable_reason("ru")
+    assert "Allow other recognition models" in controller.ocr_source_model_notice("ru")
+
+    controller.settings.set("easyocr_allow_other_recognizers", {variant: True})
+    assert service.is_ready("EasyOCR")
+    assert not controller.capture_unavailable_reason("ru")
+    assert "will read 'ru' with cyrillic_g2" in controller.ocr_source_model_notice("ru")
+    assert "Download EasyOCR models for 'en'" in controller.capture_unavailable_reason("en")
+
+    controller.settings.set("easyocr_allow_other_recognizers", {})
+    assert service.has_runtime_without_models("EasyOCR")
+    assert controller.capture_unavailable_reason("ru")
+
+
 def test_tesseract_requires_language_packs(controller):
     ready(controller, "Tesseract")
     controller.ocr.status["Tesseract"]["languages"] = []

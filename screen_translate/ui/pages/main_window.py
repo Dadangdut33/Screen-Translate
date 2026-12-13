@@ -50,11 +50,19 @@ from qfluentwidgets import (
 from qfluentwidgets.common.router import qrouter
 
 from screen_translate import __version__
-from screen_translate.core.ocr.catalog import VISION_ENGINE
+from screen_translate.core.ocr.catalog import NEURAL_ENGINES, VISION_ENGINE, parse_ocr_model_entry
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
-from screen_translate.ui.widgets import DictionaryTextEdit, SuggestionComboBox, language_flag_icon
-from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
+from screen_translate.ui.widgets import (
+    DictionaryTextEdit,
+    SuggestionComboBox,
+    language_flag_icon,
+)
+from screen_translate.ui.widgets.icons import (
+    load_colored_qta_icon,
+    load_primary_qta_icon,
+    load_qta_icon,
+)
 
 if TYPE_CHECKING:
     from screen_translate.core.translation.base import TranslationBackend
@@ -595,6 +603,17 @@ class MainWindow(FluentWindow):
         self.cb_ocr.setMaximumWidth(240)
         controls_layout.addWidget(self.cb_ocr, 1)
 
+        self.btn_ocr_model_warning = ToolButton(
+            load_colored_qta_icon("mdi6.alert-outline", "#d97706"), controls
+        )
+        self.btn_ocr_model_warning.setAccessibleName("OCR model warning")
+        self.btn_ocr_model_warning.setToolTip("See which OCR model this language needs")
+        self.btn_ocr_model_warning.setFixedSize(32, 32)
+        self.btn_ocr_model_warning.clicked.connect(self._show_ocr_model_warning)
+        self.btn_ocr_model_warning.hide()
+        self._ocr_model_warning = ""
+        controls_layout.addWidget(self.btn_ocr_model_warning)
+
         self.cb_engine = SuggestionComboBox()
         self.cb_engine.setMinimumWidth(110)
         self.cb_engine.setMaximumHeight(_COMBOBOX_HEIGHT)
@@ -1006,11 +1025,12 @@ class MainWindow(FluentWindow):
         """Vision still needs language choices when typed translation is set to None."""
         backend = self.controller._backends.get(self.cb_engine.currentText())
         is_vision_fn = getattr(self.controller, "is_vision_ocr_engine", None)
-        is_vision = bool(is_vision_fn()) if callable(is_vision_fn) else self.controller.active_ocr_backend_name() == VISION_ENGINE
-        if (
-            backend is None
-            and is_vision
-        ):
+        is_vision = (
+            bool(is_vision_fn())
+            if callable(is_vision_fn)
+            else self.controller.active_ocr_backend_name() == VISION_ENGINE
+        )
+        if backend is None and is_vision:
             from screen_translate.core.translation.openai_compatible_backend import (
                 OpenAICompatibleBackend,
                 OpenAICompatibleConfig,
@@ -1148,6 +1168,12 @@ class MainWindow(FluentWindow):
             selected_source if isinstance(selected_source, str) else None
         )
         capture_enabled = not disabled_reason
+        notice = ""
+        engine, _ = parse_ocr_model_entry(self.controller.active_ocr_backend_name())
+        if engine in NEURAL_ENGINES and isinstance(selected_source, str):
+            notice = self.controller.ocr_source_model_notice(selected_source)
+        self._ocr_model_warning = notice
+        self.btn_ocr_model_warning.setVisible(bool(notice))
 
         self.btn_capture.setEnabled(capture_enabled)
         self.btn_snip.setEnabled(capture_enabled)
@@ -1410,7 +1436,9 @@ class MainWindow(FluentWindow):
         backend = self.controller._backends.get(name)
         if backend is None or not callable(getattr(backend, "get_usage_info", None)):
             return None
-        has_key = bool(getattr(backend, "has_api_key", getattr(backend, "_api_key", "")))
+        has_key = bool(
+            getattr(backend, "has_api_key", getattr(backend, "_api_key", ""))
+        )
         return backend if has_key else None
 
     def _schedule_deepl_quota_refresh(self, delay_ms: int = 800) -> None:
@@ -1613,7 +1641,11 @@ class MainWindow(FluentWindow):
         no_trans = self.chk_no_translation.isChecked()
         self.cb_engine.setEnabled(not loading and not no_trans)
         is_vision_fn = getattr(self.controller, "is_vision_ocr_engine", None)
-        is_vision = bool(is_vision_fn()) if callable(is_vision_fn) else self.controller.active_ocr_backend_name() == VISION_ENGINE
+        is_vision = (
+            bool(is_vision_fn())
+            if callable(is_vision_fn)
+            else self.controller.active_ocr_backend_name() == VISION_ENGINE
+        )
         languages_blocked = loading and not is_vision
         self.cb_source.setEnabled(
             not languages_blocked
@@ -1647,7 +1679,11 @@ class MainWindow(FluentWindow):
         no_trans = self.chk_no_translation.isChecked()
         backends_loading = not self.controller.translation_backends_ready()
         is_vision_fn = getattr(self.controller, "is_vision_ocr_engine", None)
-        is_vision = bool(is_vision_fn()) if callable(is_vision_fn) else self.controller.active_ocr_backend_name() == VISION_ENGINE
+        is_vision = (
+            bool(is_vision_fn())
+            if callable(is_vision_fn)
+            else self.controller.active_ocr_backend_name() == VISION_ENGINE
+        )
         languages_blocked = backends_loading and not is_vision
         self.cb_source.setEnabled(
             not loading and not languages_blocked and self.cb_source.count() > 0
@@ -1738,6 +1774,19 @@ class MainWindow(FluentWindow):
         self.cb_target.blockSignals(False)
         self.refresh_ocr_compatibility_state()
         self._set_languages_loading(False)
+
+    @pyqtSlot()
+    def _show_ocr_model_warning(self) -> None:
+        if not self._ocr_model_warning:
+            return
+        box = MessageBox(
+            "Recognition model for this language",
+            f"{self._ocr_model_warning}",
+            self,
+        )
+        box.yesButton.setText("OK")
+        box.cancelButton.hide()
+        box.exec()
 
     @pyqtSlot()
     def _show_language_help(self) -> None:

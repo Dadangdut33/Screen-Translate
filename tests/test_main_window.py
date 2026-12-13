@@ -71,16 +71,18 @@ def test_resize_during_construction_preserves_settings(app, monkeypatch, saved_s
         app.processEvents()
 
 
-def test_ocr_chooser_and_onboarding_preserve_typed_translation(app, monkeypatch):
+@pytest.mark.parametrize("theme", [Theme.LIGHT, Theme.DARK])
+def test_ocr_chooser_and_onboarding_preserve_typed_translation(app, monkeypatch, theme):
     from PyQt6.QtWidgets import QLabel
 
-    setTheme(Theme.LIGHT, save=False)
+    setTheme(theme, save=False)
     settings = Mock()
     settings.get.side_effect = lambda key, default=None: True if key == "ocr_onboarding_completed" else default
     controller = Mock(settings=settings)
     controller.ocr.ready_engines.return_value = []
     controller.ocr.busy = False
     controller.active_ocr_backend_name.return_value = "Tesseract"
+    controller.ocr_source_model_notice.return_value = ""
     controller.capture_unavailable_reason.return_value = "Set up OCR first."
     for method in ("_build_tray", "_connect_signals", "_restore_state"):
         monkeypatch.setattr(MainWindow, method, lambda self: None)
@@ -114,16 +116,41 @@ def test_ocr_chooser_and_onboarding_preserve_typed_translation(app, monkeypatch)
         assert window.btn_snip.isEnabled()
         assert window.cb_source.itemText(0) == "English"
 
+        controller.active_ocr_backend_name.return_value = "[PaddleOCR] PP-OCRv6 Medium"
+        controller.ocr_source_model_notice.return_value = "PaddleOCR will read Russian with eslav_PP-OCRv5_mobile_rec."
+        window.refresh_ocr_compatibility_state()
+        assert not window.btn_ocr_model_warning.isHidden()
+        box = Mock()
+        dialog = Mock(return_value=box)
+        monkeypatch.setattr("screen_translate.ui.pages.main_window.MessageBox", dialog)
+        window.btn_ocr_model_warning.click()
+        assert "eslav_PP-OCRv5_mobile_rec" in dialog.call_args.args[1]
+        box.exec.assert_called_once()
+        controller.active_ocr_backend_name.return_value = "EasyOCR"
+        controller.ocr_source_model_notice.return_value = "EasyOCR will read Russian with cyrillic_g2."
+        window.refresh_ocr_compatibility_state()
+        assert not window.btn_ocr_model_warning.isHidden()
+        window.btn_ocr_model_warning.click()
+        assert "cyrillic_g2" in dialog.call_args.args[1]
+        controller.ocr_source_model_notice.return_value = ""
+        window.refresh_ocr_compatibility_state()
+        assert window.btn_ocr_model_warning.isHidden()
+
         assert window.findChild(QLabel, "ocr_setup_hint") is None
         assert window.btn_ocr_setup.accessibleName() == "Set up OCR"
         assert window.btn_ocr_setup.width() == 32
+        controller.active_ocr_backend_name.return_value = "[PaddleOCR] PP-OCRv6 Medium"
+        controller.ocr_source_model_notice.return_value = "PaddleOCR will read Russian with eslav_PP-OCRv5_mobile_rec."
+        window.refresh_ocr_compatibility_state()
         window.show()
         app.processEvents()
         for width in (950, 700):
             window.resize(width, 600)
             app.processEvents()
             viewport = window._workspace_page.viewport()
-            for control in (window.btn_clear, window.cb_engine, window.cb_target, window.btn_language_help):
+            for control in (
+                window.btn_clear, window.cb_engine, window.cb_target, window.btn_language_help, window.btn_ocr_model_warning,
+            ):
                 right = control.mapTo(viewport, QPoint(control.width(), 0)).x()
                 assert right <= viewport.width(), f"Control is clipped at window width {width}"
     finally:

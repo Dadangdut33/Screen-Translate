@@ -36,6 +36,14 @@ PADDLE_LANGUAGE_GROUPS = {
     "devanagari": "ang bgc bh bho gom hi mah mai mr ne new sa sck".split(),
 }
 EASYOCR_LANGUAGES = "abq ady af ang ar as ava az be bg bgc bh bho bn bs ch_sim ch_tra che cs cy da dar de en es et fa fr ga gom hi hr hu id inh is it ja kbd kn ko ku la lbe lez lt lv mah mai mi mk mn mni mr ms mt ne new nl no oc pi pl pt ro rs_cyrillic rs_latin ru sa sck sk sl sq sv sw ta tab te th tjk tl tr ug uk ur uz vi".split()
+EASYOCR_LANGUAGE_GROUPS = {
+    "latin": "af az bs cs cy da de en es et fr ga hr hu id is it ku la lt lv mi ms mt nl no oc pi pl pt ro rs_latin sk sl sq sv sw tl tr uz vi".split(),
+    "arabic": "ar fa ug ur".split(),
+    "bengali": "bn as mni".split(),
+    "cyrillic": "ru rs_cyrillic be bg uk mn abq ady kbd ava dar inh che lbe lez tab tjk".split(),
+    "devanagari": "hi mr ne bh mai ang bho mah sck new gom sa bgc".split(),
+}
+_PADDLE_SPECIFIC_LANGUAGES = {"ch", "chinese_cht", "japan", "en", "korean", "th", "el", "te", "ta", "ka"}
 
 PADDLE_V6_DOCS_URL = "https://github.com/PaddlePaddle/PaddleOCR/blob/main/docs/version3.x/algorithm/PP-OCRv6/PP-OCRv6.en.md"
 PADDLE_PIPELINE_DOCS_URL = "https://paddlepaddle.github.io/PaddleOCR/main/en/version3.x/pipeline_usage/OCR.html"
@@ -168,6 +176,14 @@ PADDLE_OCR_MODEL_BY_ID: dict[str, PaddleModelSpec] = dict(_DEFAULT_PADDLE_BY_ID)
 _PADDLE_DET_RE = re.compile(r"^PP-OCRv(\d+)_([a-z0-9]+)_det$")
 _PADDLE_REC_RE = re.compile(r"^PP-OCRv(\d+)_([a-z0-9]+)_rec(?:_([a-z0-9_]+))?$")
 _PADDLE_LANG_REC_RE = re.compile(r"^([a-z_]+)_PP-OCRv(\d+)_([a-z0-9]+)_rec$")
+_PADDLE_V5_RECOGNIZERS = {
+    key: f"{key}_PP-OCRv5_mobile_rec"
+    for key in ("en", "latin", "eslav", "arabic", "cyrillic", "devanagari", "korean", "th", "el", "te", "ta")
+}
+_PADDLE_V3_RECOGNIZERS = {
+    key: f"{key}_PP-OCRv3_mobile_rec"
+    for key in ("en", "latin", "arabic", "cyrillic", "devanagari", "chinese_cht", "japan", "korean", "ka", "te", "ta")
+}
 DEFAULT_VERSION_CACHE_TTL_SECONDS = 24 * 60 * 60
 _TIER_SORT_ORDER = {"small": 0, "mobile": 0, "medium": 1, "server": 1, "tiny": 2}
 _PADDLE_MODELS_CACHE_LOCK = threading.Lock()
@@ -193,7 +209,9 @@ def parse_paddle_hf_models(repo_ids: Iterable[str]) -> list[PaddleModelSpec]:
             rec_by_key.setdefault((ver, tier), []).append((suffix, name))
         elif m_lang := _PADDLE_LANG_REC_RE.match(name):
             lang_key, ver = m_lang.group(1), int(m_lang.group(2))
-            lang_recs_by_ver.setdefault(ver, {})[lang_key] = name
+            recognizers = lang_recs_by_ver.setdefault(ver, {})
+            # Keep alternatives from different tiers independent of the Hub's result order.
+            recognizers[f"{lang_key}:{m_lang.group(3)}"] = name
 
     discovered: dict[str, PaddleModelSpec] = {}
     for (ver, tier), det_name in det_by_key.items():
@@ -207,11 +225,7 @@ def parse_paddle_hf_models(repo_ids: Iterable[str]) -> list[PaddleModelSpec]:
                 continue
             rec_candidates = [("", fallback_rec)]
 
-        discovered_lang_recs: dict[str, str] = {}
-        if ver == 4:
-            discovered_lang_recs.update(lang_recs_by_ver.get(3, {}))
-        discovered_lang_recs.update(lang_recs_by_ver.get(ver, {}))
-        lang_tuple = tuple(sorted(discovered_lang_recs.items()))
+        lang_tuple = tuple(sorted(lang_recs_by_ver.get(ver, {}).items()))
 
         for suffix, rec_name in rec_candidates:
             if ver == 5 and tier in {"mobile", "server"} and not suffix:
@@ -237,7 +251,7 @@ def parse_paddle_hf_models(repo_ids: Iterable[str]) -> list[PaddleModelSpec]:
                 docs_url=docs_url,
                 det_docs_url=f"{PADDLE_HF_MODEL_BASE_URL}{det_name}",
                 rec_docs_url=f"{PADDLE_HF_MODEL_BASE_URL}{rec_name}",
-                lang_rec_models=() if ver >= 6 else lang_tuple,
+                lang_rec_models=lang_tuple,
                 unified_multilingual=ver >= 6,
             )
 
@@ -429,7 +443,7 @@ def language_codes(engine: str) -> list[str]:
         if cached:
             return sorted(cached)
         return sorted(
-            {"ch", "chinese_cht", "japan", "en", "korean", "th", "el", "te", "ta"}.union(
+            _PADDLE_SPECIFIC_LANGUAGES.union(
                 *(set(codes) for codes in PADDLE_LANGUAGE_GROUPS.values())
             )
         )
@@ -439,53 +453,93 @@ def language_codes(engine: str) -> list[str]:
 def paddle_model_names(language: str, variant: str = "mobile", orientation: bool = False) -> dict[str, str]:
     """Choose explicit PaddleOCR model names for the selected profile so offline inference never downloads."""
     spec = paddle_model_spec(variant)
-    groups = paddle_language_groups()
-    group = next((key for key, codes in groups.items() if language in codes), language)
-    lang_map = dict(spec.lang_rec_models)
-
-    if spec.custom and spec.unified_multilingual:
-        recognition = spec.rec_model
-    elif spec.unified_multilingual:
-        if language in {"ch", "chinese_cht", "en"} or group == "latin":
-            recognition = spec.rec_model
-        elif language == "japan":
-            recognition = "PP-OCRv5_mobile_rec" if spec.tier == "tiny" else spec.rec_model
-        elif language in lang_map:
-            recognition = lang_map[language]
-        elif group in lang_map:
-            recognition = lang_map[group]
-        else:
-            recognition = f"{group}_PP-OCRv5_mobile_rec"
-    elif spec.version == 5:
-        if language in {"ch", "chinese_cht", "japan"}:
-            recognition = spec.rec_model
-        elif language == "en":
-            recognition = lang_map.get("en", "en_PP-OCRv5_mobile_rec")
-        else:
-            recognition = lang_map.get(group, f"{group}_PP-OCRv5_mobile_rec")
-    else:
-        if spec.id == "ppocrv4_server_doc" and language in {"ch", "en"}:
-            recognition = spec.rec_model
-        elif language == "ch":
-            recognition = spec.rec_model
-        elif language in lang_map:
-            recognition = lang_map[language]
-        elif group in lang_map:
-            recognition = lang_map[group]
-        elif language in {"chinese_cht", "japan"}:
-            recognition = "PP-OCRv5_server_rec" if "server" in spec.tier else "PP-OCRv5_mobile_rec"
-        else:
-            recognition = f"{group}_PP-OCRv5_mobile_rec"
-
-    models = {"text_detection": spec.det_model, "text_recognition": recognition}
+    recognition = paddle_recognition_models([language], spec).get(language)
+    if recognition is None:
+        raise ValueError(f"No PaddleOCR recognition model is available for '{language}'.")
+    models = {
+        "text_detection": spec.det_model,
+        "text_recognition": recognition,
+    }
     if orientation:
         models["textline_orientation"] = "PP-LCNet_x1_0_textline_ori"
     return models
 
 
-def resolve_neural_language(engine: str, selected: str, default: str, overrides: dict[str, str]) -> str | None:
+def paddle_recognition_models(languages: Iterable[str], spec: PaddleModelSpec) -> dict[str, str]:
+    """Resolve the selected profile first, then search published recognition checkpoints."""
+    groups = paddle_language_groups()
+    cached, _, _ = read_cached_paddle_models(max_age_seconds=None)
+    checkpoints = {*_PADDLE_V3_RECOGNIZERS.values(), *_PADDLE_V5_RECOGNIZERS.values()}
+    profiles = [*_OFFLINE_PADDLE_SEED, *cached, spec]
+    for profile in profiles:
+        if not profile.custom or profile == spec:
+            checkpoints.update(model for _, model in profile.lang_rec_models)
+    by_key: dict[str, list[tuple[int, str, str]]] = {}
+    for model in checkpoints:
+        if match := _PADDLE_LANG_REC_RE.fullmatch(model):
+            key, version, tier = match.groups()
+            by_key.setdefault(key, []).append((int(version), tier, model))
+
+    def resolve(language: str) -> str | None:
+        group = next((key for key, codes in groups.items() if language in codes), language)
+        if language in PADDLE_LANGUAGE_GROUPS["eslav"]:
+            group = "eslav"
+        elif language == "ku":
+            group = "latin"
+        if spec.custom and spec.unified_multilingual:
+            return spec.rec_model
+        if spec.unified_multilingual:
+            if language in {"ch", "chinese_cht", "en"} or (group == "latin" and language != "pi"):
+                return spec.rec_model
+            if language == "japan" and spec.tier != "tiny":
+                return spec.rec_model
+        elif language == "ch" or (spec.version == 5 and language in {"chinese_cht", "japan"}):
+            return spec.rec_model
+        elif spec.id == "ppocrv4_server_doc" and language == "en":
+            return spec.rec_model
+
+        keys = tuple(dict.fromkeys((language, group, "cyrillic") if group == "eslav" else (language, group)))
+        candidates = [
+            (version, tier, model, priority)
+            for priority, key in enumerate(keys)
+            for version, tier, model in by_key.get(key, ())
+        ]
+        if language in {"chinese_cht", "japan"}:
+            candidates.extend(
+                (5, profile.tier, profile.rec_model, 0)
+                for profile in _OFFLINE_PADDLE_SEED
+            )
+
+        def rank(candidate: tuple[int, str, str, int]) -> tuple[bool, int, bool, int, bool, str]:
+            version, tier, model, priority = candidate
+            # Prefer the selected generation and tier, then the nearest earlier generation.
+            return (
+                version > spec.version, abs(spec.version - version),
+                tier != spec.tier, priority, tier != "mobile", model,
+            )
+
+        if candidates:
+            return min(candidates, key=rank)[2]
+        return None
+
+    return {language: recognizer for language in languages if (recognizer := resolve(language)) is not None}
+
+
+def is_native_paddle_model(rec: str, spec: PaddleModelSpec) -> bool:
+    """Match the profile's recognizer or a language checkpoint from the same version and tier."""
+    if rec == spec.rec_model:
+        return True
+    if spec.custom or spec.unified_multilingual:
+        return False
+    return rec.endswith(f"_PP-OCRv{spec.version}_{spec.tier}_rec")
+
+
+def resolve_neural_language(
+    engine: str, selected: str, default: str, overrides: dict[str, str], *, supported: list[str] | None = None
+) -> str | None:
     """Resolve overrides before aliases, preserving script distinctions."""
-    supported = language_codes(engine)
+    if supported is None:
+        supported = language_codes(engine)
     override = overrides.get(selected) or overrides.get(selected.lower())
     if override:
         return override if override in supported else None
@@ -543,10 +597,10 @@ def _extract_string_collection(node: ast.AST) -> list[str]:
     return values
 
 
-def parse_easyocr_config_languages(source: str) -> list[str]:
-    """Parse ``*_lang_list`` definitions from EasyOCR upstream ``config.py`` safely via AST."""
+def parse_easyocr_language_groups(source: str) -> dict[str, list[str]]:
+    """Parse language groups from EasyOCR's upstream configuration."""
     tree = ast.parse(source)
-    codes: set[str] = set()
+    groups: dict[str, list[str]] = {}
     for node in tree.body:
         if not isinstance(node, ast.Assign):
             continue
@@ -556,8 +610,13 @@ def parse_easyocr_config_languages(source: str) -> list[str]:
                 and target.id.endswith("_lang_list")
                 and target.id != "all_lang_list"
             ):
-                codes.update(_extract_string_collection(node.value))
-    return sorted(codes)
+                groups[target.id.removesuffix("_lang_list")] = _extract_string_collection(node.value)
+    return groups
+
+
+def parse_easyocr_config_languages(source: str) -> list[str]:
+    """Return the language codes declared in EasyOCR's upstream configuration."""
+    return sorted({code for codes in parse_easyocr_language_groups(source).values() for code in codes})
 
 
 def parse_paddle_upstream_languages(
@@ -580,7 +639,7 @@ def parse_paddle_upstream_languages(
             }:
                 raw_sets[target.id] = _extract_string_collection(node.value)
 
-    specific_langs: set[str] = {"ch", "chinese_cht", "japan", "en", "korean", "th", "el", "te", "ta"}
+    specific_langs = _PADDLE_SPECIFIC_LANGUAGES.copy()
     if ocr_pipeline_source.strip():
         pipe_tree = ast.parse(ocr_pipeline_source)
         for pipe_node in ast.walk(pipe_tree):
@@ -592,13 +651,13 @@ def parse_paddle_upstream_languages(
                     if extracted:
                         specific_langs.update(extracted)
 
-    # Order groups so specific script families precede broader ones (eslav before cyrillic).
+    # Match PaddleOCR's precedence for languages in more than one group.
     raw_group_order = (
+        ("latin", raw_sets.get("LATIN_LANGS", [])),
         ("eslav", raw_sets.get("ESLAV_LANGS", [])),
         ("arabic", raw_sets.get("ARABIC_LANGS", [])),
         ("cyrillic", raw_sets.get("CYRILLIC_LANGS", [])),
         ("devanagari", raw_sets.get("DEVANAGARI_LANGS", [])),
-        ("latin", raw_sets.get("LATIN_LANGS", [])),
     )
     groups: dict[str, list[str]] = {}
     seen_grouped: set[str] = set()
@@ -770,6 +829,7 @@ class NeuralOCRConfig:
     orientation: bool = False
     timeout: int = 120
     runtime_directory: str = ""
+    allow_other_recognizers: bool = False
 
     @property
     def runtime_root(self) -> Path:
@@ -783,6 +843,43 @@ class NeuralOCRConfig:
 
         base = Path(self.model_directory).expanduser() if self.model_directory else default_model_base_directory()
         return base / engine_key(self.engine)
+
+    def supported_languages(self) -> list[str]:
+        if self.engine == "EasyOCR" and not self.allow_other_recognizers:
+            from screen_translate.core.ocr.model_catalog import easyocr_model_languages
+
+            return easyocr_model_languages(self.variant)
+        languages = language_codes(self.engine)
+        if self.engine == "PaddleOCR":
+            try:
+                spec = paddle_model_spec(self.variant)
+            except ValueError:
+                return []
+            return [
+                language for language, recognizer in paddle_recognition_models(languages, spec).items()
+                if self.allow_other_recognizers or is_native_paddle_model(recognizer, spec)
+            ]
+        return languages
+
+    def other_paddle_recognizer(self, language: str) -> str | None:
+        """Return the recognizer from another profile family, if required for this language."""
+        if self.engine != "PaddleOCR" or language not in language_codes(self.engine):
+            return None
+        try:
+            spec = paddle_model_spec(self.variant)
+        except ValueError:
+            return None
+        model = paddle_recognition_models([language], spec).get(language)
+        return model if model and not is_native_paddle_model(model, spec) else None
+
+    def alternate_recognizer(self, language: str) -> str | None:
+        if self.engine == "EasyOCR":
+            from screen_translate.core.ocr.model_catalog import easyocr_model_languages, easyocr_standard_recognizers
+
+            if language in language_codes(self.engine) and language not in easyocr_model_languages(self.variant):
+                return easyocr_standard_recognizers().get(language)
+            return None
+        return self.other_paddle_recognizer(language)
 
     def model_id(self, language: str) -> str:
         if language not in language_codes(self.engine):

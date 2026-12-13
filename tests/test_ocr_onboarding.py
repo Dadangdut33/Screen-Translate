@@ -313,6 +313,8 @@ def test_neural_setup_download_all_uninstall_and_folders(controller, app, monkey
 
     from screen_translate.ui.pages.settings import neural_ocr
 
+    controller.settings.set("easyocr_model_directory", str(tmp_path / "old-models"))
+    controller.settings.set("easyocr_runtime_directory", str(tmp_path / "old-runtimes"))
     make_ready(controller, "EasyOCR")
     controller.ocr.status["EasyOCR"]["runtime_exists"] = True
     box = Mock()
@@ -330,9 +332,11 @@ def test_neural_setup_download_all_uninstall_and_folders(controller, app, monkey
         assert page.language_table.maximumHeight() == 220
         assert page.language_table.rowCount() > 0
         page.language_search.setText("japanese")
+        page._refresh_language_table()
         assert page.language_table.rowCount() == 1
         assert page.language_table.item(0, 1).data(Qt.ItemDataRole.UserRole) == "ja"
         page.language_search.clear()
+        page._refresh_language_table()
         page.select_all_languages.click()
         assert page._checked_languages == {
             page.language_table.item(row, 1).data(Qt.ItemDataRole.UserRole)
