@@ -63,6 +63,7 @@ from screen_translate.ui.update_check import (
     releases_url,
     update_instructions,
 )
+from screen_translate.ui.wheel_focus import WheelFocusFilter
 from screen_translate.ui.widgets import (
     ChangelogDialog,
     UpdateAvailableDialog,
@@ -89,6 +90,7 @@ def main() -> None:
     args = parse_cli_args()
     # --- QApplication must be the first Qt object created ---
     app = QApplication(sys.argv)
+    app.installEventFilter(WheelFocusFilter(app))
     app.setApplicationName("screen-translate")
     app.setApplicationDisplayName("Screen Translate")
     app.setApplicationVersion(__version__)

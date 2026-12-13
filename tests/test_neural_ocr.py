@@ -11,6 +11,7 @@ import pytest
 from screen_translate.core.ocr import neural
 from screen_translate.core.ocr.base import OCRError
 from screen_translate.core.ocr.catalog import NeuralOCRConfig, resolve_neural_language
+from screen_translate.core.ocr.download_progress import DownloadProgress
 from screen_translate.core.ocr.process import ManagedProcess
 
 
@@ -72,6 +73,27 @@ def test_prepare_records_worker_result_without_scanning_files(config, monkeypatc
     backend.prepare("en", threading.Event(), lambda _message: None)
 
     assert json.loads(marker.read_text(encoding="utf-8")) == ["weight.pth"]
+
+
+def test_easyocr_prepare_reports_current_archive_progress(config, monkeypatch):
+    backend = neural.NeuralOCRBackend(config)
+    child = Mock()
+    child.process.poll.return_value = None
+    child.receive.return_value = iter([
+        "Progress: |████------| 40.0% Complete",
+        "Progress: |██████████| 100.0% Complete",
+        'SCREEN_TRANSLATE_OCR:{"ok": true, "files": ["weights/english_g2.pth"]}',
+    ])
+    backend._child = child
+    monkeypatch.setattr(backend, "_runtime_ready", lambda: True)
+    updates: list[DownloadProgress] = []
+    logs: list[str] = []
+
+    backend.prepare("en", threading.Event(), logs.append, report=updates.append)
+
+    assert [update.completed for update in updates] == [40, 100]
+    assert json.loads(child.send.call_args.args[0])["report_download"] is True
+    assert not any(message.startswith("Progress:") for message in logs)
 
 
 def test_inference_never_downloads_missing_models(config, monkeypatch):
@@ -1414,10 +1436,13 @@ def test_easyocr_language_table_and_resolution_follow_recognizer(app, monkeypatc
             return {table.item(row, 1).data(Qt.ItemDataRole.UserRole) for row in range(table.rowCount())}
 
         assert {"en", "fr", "ru"} <= visible_codes()
-        assert page.allow_other_recognizers.isHidden()
+        assert not page.allow_other_recognizers.isHidden()
+        assert not page.allow_other_recognizers.isEnabled()
+        assert "automatically" in page.model_languages_hint.text()
         page.model_selector.select_id("dbnet18_standard", emit=True)
         assert {"en", "fr", "ru"} <= visible_codes()
         page.model_selector.select_id("craft_english_g2", emit=True)
+        assert page.allow_other_recognizers.isEnabled()
         assert visible_codes() == {"en"} == set(ctrl.languages("EasyOCR"))
         with pytest.raises(ValueError, match="supported languages"):
             ctrl.download_languages("EasyOCR", ["ru"])

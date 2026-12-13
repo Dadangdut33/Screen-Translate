@@ -59,7 +59,7 @@ class EngineSession:
                 detect_network=detect_network,
                 recog_network=recog_network,
                 download_enabled=download,
-                verbose=False,
+                verbose=download and bool(request.get("report_download")),
             )
         elif config["engine"] == "PaddleOCR":
             os.environ["PADDLE_PDX_CACHE_HOME"] = str(root / "paddlex")
@@ -311,7 +311,8 @@ def main() -> None:
             result = {"ok": True, **session.run(request)}
         except Exception as exc:
             result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-        print(PROTOCOL_PREFIX + json.dumps(result, ensure_ascii=True), flush=True)
+        # EasyOCR's download progress ends without a newline.
+        print("\n" + PROTOCOL_PREFIX + json.dumps(result, ensure_ascii=True), flush=True)
 
 
 if __name__ == "__main__":

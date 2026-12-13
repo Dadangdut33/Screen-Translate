@@ -27,6 +27,7 @@ from .catalog import (
     write_cached_languages,
     write_cached_versions,
 )
+from .download_progress import DownloadProgress, DownloadReporter
 from .process import run_command
 
 Progress = Callable[[str], None]
@@ -285,6 +286,8 @@ def download_tessdata_language(
     cancel: threading.Event,
     progress: Progress,
     directory: Path | str | None = None,
+    *,
+    report: DownloadReporter | None = None,
 ) -> Path:
     """Download a single ``.traineddata`` file from ``tessdata_fast``."""
     code = language.strip()
@@ -308,6 +311,9 @@ def download_tessdata_language(
             total = int(response.headers.get("content-length") or 0)
             downloaded = 0
             last_report = 0.0
+            started = time.monotonic()
+            if report is not None:
+                report(DownloadProgress(f"Language pack '{code}'", 0, total))
             with temporary.open("wb") as output:
                 for chunk in response.iter_content(64 * 1024):
                     if cancel.is_set():
@@ -320,6 +326,9 @@ def download_tessdata_language(
                     output.write(chunk)
                     now = time.monotonic()
                     if now - last_report >= 0.3:
+                        if report is not None:
+                            speed = downloaded / max(now - started, 0.001)
+                            report(DownloadProgress(f"Language pack '{code}'", downloaded, total, speed_bps=speed))
                         if total > 0:
                             progress(
                                 f"Downloading '{code}' ({downloaded / 1_048_576:.1f} / {total / 1_048_576:.1f} MB)…"
@@ -340,6 +349,8 @@ def download_tessdata_language(
         raise OCRError(f"Could not download Tesseract language pack '{code}': {exc}") from None
 
     progress(f"Downloaded Tesseract language pack '{code}'.")
+    if report is not None:
+        report(DownloadProgress(f"Language pack '{code}'", downloaded, total))
     return destination
 
 
@@ -347,6 +358,8 @@ def download_all_tessdata_languages(
     cancel: threading.Event,
     progress: Progress,
     directory: Path | str | None = None,
+    *,
+    report: DownloadReporter | None = None,
 ) -> int:
     """Download all supported ``tessdata_fast`` language packs that are not yet cached."""
     target_dir = _resolve_tessdata_dir(directory)
@@ -360,7 +373,10 @@ def download_all_tessdata_languages(
         if code in existing:
             continue
         progress(f"[{idx}/{total}] Downloading Tesseract language pack '{code}'…")
-        download_tessdata_language(code, cancel, progress, target_dir)
+        if report is None:
+            download_tessdata_language(code, cancel, progress, target_dir)
+        else:
+            download_tessdata_language(code, cancel, progress, target_dir, report=report)
         downloaded += 1
     progress(f"Downloaded {downloaded} Tesseract language pack(s).")
     return downloaded

@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import QApplication
 from screen_translate.config import settings as settings_module
 from screen_translate.config.settings import SettingsManager
 from screen_translate.core.ocr.catalog import OCR_ENGINES, UNLIMITED_OCR_ENGINE
+from screen_translate.core.ocr.download_progress import DownloadProgress
 from screen_translate.core.ocr.unlimited_ocr import (
     UnlimitedOCRBackend,
     UnlimitedOCRConfig,
@@ -21,6 +22,28 @@ from screen_translate.core.ocr.unlimited_ocr import (
 from screen_translate.ui.controller import AppController
 from screen_translate.ui.ocr_controller import OCRController
 from screen_translate.ui.pages.settings.unlimited_ocr import UnlimitedOCRSettings
+
+
+def test_unlimited_model_download_reports_files_separately_from_logs(monkeypatch, tmp_path):
+    from screen_translate.core.ocr import unlimited_ocr
+
+    monkeypatch.setattr(unlimited_ocr, "_call_uocr_ready", lambda *_args: True)
+    monkeypatch.setattr(unlimited_ocr, "_call_uocr_dir", lambda *_args: tmp_path)
+    monkeypatch.setattr(unlimited_ocr, "unlimited_ocr_hf_cache_directory", lambda *_args: tmp_path / "hf")
+
+    def run(_command, _cancel, progress, **_kwargs):
+        progress("SCREEN_TRANSLATE_HF_FILES 0 4")
+        progress("SCREEN_TRANSLATE_HF_FILES 2 4")
+        progress("Model cached")
+
+    monkeypatch.setattr(unlimited_ocr, "run_command", run)
+    logs: list[str] = []
+    updates: list[DownloadProgress] = []
+    unlimited_ocr.download_unlimited_ocr_model("mock/ocr", threading.Event(), logs.append, report=updates.append)
+
+    assert updates == [DownloadProgress("mock/ocr", done, 4, "files") for done in (0, 2)]
+    assert "Model cached" in logs
+    assert not any(line.startswith("SCREEN_TRANSLATE_HF_FILES") for line in logs)
 
 
 def test_unlimited_ocr_config_validation_and_endpoint_normalization():

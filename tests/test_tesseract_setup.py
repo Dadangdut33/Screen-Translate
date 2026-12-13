@@ -35,6 +35,8 @@ def test_find_tesseract_executable_checks_custom_path_and_resets(monkeypatch, tm
 
 
 def test_download_and_delete_app_tessdata(monkeypatch, tmp_path):
+    from screen_translate.core.ocr.download_progress import DownloadProgress
+
     tess_dir = tmp_path / "tessdata"
     monkeypatch.setattr(tesseract_setup, "default_tessdata_directory", lambda: tess_dir)
 
@@ -57,10 +59,15 @@ def test_download_and_delete_app_tessdata(monkeypatch, tmp_path):
 
     monkeypatch.setattr(tesseract_setup.requests, "get", lambda *a, **kw: _FakeResponse())
     messages: list[str] = []
-    out = tesseract_setup.download_tessdata_language("jpn", threading.Event(), messages.append, tess_dir)
+    updates: list[DownloadProgress] = []
+    out = tesseract_setup.download_tessdata_language(
+        "jpn", threading.Event(), messages.append, tess_dir, report=updates.append
+    )
 
     assert out == tess_dir / "jpn.traineddata"
     assert out.read_bytes() == b"tessdata"
+    assert (updates[0].completed, updates[0].total) == (0, 8)
+    assert (updates[-1].completed, updates[-1].total) == (8, 8)
     assert tesseract_setup.has_app_tessdata_cache(tess_dir)
     assert tesseract_setup.installed_app_tessdata_languages(tess_dir) == ["jpn"]
 
@@ -244,7 +251,7 @@ def test_download_all_tessdata_languages_skips_existing_and_moves_safely(monkeyp
     (tess_dir / "eng.traineddata").write_bytes(b"eng")
     (tess_dir / "keep.txt").write_text("user file", encoding="utf-8")
 
-    monkeypatch.setattr(tesseract_setup, "TESSDATA_LANGUAGE_CODES", ("eng", "jpn", "fra"))
+    monkeypatch.setattr(tesseract_setup, "available_tessdata_languages", lambda: ["eng", "jpn", "fra"])
     downloaded: list[str] = []
 
     def fake_download(code, _c, _p, directory=None):

@@ -39,6 +39,7 @@ from screen_translate.ui.widgets import (
     OCRSetupFlowBanner,
     OCRSystemRequirementsCard,
 )
+from screen_translate.ui.widgets.ocr_download_progress import OCRDownloadProgressCard
 
 from .common import Debouncer, confirm_action
 
@@ -306,6 +307,8 @@ class UnlimitedOCRSettings(QWidget):
         activity_layout = QVBoxLayout(activity_group)
         self.progress = IndeterminateProgressBar(activity_group)
         activity_layout.addWidget(self.progress)
+        self.download_card = OCRDownloadProgressCard(UNLIMITED_OCR_ENGINE, self.service, activity_group)
+        activity_layout.addWidget(self.download_card)
         self.status = BodyLabel(activity_group)
         self.status.setWordWrap(True)
         activity_layout.addWidget(self.status)
@@ -631,7 +634,7 @@ class UnlimitedOCRSettings(QWidget):
         self.test_button.setEnabled(not busy and not self.service.unlimited_ocr_config().validation_error())
         self.refresh_button.setEnabled(not busy)
         self.cancel_button.setEnabled(busy)
-        self.progress.setVisible(busy)
+        self.progress.setVisible(busy and not self.download_card.is_active())
         other_notice = self.service.busy_notice_for(UNLIMITED_OCR_ENGINE)
         if other_notice:
             self.message.setText(other_notice)

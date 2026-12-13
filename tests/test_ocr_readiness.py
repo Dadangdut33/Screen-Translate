@@ -121,6 +121,19 @@ def test_tesseract_requires_language_packs(controller):
     assert "busy" in controller.capture_unavailable_reason("en")
 
 
+def test_tesseract_download_accepts_languages_from_the_refreshed_catalog(controller, monkeypatch):
+    from screen_translate.ui import ocr_controller
+
+    monkeypatch.setattr(ocr_controller, "available_tessdata_languages", lambda: ["new_pack"])
+    start = Mock(return_value=True)
+    monkeypatch.setattr(controller.ocr, "_start", start)
+
+    assert controller.ocr.download_languages("Tesseract", ["new_pack"])
+    with pytest.raises(ValueError, match="supported languages"):
+        controller.ocr.download_languages("Tesseract", ["not_in_catalog"])
+    assert start.call_count == 1
+
+
 def test_capture_entrypoints_are_blocked_without_ocr(controller):
     overlay = Mock()
     controller.snip_overlays = [overlay]
@@ -172,6 +185,44 @@ def test_setup_is_background_cancellable_and_never_reports_partial_readiness(con
     assert finished and "cancel" in finished[0][2].lower()
     assert not service.is_ready("EasyOCR")
     assert all(identity != main_thread for identity in worker_thread)
+
+
+def test_ocr_download_card_tracks_worker_progress_and_completion(controller, app):
+    from PyQt6.QtTest import QSignalSpy
+    from PyQt6.QtWidgets import QWidget
+
+    from screen_translate.core.ocr.download_progress import DownloadProgress
+    from screen_translate.ui.widgets.ocr_download_progress import OCRDownloadProgressCard
+
+    service = controller.ocr
+    service.refresh = Mock()
+    parent = QWidget()
+    card = OCRDownloadProgressCard("Tesseract", service, parent)
+    updates = QSignalSpy(service.download_progress)
+    finished = QSignalSpy(service.operation_finished)
+    release = threading.Event()
+
+    def work(_cancel, progress):
+        progress(DownloadProgress("Japanese language pack", 1_048_576, 2_097_152, speed_bps=1_048_576))
+        assert release.wait(3)
+
+    try:
+        parent.show()
+        assert service._start("Tesseract", "download", work)
+        assert card.indeterminate_bar.isVisible()
+        assert updates.wait(2000)
+        app.processEvents()
+        assert card.determinate_bar.isVisible()
+        assert card._badge_label.text() == "50%"
+        assert "1.0 MB/s" in card._metrics_label.text()
+
+        release.set()
+        assert finished.wait(2000)
+        assert card._badge_label.text() == "Complete"
+        assert card.determinate_bar.value() == 100
+    finally:
+        release.set()
+        parent.close()
 
 
 def test_stale_probe_cannot_restore_old_readiness(controller):

@@ -65,6 +65,7 @@ from screen_translate.ui.widgets import (
     make_row_widget,
     make_switch_setting_card,
 )
+from screen_translate.ui.widgets.ocr_download_progress import OCRDownloadProgressCard
 from screen_translate.ui.widgets.ocr_setup import tesseract_setup_text
 
 from .common import (
@@ -347,6 +348,8 @@ class TesseractSettings(QWidget):
         activity_layout = QVBoxLayout(activity_group)
         self.progress_bar = IndeterminateProgressBar(activity_group)
         activity_layout.addWidget(self.progress_bar)
+        self.download_card = OCRDownloadProgressCard("Tesseract", self.service, activity_group)
+        activity_layout.addWidget(self.download_card)
         self.status = QLabel("Checking Tesseract executable and language packs…", activity_group)
         self.status.setWordWrap(True)
         self.status.setObjectName("tesseract_status")
@@ -981,7 +984,7 @@ class TesseractSettings(QWidget):
         self.delete.setEnabled(not busy and bool(state and state.get("tessdata_exists", False)))
         self.refresh_button.setEnabled(not busy)
         self.cancel.setEnabled(busy)
-        self.progress_bar.setVisible(busy)
+        self.progress_bar.setVisible(busy and not self.download_card.is_active())
         other_notice = self.service.busy_notice_for("Tesseract")
         if other_notice:
             self.message.setText(other_notice)

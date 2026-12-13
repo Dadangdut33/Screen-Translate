@@ -46,6 +46,7 @@ from .catalog import (
     write_cached_paddle_models,
     write_cached_versions,
 )
+from .download_progress import DownloadProgress, DownloadReporter
 from .model_catalog import (
     OCRModelSpec,
     easyocr_model_names,
@@ -63,6 +64,7 @@ from .uv_runtime import (
 Progress = Callable[[str], None]
 logger = logging.getLogger(__name__)
 _PREFIX = "SCREEN_TRANSLATE_OCR:"
+_EASYOCR_ARCHIVE_PROGRESS = re.compile(r"^Progress:\s*\|[^|]*\|\s*(\d+(?:\.\d+)?)%")
 _STABLE_VERSION_RE = re.compile(r"^\d+(?:\.\d+)*$")
 _PYPI_PACKAGES = {"PaddleOCR": "paddleocr", "EasyOCR": "easyocr"}
 PADDLE_CUDA_INDEX_URL = "https://www.paddlepaddle.org.cn/packages/stable/cu126/"
@@ -842,6 +844,7 @@ class NeuralOCRBackend(OCRBackend):
         image: Image | None = None,
         *,
         block_grouping: str = "paragraph",
+        report: DownloadReporter | None = None,
     ) -> dict[str, Any]:
         if language not in self.config.supported_languages():
             raise OCRError(f"Language '{language}' is incompatible with the selected {self.name} model.")
@@ -867,7 +870,10 @@ class NeuralOCRBackend(OCRBackend):
         )
         if self.name == "EasyOCR" and self.config.allow_other_recognizers and self.config.alternate_recognizer(language):
             config["easyocr_models"]["recog_network"] = "standard"
-        request = {"operation": operation, "config": config}
+        request: dict[str, Any] = {"operation": operation, "config": config}
+        show_archive_progress = self.name == "EasyOCR" and operation == "prepare" and report is not None
+        if show_archive_progress:
+            request["report_download"] = True
         if image is not None:
             buffer = io.BytesIO()
             image.save(buffer, format="PNG")
@@ -901,9 +907,20 @@ class NeuralOCRBackend(OCRBackend):
         try:
             self._child.send(json.dumps(request))
             output_tail: list[str] = []
+            last_update = 0.0
+            last_percent = -1
             for line in self._child.receive(cancel, 900 if operation == "prepare" else self.config.timeout):
                 if not line.startswith(_PREFIX):
                     cleaned = line.strip()
+                    if show_archive_progress and report is not None and (archive := _EASYOCR_ARCHIVE_PROGRESS.match(cleaned)):
+                        percent = min(100, round(float(archive[1])))
+                        now = time.monotonic()
+                        if percent != last_percent and (
+                            now - last_update >= 0.3 or percent < last_percent or percent == 100
+                        ):
+                            report(DownloadProgress(f"Current model archive for '{language}'", percent, 100, "%"))
+                            last_update, last_percent = now, percent
+                        continue
                     if cleaned:
                         output_tail.append(cleaned)
                         if len(output_tail) > 8:
@@ -934,21 +951,25 @@ class NeuralOCRBackend(OCRBackend):
             self.close()
             raise
 
-    def _prepare_one(self, language: str, cancel: threading.Event, progress: Progress) -> None:
+    def _prepare_one(
+        self, language: str, cancel: threading.Event, progress: Progress, *, report: DownloadReporter | None = None
+    ) -> None:
         if language not in self.config.supported_languages():
             raise OCRError(f"Language '{language}' is incompatible with the selected {self.name} model.")
         marker = model_marker(self.config, language)
         marker.parent.mkdir(parents=True, exist_ok=True)
         (self.config.model_root / ".screen-translate-models").touch()
         marker.unlink(missing_ok=True)
-        result = self._request("prepare", language, cancel, progress)
+        result = self._request("prepare", language, cancel, progress, report=report)
         if cancel.is_set():
             raise OCRError("OCR operation cancelled.")
         temporary = marker.with_suffix(".tmp")
         temporary.write_text(json.dumps(result["files"]), encoding="utf-8")
         temporary.replace(marker)
 
-    def prepare(self, language: str, cancel: threading.Event, progress: Progress) -> None:
+    def prepare(
+        self, language: str, cancel: threading.Event, progress: Progress, *, report: DownloadReporter | None = None
+    ) -> None:
         """Download models and record the worker-reported files for later readiness checks."""
         with self._lock:
             if cancel.is_set():
@@ -956,9 +977,9 @@ class NeuralOCRBackend(OCRBackend):
             if self.name == "PaddleOCR" and model_ready(self.config, language):
                 return
             progress(f"Downloading {self.name} models for {language}…")
-            self._prepare_one(language, cancel, progress)
+            self._prepare_one(language, cancel, progress, report=report)
 
-    def prepare_all(self, cancel: threading.Event, progress: Progress) -> None:
+    def prepare_all(self, cancel: threading.Event, progress: Progress, *, report: DownloadReporter | None = None) -> None:
         """Download all supported language models that are not already ready."""
         with self._lock:
             languages = self.config.supported_languages()
@@ -968,6 +989,8 @@ class NeuralOCRBackend(OCRBackend):
                     raise OCRError("OCR operation cancelled.")
                 if model_ready(self.config, language):
                     continue
+                if report is not None and total > 1:
+                    report(DownloadProgress(f"Downloading models for '{language}'…", idx - 1, total, "languages"))
                 progress(f"[{idx}/{total}] Downloading {self.name} models for '{language}'…")
                 self._prepare_one(language, cancel, progress)
 

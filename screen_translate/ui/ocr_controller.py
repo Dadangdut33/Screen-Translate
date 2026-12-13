@@ -50,6 +50,7 @@ from screen_translate.core.ocr.catalog import (
     resolve_neural_language,
     resolve_ocr_variant_id,
 )
+from screen_translate.core.ocr.download_progress import DownloadProgress
 from screen_translate.core.ocr.language_compat import resolve_tesseract_language_code
 from screen_translate.core.ocr.model_catalog import (
     get_engine_models,
@@ -121,7 +122,7 @@ from screen_translate.core.translation.proxy import (
     resolve_proxy_for_target,
 )
 
-Progress = Callable[[str], None]
+Progress = Callable[[str | DownloadProgress], None]
 JobFunction = Callable[[threading.Event, Progress], Any]
 logger = logging.getLogger(__name__)
 
@@ -176,6 +177,7 @@ def _ocr_model_summary(
 class _Signals(QObject):
     finished = pyqtSignal(str, str, object, str)
     progress = pyqtSignal(str, str)
+    download_progress = pyqtSignal(str, object)
 
 
 class _Job(QRunnable):
@@ -192,7 +194,7 @@ class _Job(QRunnable):
         try:
             if self.cancel.is_set():
                 raise OCRError("OCR operation cancelled.")
-            result = self.fn(self.cancel, lambda message: self.signals.progress.emit(self.engine, message))
+            result = self.fn(self.cancel, self._report_progress)
         except Exception as exc:
             error = str(exc)
             if not isinstance(exc, OCRError):
@@ -212,11 +214,18 @@ class _Job(QRunnable):
         )
         self.signals.finished.emit(self.engine, self.action, result, error)
 
+    def _report_progress(self, update: str | DownloadProgress) -> None:
+        if isinstance(update, DownloadProgress):
+            self.signals.download_progress.emit(self.engine, update)
+        else:
+            self.signals.progress.emit(self.engine, update)
+
 
 class OCRController(QObject):
     changed = pyqtSignal()
     busy_changed = pyqtSignal(bool)
     progress = pyqtSignal(str, str)
+    download_progress = pyqtSignal(str, object)
     operation_finished = pyqtSignal(str, str, str)
     update_checked = pyqtSignal(str, object)
     versions_loaded = pyqtSignal(str, object)
@@ -693,6 +702,7 @@ class OCRController(QObject):
         job = _Job(engine, action, fn, self.cancel_event)
         job.signals.finished.connect(self._finished)
         job.signals.progress.connect(self.progress)
+        job.signals.download_progress.connect(self.download_progress)
         self._jobs[(engine, action)] = job
         if action in {"install", "uninstall", "download", "download_all", "download_selected", "delete", "delete_language", "test"}:
             self.status.pop(engine, None)
@@ -1379,6 +1389,7 @@ class OCRController(QObject):
                 progress,
                 custom_directory=uocr_runtime_dir,
                 device=uocr_device,
+                report=progress,
             ),
         )
 
@@ -1515,11 +1526,15 @@ class OCRController(QObject):
             return self._start(
                 engine,
                 "download",
-                lambda cancel, progress: download_tessdata_language(language, cancel, progress, tessdata_dir),
+                lambda cancel, progress: download_tessdata_language(
+                    language, cancel, progress, tessdata_dir, report=progress
+                ),
             )
         config = self.config(engine)
         return self._start(
-            engine, "download", lambda cancel, progress: self._neural(config).prepare(language, cancel, progress)
+            engine, "download", lambda cancel, progress: self._neural(config).prepare(
+                language, cancel, progress, report=progress
+            )
         )
 
     def download_all(self, engine: str) -> bool:
@@ -1529,21 +1544,20 @@ class OCRController(QObject):
             return self._start(
                 engine,
                 "download_all",
-                lambda cancel, progress: download_all_tessdata_languages(cancel, progress, tessdata_dir),
+                lambda cancel, progress: download_all_tessdata_languages(cancel, progress, tessdata_dir, report=progress),
             )
         config = self.config(engine)
         return self._start(
-            engine, "download_all", lambda cancel, progress: self._neural(config).prepare_all(cancel, progress)
+            engine, "download_all", lambda cancel, progress: self._neural(config).prepare_all(
+                cancel, progress, report=progress
+            )
         )
 
     def download_languages(self, engine: str, languages: list[str]) -> bool:
         """Download selected OCR language packs/models in one serial job."""
         config = self.config(engine) if engine in NEURAL_ENGINES else None
-        supported: set[str] | tuple[str, ...]
         if engine == "Tesseract":
-            from screen_translate.core.ocr.tesseract_setup import TESSDATA_LANGUAGE_CODES
-
-            supported = TESSDATA_LANGUAGE_CODES
+            supported = set(available_tessdata_languages())
         elif config is not None:
             supported = set(config.supported_languages())
         else:
@@ -1566,7 +1580,7 @@ class OCRController(QObject):
                     if cancel.is_set():
                         raise OCRError("OCR operation cancelled.")
                     progress(f"[{index}/{total}] Downloading Tesseract language pack '{language}'…")
-                    download_tessdata_language(language, cancel, progress, tessdata_dir)
+                    download_tessdata_language(language, cancel, progress, tessdata_dir, report=progress)
 
             return self._start(engine, "download_selected", prepare_tesseract)
         assert config is not None
@@ -1578,9 +1592,11 @@ class OCRController(QObject):
             for index, language in enumerate(selected, start=1):
                 if cancel.is_set():
                     raise OCRError("OCR operation cancelled.")
+                if total > 1:
+                    progress(DownloadProgress(f"Downloading models for '{language}'…", index - 1, total, "languages"))
                 progress(f"[{index}/{total}] Downloading {engine} models for '{language}'…")
                 try:
-                    backend.prepare(language, cancel, progress)
+                    backend.prepare(language, cancel, progress, report=progress if total == 1 else None)
                 except Exception as exc:
                     if cancel.is_set():
                         raise OCRError("OCR operation cancelled.") from None

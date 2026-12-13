@@ -445,17 +445,15 @@ def _format_transfer_metrics(downloaded: int, total: int, speed_bps: float) -> s
     return " · ".join(parts)
 
 
-class UpgradeProgressCard(CardWidget):
-    """Fluent card presenting live download telemetry, stage badge, and collapsible logs."""
+class DownloadProgressCard(CardWidget):
+    """Fluent progress, stage, and transfer metrics shared by downloads."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setObjectName("UpgradeProgressCard")
+        self.setObjectName(type(self).__name__)
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         self._state = "idle"
-        self._version = ""
-        self._detail_text = ""
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
@@ -470,7 +468,7 @@ class UpgradeProgressCard(CardWidget):
         self._icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         header.addWidget(self._icon_label)
 
-        self._title_label = StrongBodyLabel("Preparing upgrade…", self)
+        self._title_label = StrongBodyLabel("", self)
         self._title_label.setWordWrap(True)
         self._title_label.setMinimumWidth(0)
         header.addWidget(self._title_label, 1)
@@ -481,7 +479,6 @@ class UpgradeProgressCard(CardWidget):
         root.addLayout(header)
 
         self.determinate_bar = ProgressBar(self)
-        self.determinate_bar.setObjectName("UpgradeDeterminateBar")
         self.determinate_bar.setFixedHeight(6)
         self.determinate_bar.setRange(0, 100)
         self.determinate_bar.setValue(0)
@@ -489,7 +486,6 @@ class UpgradeProgressCard(CardWidget):
         root.addWidget(self.determinate_bar)
 
         self.indeterminate_bar = IndeterminateProgressBar(self, start=False)
-        self.indeterminate_bar.setObjectName("UpgradeIndeterminateBar")
         self.indeterminate_bar.setFixedHeight(4)
         root.addWidget(self.indeterminate_bar)
 
@@ -508,10 +504,6 @@ class UpgradeProgressCard(CardWidget):
         )
         meta_row.addWidget(self._metrics_label)
         root.addLayout(meta_row)
-
-        self.console = OCRSetupConsole("Upgrade details", self)
-        self.console.set_expanded(False)
-        root.addWidget(self.console)
 
         self._apply_theme()
         qconfig.themeChanged.connect(self._apply_theme)
@@ -542,7 +534,7 @@ class UpgradeProgressCard(CardWidget):
             icon_name = "mdi6.download-circle-outline"
 
         self.setStyleSheet(
-            f"CardWidget#UpgradeProgressCard {{ background-color: {card_bg}; "
+            f"CardWidget#{self.objectName()} {{ background-color: {card_bg}; "
             f"border: 1px solid {border_color}; border-radius: 10px; }}"
         )
         self._title_label.setStyleSheet(f"color: {text_fg}; background: transparent;")
@@ -565,21 +557,68 @@ class UpgradeProgressCard(CardWidget):
             self.indeterminate_bar.show()
             self.indeterminate_bar.start()
 
+    def begin(self, title: str, detail: str = "") -> None:
+        self._state = "active"
+        self._detail_label.setText(detail)
+        self.show_stage(title, "Starting")
+        self._apply_theme()
+
+    def show_stage(self, title: str, badge: str) -> None:
+        self._title_label.setText(title)
+        self._badge_label.setText(badge)
+        self._metrics_label.clear()
+        self._set_bar_mode(determinate=False)
+
+    def show_download(self, title: str, completed: int, total: int, speed_bps: float = 0, *, unit: str = "") -> None:
+        self._title_label.setText(title)
+        if total > 0:
+            pct = min(100, max(0, round(completed * 100 / total)))
+            self._badge_label.setText(f"{pct}%")
+            self._set_bar_mode(determinate=True, value=pct)
+        else:
+            self._badge_label.setText("Downloading")
+            self._set_bar_mode(determinate=False)
+        if unit == "%":
+            metrics = ""
+        elif unit:
+            metrics = f"{completed} / {total} {unit}"
+        else:
+            metrics = _format_transfer_metrics(completed, total, speed_bps)
+        self._metrics_label.setText(metrics)
+
+    def end(self, title: str, badge: str, message: str, *, success: bool, cancelled: bool = False) -> None:
+        self._state = "success" if success else "idle" if cancelled else "error"
+        self.indeterminate_bar.stop()
+        self.indeterminate_bar.hide()
+        if success:
+            self.determinate_bar.setValue(100)
+        self.determinate_bar.setVisible(success)
+        self._title_label.setText(title)
+        self._badge_label.setText(badge)
+        self._detail_label.setText(message)
+        self._metrics_label.clear()
+        self._apply_theme()
+
+
+class UpgradeProgressCard(DownloadProgressCard):
+    """Download progress and collapsible logs for app upgrades."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._version = ""
+        self.determinate_bar.setObjectName("UpgradeDeterminateBar")
+        self.indeterminate_bar.setObjectName("UpgradeIndeterminateBar")
+        self.console = OCRSetupConsole("Upgrade details", self)
+        self.console.set_expanded(False)
+        self.layout().addWidget(self.console)
+
     def start(self, version: str, detail: str = "") -> None:
         """Reset state and show active upgrade preparation for *version*."""
-        self._state = "active"
         self._version = str(version or "").strip()
-        self._detail_text = str(detail or "").strip()
-        self._title_label.setText(
-            f"Upgrading to {self._version}…" if self._version else "Upgrading Screen Translate…"
-        )
-        self._badge_label.setText("Starting")
-        self._detail_label.setText(self._detail_text or "Preparing upgrade…")
-        self._metrics_label.setText("")
+        title = f"Upgrading to {self._version}…" if self._version else "Upgrading Screen Translate…"
+        self.begin(title, detail.strip() or "Preparing upgrade…")
         self.console.clear()
         self.console.set_expanded(False)
-        self._set_bar_mode(determinate=False)
-        self._apply_theme()
 
     @pyqtSlot(str, int, int, float)
     def update_download(self, stage: str, downloaded: int, total: int, speed_bps: float) -> None:
@@ -589,32 +628,14 @@ class UpgradeProgressCard(CardWidget):
         norm = str(stage or "").strip().lower()
         if norm == "downloading":
             ver_suffix = f" ({self._version})" if self._version else ""
-            self._title_label.setText(f"Downloading update{ver_suffix}…")
-            if total > 0:
-                pct = min(100, max(0, round(downloaded * 100 / total)))
-                self._badge_label.setText(f"{pct}%")
-                self._set_bar_mode(determinate=True, value=pct)
-            else:
-                self._badge_label.setText("Downloading")
-                self._set_bar_mode(determinate=False)
-            self._metrics_label.setText(_format_transfer_metrics(downloaded, total, speed_bps))
+            self.show_download(f"Downloading update{ver_suffix}…", downloaded, total, speed_bps)
         elif norm == "extracting":
-            self._title_label.setText("Extracting release archive…")
-            self._badge_label.setText("Extracting")
-            self._set_bar_mode(determinate=False)
-            self._metrics_label.setText("")
+            self.show_stage("Extracting release archive…", "Extracting")
         elif norm == "staging":
-            self._title_label.setText("Launching updater and closing app…")
-            self._badge_label.setText("Applying")
-            self._set_bar_mode(determinate=False)
-            self._metrics_label.setText("")
+            self.show_stage("Launching updater and closing app…", "Applying")
         elif norm == "installing":
-            self._title_label.setText(
-                f"Installing {self._version}…" if self._version else "Installing update…"
-            )
-            self._badge_label.setText("Installing")
-            self._set_bar_mode(determinate=False)
-            self._metrics_label.setText("")
+            title = f"Installing {self._version}…" if self._version else "Installing update…"
+            self.show_stage(title, "Installing")
         if needs_theme:
             self._apply_theme()
 
@@ -627,25 +648,13 @@ class UpgradeProgressCard(CardWidget):
 
     def finish(self, ok: bool, message: str) -> None:
         """Mark the upgrade card as completed or failed and update visuals."""
-        self.indeterminate_bar.stop()
-        self.indeterminate_bar.hide()
         if ok:
-            self._state = "success"
-            self.determinate_bar.setValue(100)
-            self.determinate_bar.show()
-            self._title_label.setText("Update ready")
-            self._badge_label.setText("Complete")
-            self._detail_label.setText(message)
+            self.end("Update ready", "Complete", message, success=True)
             self.console.append_line(f"✓ {message}")
         else:
-            self._state = "error"
-            self.determinate_bar.hide()
-            self._title_label.setText("Upgrade failed")
-            self._badge_label.setText("Failed")
-            self._detail_label.setText(message)
+            self.end("Upgrade failed", "Failed", message, success=False)
             self.console.append_line(f"ERROR: {message}")
             self.console.set_expanded(True)
-        self._apply_theme()
 
     def __del__(self) -> None:
         try:

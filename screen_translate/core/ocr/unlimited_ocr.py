@@ -33,6 +33,7 @@ from PIL import Image
 
 from screen_translate.core.ocr.base import OCRError, OCRTextBlock
 from screen_translate.core.ocr.catalog import UNLIMITED_OCR_ENGINE, device_bucket, write_cached_versions
+from screen_translate.core.ocr.download_progress import DownloadProgress, DownloadReporter
 from screen_translate.core.ocr.model_catalog import (
     OCRModelSpec,
     unlimited_model_specs_from_ids,
@@ -516,6 +517,7 @@ def download_unlimited_ocr_model(
     *,
     custom_directory: str = "",
     device: str = "",
+    report: DownloadReporter | None = None,
 ) -> None:
     """Pre-download the Hugging Face model into the Unlimited OCR runtime cache."""
     root: Path | None = None
@@ -532,13 +534,31 @@ def download_unlimited_ocr_model(
     env = {**os.environ, "HF_HOME": str(hf_cache), "PYTHONUNBUFFERED": "1"}
     logger.info("Downloading Unlimited OCR model '%s' into %s", cleaned_model, hf_cache)
     progress(f"Downloading Hugging Face model '{cleaned_model}' into {hf_cache}…")
-    script = (
-        "import sys\n"
-        "from huggingface_hub import snapshot_download\n"
-        "path = snapshot_download(repo_id=sys.argv[1])\n"
-        "print(f'Model cached at: {path}', flush=True)\n"
-    )
-    run_command([str(py), "-c", script, cleaned_model], cancel, progress, env=env)
+    prefix = "SCREEN_TRANSLATE_HF_FILES "
+    script = f"""\
+import sys
+from huggingface_hub import snapshot_download
+from huggingface_hub.utils import tqdm
+
+class FileProgress(tqdm):
+    def display(self, *args, **kwargs):
+        if self.total:
+            print(f"{prefix}{{self.n}} {{self.total}}", flush=True)
+
+path = snapshot_download(repo_id=sys.argv[1], tqdm_class=FileProgress)
+print(f'Model cached at: {{path}}', flush=True)
+"""
+
+    def on_output(line: str) -> None:
+        if report is not None and line.startswith(prefix):
+            parts = line.removeprefix(prefix).split()
+            if len(parts) == 2 and all(value.isdecimal() for value in parts):
+                completed, total = map(int, parts)
+                report(DownloadProgress(cleaned_model, completed, total, "files"))
+                return
+        progress(line)
+
+    run_command([str(py), "-c", script, cleaned_model], cancel, on_output, env=env)
     progress(f"Model '{cleaned_model}' downloaded and ready.")
 
 

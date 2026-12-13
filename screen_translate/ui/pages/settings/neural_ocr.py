@@ -77,6 +77,7 @@ from screen_translate.ui.widgets import (
     OCRSystemRequirementsCard,
     load_qta_icon,
 )
+from screen_translate.ui.widgets.ocr_download_progress import OCRDownloadProgressCard
 
 from .common import Debouncer, confirm_reset_defaults
 
@@ -351,7 +352,6 @@ class NeuralOCRSettings(QWidget):
             "Keep this profile for text detection and use another recognition model for additional languages."
         )
         self.allow_other_recognizers.toggled.connect(self._save_recognizer_policy)
-        self.controls.append(self.allow_other_recognizers)
         form.addRow(self.allow_other_recognizers)
         search_layout.addWidget(self.select_all_languages)
         search_layout.addWidget(self.refresh_languages_button)
@@ -411,6 +411,8 @@ class NeuralOCRSettings(QWidget):
         activity_layout = QVBoxLayout(activity_group)
         self.progress_bar = IndeterminateProgressBar(activity_group)
         activity_layout.addWidget(self.progress_bar)
+        self.download_card = OCRDownloadProgressCard(engine, self.service, activity_group)
+        activity_layout.addWidget(self.download_card)
         self.status = QLabel("Checking OCR runtime and downloaded models…", activity_group)
         self.status.setWordWrap(True)
         self.status.setObjectName(f"{self.key}_status")
@@ -809,8 +811,7 @@ class NeuralOCRSettings(QWidget):
         all_codes = sorted(recognition, key=ocr_language_label)
         allow_others = self.allow_other_recognizers.isChecked()
         show_models = self.engine == "PaddleOCR" or any(code not in native_codes for code in all_codes)
-        self.allow_other_recognizers.setVisible(show_models)
-        self.model_languages_hint.setVisible(show_models)
+        self.allow_other_recognizers.setEnabled(show_models and not self.service.busy)
         self._checked_languages.difference_update(downloaded)
         self._checked_languages.intersection_update(all_codes if allow_others else native_codes)
 
@@ -840,6 +841,12 @@ class NeuralOCRSettings(QWidget):
             else:
                 hint = "Only this profile is enabled. Search for any language to see which model it needs."
             self.model_languages_hint.setText(hint)
+        else:
+            self.model_languages_hint.setText(
+                "Standard chooses a recognition model for each language automatically. "
+                "Select a profile with a specific recognition model to configure fallback. "
+                "Refresh the OCR model list if you only see Standard profiles."
+            )
         delete_icon = load_qta_icon("mdi6.delete-outline") if downloaded else None
         col_status = 3 if show_models else 2
         col_action = col_status + 1
@@ -1238,7 +1245,7 @@ class NeuralOCRSettings(QWidget):
         self.delete.setEnabled(not busy and bool(state.get("model_cache_exists", False)))
         self.refresh_button.setEnabled(not busy)
         self.cancel.setEnabled(busy)
-        self.progress_bar.setVisible(busy)
+        self.progress_bar.setVisible(busy and not self.download_card.is_active())
         other_notice = self.service.busy_notice_for(self.engine)
         if other_notice:
             self.message.setText(other_notice)
