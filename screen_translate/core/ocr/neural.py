@@ -9,11 +9,13 @@ import logging
 import os
 import re
 import shutil
+import stat
 import sys
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import asdict, replace
+from dataclasses import asdict
+from functools import cache
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
@@ -645,7 +647,24 @@ def _is_ignorable_manifest_path(relative: str) -> bool:
     return rel.suffix.lower() in {".lock", ".tmp", ".part"}
 
 
-def _marker_files_ready_at(root: Path, marker_path: Path, recognizer: str = "") -> bool:
+def _model_file_ready(root: Path, path: str) -> bool:
+    try:
+        resolved = (root / path).resolve()
+        if not resolved.is_relative_to(root):
+            return False
+        info = resolved.stat()
+        return stat.S_ISREG(info.st_mode) and info.st_size > 0
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def _marker_files_ready_at(
+    root: Path,
+    marker_path: Path,
+    recognizer: str = "",
+    *,
+    file_ready: Callable[[Path, str], bool] = _model_file_ready,
+) -> bool:
     try:
         paths = json.loads(marker_path.read_text(encoding="utf-8"))
         if not paths or not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
@@ -662,12 +681,7 @@ def _marker_files_ready_at(root: Path, marker_path: Path, recognizer: str = "") 
             }
             if saved_models and recognizer not in saved_models:
                 return False
-        return all(
-            (root / path).resolve().is_relative_to(root)
-            and (root / path).is_file()
-            and (root / path).stat().st_size > 0
-            for path in required_files
-        )
+        return all(file_ready(root, path) for path in required_files)
     except (OSError, ValueError, TypeError):
         return False
 
@@ -739,52 +753,47 @@ def installed_neural_variants(config: NeuralOCRConfig) -> dict[str, list[str]]:
     langs_set = set(langs)
     langs_by_len = sorted(langs, key=len, reverse=True)
     device_tok = config.device.replace(":", "_")
-    ori_tok = "rotated" if config.orientation else "plain"
+    if device_tok not in {"cpu", "cuda", "mps", "gpu_0"}:
+        return {}
+    orientation = "rotated" if config.orientation else "plain"
+    marker_suffix = f"-{orientation}-{device_tok}" if config.engine == "PaddleOCR" else f"-{device_tok}"
 
     variant_to_langs: dict[str, set[str]] = {}
     bare_easyocr_langs: set[str] = set()
     for marker_file in sorted(ready_dir.glob("*.json")):
         stem = marker_file.stem
-        if config.engine == "PaddleOCR":
-            suffix = f"-{ori_tok}-{device_tok}"
-            if not stem.endswith(suffix):
-                continue
-            head = stem[: -len(suffix)]
-            for lang in langs_by_len:
-                if head.startswith(f"{lang}-"):
-                    var = head[len(lang) + 1 :].strip()
-                    if var:
-                        variant_to_langs.setdefault(var, set()).add(lang)
-                        if var not in candidates:
-                            candidates.append(var)
-                    break
-        elif config.engine == "EasyOCR":
-            suffix = f"-{device_tok}"
-            if not stem.endswith(suffix):
-                continue
-            head = stem[: -len(suffix)]
-            if head in langs_set:
-                bare_easyocr_langs.add(head)
-                continue
-            for lang in langs_by_len:
-                if head.startswith(f"{lang}-"):
-                    var = head[len(lang) + 1 :].strip()
-                    if var:
-                        variant_to_langs.setdefault(var, set()).add(lang)
-                        if var not in candidates:
-                            candidates.append(var)
-                    break
+        if not stem.endswith(marker_suffix):
+            continue
+        head = stem[: -len(marker_suffix)]
+        if config.engine == "EasyOCR" and head in langs_set:
+            bare_easyocr_langs.add(head)
+            continue
+        for lang in langs_by_len:
+            if head.startswith(f"{lang}-"):
+                variant = head[len(lang) + 1 :].strip()
+                if variant:
+                    variant_to_langs.setdefault(variant, set()).add(lang)
+                    if variant not in candidates:
+                        candidates.append(variant)
+                break
 
     installed: dict[str, list[str]] = {}
     root = config.model_root.resolve()
+    file_ready = cache(_model_file_ready)
+
+    @cache
+    def marker_ready(marker: Path, recognizer: str = "") -> bool:
+        return _marker_files_ready_at(root, marker, recognizer, file_ready=file_ready)
+
     for variant in candidates:
-        if config.engine == "EasyOCR" and variant in {"", "mobile", "craft_standard"}:
+        uses_bare_markers = config.engine == "EasyOCR" and variant in {"", "mobile", "craft_standard"}
+        if uses_bare_markers:
             matched_langs = bare_easyocr_langs | variant_to_langs.get(variant, set())
         else:
             matched_langs = variant_to_langs.get(variant, set())
         if not matched_langs:
             continue
-        variant_cfg = replace(config, variant=variant)
+        variant_suffix = marker_suffix if uses_bare_markers else f"-{variant}{marker_suffix}"
         if config.engine == "PaddleOCR":
             try:
                 spec = paddle_model_spec(variant)
@@ -793,13 +802,13 @@ def installed_neural_variants(config: NeuralOCRConfig) -> dict[str, list[str]]:
             recognizers = paddle_recognition_models(langs, spec)
             ready_models = {
                 recognizers[lang] for lang in matched_langs
-                if lang in recognizers and _marker_files_ready_at(root, model_marker(variant_cfg, lang), recognizers[lang])
+                if lang in recognizers and marker_ready(ready_dir / f"{lang}{variant_suffix}.json", recognizers[lang])
             }
             ready_langs = [lang for lang, model in recognizers.items() if model in ready_models]
         else:
             ready_langs = [
                 lang for lang in langs
-                if lang in matched_langs and model_ready(variant_cfg, lang)
+                if lang in matched_langs and marker_ready(ready_dir / f"{lang}{variant_suffix}.json")
             ]
         if ready_langs:
             installed[variant] = ready_langs

@@ -13,10 +13,12 @@ import sys
 import threading
 import time
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from platformdirs import user_data_path
+
+from .catalog_cache import read_catalog
 
 LOCAL_OCR_ENGINES = ("Tesseract", "PaddleOCR", "EasyOCR")
 UNLIMITED_OCR_ENGINE = "Unlimited OCR"
@@ -275,31 +277,31 @@ def paddle_custom_models_path() -> Path:
     return default_ocr_directory() / "paddle_models_custom.json"
 
 
+def _parse_paddle_model_cache(payload: object, _engine: str) -> tuple[tuple[PaddleModelSpec, ...], float]:
+    if not isinstance(payload, dict):
+        return (), 0.0
+    raw_models = payload.get("models", [])
+    models = (
+        tuple(spec for item in raw_models if (spec := PaddleModelSpec.from_dict(item)) is not None)
+        if isinstance(raw_models, list)
+        else ()
+    )
+    fetched_at_raw = payload.get("fetched_at", 0.0)
+    fetched_at = float(fetched_at_raw) if isinstance(fetched_at_raw, (int, float)) else 0.0
+    return models, fetched_at
+
+
 def read_cached_paddle_models(
     *,
     max_age_seconds: float | None = DEFAULT_VERSION_CACHE_TTL_SECONDS,
 ) -> tuple[list[PaddleModelSpec], bool, float]:
     """Return ``(models, is_fresh, fetched_at)`` from the local PaddleOCR model cache."""
-    path = paddle_models_cache_path()
     with _PADDLE_MODELS_CACHE_LOCK:
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return [], False, 0.0
-    if not isinstance(payload, dict):
-        return [], False, 0.0
-    raw_models = payload.get("models", [])
-    models = (
-        [spec for item in raw_models if (spec := PaddleModelSpec.from_dict(item)) is not None]
-        if isinstance(raw_models, list)
-        else []
+        models, fetched_at = read_catalog(paddle_models_cache_path(), _parse_paddle_model_cache) or ((), 0.0)
+    is_fresh = bool(models) and fetched_at > 0.0 and (
+        max_age_seconds is None or (time.time() - fetched_at) < max_age_seconds
     )
-    fetched_at_raw = payload.get("fetched_at", 0.0)
-    fetched_at = float(fetched_at_raw) if isinstance(fetched_at_raw, (int, float)) else 0.0
-    if not models or fetched_at <= 0.0:
-        return models, False, fetched_at
-    is_fresh = max_age_seconds is None or (time.time() - fetched_at) < max_age_seconds
-    return models, is_fresh, fetched_at
+    return list(models), is_fresh, fetched_at
 
 
 def write_cached_paddle_models(models: list[PaddleModelSpec]) -> None:
@@ -316,41 +318,15 @@ def write_cached_paddle_models(models: list[PaddleModelSpec]) -> None:
         tmp.replace(path)
 
 
+def _parse_custom_paddle_models(payload: object, engine: str) -> tuple[PaddleModelSpec, ...]:
+    models, _ = _parse_paddle_model_cache(payload, engine)
+    return tuple(spec if spec.custom else replace(spec, custom=True) for spec in models)
+
+
 def read_custom_paddle_models() -> list[PaddleModelSpec]:
     """Load user-added custom PaddleOCR models from disk."""
-    path = paddle_custom_models_path()
     with _PADDLE_CUSTOM_MODELS_LOCK:
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return []
-    raw_models = payload.get("models", []) if isinstance(payload, dict) else []
-    if not isinstance(raw_models, list):
-        return []
-    result: list[PaddleModelSpec] = []
-    for item in raw_models:
-        spec = PaddleModelSpec.from_dict(item)
-        if spec is None:
-            continue
-        if not spec.custom:
-            spec = PaddleModelSpec(
-                id=spec.id,
-                label=spec.label,
-                family=spec.family,
-                version=spec.version,
-                tier=spec.tier,
-                summary=spec.summary,
-                det_model=spec.det_model,
-                rec_model=spec.rec_model,
-                docs_url=spec.docs_url,
-                det_docs_url=spec.det_docs_url,
-                rec_docs_url=spec.rec_docs_url,
-                lang_rec_models=spec.lang_rec_models,
-                unified_multilingual=spec.unified_multilingual,
-                custom=True,
-            )
-        result.append(spec)
-    return result
+        return list(read_catalog(paddle_custom_models_path(), _parse_custom_paddle_models) or ())
 
 
 def write_custom_paddle_models(models: list[PaddleModelSpec]) -> None:
@@ -417,12 +393,13 @@ def get_paddle_ocr_models() -> tuple[PaddleModelSpec, ...]:
 
 def paddle_model_spec(variant: str) -> PaddleModelSpec:
     """Return metadata and documentation links for a PaddleOCR model profile."""
-    for spec in get_paddle_ocr_models():
+    models = get_paddle_ocr_models()
+    for spec in models:
         if spec.id == variant:
             return spec
     fallback_spec = _DEFAULT_PADDLE_BY_ID.get(variant)
     if fallback_spec is None:
-        supported = ", ".join(s.id for s in get_paddle_ocr_models())
+        supported = ", ".join(s.id for s in models)
         raise ValueError(f"Unsupported PaddleOCR model '{variant}'. Choose one of: {supported}.")
     return fallback_spec
 
@@ -684,42 +661,45 @@ def languages_cache_path() -> Path:
     return default_ocr_directory() / "ocr_languages_cache.json"
 
 
+def _parse_language_cache(
+    payload: object, engine: str
+) -> tuple[tuple[str, ...], dict[str, tuple[str, ...]], float | None]:
+    entry = payload.get(engine) if isinstance(payload, dict) else None
+    if not isinstance(entry, dict):
+        return (), {}, None
+    raw_langs = entry.get("languages", [])
+    languages = (
+        tuple(v.strip() for v in raw_langs if isinstance(v, str) and v.strip())
+        if isinstance(raw_langs, list)
+        else ()
+    )
+    raw_groups = entry.get("groups", {})
+    groups: dict[str, tuple[str, ...]] = {}
+    if isinstance(raw_groups, dict):
+        for gk, gv in raw_groups.items():
+            if isinstance(gk, str) and isinstance(gv, list):
+                cleaned_gv = tuple(c.strip() for c in gv if isinstance(c, str) and c.strip())
+                if cleaned_gv:
+                    groups[gk] = cleaned_gv
+    fetched_at = entry.get("fetched_at")
+    return languages, groups, float(fetched_at) if isinstance(fetched_at, (int, float)) else None
+
+
 def read_cached_languages(
     engine: str,
     *,
     max_age_seconds: float | None = DEFAULT_VERSION_CACHE_TTL_SECONDS,
 ) -> tuple[list[str], dict[str, list[str]], bool]:
     """Return ``(languages, groups, is_fresh)`` from the local language catalog cache."""
-    path = languages_cache_path()
     with _LANGUAGES_CACHE_LOCK:
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return [], {}, False
-    if not isinstance(payload, dict):
+        snapshot = read_catalog(languages_cache_path(), _parse_language_cache, engine)
+    if snapshot is None:
         return [], {}, False
-    entry = payload.get(engine)
-    if not isinstance(entry, dict):
-        return [], {}, False
-    raw_langs = entry.get("languages", [])
-    languages = (
-        [str(v).strip() for v in raw_langs if isinstance(v, str) and v.strip()]
-        if isinstance(raw_langs, list)
-        else []
+    languages, groups, fetched_at = snapshot
+    is_fresh = bool(languages) and fetched_at is not None and (
+        max_age_seconds is None or (time.time() - fetched_at) < max_age_seconds
     )
-    raw_groups = entry.get("groups", {})
-    groups: dict[str, list[str]] = {}
-    if isinstance(raw_groups, dict):
-        for gk, gv in raw_groups.items():
-            if isinstance(gk, str) and isinstance(gv, list):
-                cleaned_gv = [str(c).strip() for c in gv if isinstance(c, str) and c.strip()]
-                if cleaned_gv:
-                    groups[gk] = cleaned_gv
-    fetched_at = entry.get("fetched_at")
-    if not isinstance(fetched_at, (int, float)):
-        return languages, groups, False
-    is_fresh = max_age_seconds is None or (time.time() - float(fetched_at)) < max_age_seconds
-    return languages, groups, bool(languages) and is_fresh
+    return list(languages), {key: list(codes) for key, codes in groups.items()}, is_fresh
 
 
 def write_cached_languages(

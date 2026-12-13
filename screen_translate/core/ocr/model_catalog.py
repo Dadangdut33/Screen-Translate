@@ -9,7 +9,7 @@ import re
 import threading
 import time
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -29,6 +29,7 @@ from screen_translate.core.ocr.catalog import (
     language_codes,
     read_cached_languages,
 )
+from screen_translate.core.ocr.catalog_cache import read_catalog
 
 EASYOCR_DOCS_URL = "https://www.jaided.ai/easyocr/modelhub/"
 EASYOCR_REPO_URL = "https://github.com/JaidedAI/EasyOCR"
@@ -285,41 +286,33 @@ def engine_custom_models_path() -> Path:
     return default_ocr_directory() / "ocr_models_custom.json"
 
 
+def _parse_engine_model_cache(payload: object, engine: str) -> tuple[tuple[OCRModelSpec, ...], float]:
+    entry = payload.get(engine) if isinstance(payload, dict) else None
+    if not isinstance(entry, dict):
+        return (), 0.0
+    raw_models = entry.get("models", [])
+    models = (
+        tuple(spec for item in raw_models if (spec := OCRModelSpec.from_dict(engine, item)) is not None)
+        if isinstance(raw_models, list)
+        else ()
+    )
+    fetched_at_raw = entry.get("fetched_at", 0.0)
+    fetched_at = float(fetched_at_raw) if isinstance(fetched_at_raw, (int, float)) else 0.0
+    return models, fetched_at
+
+
 def read_cached_engine_models(
     engine: str,
     *,
     max_age_seconds: float | None = DEFAULT_VERSION_CACHE_TTL_SECONDS,
 ) -> tuple[list[OCRModelSpec], bool, float]:
     """Return ``(models, is_fresh, fetched_at)`` from ``ocr_models_cache.json``."""
-    path = engine_models_cache_path()
     with _ENGINE_MODELS_CACHE_LOCK:
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return [], False, 0.0
-    if not isinstance(payload, dict):
-        return [], False, 0.0
-    entry = payload.get(engine)
-    if not isinstance(entry, dict):
-        return [], False, 0.0
-    raw_models = entry.get("models", [])
-    models = (
-        [spec for item in raw_models if (spec := OCRModelSpec.from_dict(engine, item)) is not None]
-        if isinstance(raw_models, list)
-        else []
+        models, fetched_at = read_catalog(engine_models_cache_path(), _parse_engine_model_cache, engine) or ((), 0.0)
+    is_fresh = bool(models) and fetched_at > 0.0 and (
+        max_age_seconds is None or (time.time() - fetched_at) < max_age_seconds
     )
-    fetched_at_raw = entry.get("fetched_at", 0.0)
-    fetched_at = float(fetched_at_raw) if isinstance(fetched_at_raw, (int, float)) else 0.0
-    if not models or fetched_at <= 0.0:
-        return models, False, fetched_at
-    is_fresh = max_age_seconds is None or (time.time() - fetched_at) < max_age_seconds
-    logger.debug(
-        "Read cached engine models: engine=%s count=%d fresh=%s",
-        engine,
-        len(models),
-        is_fresh,
-    )
-    return models, is_fresh, fetched_at
+    return list(models), is_fresh, fetched_at
 
 
 def write_cached_engine_models(engine: str, models: list[OCRModelSpec]) -> None:
@@ -344,39 +337,25 @@ def write_cached_engine_models(engine: str, models: list[OCRModelSpec]) -> None:
     logger.debug("Wrote cached engine models: engine=%s count=%d", engine, len(stored))
 
 
-def read_custom_engine_models(engine: str) -> list[OCRModelSpec]:
-    """Load user-added custom models for *engine* from ``ocr_models_custom.json``."""
-    path = engine_custom_models_path()
-    with _ENGINE_CUSTOM_MODELS_LOCK:
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return []
+def _parse_custom_engine_models(payload: object, engine: str) -> tuple[OCRModelSpec, ...]:
     raw_models = payload.get(engine, []) if isinstance(payload, dict) else []
     if not isinstance(raw_models, list):
-        return []
+        return ()
     result: list[OCRModelSpec] = []
     for item in raw_models:
         spec = OCRModelSpec.from_dict(engine, item)
         if spec is None:
             continue
         if not spec.custom or spec.engine != engine:
-            spec = OCRModelSpec(
-                engine=engine,
-                id=spec.id,
-                label=spec.label,
-                family=spec.family,
-                primary_model=spec.primary_model,
-                secondary_model=spec.secondary_model,
-                docs_url=spec.docs_url,
-                primary_url=spec.primary_url,
-                secondary_url=spec.secondary_url,
-                summary=spec.summary,
-                custom=True,
-                unified_multilingual=spec.unified_multilingual,
-            )
+            spec = replace(spec, engine=engine, custom=True)
         result.append(spec)
-    return result
+    return tuple(result)
+
+
+def read_custom_engine_models(engine: str) -> list[OCRModelSpec]:
+    """Load user-added custom models for *engine* from ``ocr_models_custom.json``."""
+    with _ENGINE_CUSTOM_MODELS_LOCK:
+        return list(read_catalog(engine_custom_models_path(), _parse_custom_engine_models, engine) or ())
 
 
 def write_custom_engine_models(engine: str, models: list[OCRModelSpec]) -> None:

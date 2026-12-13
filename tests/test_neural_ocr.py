@@ -872,6 +872,26 @@ class Pipeline:
     assert tesseract_setup.available_tessdata_languages() == ["eng", "new_tess"]
 
 
+def test_parsed_language_catalog_is_reused_and_refreshed(tmp_path, monkeypatch):
+    from screen_translate.core.ocr import catalog
+
+    monkeypatch.setattr(catalog, "default_ocr_directory", lambda: tmp_path)
+    parse = Mock(wraps=catalog._parse_language_cache)
+    monkeypatch.setattr(catalog, "_parse_language_cache", parse)
+    catalog.write_cached_languages("EasyOCR", ["en", "fr"], {"latin": ["fr"]})
+
+    languages, groups, fresh = catalog.read_cached_languages("EasyOCR")
+    assert fresh
+    languages.clear()
+    groups["latin"].clear()
+    assert catalog.read_cached_languages("EasyOCR", max_age_seconds=0) == (["en", "fr"], {"latin": ["fr"]}, False)
+    assert parse.call_count == 1
+
+    catalog.write_cached_languages("EasyOCR", ["en", "ja"])
+    assert catalog.read_cached_languages("EasyOCR") == (["en", "ja"], {}, True)
+    assert parse.call_count == 2
+
+
 def test_tesseract_dynamic_pycountry_alias_resolution():
     from screen_translate.core.ocr.language_compat import resolve_tesseract_language_code
 
@@ -1179,9 +1199,9 @@ def test_installed_neural_variants_only_probes_existing_markers(tmp_path, monkey
     calls: list[str] = []
     orig_check = neural._marker_files_ready_at
 
-    def spy_check(root, marker_path, recognizer=""):
+    def spy_check(root, marker_path, recognizer="", **kwargs):
         calls.append(marker_path.name)
-        return orig_check(root, marker_path, recognizer)
+        return orig_check(root, marker_path, recognizer, **kwargs)
 
     monkeypatch.setattr(neural, "_marker_files_ready_at", spy_check)
 
@@ -1200,6 +1220,24 @@ def test_installed_neural_variants_only_probes_existing_markers(tmp_path, monkey
     result = neural.installed_neural_variants(cfg)
     assert result == {"mobile": ["en"]}
     assert calls == [marker.name]
+
+
+def test_easyocr_inventory_checks_shared_weights_once_per_probe(config, monkeypatch):
+    weight = config.model_root / "shared.pth"
+    weight.parent.mkdir(parents=True)
+    weight.write_bytes(b"weights")
+    for language in ("en", "fr"):
+        marker = neural.model_marker(config, language)
+        marker.parent.mkdir(exist_ok=True)
+        marker.write_text('["shared.pth"]', encoding="utf-8")
+
+    check = Mock(wraps=neural._model_file_ready)
+    monkeypatch.setattr(neural, "_model_file_ready", check)
+    assert neural.installed_neural_variants(config)["craft_standard"] == ["en", "fr"]
+    check.assert_called_once()
+    weight.unlink()
+    assert neural.installed_neural_variants(config) == {}
+    assert check.call_count == 2
 
 
 def test_paddle_prepare_repairs_incomplete_russian_model(tmp_path, monkeypatch):
