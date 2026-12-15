@@ -153,6 +153,8 @@ Screen Translate is built around a few simple workflows depending on what you ar
 4. **Capture Window for Subtitles, Games, & Visual Novels (`shift+alt+c`)**
    - Press `shift+alt+c` (or click **Capture Window** in the tray / sidebar) to open a transparent capture frame. Drag and resize it over the dialogue box or subtitle area you want to watch.
    - Switch directly between **Lens** and **Capture** mode in the hover toolbar, press **Translate** for a one-shot capture, or toggle the **Live** icon to arm continuous **Live Monitoring** (which starts once you press **Translate**).
+   - To reuse this setup, hover over the Capture Window toolbar, open the bookmark icon (**Capture presets**), and choose **Save current capture setup…**. Give it a name such as `Game subtitles`. The preset saves the region, OCR model, translation provider and languages, and Lens or Capture output.
+   - Next time, choose **Capture presets → Game subtitles → Restore**, then press **Translate** when you are ready. You can also bind the preset in **Settings → Hotkeys** under **Capture Presets**. If the display layout changes, resize the capture region and update the preset from the same menu.
 
 5. **Quick Translate & Interactive Dictionary (`shift+alt+q`)**
    - Select text anywhere on your desktop and press `shift+alt+q` to open a compact floating translation box near your cursor.

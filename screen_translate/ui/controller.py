@@ -2743,6 +2743,7 @@ class AppController(QObject):
 
     def execute_task_binding(self, binding: dict[str, Any]) -> bool:
         """Execute a hotkey task binding with its custom workflow overrides."""
+        from screen_translate.config.capture_presets import CAPTURE_PRESET_ACTION, load_capture_presets
         from screen_translate.ui.hotkeys import (
             binding_task_settings,
             find_custom_action,
@@ -2752,6 +2753,11 @@ class AppController(QObject):
         action = str(binding.get("action", "snip")).strip()
         task_settings = binding_task_settings(binding)
         logger.info("Executing task binding: action=%s", action)
+
+        if action.startswith(CAPTURE_PRESET_ACTION):
+            ident = action.removeprefix(CAPTURE_PRESET_ACTION)
+            preset = next((p for p in load_capture_presets(self.settings) if p.id == ident), None)
+            return bool(preset and self.capture_window is not None and self.capture_window.apply_capture_preset(preset))
 
         if is_custom_action_id(action):
             custom = find_custom_action(self.settings, action)

@@ -533,6 +533,7 @@ DEFAULTS: dict[str, Any] = {
     # Capture window geometry (stored as x,y,w,h string)
     "capture_window_geometry": "",
     "capture_region_geometry": "",
+    "capture_presets": [],
     # Query/result window geometries
     "ex_qw_geometry": "",
     "ex_resw_geometry": "",

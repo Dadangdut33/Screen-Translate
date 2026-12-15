@@ -7,6 +7,7 @@ import logging
 import os
 import sys
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from PyQt6.QtCore import (
@@ -35,6 +36,7 @@ from PyQt6.QtGui import (
     QPainter,
     QPen,
     QPixmap,
+    QRegion,
     QShowEvent,
 )
 from PyQt6.QtWidgets import (
@@ -42,8 +44,10 @@ from PyQt6.QtWidgets import (
     QColorDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMenu,
+    QMessageBox,
     QSizeGrip,
     QVBoxLayout,
     QWidget,
@@ -65,6 +69,12 @@ from qfluentwidgets import (
     themeColor,
 )
 
+from screen_translate.config.capture_presets import (
+    CapturePreset,
+    load_capture_presets,
+    new_preset_id,
+    save_capture_presets,
+)
 from screen_translate.core.ocr_images import new_ocr_run_id
 from screen_translate.ui.screen_capture import (
     capture_rect_image,
@@ -452,6 +462,13 @@ class CaptureWindow(QWidget):
 
         # QTranslate-style utility buttons on the right
         top_row.addWidget(self._btn_live)
+
+        self._btn_presets = TransparentToolButton(load_qta_icon("mdi6.bookmark-multiple-outline"), self._controls_bar)
+        self._btn_presets.setFixedSize(28, 28)
+        self._btn_presets.setAccessibleName("Capture presets")
+        self._btn_presets.setToolTip("Capture presets\nSave or restore a region, languages, and translation setup.")
+        self._btn_presets.clicked.connect(self._show_presets_menu)
+        top_row.addWidget(self._btn_presets)
 
         self._btn_dict_mode = ToggleToolButton(self._controls_bar)
         self._btn_dict_mode.setFixedSize(28, 28)
@@ -1775,9 +1792,107 @@ class CaptureWindow(QWidget):
                 act.setCheckable(True)
                 act.setChecked(abs(cur_pct - pct) <= 3)
 
+    def _show_presets_menu(self) -> None:
+        menu = QMenu(self)
+        self._populate_presets_menu(menu)
+        menu.exec(self._btn_presets.mapToGlobal(QPoint(0, self._btn_presets.height())))
+
+    def _populate_presets_menu(self, menu: QMenu) -> None:
+        menu.addAction("Save current capture setup…", lambda: self._save_capture_preset())
+        presets = load_capture_presets(self.controller.settings)
+        if presets:
+            menu.addSeparator()
+        for preset in presets:
+            entry = menu.addMenu(preset.name)
+            entry.addAction("Restore", lambda _checked=False, p=preset: self.apply_capture_preset(p))
+            entry.addAction("Update from current setup", lambda _checked=False, p=preset: self._save_capture_preset(p))
+            entry.addAction("Rename…", lambda _checked=False, p=preset: self._rename_capture_preset(p))
+            entry.addAction("Delete…", lambda _checked=False, p=preset: self._delete_capture_preset(p))
+
+    def _preset_name(self, current: CapturePreset | None = None) -> str:
+        text, ok = QInputDialog.getText(self, "Capture preset", "Preset name", text=current.name if current else "")
+        name = text.strip()
+        if not ok or not name:
+            return ""
+        presets = load_capture_presets(self.controller.settings)
+        if any(p.name.casefold() == name.casefold() and (current is None or p.id != current.id) for p in presets):
+            QMessageBox.warning(self, "Preset name is in use", "Choose a different name.")
+            return ""
+        return name
+
+    def _save_capture_preset(self, current: CapturePreset | None = None) -> None:
+        settings = self.controller.settings
+        mode = str(settings.get("capture_mode", "Floating Window"))
+        region = self.controller.get_capture_region() if mode == "Virtual Overlay" else self.geometry()
+        if region is None or region.isEmpty():
+            QMessageBox.information(self, "Select a capture region", "Select a region before saving a preset.")
+            return
+        name = current.name if current else self._preset_name()
+        if not name:
+            return
+        preset = CapturePreset(
+            current.id if current else new_preset_id(), name, region.getRect(), mode,
+            self.controller.active_ocr_backend_name(), self.controller.active_backend_name(),
+            str(settings.get("sourceLang", "auto")), str(settings.get("targetLang", "en")), self.live_output_mode(),
+        )
+        presets = load_capture_presets(settings)
+        if current is None:
+            presets.append(preset)
+        else:
+            presets = [preset if p.id == preset.id else p for p in presets]
+        save_capture_presets(settings, presets)
+
+    def _rename_capture_preset(self, preset: CapturePreset) -> None:
+        if name := self._preset_name(preset):
+            settings = self.controller.settings
+            save_capture_presets(settings, [replace(p, name=name) if p.id == preset.id else p for p in load_capture_presets(settings)])
+
+    def _delete_capture_preset(self, preset: CapturePreset) -> None:
+        if QMessageBox.question(self, "Delete capture preset?", f"Delete {preset.name}?") == QMessageBox.StandardButton.Yes:
+            settings = self.controller.settings
+            save_capture_presets(settings, [p for p in load_capture_presets(settings) if p.id != preset.id])
+
+    def apply_capture_preset(self, preset: CapturePreset) -> bool:
+        controller = self.controller
+        if controller.ocr.busy:
+            return False
+        rect = QRect(*preset.region)
+        screens = QRegion()
+        for screen in QApplication.screens():
+            screens |= QRegion(screen.geometry())
+        if not QRegion(rect).subtracted(screens).isEmpty():
+            QMessageBox.warning(self, "Capture region is unavailable", "The saved region is outside the current displays.")
+            return False
+        if not controller.ocr.is_ready(preset.ocr) or preset.provider not in controller.available_backend_names():
+            QMessageBox.warning(self, "Capture preset is unavailable", "Set up the saved OCR model and translation provider first.")
+            return False
+        self.set_live_monitoring(False)
+        self._live_armed = False
+        self.clear_lens_result()
+        settings = controller.settings
+        settings.set("sourceLang", preset.source)
+        settings.set("targetLang", preset.target)
+        controller.set_active_backend(preset.provider)
+        controller.set_active_ocr_backend(preset.ocr)
+        mode = "Virtual Overlay" if self._is_wayland else preset.mode
+        settings.set("capture_mode", mode)
+        if mode == "Virtual Overlay":
+            controller.set_capture_region(rect)
+        else:
+            self.setGeometry(rect)
+        self.set_live_output_mode(preset.output)
+        if controller.main_window is not None:
+            controller.main_window._restore_state()
+        self.refresh_appearance()
+        self.show()
+        self.raise_()
+        return True
+
     def _build_context_menu(self) -> QMenu:
         """Build the full right-click popup menu matching Query/Result windows."""
         menu = QMenu(self)
+        if presets_menu := menu.addMenu("Capture presets"):
+            self._populate_presets_menu(presets_menu)
         reason = self.controller.capture_unavailable_reason()
 
         if (

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal, pyqtSlot
 
+from screen_translate.config.capture_presets import CAPTURE_PRESET_ACTION, load_capture_presets
 from screen_translate.config.settings import DEFAULTS
 
 if TYPE_CHECKING:
@@ -164,7 +165,14 @@ def find_custom_action(settings: Any, action_id: str) -> dict[str, Any] | None:
 
 
 def action_label(action_id: str, settings: Any = None) -> str:
-    """Return a human-readable label for a built-in or custom action ID."""
+    """Return a human-readable label for an action ID."""
+    if action_id.startswith(CAPTURE_PRESET_ACTION):
+        ident = action_id.removeprefix(CAPTURE_PRESET_ACTION)
+        if settings is not None:
+            for preset in load_capture_presets(settings):
+                if preset.id == ident:
+                    return f"Restore capture preset: {preset.name}"
+        return "Unavailable capture preset"
     if is_custom_action_id(action_id):
         custom = find_custom_action(settings, action_id)
         if custom is not None:
@@ -216,7 +224,18 @@ def populate_grouped_hotkey_action_combo(
             else:
                 combo.addItem(custom["name"], userData=custom["id"])
 
+    presets = load_capture_presets(settings)
+    if presets:
+        combo.addItem("— Capture Presets —", userData=None)
+        if hasattr(combo, "items") and combo.items:
+            combo.items[-1].isEnabled = False
+        for preset in presets:
+            combo.addItem(preset.name, userData=f"{CAPTURE_PRESET_ACTION}{preset.id}")
+
     idx = combo.findData(selected_action)
+    if idx < 0 and selected_action.startswith(CAPTURE_PRESET_ACTION):
+        combo.addItem("Unavailable capture preset", userData=selected_action)
+        idx = combo.count() - 1
     if idx < 0:
         # Select the first enabled item
         for i, item in enumerate(getattr(combo, "items", [])):
@@ -653,7 +672,7 @@ def default_hotkey_bindings() -> list[dict[str, Any]]:
 def normalize_binding(entry: dict[str, Any]) -> dict[str, Any] | None:
     """Validate and normalize a single hotkey binding dictionary."""
     action = str(entry.get("action", "")).strip()
-    if action not in HOTKEY_ACTION_LABELS and not is_custom_action_id(action):
+    if action not in HOTKEY_ACTION_LABELS and not is_custom_action_id(action) and not action.startswith(CAPTURE_PRESET_ACTION):
         return None
     shortcut = str(entry.get("shortcut", "")).strip().lower()
     try:
