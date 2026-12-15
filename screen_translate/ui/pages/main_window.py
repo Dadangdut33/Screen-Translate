@@ -499,8 +499,9 @@ class MainWindow(FluentWindow):
         self._tools_page = self._wrap_scroll_page(ToolsPage(self))
         self._tools_page.setObjectName("tools")
 
-        self._add_sub_interface(self._workspace_page, FIF.EDIT, "Translate")
-        self._add_sub_interface(self._tools_page, FIF.APPLICATION, "Tools")
+        self.navigationInterface.addItemHeader("Pages", NavigationItemPosition.SCROLL)
+        self._add_sub_interface(self._workspace_page, FIF.EDIT, "Translate", position=NavigationItemPosition.SCROLL)
+        self._add_sub_interface(self._tools_page, FIF.APPLICATION, "Tools", position=NavigationItemPosition.SCROLL)
 
         self.switchTo(self._workspace_page)
         self.navigationInterface.setCurrentItem("translate")
@@ -708,8 +709,9 @@ class MainWindow(FluentWindow):
         return page
 
     def _add_navigation_items(self) -> None:
-        """Populate the left Fluent navigation bar."""
-        self.navigationInterface.addSeparator()
+        """Add one-shot capture actions after the pages in the scrollable sidebar."""
+        self.navigationInterface.addSeparator(NavigationItemPosition.SCROLL)
+        self.navigationInterface.addItemHeader("Capture actions", NavigationItemPosition.SCROLL)
 
         for route_key, icon, text, slot in [
             ("capture_window", FIF.CAMERA, "Capture Window", self._open_capture_window),
@@ -747,21 +749,21 @@ class MainWindow(FluentWindow):
     ) -> None:
         """Embed auxiliary windows into the main stacked area."""
         self._history_page = self._embed_page_widget(
-            history_page, "history", FIF.HISTORY, "History", NavigationItemPosition.TOP
+            history_page, "history", FIF.HISTORY, "History", NavigationItemPosition.SCROLL
         )
         self._ocr_images_page = self._embed_page_widget(
             ocr_images_page,
             "ocr_images",
             FIF.PHOTO,
             "OCR Images",
-            NavigationItemPosition.TOP,
+            NavigationItemPosition.SCROLL,
         )
         self._log_page = self._embed_page_widget(
             log_page,
             "log",
             load_qta_icon("mdi6.console"),
             "Log",
-            NavigationItemPosition.TOP,
+            NavigationItemPosition.SCROLL,
         )
         self._about_page = self._embed_page_widget(
             about_page, "about", FIF.INFO, "About", NavigationItemPosition.BOTTOM

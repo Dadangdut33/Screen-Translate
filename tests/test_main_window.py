@@ -13,6 +13,37 @@ from qfluentwidgets import FluentWindow, Theme, setTheme
 from screen_translate.ui.pages.main_window import MainWindow
 
 
+def test_sidebar_places_pages_above_capture_actions(app, monkeypatch):
+    from PyQt6.QtWidgets import QWidget
+    from qfluentwidgets.components.navigation.navigation_widget import NavigationItemHeader, NavigationSeparator
+
+    settings = Mock()
+    settings.get.side_effect = lambda _key, default=None: default
+    for name in ("_build_tray", "_connect_signals", "_restore_state", "refresh_ocr_compatibility_state"):
+        monkeypatch.setattr(MainWindow, name, lambda self: None)
+    window = MainWindow(Mock(settings=settings))
+    try:
+        window.register_internal_pages(QWidget(), QWidget(), QWidget(), QWidget())
+        layout = window.navigationInterface.panel.scrollLayout
+        items = [layout.itemAt(i).widget() for i in range(layout.count())]
+        labels = [
+            item.text() if isinstance(item, NavigationItemHeader)
+            else "Divider" if isinstance(item, NavigationSeparator)
+            else item.property("routeKey") if item is not None else None
+            for item in items
+        ]
+        assert labels == [
+            "Pages", "translate", "tools", "history", "ocr_images", "log",
+            "Divider", "Capture actions", "capture_window", "snip", "snip_lens",
+        ]
+        assert window.navigationInterface.panel.bottomLayout.indexOf(window.navigationInterface.widget("settings_launch")) >= 0
+    finally:
+        window._is_quitting = True
+        window.close()
+        window.deleteLater()
+        app.processEvents()
+
+
 @pytest.mark.parametrize("saved_size", ["", "1100,700"])
 def test_resize_during_construction_preserves_settings(app, monkeypatch, saved_size):
     setTheme(Theme.DARK, save=False)
