@@ -554,6 +554,13 @@ class DictionaryPopup(QWidget):
         self._build_ui()
         self._apply_theme_styles()
         qconfig.themeChanged.connect(self._apply_theme_styles)
+        self.destroyed.connect(self._disconnect_theme)
+
+    def _disconnect_theme(self) -> None:
+        try:
+            qconfig.themeChanged.disconnect(self._apply_theme_styles)
+        except (RuntimeError, TypeError):
+            pass
 
     # ------------------------------------------------------------------
     # UI Construction

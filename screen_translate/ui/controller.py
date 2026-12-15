@@ -238,13 +238,17 @@ def translate_blocks_with_backend(
     """Translate *blocks* in one batched request when delimiter alignment holds, else per-block."""
     if not blocks:
         return []
+
+    def translate(text: str) -> str:
+        return str(backend.translate(text, source_lang, target_lang)).strip()
+
     if len(blocks) == 1:
-        return [str(backend.translate(blocks[0].text, source_lang, target_lang)).strip()]
+        return [translate(blocks[0].text)]
 
     marker = "[[ST_BLK]]"
     joined = f"\n{marker}\n".join(b.text for b in blocks)
     try:
-        batched = str(backend.translate(joined, source_lang, target_lang))
+        batched = translate(joined)
         parts = [part.strip() for part in batched.split(marker)]
         if len(parts) == len(blocks) and all(parts):
             logger.debug("Lens blocks translated in 1 batched request (blocks=%d)", len(blocks))
@@ -257,7 +261,7 @@ def translate_blocks_with_backend(
     except Exception as exc:
         logger.debug("Lens batched translation failed (%s); falling back to per-block translation", exc)
 
-    return [str(backend.translate(b.text, source_lang, target_lang)).strip() for b in blocks]
+    return [translate(b.text) for b in blocks]
 
 
 class _TranslationWorker(QRunnable):
@@ -299,9 +303,7 @@ class _TranslationWorker(QRunnable):
             len(self.text),
         )
         try:
-            result = self.backend.translate(
-                self.text, self.source_lang, self.target_lang
-            )
+            result = self.backend.translate(self.text, self.source_lang, self.target_lang)
             logger.info(
                 "Translation completed: backend=%s languages=%s->%s input_chars=%d output_chars=%d elapsed=%.0fms",
                 desc,
@@ -2420,6 +2422,20 @@ class AppController(QObject):
 
             self.dictionary_popup = DictionaryPopup(self)
         return self.dictionary_popup
+
+    def warmup_dictionary(self) -> None:
+        """Preload dictionary tokenizers off-thread and warm the DictionaryPopup widget."""
+        from screen_translate.core.dictionary import warmup_dictionary_tokenizers
+
+        class _WarmupJob(QRunnable):
+            def run(self) -> None:
+                try:
+                    warmup_dictionary_tokenizers()
+                except Exception:
+                    logger.debug("Dictionary tokenizer warmup failed", exc_info=True)
+
+        self._pool.start(_WarmupJob())
+        QTimer.singleShot(120, self._ensure_dictionary_popup)
 
     def dictionary_hover_mode(self) -> bool:
         """Return whether hover-underline single-click dictionary mode is enabled."""

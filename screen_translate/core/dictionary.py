@@ -114,17 +114,19 @@ def _get_janome_tokenizer() -> Any:
     global _JANOME_TOKENIZER, _JANOME_FAILED
     if _JANOME_TOKENIZER is not None or _JANOME_FAILED:
         return _JANOME_TOKENIZER
-    with _TOKENIZER_LOCK:
-        if _JANOME_TOKENIZER is not None or _JANOME_FAILED:
-            return _JANOME_TOKENIZER
-        try:
-            from janome.tokenizer import Tokenizer
+    try:
+        from janome.tokenizer import Tokenizer
 
-            _JANOME_TOKENIZER = Tokenizer()
-        except Exception:
+        instance = Tokenizer()
+    except Exception:
+        with _TOKENIZER_LOCK:
             _JANOME_FAILED = True
-            logger.debug("Janome tokenizer unavailable", exc_info=True)
-    return _JANOME_TOKENIZER
+        logger.debug("Janome tokenizer unavailable", exc_info=True)
+        return None
+    with _TOKENIZER_LOCK:
+        if _JANOME_TOKENIZER is None:
+            _JANOME_TOKENIZER = instance
+        return _JANOME_TOKENIZER
 
 
 def _get_budoux_parser(kind: str) -> Any:
@@ -135,18 +137,35 @@ def _get_budoux_parser(kind: str) -> Any:
         return _BUDOUX_ZH
     if kind == "th" and _BUDOUX_TH is not None:
         return _BUDOUX_TH
-    with _TOKENIZER_LOCK:
-        try:
-            import budoux
+    try:
+        import budoux
 
-            if kind == "zh" and _BUDOUX_ZH is None:
-                _BUDOUX_ZH = budoux.load_default_simplified_chinese_parser()
-            elif kind == "th" and _BUDOUX_TH is None:
-                _BUDOUX_TH = budoux.load_default_thai_parser()
-        except Exception:
+        parsed = (
+            budoux.load_default_simplified_chinese_parser()
+            if kind == "zh"
+            else budoux.load_default_thai_parser()
+        )
+    except Exception:
+        with _TOKENIZER_LOCK:
             _BUDOUX_FAILED = True
-            logger.debug("BudouX parser unavailable", exc_info=True)
-    return _BUDOUX_ZH if kind == "zh" else _BUDOUX_TH
+        logger.debug("BudouX parser unavailable", exc_info=True)
+        return None
+    with _TOKENIZER_LOCK:
+        if kind == "zh":
+            if _BUDOUX_ZH is None:
+                _BUDOUX_ZH = parsed
+            return _BUDOUX_ZH
+        if _BUDOUX_TH is None:
+            _BUDOUX_TH = parsed
+        return _BUDOUX_TH
+
+
+def warmup_dictionary_tokenizers() -> None:
+    """Preload optional CJK/Thai tokenizers off the GUI thread so first hover/click never stalls."""
+    _get_janome_tokenizer()
+    _get_budoux_parser("zh")
+    _get_budoux_parser("th")
+    _tokenize_line_cached.cache_clear()
 
 
 def _merge_japanese_tokens(
@@ -267,7 +286,17 @@ def _tokenize_line_cached(text: str) -> tuple[tuple[str, int, int, str], ...]:
     return ()
 
 
-def segment_word_at_index(text: str, index: int) -> tuple[str, int, int] | None:
+def _can_tokenize_without_loading(text: str) -> bool:
+    if _KANA_RE.search(text):
+        return _JANOME_TOKENIZER is not None or _JANOME_FAILED
+    if _KANJI_RE.search(text) and not _KANA_RE.search(text):
+        return _BUDOUX_ZH is not None or _BUDOUX_FAILED
+    if _THAI_RE.search(text):
+        return _BUDOUX_TH is not None or _BUDOUX_FAILED
+    return True
+
+
+def segment_word_at_index(text: str, index: int, *, allow_load: bool = True) -> tuple[str, int, int] | None:
     """Extract a smart word span ``(lookup_word, start, end)`` around *index* in *text*.
 
     Uses real morphological tokenization (Janome for Japanese, BudouX for Chinese/Thai)
@@ -279,7 +308,7 @@ def segment_word_at_index(text: str, index: int) -> tuple[str, int, int] | None:
     pos = max(0, min(index, n - 1))
 
     # 1. Morphological / ML tokenization for Japanese, Chinese, and Thai
-    tokens = _tokenize_line_cached(text)
+    tokens = _tokenize_line_cached(text) if (allow_load or _can_tokenize_without_loading(text)) else ()
     if tokens:
         for surface, start, end, lookup in tokens:
             if start <= pos < end:

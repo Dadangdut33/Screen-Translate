@@ -797,3 +797,18 @@ def test_dictionary_popup_inline_chip_menu_is_searchable(app):
         popup.close()
         popup.deleteLater()
         app.processEvents()
+
+
+def test_segment_word_nonblocking_when_tokenizers_unloaded(monkeypatch):
+    monkeypatch.setattr(dict_mod, "_JANOME_TOKENIZER", None)
+    monkeypatch.setattr(dict_mod, "_JANOME_FAILED", False)
+    monkeypatch.setattr(dict_mod, "_BUDOUX_ZH", None)
+    monkeypatch.setattr(dict_mod, "_BUDOUX_TH", None)
+    monkeypatch.setattr(dict_mod, "_BUDOUX_FAILED", False)
+    monkeypatch.setattr(
+        dict_mod,
+        "_get_janome_tokenizer",
+        lambda: (_ for _ in ()).throw(AssertionError("allow_load=False must not load Janome synchronously")),
+    )
+    seg = segment_word_at_index("猫が走る", 0, allow_load=False)
+    assert seg == ("猫", 0, 1)

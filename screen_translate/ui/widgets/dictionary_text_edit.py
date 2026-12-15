@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 from PyQt6.QtCore import QEvent, QPoint, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
@@ -46,9 +48,10 @@ class DictionaryTextEdit(QTextEdit):
 
         self._hold_duration_ms: int = 380
         self._hold_tick_ms: int = 16
-        self._hold_elapsed_ms: int = 0
+        self._hold_started_at: float = 0.0
         self._hold_progress: float = 0.0
         self._hold_span: tuple[int, int] | None = None
+        self._hold_rects: list[QRectF] = []
         self._hold_word: str = ""
         self._hold_global_pos: QPoint = QPoint()
         self._hold_triggered: bool = False
@@ -105,7 +108,7 @@ class DictionaryTextEdit(QTextEdit):
             return None
 
         local_index = cursor.positionInBlock()
-        seg = segment_word_at_index(block_text, local_index)
+        seg = segment_word_at_index(block_text, local_index, allow_load=False)
         if seg is None:
             return None
         cleaned, local_start, local_end = seg
@@ -149,9 +152,10 @@ class DictionaryTextEdit(QTextEdit):
         self._press_pos = local_pos
         self._press_word = word
         self._press_had_ctrl = had_ctrl
-        self._hold_elapsed_ms = 0
+        self._hold_started_at = time.monotonic()
         self._hold_progress = 0.0
         self._hold_span = (start, end)
+        self._hold_rects = self._span_line_rects(start, end)
         self._hold_word = word
         self._hold_global_pos = global_pos
         self._hold_triggered = False
@@ -165,9 +169,10 @@ class DictionaryTextEdit(QTextEdit):
             self._hold_timer.stop()
         self._press_pos = None
         self._press_word = ""
-        self._hold_elapsed_ms = 0
+        self._hold_started_at = 0.0
         self._hold_progress = 0.0
         self._hold_span = None
+        self._hold_rects = []
         self._hold_word = ""
         self._hold_triggered = False
         self._hold_preserved_selection = False
@@ -178,17 +183,18 @@ class DictionaryTextEdit(QTextEdit):
         if self._hold_span is None or not self._hold_word:
             self._cancel_hold()
             return
-        self._hold_elapsed_ms += self._hold_tick_ms
-        self._hold_progress = min(1.0, self._hold_elapsed_ms / max(1, self._hold_duration_ms))
+        elapsed_ms = (time.monotonic() - self._hold_started_at) * 1000.0
+        self._hold_progress = min(1.0, elapsed_ms / max(1, self._hold_duration_ms))
         self.viewport().update()
         if self._hold_progress >= 1.0:
             word = self._hold_word
             global_pos = self._hold_global_pos
             self._hold_timer.stop()
             self._hold_triggered = True
-            self._hold_elapsed_ms = 0
+            self._hold_started_at = 0.0
             self._hold_progress = 0.0
             self._hold_span = None
+            self._hold_rects = []
             self._hold_word = ""
             self._press_pos = None
             self._press_word = ""
@@ -283,7 +289,7 @@ class DictionaryTextEdit(QTextEdit):
         super().paintEvent(event)
         if self._hold_span is None or self._hold_progress <= 0.0:
             return
-        rects = self._span_line_rects(*self._hold_span)
+        rects = self._hold_rects or self._span_line_rects(*self._hold_span)
         if not rects:
             return
 

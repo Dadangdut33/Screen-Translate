@@ -281,6 +281,7 @@ def main() -> None:
                     splash.close()
                 logger.info("Silent start (-s flag or IPC cold-start): running in tray")
                 controller.start_async_translation_backends_load()
+            QTimer.singleShot(350, controller.warmup_dictionary)
 
             if pending_ipc_request is not None:
                 _schedule_cold_start_ipc(controller, pending_ipc_request, use_json=bool(args.json))
