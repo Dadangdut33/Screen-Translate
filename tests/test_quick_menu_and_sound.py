@@ -115,6 +115,10 @@ def test_quick_menu_2row_layout_and_row2_dropdown_overrides(app, monkeypatch, tm
                 entry["show_text"] = True
         hotkeys.save_snip_menu_items(settings, custom_items)
         overlay.action_bar.rebuild_actions()
+        assert overlay.action_bar.cb_source_lang.currentData() == "id"
+        assert overlay.action_bar.cb_target_lang.currentData() == "ja"
+        assert settings.get("sourceLang") == "auto"
+        assert settings.get("targetLang") == "en"
         assert isinstance(overlay.action_bar.btn_swap_languages, PushButton)
         assert isinstance(overlay.action_bar.btn_ocr_picker, PushButton)
 

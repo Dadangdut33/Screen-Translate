@@ -84,6 +84,7 @@ class _SnipActionBar(QFrame):
         self._hsep = self._row_seps[2]
         self._action_buttons: dict[str, QWidget] = {}
         self._dropdown_overrides: dict[str, str] = {}
+        self._remembered_languages: dict[str, str] = {}
         self._ocr_picker_label: str = "OCR Engine"
         self._ocr_picker_show_text: bool = False
         self.cb_ocr_engine: ComboBox | None = None
@@ -139,10 +140,7 @@ class _SnipActionBar(QFrame):
             if widget is not None:
                 widget.deleteLater()
 
-    def _active_language_backend(self, task_context: dict[str, Any] | None) -> Any:
-        backends = getattr(self.controller, "_backends", {})
-        if not isinstance(backends, dict):
-            return None
+    def _language_backend_name(self, task_context: dict[str, Any] | None) -> str:
         chosen_eng = ""
         if task_context and task_context.get("override_languages"):
             chosen_eng = str(task_context.get("translation_engine", "") or "").strip()
@@ -151,7 +149,7 @@ class _SnipActionBar(QFrame):
                 chosen_eng = str(self.controller.active_backend_name() or "").strip()
             if chosen_eng == "None":
                 chosen_eng = str(self.controller.settings.get("last_translation_engine", "") or "").strip()
-        return backends.get(chosen_eng)
+        return chosen_eng
 
     def _language_choices(
         self, task_context: dict[str, Any] | None
@@ -161,7 +159,7 @@ class _SnipActionBar(QFrame):
             sort_language_codes,
         )
 
-        backend = self._active_language_backend(task_context)
+        backend = self.controller._backends.get(self._language_backend_name(task_context))
         langs: list[str] = []
         if backend is not None and hasattr(backend, "available_languages"):
             try:
@@ -300,11 +298,15 @@ class _SnipActionBar(QFrame):
                 )
             cb.refresh_completer()
 
+            key_name = "source_lang" if is_src else "target_lang"
             cur_val = ""
             if tctx_lang_on and task_context is not None:
-                cur_val = str(
-                    task_context.get("source_lang" if is_src else "target_lang", "") or ""
-                ).strip()
+                cur_val = str(task_context.get(key_name, "") or "").strip()
+            preferences = self.controller.snip_language_preferences.setdefault(self._language_backend_name(task_context), {})
+            remembered = preferences.get(key_name, "")
+            if not cur_val and remembered and cb.findData(remembered) >= 0:
+                cur_val = remembered
+                self._remembered_languages[key_name] = remembered
             if not cur_val:
                 cur_val = str(
                     settings.get("sourceLang" if is_src else "targetLang", "auto" if is_src else "en")
@@ -316,10 +318,9 @@ class _SnipActionBar(QFrame):
                 cb.refresh_completer()
                 idx = cb.count() - 1
             cb.setCurrentIndex(max(0, idx))
-            key_name = "source_lang" if is_src else "target_lang"
-
             def _commit_dropdown(_i: int, c: SuggestionComboBox = cb, k: str = key_name) -> None:
-                self._dropdown_overrides[k] = str(c.currentData() or "").strip()
+                if choice := str(c.currentData() or "").strip():
+                    self._dropdown_overrides[k] = preferences[k] = choice
 
             cb.currentIndexChanged.connect(_commit_dropdown)
             cb.committed.connect(_commit_dropdown)
@@ -486,6 +487,9 @@ class _SnipActionBar(QFrame):
         return ctx if len(ctx) > 1 else None
 
     def _emit_action(self, action: str, item_overrides: dict[str, Any] | None) -> None:
+        if self._remembered_languages and not (item_overrides or {}).get("translation_engine"):
+            remembered = {"override_languages": True, **self._remembered_languages}
+            item_overrides = self.controller.merge_task_contexts(remembered, item_overrides)
         dd_ctx = self.current_dropdown_task_context()
         if dd_ctx is not None:
             merged_ov = (
@@ -504,6 +508,7 @@ class _SnipActionBar(QFrame):
             self._clear_row_layout(r_layout)
         self._action_buttons.clear()
         self._dropdown_overrides.clear()
+        self._remembered_languages.clear()
         if self.cb_ocr_engine is not None:
             self.cb_ocr_engine.deleteLater()
         self.cb_ocr_engine = None

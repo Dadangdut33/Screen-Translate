@@ -438,6 +438,7 @@ class AppController(QObject):
         self._active_custom_runners: list[Any] = []
         self._lens_overlays: list[LensOverlayWindow] = []
         self._snip_hidden_capture_window: bool = False
+        self.snip_language_preferences: dict[str, dict[str, str]] = {}
         self._snip_hidden_lens_overlays: list[LensOverlayWindow] = []
         self._libre_server_process: QProcess | None = None
         self._libre_server_port: str = ""
