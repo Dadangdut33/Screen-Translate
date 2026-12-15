@@ -25,13 +25,19 @@ from PyQt6.QtCore import (
     QUrl,
 )
 from PyQt6.QtGui import QDesktopServices
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QSystemTrayIcon
 from qfluentwidgets import Theme, setTheme
 
 from screen_translate import __version__
 from screen_translate.config.settings import SettingsManager
 from screen_translate.core.translation.translators_backend import (
     configure_translators_region,
+)
+from screen_translate.core.windows_admin import (
+    elevated_foreground_pid,
+    is_running_as_admin,
+    launch_as_admin,
+    wait_for_exit,
 )
 from screen_translate.ipc import (
     IPCServer,
@@ -88,6 +94,8 @@ def main() -> None:
     This is the sole entry point declared in pyproject.toml.
     """
     args = parse_cli_args()
+    if args.wait_for_exit and not wait_for_exit(args.wait_for_exit):
+        sys.exit(1)
     # --- QApplication must be the first Qt object created ---
     app = QApplication(sys.argv)
     app.installEventFilter(WheelFocusFilter(app))
@@ -140,6 +148,12 @@ def main() -> None:
     # set size for main window
     # --- Settings (restore before any window is shown) ---
     settings = SettingsManager()
+    elevated = is_running_as_admin()
+    if (
+        sys.platform == "win32" and not elevated and pending_ipc_request is None
+        and settings.get("windows_always_run_as_admin", False) and launch_as_admin(silent=bool(args.silent))
+    ):
+        sys.exit(0)
     configure_translators_region(str(settings.get("translators_region", "EN")))
 
     # --- Logging setup ---
@@ -235,10 +249,12 @@ def main() -> None:
             hotkey_manager.start()
 
             _pump_ui("Starting IPC server…", 95)
-            ipc_server = IPCServer(controller, server_name, controller)
+            ipc_server = IPCServer(controller, server_name, controller, allow_actions=not elevated)
             ipc_server.start()
             controller.ipc_server = ipc_server  # type: ignore[attr-defined]
             app.aboutToQuit.connect(ipc_server.stop)
+            if sys.platform == "win32" and not elevated:
+                _watch_elevated_windows(main_win, settings)
 
             def _load_settings_page() -> None:
                 """Build settings when requested, including after a tray-only startup."""
@@ -288,6 +304,29 @@ def main() -> None:
 
     QTimer.singleShot(50, _bootstrap)
     sys.exit(app.exec())
+
+
+def _watch_elevated_windows(window: MainWindow, settings: SettingsManager) -> None:
+    notified_pid = 0
+
+    def check() -> None:
+        nonlocal notified_pid
+        if not settings.get("windows_warn_elevated_apps", True):
+            notified_pid = 0
+            return
+        pid = elevated_foreground_pid()
+        if pid and pid != notified_pid and window._tray.isVisible():
+            notified_pid = pid
+            window._tray.showMessage(
+                "Shortcuts may be limited",
+                "An elevated app is active. To use shortcuts there, open Settings → General → Administrator mode.",
+                QSystemTrayIcon.MessageIcon.Warning,
+                5500,
+            )
+
+    timer = QTimer(window)
+    timer.timeout.connect(check)
+    timer.start(2000)
 
 
 def _apply_default_combobox_max_visible_items(limit: int = 10) -> None:

@@ -186,6 +186,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target", default="", help="Optional target language code override.")
     parser.add_argument("--engine", default="", help="Optional translation backend name override.")
     parser.add_argument("--json", action="store_true", help="Output IPC response as JSON.")
+    parser.add_argument("--wait-for-exit", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument(
         "--timeout",
         type=float,
@@ -476,9 +477,12 @@ class IPCServer(QObject):
         controller: AppController,
         server_name: str | None = None,
         parent: QObject | None = None,
+        *,
+        allow_actions: bool = True,
     ) -> None:
         super().__init__(parent)
         self.controller = controller
+        self.allow_actions = allow_actions
         self.server_name = server_name or default_ipc_server_name()
         self.server = QLocalServer(self)
         self.server.newConnection.connect(self._on_new_connection)
@@ -519,6 +523,10 @@ class IPCServer(QObject):
             request = json.loads(raw.splitlines()[0])
             if not isinstance(request, dict):
                 raise ValueError("IPC payload must be a JSON object.")
+            if not self.allow_actions and (
+                request.get("task") or request.get("action") not in {"show", "status"}
+            ):
+                raise ValueError("Use Screen Translate's own controls while it is running as administrator.")
             self.command_received.emit(request)
             response = handle_ipc_request(self.controller, request)
         except Exception as exc:

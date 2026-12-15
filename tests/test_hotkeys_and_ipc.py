@@ -33,6 +33,21 @@ from screen_translate.ui.widgets import IconPickerToolButton
 from screen_translate.ui.widgets.icons import load_qta_icon
 
 
+def test_admin_launch_requests_uac_and_waits_for_existing_instance(monkeypatch):
+    from screen_translate.core import windows_admin
+
+    monkeypatch.setattr(windows_admin.sys, "platform", "win32")
+    execute = Mock(return_value=33)
+    monkeypatch.setattr(windows_admin.ctypes, "windll", SimpleNamespace(shell32=SimpleNamespace(ShellExecuteW=execute)), raising=False)
+    monkeypatch.setattr(windows_admin, "resolve_launch_command", lambda **kw: ("Screen Translate.exe", []))
+
+    assert windows_admin.launch_as_admin(wait_for_pid=42)
+    assert execute.call_args.args[1:4] == ("runas", "Screen Translate.exe", "--wait-for-exit 42")
+    assert parse_cli_args(["--wait-for-exit", "42"]).wait_for_exit == 42
+    execute.return_value = 5
+    assert not windows_admin.launch_as_admin()
+
+
 def test_format_pynput_hotkey_and_key_event():
     assert hotkeys.format_pynput_hotkey("ctrl+alt+t") == "<ctrl>+<alt>+t"
     assert hotkeys.format_pynput_hotkey("super+shift+f5") == "<cmd>+<shift>+<f5>"

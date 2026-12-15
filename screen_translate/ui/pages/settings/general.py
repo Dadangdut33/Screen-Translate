@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,7 @@ from screen_translate.core.os_integration import (
     remove_desktop_entry,
     set_run_at_startup,
 )
+from screen_translate.core.windows_admin import is_running_as_admin, launch_as_admin
 from screen_translate.logging_setup import (
     reconfigure_file_logging,
     set_log_level,
@@ -206,6 +209,47 @@ def build_general_page(dialog: Any) -> QWidget:
         )
     )
     vl.addWidget(grp_app)
+
+    if sys.platform == "win32":
+        admin = SettingsCardGroup("Administrator mode", w)
+        elevated = is_running_as_admin()
+        restart = PushButton("Restart as administrator", admin)
+        restart.setEnabled(not elevated)
+
+        def restart_elevated() -> None:
+            window = dialog.controller.main_window
+            if window is not None and launch_as_admin(wait_for_pid=os.getpid()):
+                window._quit_app()
+            else:
+                InfoBar.warning("Restart cancelled", "Screen Translate is still running.", parent=w.window())
+
+        restart.clicked.connect(restart_elevated)
+        admin.addSettingCard(WidgetSettingCard(
+            load_qta_icon("mdi6.shield-account-outline"),
+            "Running as administrator" if elevated else "Running as standard user",
+            "Administrator mode can help shortcuts work while an elevated Windows app has focus.",
+            restart,
+            parent=admin,
+        ))
+        always = make_switch_setting_card(
+            icon=load_qta_icon("mdi6.shield-key-outline"),
+            title="Always request administrator mode",
+            content="Windows asks for permission at launch. Change this setting while running as administrator.",
+            checked=bool(dialog.s.get("windows_always_run_as_admin", False)),
+            on_changed=lambda enabled: dialog.s.set("windows_always_run_as_admin", enabled),
+            parent=admin,
+        )
+        always.setEnabled(elevated)
+        admin.addSettingCard(always)
+        admin.addSettingCard(make_switch_setting_card(
+            icon=load_qta_icon("mdi6.bell-outline"),
+            title="Warn when an elevated app is active",
+            content="Show a tray notification when Windows may block your shortcuts.",
+            checked=bool(dialog.s.get("windows_warn_elevated_apps", True)),
+            on_changed=lambda enabled: dialog.s.set("windows_warn_elevated_apps", enabled),
+            parent=admin,
+        ))
+        vl.addWidget(admin)
 
     # ── System Integration (Startup, Background Launch, Desktop Entry) ──
     grp_sys = SettingsCardGroup("System Integration", w)
