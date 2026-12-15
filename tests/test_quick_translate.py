@@ -132,6 +132,12 @@ def test_quick_translate_popup_translates_switches_engine_and_sends_to_main(app,
         assert popup.lbl_result.text() == "G[en->es]: Hello world"
         assert ctrl._last_translated_text == "G[en->es]: Hello world"
         assert not popup.lbl_status.isVisible()
+        ctrl.main_window = Mock()
+        popup.btn_save.click()
+        ctrl.main_window.save_translation_for_review.assert_called_once_with(
+            popup, "Hello world", "G[en->es]: Hello world", as_card=True, languages=("en", "es"),
+        )
+        ctrl.main_window = None
 
         # Toggle original preview (clear Show Original / Hide Original button)
         assert popup.btn_toggle_original.text() == "Show Original"

@@ -37,6 +37,7 @@ class DictionaryTextEdit(QTextEdit):
     """
 
     word_clicked = pyqtSignal(str, QPoint)
+    anki_card_requested = pyqtSignal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -414,6 +415,10 @@ class DictionaryTextEdit(QTextEdit):
         menu = self.createStandardContextMenu()
         if menu is None:
             return
+        if self.property("allowAnkiCards"):
+            if card_text := self.textCursor().selectedText().replace("\u2029", "\n").strip():
+                anki_action = menu.addAction("Make Anki flashcard…")
+                anki_action.triggered.connect(lambda: self.anki_card_requested.emit(card_text))
         selected = clean_lookup_word(self.textCursor().selectedText())
         if not selected:
             hit = self._word_at_viewport_pos(event.pos())

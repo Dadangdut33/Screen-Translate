@@ -227,7 +227,7 @@ def test_history_page_pagination_and_filter(app, monkeypatch):
     ]
     monkeypatch.setattr(history_mod, "load_history", lambda: entries)
 
-    ctrl = SimpleNamespace(ocr_images_page=None, main_window=None)
+    ctrl = SimpleNamespace(ocr_images_page=None, main_window=Mock())
     page = history_mod.HistoryPage(ctrl)  # type: ignore[arg-type]
     page.resize(860, 560)
     page.show()
@@ -261,6 +261,12 @@ def test_history_page_pagination_and_filter(app, monkeypatch):
         assert page._lbl_page_summary.text() == "Showing 1-1 of 1"
         assert page._lbl_page_num.text() == "Page 1 / 1"
         assert page._has_history_rows() is True
+        assert not page._btn_make_card.isEnabled()
+        page._table.selectRow(0)
+        page._btn_make_card.click()
+        ctrl.main_window.save_translation_for_review.assert_called_once_with(
+            page, "unique needle phrase", "sample result 27", as_card=True, languages=("ja", "en"),
+        )
 
         for theme in (Theme.LIGHT, Theme.DARK):
             setTheme(theme)

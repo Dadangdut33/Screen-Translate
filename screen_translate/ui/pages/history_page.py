@@ -133,6 +133,13 @@ class HistoryPage(QWidget):
         self._table.itemSelectionChanged.connect(self._update_action_state)
         vl.addWidget(self._table, 1)
 
+        review_actions = QHBoxLayout()
+        self._btn_make_card = PushButton("Make Anki card…", self)
+        self._btn_make_card.clicked.connect(self._review_selected)
+        review_actions.addWidget(self._btn_make_card)
+        review_actions.addStretch(1)
+        vl.addLayout(review_actions)
+
         # Pagination footer bar
         self._pagination_bar = QFrame(self)
         self._pagination_bar.setObjectName("HistoryPaginationBar")
@@ -264,6 +271,8 @@ class HistoryPage(QWidget):
             ):
                 item = QTableWidgetItem(val)
                 item.setData(Qt.ItemDataRole.UserRole, entry.id)
+                if col == _COL_ID:
+                    item.setData(Qt.ItemDataRole.UserRole + 1, entry)
                 if col == _COL_OCR_TAGS:
                     item.setData(
                         Qt.ItemDataRole.UserRole + 1,
@@ -334,13 +343,32 @@ class HistoryPage(QWidget):
 
     @pyqtSlot()
     def _update_action_state(self) -> None:
-        """Enable destructive actions only when they are valid."""
+        """Enable actions for the current table selection."""
         has_history = self._has_history_rows()
         has_selection = bool(self._selected_history_ids())
         has_images = bool(self._selected_image_paths())
         self._btn_clear.setEnabled(has_history)
         self._btn_delete.setEnabled(has_history and has_selection)
         self._btn_open_images.setEnabled(has_history and has_selection and has_images)
+        entry = self._selected_entry()
+        can_review = entry is not None and bool(entry.query.strip() or entry.result.strip())
+        self._btn_make_card.setEnabled(can_review)
+
+    def _selected_entry(self) -> HistoryEntry | None:
+        selection = self._table.selectionModel()
+        rows = selection.selectedRows(_COL_ID) if selection else []
+        if len(rows) == 1:
+            entry = rows[0].data(Qt.ItemDataRole.UserRole + 1)
+            if isinstance(entry, HistoryEntry):
+                return entry
+        return None
+
+    def _review_selected(self) -> None:
+        main = self.controller.main_window
+        if main is not None and (entry := self._selected_entry()):
+            main.save_translation_for_review(
+                self, entry.query, entry.result, as_card=True, languages=(entry.from_lang, entry.to_lang),
+            )
 
     @pyqtSlot(str)
     def _filter(self, _text: str) -> None:

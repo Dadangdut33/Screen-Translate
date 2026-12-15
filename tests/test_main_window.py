@@ -13,6 +13,54 @@ from qfluentwidgets import FluentWindow, Theme, setTheme
 from screen_translate.ui.pages.main_window import MainWindow
 
 
+@pytest.mark.parametrize("theme", [Theme.LIGHT, Theme.DARK])
+def test_translate_saves_cards_to_anki_page_without_review_bar(app, monkeypatch, tmp_path, theme):
+    from screen_translate.config import settings as settings_module
+    from screen_translate.config.settings import SettingsManager
+    from screen_translate.core.anki import load_collection_cards
+    from screen_translate.ui.pages import main_window
+    from screen_translate.ui.pages.anki_page import AnkiPage
+
+    setTheme(theme, save=False)
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    settings = SettingsManager()
+    settings.set("sourceLang", "ja")
+    settings.set("targetLang", "en")
+    settings.set("ocr_onboarding_completed", True)
+    for method in ("_build_tray", "_connect_signals", "_restore_state"):
+        monkeypatch.setattr(MainWindow, method, lambda self: None)
+    monkeypatch.setattr(main_window, "edit_flashcard", lambda _parent, draft, decks=None: draft)
+    window = MainWindow(Mock(settings=settings))
+    try:
+        window.resize(700, 540)
+        window.show()
+        app.processEvents()
+        assert "glossaries" not in window.navigationInterface.panel.items
+        assert window.navigationInterface.widget("anki") is not None
+        assert not hasattr(window, "glossary_picker")
+        assert not hasattr(window, "btn_save_term")
+        assert not hasattr(window, "btn_make_card")
+
+        window.tb_query.setPlainText("庭")
+        window.tb_result.setPlainText("Garden")
+        window.tb_query.anki_card_requested.emit("庭")
+        card, = load_collection_cards(settings)
+        assert (card.front, card.back) == ("庭", "Garden")
+        assert window.stackedWidget.currentWidget().objectName() == "translate"
+
+        window.open_anki()
+        app.processEvents()
+        assert window.stackedWidget.currentWidget().objectName() == "anki"
+        anki = window.findChild(AnkiPage)
+        assert anki.table.rowCount() == 1
+        assert not anki.grab().isNull()
+    finally:
+        window._is_quitting = True
+        window.close()
+        window.deleteLater()
+        app.processEvents()
+
+
 def test_sidebar_places_pages_above_capture_actions(app, monkeypatch):
     from PyQt6.QtWidgets import QWidget
     from qfluentwidgets.components.navigation.navigation_widget import NavigationItemHeader, NavigationSeparator
@@ -33,7 +81,7 @@ def test_sidebar_places_pages_above_capture_actions(app, monkeypatch):
             for item in items
         ]
         assert labels == [
-            "Pages", "translate", "tools", "history", "ocr_images", "log",
+            "Pages", "translate", "tools", "anki", "history", "ocr_images", "log",
             "Divider", "Capture actions", "capture_window", "snip", "snip_lens",
         ]
         assert window.navigationInterface.panel.bottomLayout.indexOf(window.navigationInterface.widget("settings_launch")) >= 0

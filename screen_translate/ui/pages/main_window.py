@@ -36,8 +36,11 @@ from qfluentwidgets import (
     ComboBox,
     FluentWindow,
     IndeterminateProgressBar,
+    InfoBar,
+    InfoBarPosition,
     MessageBox,
     NavigationItemPosition,
+    PushButton,
     SmoothScrollArea,
     ToggleToolButton,
     ToolButton,
@@ -51,6 +54,7 @@ from qfluentwidgets.common.router import qrouter
 
 from screen_translate import __version__
 from screen_translate.core.ocr.catalog import NEURAL_ENGINES, VISION_ENGINE, parse_ocr_model_entry
+from screen_translate.ui.pages.anki_page import AnkiPage, edit_flashcard
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
 from screen_translate.ui.widgets import (
@@ -502,6 +506,14 @@ class MainWindow(FluentWindow):
         self.navigationInterface.addItemHeader("Pages", NavigationItemPosition.SCROLL)
         self._add_sub_interface(self._workspace_page, FIF.EDIT, "Translate", position=NavigationItemPosition.SCROLL)
         self._add_sub_interface(self._tools_page, FIF.APPLICATION, "Tools", position=NavigationItemPosition.SCROLL)
+        self._anki_host = QVBoxLayout()
+        self._anki_host.setContentsMargins(0, 0, 0, 0)
+        anki_host = QWidget()
+        anki_host.setLayout(self._anki_host)
+        self._anki_page = self._embed_page_widget(
+            anki_host, "anki", load_qta_icon("mdi6.cards-outline"), "Anki", NavigationItemPosition.SCROLL,
+        )
+        self.stackedWidget.currentChanged.connect(self._refresh_review_pages)
 
         self.switchTo(self._workspace_page)
         self.navigationInterface.setCurrentItem("translate")
@@ -700,6 +712,10 @@ class MainWindow(FluentWindow):
         self.tb_result.set_dictionary_hover_mode(dict_on)
         self.tb_result.setPlaceholderText("Translation result will appear here…")
         self.tb_result.setReadOnly(False)
+        self.tb_query.setProperty("allowAnkiCards", True)
+        self.tb_result.setProperty("allowAnkiCards", True)
+        self.tb_query.anki_card_requested.connect(lambda text: self._save_workspace_pair(as_card=True, source=text))
+        self.tb_result.anki_card_requested.connect(lambda text: self._save_workspace_pair(as_card=True, target=text))
 
         splitter.addWidget(self.tb_query)
         splitter.addWidget(self.tb_result)
@@ -884,6 +900,23 @@ class MainWindow(FluentWindow):
         """Show a stacked page and sync the Fluent navigation indicator."""
         self.switchTo(page)
         self.navigationInterface.setCurrentItem(route_key)
+
+    def open_anki(self) -> None:
+        self._show_stack_page(self._anki_page, "anki")
+        self._anki_content().show_collection()
+
+    def _anki_content(self) -> AnkiPage:
+        item = self._anki_host.itemAt(0)
+        if item is not None and isinstance(page := item.widget(), AnkiPage):
+            return page
+        page = AnkiPage(self.controller.settings)
+        self._anki_host.addWidget(page)
+        return page
+
+    def _refresh_review_pages(self, index: int) -> None:
+        page = self.stackedWidget.widget(index)
+        if page is self._anki_page:
+            self._anki_content().refresh_collection()
 
     def _build_tray(self) -> None:
         """Build the system tray icon."""
@@ -1870,6 +1903,55 @@ class MainWindow(FluentWindow):
         if self.controller.settings_page and self._settings_page is not None:
             self._show_stack_page(self._settings_page, "settings")
 
+    def _save_workspace_pair(self, *, as_card: bool = True, source: str = "", target: str = "") -> None:
+        query = self.tb_query.toPlainText().strip()
+        result = self.tb_result.toPlainText().strip()
+        if not source and not target:
+            source = self.tb_query.textCursor().selectedText().replace("\u2029", "\n").strip()
+            target = self.tb_result.textCursor().selectedText().replace("\u2029", "\n").strip()
+            if not source and not target:
+                source, target = query, result
+        if source and not target:
+            target = self.tb_result.textCursor().selectedText().replace("\u2029", "\n").strip()
+            if not target and source == query:
+                target = result
+        if target and not source:
+            source = self.tb_query.textCursor().selectedText().replace("\u2029", "\n").strip()
+            if not source and target == result:
+                source = query
+        self.save_translation_for_review(self, source, target, as_card=as_card)
+
+    def save_translation_for_review(
+        self,
+        parent: QWidget,
+        source: str,
+        target: str,
+        *,
+        as_card: bool = True,
+        languages: tuple[str, str] | None = None,
+    ) -> bool:
+        del as_card, languages
+        if not (source.strip() or target.strip()):
+            return False
+        from screen_translate.core.anki import Flashcard, add_collection_cards, load_local_decks
+
+        decks = load_local_decks(self.controller.settings)
+        card = edit_flashcard(parent, Flashcard.create(source, target), decks=decks)
+        if card is None:
+            return False
+        added = add_collection_cards(self.controller.settings, [card])
+        if (item := self._anki_host.itemAt(0)) is not None and isinstance(anki_page := item.widget(), AnkiPage):
+            anki_page.refresh_collection()
+        host = self if self.isVisible() else parent.window()
+        title = f"Card saved to {card.deck}" if added else f"Already in {card.deck}"
+        detail = "Open Anki to study it or send it to Anki Desktop."
+        notice = InfoBar.success(title, detail, parent=host, position=InfoBarPosition.TOP_RIGHT, duration=5500)
+        button = PushButton("Open Anki", notice)
+        button.clicked.connect(lambda: self._open_page_from_tray(self.open_anki))
+        button.clicked.connect(notice.close)
+        notice.addWidget(button)
+        return True
+
     def _open_ocr_settings(self) -> None:
         """Open Settings -> OCR directly instead of relaunching the full onboarding wizard."""
         self._open_settings()
@@ -2064,6 +2146,8 @@ class MainWindow(FluentWindow):
                 continue
             window.hide()
             window.close()
+        if (item := self._anki_host.itemAt(0)) is not None and isinstance(anki_page := item.widget(), AnkiPage):
+            anki_page.close()
 
     @pyqtSlot(QSystemTrayIcon.ActivationReason)
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
@@ -2078,6 +2162,8 @@ class MainWindow(FluentWindow):
         """Hide to tray instead of closing."""
         if self._is_quitting:
             self._deepl_quota_refresh_timer.stop()
+            if (item := self._anki_host.itemAt(0)) is not None and isinstance(anki_page := item.widget(), AnkiPage):
+                anki_page.close()
             self._persist_window_size()
             event.accept()
             return

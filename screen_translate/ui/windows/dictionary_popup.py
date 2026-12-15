@@ -672,6 +672,14 @@ class DictionaryPopup(QWidget):
         self.btn_copy.setToolTip("Copy definitions")
         self.btn_copy.clicked.connect(self._copy_definitions)
 
+        self.btn_make_card = TransparentToolButton(self._header)
+        self.btn_make_card.setFixedSize(28, 28)
+        self.btn_make_card.setIconSize(QSize(15, 15))
+        self.btn_make_card.setAccessibleName("Make Anki card")
+        self.btn_make_card.setToolTip("Make an Anki card from this word and definition")
+        self.btn_make_card.clicked.connect(self._make_anki_card)
+        self.btn_make_card.setEnabled(False)
+
         self._vsep = QFrame(self._header)
         self._vsep.setObjectName("DictPopupVSep")
         self._vsep.setFixedSize(1, 18)
@@ -687,6 +695,7 @@ class DictionaryPopup(QWidget):
         header_layout.addWidget(self.btn_pin)
         header_layout.addWidget(self.btn_open_web)
         header_layout.addWidget(self.btn_copy)
+        header_layout.addWidget(self.btn_make_card)
         header_layout.addWidget(self._vsep)
         header_layout.addWidget(self.btn_close)
         card_layout.addWidget(self._header)
@@ -735,6 +744,7 @@ class DictionaryPopup(QWidget):
         self.btn_pin.setIcon(load_qta_icon("mdi6.pin" if self._pinned else "mdi6.pin-outline"))
         self.btn_open_web.setIcon(load_qta_icon("mdi6.open-in-new"))
         self.btn_copy.setIcon(load_qta_icon("mdi6.content-copy"))
+        self.btn_make_card.setIcon(load_qta_icon("mdi6.cards-outline"))
         self.btn_close.setIcon(load_qta_icon("mdi6.close"))
 
     def _apply_theme_styles(self) -> None:
@@ -1008,6 +1018,7 @@ class DictionaryPopup(QWidget):
         self.activateWindow()
 
     def _clear_body(self) -> None:
+        self.btn_make_card.setEnabled(False)
         while self._body_layout.count():
             item = self._body_layout.takeAt(0)
             if item is None:
@@ -1054,6 +1065,7 @@ class DictionaryPopup(QWidget):
         subtitle_suffix: str = "",
     ) -> None:
         self._clear_body()
+        self.btn_make_card.setEnabled(bool(entries))
 
         if not entries:
             self.lbl_subtitle.setText("No dictionary entry found")
@@ -1494,6 +1506,19 @@ class DictionaryPopup(QWidget):
             1200,
             lambda: self.btn_copy.setIcon(load_qta_icon("mdi6.content-copy")),
         )
+
+    def _make_anki_card(self) -> None:
+        main = self.controller.main_window
+        entries = self._translated_entries if self._showing_translated and self._translated_entries else self._entries
+        if main is not None and entries:
+            entry = entries[0]
+            definition = next((sense.definition for sense in entry.senses if sense.definition.strip()), "")
+            if main.save_translation_for_review(self, entry.word or self._current_word, definition, as_card=True):
+                self.btn_make_card.setIcon(load_qta_icon("mdi6.check"))
+                QTimer.singleShot(
+                    1200,
+                    lambda: self.btn_make_card.setIcon(load_qta_icon("mdi6.cards-outline")),
+                )
 
     # ------------------------------------------------------------------
     # Positioning, Dragging, & Auto-Dismiss

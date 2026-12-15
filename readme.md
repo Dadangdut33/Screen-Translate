@@ -164,6 +164,13 @@ Screen Translate is built around a few simple workflows depending on what you ar
    - On **Windows**, **macOS** (with Accessibility permission), and **Linux X11**, global shortcuts work out of the box via `pynput`.
    - On **Linux Wayland**, compositors block global hotkey listeners, so you can bind your compositor/DE shortcuts to `screen-translate --action ...` (see [Wayland & Tiling Compositors](#wayland--tiling-compositors)).
 
+7. **Anki Flashcards**
+   - Use **Make Anki card…** from **Quick Translate**, **History**, the Dictionary popup, or right-click selected text on **Translate**.
+   - In **Anki → Open Deck / Collection…**, open an `.apkg`, `.colpkg`, CSV, TSV, or Anki text export offline, or study cards directly from your local **Collection** and custom decks (inside the Study tab or in a dedicated **Card Window**). Search cards, flip to reveal the answer, rate **Again** / **Good**, or save package cards into your Collection. Text files also import their first two note fields into your Collection, and local decks can be exported as an Anki-compatible TSV.
+   - For your live Anki Desktop profile, install [AnkiConnect](https://ankiweb.net/shared/info/2055492159) using add-on code `2055492159`, restart Anki Desktop, then use the **Anki Desktop** tab to connect. **Study in Viewer** loads cards into the in-app viewer. Anki Desktop handles full templates, media, spaced repetition, and native package import and export. Map your deck's fields to send selected local cards to it.
+
+   For example, while playing a Japanese game, make a card for a word you want to remember, such as `焚き火 → bonfire`, and quiz yourself in the Study tab or Card Window. A capture preset saves where the game's dialogue appears so you can return to it after using a different capture region.
+
 ---
 
 # User Requirements

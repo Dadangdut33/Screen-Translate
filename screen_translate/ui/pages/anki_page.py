@@ -1,0 +1,993 @@
+"""Study flashcards, manage a local collection, and exchange decks with Anki Desktop."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import replace
+from html import escape
+from pathlib import Path
+from typing import Any
+
+from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, QUrl, pyqtSignal
+from PyQt6.QtGui import QCloseEvent, QDesktopServices, QShowEvent
+from PyQt6.QtWidgets import (
+    QAbstractItemView,
+    QDialog,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QStackedWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+from qfluentwidgets import (
+    Action,
+    BodyLabel,
+    CaptionLabel,
+    CheckBox,
+    ComboBox,
+    DropDownPushButton,
+    LineEdit,
+    MessageBox,
+    MessageBoxBase,
+    PrimaryPushButton,
+    PushButton,
+    RoundMenu,
+    SegmentedWidget,
+    SimpleCardWidget,
+    StrongBodyLabel,
+    SubtitleLabel,
+    TableWidget,
+    TextEdit,
+    TitleLabel,
+)
+
+from screen_translate.config.settings import SettingsManager
+from screen_translate.core.anki import (
+    ANKI_ADDON_URL,
+    DEFAULT_DECK,
+    AnkiConnect,
+    AnkiDestination,
+    AnkiError,
+    CardPreview,
+    Flashcard,
+    add_collection_cards,
+    create_local_deck,
+    delete_local_deck,
+    load_collection_cards,
+    load_local_decks,
+    read_package_preview,
+    read_text_cards,
+    save_collection_cards,
+    write_text_cards,
+)
+from screen_translate.ui.theme.style_sheet import StyleSheet
+from screen_translate.ui.widgets.flashcard_viewer import FlashcardViewer
+from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
+from screen_translate.ui.windows.anki_card_window import AnkiCardWindow
+
+
+class _DeckNameDialog(MessageBoxBase):
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.viewLayout.addWidget(SubtitleLabel("New Deck", self.widget))
+        form = QFormLayout()
+        self.name = LineEdit(self.widget)
+        self.name.setAccessibleName("Deck name")
+        self.name.setPlaceholderText("e.g. Japanese::Core 2k")
+        self.name.setMaxLength(120)
+        self.name.textChanged.connect(self._validate)
+        form.addRow("Name", self.name)
+        self.viewLayout.addLayout(form)
+        self.widget.setMinimumWidth(360)
+        self.yesButton.setText("Create")
+        self._validate()
+        self.name.setFocus()
+
+    def _validate(self) -> None:
+        self.yesButton.setEnabled(bool(self.name.text().strip()))
+
+
+class _CardEditor(QDialog):
+    def __init__(self, card: Flashcard, parent: QWidget, decks: list[str] | None = None) -> None:
+        super().__init__(parent)
+        title = "Edit Card" if (card.front or card.back) else "Add Card"
+        self.setWindowTitle(title)
+        if parent is not None and bool(parent.windowFlags() & Qt.WindowType.WindowStaysOnTopHint):
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        self.setMinimumSize(460, 360)
+        StyleSheet.AUXILIARY_WINDOW.apply(self)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(20, 18, 20, 18)
+        outer.setSpacing(12)
+        outer.addWidget(SubtitleLabel(title, self))
+
+        form = QFormLayout()
+        form.setSpacing(10)
+        self.deck = ComboBox(self)
+        self.deck.setAccessibleName("Deck")
+        deck_choices = list(decks or [DEFAULT_DECK])
+        current_deck = card.deck.strip() or DEFAULT_DECK
+        if current_deck not in deck_choices:
+            deck_choices.append(current_deck)
+        self.deck.addItems(deck_choices)
+        self.deck.setCurrentIndex(max(0, self.deck.findText(current_deck)))
+        form.addRow("Deck", self.deck)
+
+        self.front = TextEdit(self)
+        self.back = TextEdit(self)
+        for field, label, value in ((self.front, "Front", card.front), (self.back, "Back", card.back)):
+            field.setAccessibleName(label)
+            field.setPlainText(value)
+            field.setAcceptRichText(False)
+            field.setMinimumHeight(88)
+            field.textChanged.connect(self._validate_fields)
+            form.addRow(label, field)
+        self.tags = LineEdit(self)
+        self.tags.setAccessibleName("Tags")
+        self.tags.setPlaceholderText("Separate tags with spaces")
+        self.tags.setText(" ".join(card.tags))
+        form.addRow("Tags", self.tags)
+        outer.addLayout(form, 1)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        buttons.addStretch(1)
+        self.cancelButton = PushButton("Cancel", self)
+        self.cancelButton.clicked.connect(self.reject)
+        buttons.addWidget(self.cancelButton)
+        self.yesButton = PrimaryPushButton("Save Card", self)
+        self.yesButton.clicked.connect(self.accept)
+        buttons.addWidget(self.yesButton)
+        outer.addLayout(buttons)
+
+        self._validate_fields()
+        (self.back if card.front else self.front).setFocus()
+
+    def _validate_fields(self) -> None:
+        self.yesButton.setEnabled(bool(self.front.toPlainText().strip() and self.back.toPlainText().strip()))
+
+
+def edit_flashcard(parent: QWidget, card: Flashcard, decks: list[str] | None = None) -> Flashcard | None:
+    editor = _CardEditor(card, parent.window(), decks=decks)
+    if not editor.exec():
+        return None
+    edited = Flashcard.create(
+        editor.front.toPlainText(),
+        editor.back.toPlainText(),
+        editor.tags.text(),
+        editor.deck.currentText(),
+    )
+    return replace(edited, id=card.id)
+
+
+class _AnkiSignals(QObject):
+    finished = pyqtSignal(object, str)
+
+
+class _AnkiJob(QRunnable):
+    def __init__(self, work: Callable[[], Any]) -> None:
+        super().__init__()
+        self.work = work
+        self.signals = _AnkiSignals()
+
+    def run(self) -> None:
+        try:
+            result = self.work()
+        except Exception as exc:
+            self.signals.finished.emit(None, str(exc) or type(exc).__name__)
+        else:
+            self.signals.finished.emit(result, "")
+
+
+class AnkiPage(QWidget):
+    def __init__(self, settings: SettingsManager) -> None:
+        super().__init__()
+        self.settings = settings
+        self._busy = False
+        self._profile = ""
+        self._desktop_decks: list[str] = []
+        self._local_decks: list[str] = [DEFAULT_DECK]
+        self._all_cards: list[Flashcard] = []
+        self._cards: list[Flashcard] = []
+        self._active_source: tuple[str, str] | None = None
+        self._file_source: tuple[str, str, CardPreview, str, bool] | None = None
+        self._card_window: AnkiCardWindow | None = None
+        self._job: _AnkiJob | None = None
+        self._on_success: Callable[[Any], None] | None = None
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 14, 20, 16)
+        layout.setSpacing(10)
+
+        heading = QHBoxLayout()
+        title = QVBoxLayout()
+        title.setSpacing(3)
+        title.addWidget(TitleLabel("Anki", self))
+        description = BodyLabel(
+            "Study flashcards, organize local decks, open .apkg / .colpkg packages, or sync with Anki Desktop.",
+            self,
+        )
+        description.setObjectName("PageHeaderSubtitle")
+        description.setWordWrap(True)
+        title.addWidget(description)
+        heading.addLayout(title, 1)
+        self.open_file = PrimaryPushButton(
+            load_primary_qta_icon("mdi6.folder-open-outline"),
+            "Open Deck / Collection…",
+            self,
+        )
+        self.open_file.clicked.connect(self._open_deck_file)
+        heading.addWidget(self.open_file)
+        layout.addLayout(heading)
+
+        self.sections = SegmentedWidget(self)
+        self.pages = QStackedWidget(self)
+        layout.addWidget(self.sections)
+        self.status = CaptionLabel("", self)
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setWordWrap(True)
+        self.status.hide()
+        layout.addWidget(self.status)
+        layout.addWidget(self.pages, 1)
+
+        # Study Viewer tab
+        self.viewer = FlashcardViewer(self.pages)
+        self.viewer.save_requested.connect(self._copy_preview_card)
+        self.viewer.source_selected.connect(self._open_viewer_source)
+        self.viewer.card_window_requested.connect(self.open_card_window)
+        self.viewer.open_file_requested.connect(self._open_deck_file)
+        self.viewer.add_card_requested.connect(self._new_card)
+        self.viewer.connect_desktop_requested.connect(lambda: self._show_section("desktop"))
+
+        # Anki Desktop tab
+        desktop = SimpleCardWidget(self)
+        desktop_layout = QVBoxLayout(desktop)
+        desktop_layout.setContentsMargins(14, 12, 14, 12)
+        connection = QHBoxLayout()
+        connection.addWidget(StrongBodyLabel("Anki Desktop", desktop))
+        self.connect_button = PushButton("Connect to Anki", desktop)
+        self.connect_button.clicked.connect(self._connect)
+        connection.addWidget(self.connect_button)
+        self.api_key = LineEdit(desktop)
+        self.api_key.setEchoMode(LineEdit.EchoMode.Password)
+        self.api_key.setAccessibleName("AnkiConnect API key")
+        self.api_key.setPlaceholderText("API key, if configured")
+        self.api_key.setMaximumWidth(235)
+        connection.addWidget(self.api_key)
+        connection.addStretch(1)
+        setup = PushButton("Get AnkiConnect", desktop)
+        setup.setToolTip("Install add-on 2055492159 from Tools → Add-ons in Anki Desktop, then restart Anki.")
+        setup.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(ANKI_ADDON_URL)))
+        connection.addWidget(setup)
+        desktop_layout.addLayout(connection)
+
+        self.desktop_controls = QWidget(desktop)
+        controls = QVBoxLayout(self.desktop_controls)
+        controls.setContentsMargins(0, 0, 0, 0)
+        destinations = QHBoxLayout()
+        self.deck = ComboBox(self.desktop_controls)
+        self.model = ComboBox(self.desktop_controls)
+        self.front = ComboBox(self.desktop_controls)
+        self.back = ComboBox(self.desktop_controls)
+        for fields in ((("Deck", self.deck), ("Note type", self.model)), (("Front field", self.front), ("Back field", self.back))):
+            form = QFormLayout()
+            for label, combo in fields:
+                combo.setAccessibleName(label)
+                form.addRow(label, combo)
+            destinations.addLayout(form, 1)
+        self.deck.currentIndexChanged.connect(self._destination_changed)
+        self.model.currentIndexChanged.connect(self._load_fields)
+        self.front.currentIndexChanged.connect(self._destination_changed)
+        self.back.currentIndexChanged.connect(self._destination_changed)
+        controls.addLayout(destinations)
+        deck_actions = QHBoxLayout()
+        self.preview_deck = PushButton("Study in Viewer", self.desktop_controls)
+        self.preview_deck.clicked.connect(self._preview_connected_deck)
+        deck_actions.addWidget(self.preview_deck)
+        browse = PushButton("Browse in Anki", self.desktop_controls)
+        browse.clicked.connect(lambda: self._open_deck(study=False))
+        deck_actions.addWidget(browse)
+        study = PushButton("Study in Anki", self.desktop_controls)
+        study.clicked.connect(lambda: self._open_deck(study=True))
+        deck_actions.addWidget(study)
+        files_button = DropDownPushButton("Import / Export", self.desktop_controls)
+        files_menu = RoundMenu(parent=files_button)
+        self.import_deck = Action("Import deck notes into Collection", parent=files_menu)
+        self.import_deck.triggered.connect(self._copy_deck)
+        import_package = Action("Import .apkg into Anki…", parent=files_menu)
+        import_package.triggered.connect(self._import_package)
+        export_package = Action("Export deck as .apkg…", parent=files_menu)
+        export_package.triggered.connect(self._export_package)
+        files_menu.addActions([self.import_deck, import_package, export_package])
+        files_button.setMenu(files_menu)
+        deck_actions.addWidget(files_button)
+        deck_actions.addStretch(1)
+        controls.addLayout(deck_actions)
+        desktop_layout.addWidget(self.desktop_controls)
+        desktop_hint = BodyLabel(
+            "Connect to browse your Anki Desktop decks in the Study viewer or send local cards to Anki Desktop.",
+            desktop,
+        )
+        desktop_hint.setWordWrap(True)
+        desktop_layout.addWidget(desktop_hint)
+        desktop_layout.addStretch(1)
+
+        # Collection tab
+        collection = SimpleCardWidget(self)
+        collection_layout = QVBoxLayout(collection)
+        collection_layout.setContentsMargins(14, 12, 14, 12)
+        collection_layout.setSpacing(10)
+
+        collection_heading = QHBoxLayout()
+        self.collection_count = SubtitleLabel("Collection", collection)
+        collection_heading.addWidget(self.collection_count)
+        collection_heading.addStretch(1)
+        self.collection_deck = ComboBox(collection)
+        self.collection_deck.setAccessibleName("Filter collection by deck")
+        self.collection_deck.setMinimumWidth(160)
+        self.collection_deck.currentIndexChanged.connect(self._on_collection_deck_changed)
+        collection_heading.addWidget(self.collection_deck)
+        self.new_deck = PushButton(load_qta_icon("mdi6.folder-plus-outline"), "New Deck…", collection)
+        self.new_deck.clicked.connect(self._new_deck)
+        collection_heading.addWidget(self.new_deck)
+        self.delete_deck = PushButton("Delete Deck", collection)
+        self.delete_deck.clicked.connect(self._delete_deck)
+        collection_heading.addWidget(self.delete_deck)
+        self.new = PushButton(load_qta_icon("mdi6.plus"), "Add Card…", collection)
+        self.new.clicked.connect(self._new_card)
+        collection_heading.addWidget(self.new)
+        collection_layout.addLayout(collection_heading)
+
+        self.empty_collection = BodyLabel(
+            "Add a card from Translate or History, or import a text file to start building your Collection.",
+            collection,
+        )
+        self.empty_collection.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_collection.setWordWrap(True)
+        self.empty_collection.setMinimumHeight(105)
+        collection_layout.addWidget(self.empty_collection, 1)
+
+        self.table = TableWidget(collection)
+        self.table.setAccessibleName("Collection cards")
+        self.table.setColumnCount(4)
+        self.table.setHorizontalHeaderLabels(["Front", "Back", "Deck", "Tags"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setBorderVisible(True)
+        self.table.setBorderRadius(8)
+        self.table.setAlternatingRowColors(True)
+        if header := self.table.horizontalHeader():
+            header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+            header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+            header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+            header.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+            header.resizeSection(2, 135)
+            header.resizeSection(3, 145)
+        if header := self.table.verticalHeader():
+            header.hide()
+        self.table.setMinimumHeight(140)
+        self.table.itemSelectionChanged.connect(self._sync_controls)
+        self.table.itemActivated.connect(lambda _item: self._edit_selected())
+
+        self.collection_actions = QWidget(collection)
+        edit_row = QHBoxLayout(self.collection_actions)
+        edit_row.setContentsMargins(0, 0, 0, 0)
+        self.study_collection = PushButton(load_qta_icon("mdi6.play-outline"), "Study Deck", self.collection_actions)
+        self.study_collection.clicked.connect(self._study_collection_deck)
+        edit_row.addWidget(self.study_collection)
+        self.open_card_window_btn = PushButton(load_qta_icon("mdi6.card-text-outline"), "Card Window", self.collection_actions)
+        self.open_card_window_btn.clicked.connect(lambda: self.open_card_window(from_collection=True))
+        edit_row.addWidget(self.open_card_window_btn)
+        self.edit = PushButton("Edit…", self.collection_actions)
+        self.edit.clicked.connect(self._edit_selected)
+        edit_row.addWidget(self.edit)
+        self.remove = PushButton("Delete", self.collection_actions)
+        self.remove.clicked.connect(self._remove_selected)
+        edit_row.addWidget(self.remove)
+        edit_row.addStretch(1)
+        self.send = PrimaryPushButton(
+            load_primary_qta_icon("mdi6.send-outline"),
+            "Send to Anki Desktop",
+            self.collection_actions,
+        )
+        self.send.clicked.connect(self._send_selected)
+        edit_row.addWidget(self.send)
+        collection_layout.addWidget(self.collection_actions)
+        collection_layout.addWidget(self.table, 1)
+
+        files = QHBoxLayout()
+        self.import_text = PushButton("Import Text File…", collection)
+        self.import_text.clicked.connect(self._import_text)
+        files.addWidget(self.import_text)
+        self.export_text = PushButton("Export as TSV…", collection)
+        self.export_text.clicked.connect(self._export_text)
+        files.addWidget(self.export_text)
+        files.addStretch(1)
+        collection_layout.addLayout(files)
+
+        self.section_pages = {"viewer": self.viewer, "collection": collection, "desktop": desktop}
+        for route, label in (("viewer", "Study"), ("collection", "Collection"), ("desktop", "Anki Desktop")):
+            self.pages.addWidget(self.section_pages[route])
+            self.sections.addItem(route, label, lambda _checked=False, key=route: self._show_section(key))
+        self._show_section("viewer")
+        self.refresh_collection()
+
+    def showEvent(self, event: QShowEvent | None) -> None:
+        super().showEvent(event)
+        self.refresh_collection()
+
+    def closeEvent(self, event: QCloseEvent | None) -> None:
+        if self._card_window is not None:
+            self._card_window.close()
+            self._card_window = None
+        super().closeEvent(event)
+
+    def open_card_window(self, *, from_collection: bool = False) -> AnkiCardWindow | None:
+        """Open the active viewer deck or selected Collection deck in a floating Card Window."""
+        if from_collection or not self.viewer._cards.cards:
+            deck = self._selected_collection_deck()
+            cards = self._collection_cards_for_deck(deck)
+            if not cards:
+                return None
+            selected = self._selected_cards()
+            decks = tuple(dict.fromkeys(card.deck for card in cards if card.deck))
+            preview = CardPreview(cards, decks=decks)
+            title = deck or "Collection"
+            selected_id = selected[0].id if selected else ""
+            allow_copy = False
+        else:
+            cards = list(self.viewer._cards.cards)
+            decks = tuple(dict.fromkeys(card.deck for card in cards if card.deck))
+            preview = CardPreview(cards, decks=decks)
+            title = self.viewer.title.text()
+            current = self.viewer._current_card()
+            selected_id = current.id if current is not None else ""
+            allow_copy = not self.viewer.save_to_collection.isHidden()
+
+        if self._card_window is None:
+            self._card_window = AnkiCardWindow()
+            self._card_window.save_requested.connect(self._copy_preview_card)
+        self._card_window.load_cards(title, preview, selected_id=selected_id, allow_copy=allow_copy)
+        host = self.window()
+        if host is not None and host.isVisible():
+            center = host.frameGeometry().center()
+            self._card_window.move(
+                center.x() - self._card_window.width() // 2,
+                center.y() - self._card_window.height() // 2,
+            )
+        self._card_window.show()
+        self._card_window.raise_()
+        self._card_window.activateWindow()
+        return self._card_window
+
+    def _selected_cards(self) -> list[Flashcard]:
+        selection = self.table.selectionModel()
+        rows = selection.selectedRows() if selection else []
+        return [self._cards[row.row()] for row in sorted(rows, key=lambda row: row.row()) if row.row() < len(self._cards)]
+
+    def _show_section(self, route: str) -> None:
+        self.sections.setCurrentItem(route)
+        self.pages.setCurrentWidget(self.section_pages[route])
+
+    def show_collection(self) -> None:
+        self.refresh_collection()
+        self._show_section("collection")
+
+    def show_drafts(self) -> None:
+        self.show_collection()
+
+    def _selected_collection_deck(self) -> str:
+        data = self.collection_deck.currentData()
+        return str(data) if isinstance(data, str) else ""
+
+    def _collection_cards_for_deck(self, deck: str) -> list[Flashcard]:
+        if not deck:
+            return list(self._all_cards)
+        return [card for card in self._all_cards if card.deck == deck]
+
+    def _sync_viewer_sources(self) -> None:
+        sources: list[tuple[str, object]] = [
+            (f"Collection — All Decks ({len(self._all_cards):,})", ("collection", "")),
+        ]
+        for deck in self._local_decks:
+            count = sum(1 for card in self._all_cards if card.deck == deck)
+            sources.append((f"Collection — {deck} ({count:,})", ("collection", deck)))
+        if self._file_source is not None:
+            path_str, title, preview, _desc, _allow_copy = self._file_source
+            sources.append((f"Deck file — {title} ({len(preview.cards):,})", ("file", path_str)))
+        for deck in self._desktop_decks:
+            sources.append((f"Anki Desktop — {deck}", ("desktop", deck)))
+        self.viewer.set_sources(sources, self._active_source)
+
+    def _load_collection_into_viewer(self, deck: str = "", *, selected_id: str = "") -> None:
+        cards = self._collection_cards_for_deck(deck)
+        decks = tuple(dict.fromkeys(card.deck for card in cards if card.deck))
+        title = deck or "Collection"
+        description = (
+            f"Cards in your local {deck} deck."
+            if deck
+            else "All cards in your local Collection."
+        )
+        self._active_source = ("collection", deck)
+        self._sync_viewer_sources()
+        self.viewer.show_cards(
+            title,
+            CardPreview(cards, decks=decks),
+            description,
+            selected_id=selected_id,
+            allow_copy=False,
+            empty_title="Your Collection is empty" if not deck else f'"{deck}" has no cards',
+            empty_description="Add cards from Translate or History, or open an .apkg / .colpkg / CSV / TSV file.",
+        )
+
+    def _open_viewer_source(self, source: object) -> None:
+        if not isinstance(source, tuple) or len(source) != 2:
+            return
+        kind, key = source
+        if kind == "collection":
+            self._load_collection_into_viewer(str(key))
+        elif kind == "file" and self._file_source is not None and self._file_source[0] == key:
+            _path_str, title, preview, description, allow_copy = self._file_source
+            self._active_source = ("file", str(key))
+            self._sync_viewer_sources()
+            self.viewer.show_cards(title, preview, description, allow_copy=allow_copy)
+        elif kind == "desktop" and self._profile:
+            index = self.deck.findText(str(key))
+            if index >= 0:
+                self.deck.setCurrentIndex(index)
+            self._preview_connected_deck()
+
+    def _show_preview(
+        self,
+        title: str,
+        preview: CardPreview,
+        description: str,
+        *,
+        source: tuple[str, str] | None = None,
+        selected_id: str = "",
+        allow_copy: bool = False,
+    ) -> None:
+        if source is not None:
+            self._active_source = source
+        self._sync_viewer_sources()
+        self.viewer.show_cards(title, preview, description, selected_id=selected_id, allow_copy=allow_copy)
+        self._show_section("viewer")
+
+    def _study_collection_deck(self) -> None:
+        selected = self._selected_cards()
+        deck = self._selected_collection_deck()
+        self._load_collection_into_viewer(deck, selected_id=selected[0].id if selected else "")
+        self._show_section("viewer")
+
+    def _copy_preview_card(self, card: Flashcard) -> None:
+        target_deck = card.deck.strip() or self._selected_collection_deck() or DEFAULT_DECK
+        added = add_collection_cards(
+            self.settings,
+            [Flashcard.create(card.front, card.back, " ".join(card.tags), deck=target_deck)],
+        )
+        self.refresh_collection()
+        self._set_status(
+            f"Saved card to {target_deck}." if added else f"This card is already in {target_deck}."
+        )
+
+    def _on_collection_deck_changed(self) -> None:
+        self._populate_table()
+
+    def refresh_collection(self) -> None:
+        self._all_cards = load_collection_cards(self.settings)
+        self._local_decks = load_local_decks(self.settings)
+
+        current_deck = self._selected_collection_deck()
+        self.collection_deck.blockSignals(True)
+        self.collection_deck.clear()
+        self.collection_deck.addItem(f"All Decks ({len(self._all_cards)})", userData="")
+        for deck in self._local_decks:
+            count = sum(1 for card in self._all_cards if card.deck == deck)
+            self.collection_deck.addItem(f"{deck} ({count})", userData=deck)
+        idx = self.collection_deck.findData(current_deck)
+        self.collection_deck.setCurrentIndex(max(0, idx))
+        self.collection_deck.blockSignals(False)
+
+        self._populate_table()
+        if self._active_source is None:
+            if self._all_cards:
+                self._load_collection_into_viewer("")
+            else:
+                self._sync_viewer_sources()
+        elif self._active_source[0] == "collection":
+            current_id = ""
+            if current_card := self.viewer._current_card():
+                current_id = current_card.id
+            self._load_collection_into_viewer(self._active_source[1], selected_id=current_id)
+        else:
+            self._sync_viewer_sources()
+
+    def refresh_drafts(self) -> None:
+        self.refresh_collection()
+
+    def _populate_table(self) -> None:
+        deck_filter = self._selected_collection_deck()
+        self._cards = self._collection_cards_for_deck(deck_filter)
+        self.collection_count.setText(
+            f"{deck_filter} ({len(self._cards)})" if deck_filter else f"Collection ({len(self._cards)})"
+        )
+        self.empty_collection.setVisible(not self._cards)
+        self.table.setVisible(bool(self._cards))
+        self.table.blockSignals(True)
+        self.table.clearSelection()
+        self.table.setRowCount(len(self._cards))
+        for row, card in enumerate(self._cards):
+            for column, content in enumerate((card.front, card.back, card.deck, " ".join(card.tags))):
+                item = QTableWidgetItem(content.replace("\n", " "))
+                item.setData(Qt.ItemDataRole.AccessibleTextRole, content)
+                tooltip = escape(content).replace("\n", "<br>")
+                item.setToolTip(f"<p>{tooltip}</p>")
+                self.table.setItem(row, column, item)
+        self.table.blockSignals(False)
+        self._sync_controls()
+
+    def _destination(self) -> AnkiDestination | None:
+        deck, model, front, back = (combo.currentText() for combo in (self.deck, self.model, self.front, self.back))
+        if all((deck, model, front, back)) and front != back:
+            return AnkiDestination(deck, model, front, back)
+        return None
+
+    def _sync_controls(self) -> None:
+        selected = self._selected_cards()
+        enabled = not self._busy
+        deck_filter = self._selected_collection_deck()
+        self.desktop_controls.setVisible(bool(self._profile))
+        self.desktop_controls.setEnabled(enabled)
+        self.collection_actions.setEnabled(enabled)
+        self.collection_deck.setEnabled(enabled)
+        self.new_deck.setEnabled(enabled)
+        self.delete_deck.setEnabled(enabled and bool(deck_filter) and deck_filter != DEFAULT_DECK)
+        self.new.setEnabled(enabled)
+        self.open_file.setEnabled(enabled)
+        self.connect_button.setText("Reconnect to Anki" if self._profile else "Connect to Anki")
+        self.connect_button.setEnabled(enabled)
+        self.api_key.setEnabled(enabled)
+        self.table.setEnabled(enabled)
+        self.import_text.setEnabled(enabled)
+        self.export_text.setEnabled(enabled and bool(self._cards))
+        self.edit.setEnabled(len(selected) == 1)
+        self.study_collection.setEnabled(bool(self._cards))
+        self.open_card_window_btn.setEnabled(bool(self._cards))
+        self.remove.setEnabled(bool(selected))
+        mapped = self._destination() is not None
+        self.send.setEnabled(bool(self._profile) and mapped and bool(selected))
+        self.send.setToolTip(
+            f"Send selected cards to {self.deck.currentText()}" if self._profile else "Connect from the Anki Desktop tab first"
+        )
+        self.import_deck.setEnabled(mapped)
+        self.preview_deck.setEnabled(bool(self.deck.currentText()))
+
+    def _run(self, label: str, work: Callable[[], Any], success: Callable[[Any], None]) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        self._set_status(label)
+        self._sync_controls()
+        self._on_success = success
+        self._job = _AnkiJob(work)
+        self._job.signals.finished.connect(self._finished)
+        pool = QThreadPool.globalInstance()
+        assert pool is not None
+        pool.start(self._job)
+
+    def _set_status(self, message: str) -> None:
+        self.status.setText(message)
+        self.status.setVisible(bool(message))
+
+    def _finished(self, result: Any, error: str) -> None:
+        self._job = None
+        self._busy = False
+        callback, self._on_success = self._on_success, None
+        self._sync_controls()
+        if error:
+            self._set_status(error)
+        elif callback is not None:
+            callback(result)
+
+    def _remote(self, label: str, run: Callable[[AnkiConnect], Any], success: Callable[[Any], None]) -> None:
+        client = AnkiConnect(self.api_key.text().strip())
+        expected = self._profile
+
+        def work() -> Any:
+            if not expected or client.invoke("getActiveProfile") != expected:
+                raise AnkiError("The active Anki profile changed. Connect again before continuing.")
+            return run(client)
+
+        self._run(label, work, success)
+
+    @staticmethod
+    def _fill(combo: ComboBox, choices: list[str], preferred: str) -> None:
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItems(choices)
+        combo.setCurrentIndex(max(0, combo.findText(preferred)) if choices else -1)
+        combo.blockSignals(False)
+
+    def _connect(self) -> None:
+        client = AnkiConnect(self.api_key.text().strip())
+        self._profile = ""
+
+        def discover() -> tuple[str, list[str], list[str]]:
+            profile = client.invoke("getActiveProfile")
+            if not isinstance(profile, str) or not profile:
+                raise AnkiError("Open a profile in Anki Desktop before connecting.")
+            return profile, client.names("deckNames"), client.names("modelNames")
+
+        def done(result: tuple[str, list[str], list[str]]) -> None:
+            self._profile, decks, models = result
+            self._desktop_decks = list(decks)
+            saved = self.settings.get("anki_destination", {})
+            self._fill(self.deck, decks, saved.get("deck", ""))
+            self._fill(self.model, models, saved.get("model", "Basic"))
+            self._sync_viewer_sources()
+            self._load_fields()
+
+        self._run("Connecting to Anki…", discover, done)
+
+    def _load_fields(self) -> None:
+        model = self.model.currentText()
+        self._fill(self.front, [], "")
+        self._fill(self.back, [], "")
+        if not model:
+            self._set_status(f"Connected to {self._profile}. Create a note type in Anki to continue.")
+            self._sync_controls()
+            return
+
+        def done(fields: list[str]) -> None:
+            saved = self.settings.get("anki_destination", {})
+            front = saved.get("front", "Front") if saved.get("model") == model else "Front"
+            back = saved.get("back", "Back") if saved.get("model") == model else "Back"
+            self._fill(self.front, fields, front)
+            remaining = [name for name in fields if name != self.front.currentText()]
+            self._fill(self.back, fields, back if back in remaining else (remaining[0] if remaining else ""))
+            self._set_status(
+                f"Connected to Anki profile {self._profile}." if remaining else "Select a note type with at least two fields."
+            )
+            self._destination_changed()
+
+        self._remote("Loading note fields…", lambda client: client.names("modelFieldNames", modelName=model), done)
+
+    def _destination_changed(self) -> None:
+        if destination := self._destination():
+            self.settings.set("anki_destination", vars(destination))
+        self._sync_controls()
+
+    def _new_deck(self) -> None:
+        dialog = _DeckNameDialog(self.window())
+        if not dialog.exec():
+            return
+        try:
+            name = create_local_deck(self.settings, dialog.name.text())
+        except AnkiError as exc:
+            self._set_status(str(exc))
+            return
+        self.refresh_collection()
+        index = self.collection_deck.findData(name)
+        if index >= 0:
+            self.collection_deck.setCurrentIndex(index)
+        self._set_status(f'Created deck "{name}".')
+
+    def _delete_deck(self) -> None:
+        deck = self._selected_collection_deck()
+        if not deck or deck == DEFAULT_DECK:
+            return
+        if not MessageBox(
+            f'Delete deck "{deck}"?',
+            "All local cards in this deck will be deleted. Cards already in Anki Desktop are unaffected.",
+            self.window(),
+        ).exec():
+            return
+        try:
+            removed = delete_local_deck(self.settings, deck)
+        except AnkiError as exc:
+            self._set_status(str(exc))
+            return
+        self.collection_deck.setCurrentIndex(0)
+        if self._active_source == ("collection", deck):
+            self._active_source = ("collection", "")
+        self.refresh_collection()
+        self._set_status(f'Deleted deck "{deck}" ({removed} card(s) removed).')
+
+    def _new_card(self) -> None:
+        default_deck = self._selected_collection_deck() or DEFAULT_DECK
+        if card := edit_flashcard(self, Flashcard.create("", "", deck=default_deck), decks=self._local_decks):
+            self._add_imported([card])
+
+    def _edit_selected(self) -> None:
+        selected = self._selected_cards()
+        if len(selected) != 1 or not (edited := edit_flashcard(self, selected[0], decks=self._local_decks)):
+            return
+        save_collection_cards(
+            self.settings,
+            [edited if card.id == edited.id else card for card in load_collection_cards(self.settings)],
+        )
+        self.refresh_collection()
+        self._set_status("Card saved.")
+
+    def _remove_selected(self) -> None:
+        selected = {card.id for card in self._selected_cards()}
+        if selected and MessageBox(
+            "Delete selected cards?",
+            "Cards already sent to Anki Desktop stay in Anki Desktop.",
+            self.window(),
+        ).exec():
+            save_collection_cards(
+                self.settings,
+                [card for card in load_collection_cards(self.settings) if card.id not in selected],
+            )
+            self.refresh_collection()
+            self._set_status(f"Deleted {len(selected)} card(s).")
+
+    def _add_imported(self, cards: list[Flashcard]) -> None:
+        count = add_collection_cards(self.settings, cards)
+        self.refresh_collection()
+        self._set_status(
+            f"Added {count} card(s) to Collection. {len(cards) - count} already present."
+            if cards
+            else "No two-sided notes found."
+        )
+
+    def _send_selected(self) -> None:
+        destination, selected = self._destination(), self._selected_cards()
+        if not destination or not selected:
+            return
+
+        def done(sent: set[str]) -> None:
+            save_collection_cards(
+                self.settings,
+                [card for card in load_collection_cards(self.settings) if card.id not in sent],
+            )
+            self.refresh_collection()
+            self._set_status(
+                f"Sent {len(sent)} card(s) to {destination.deck}. {len(selected) - len(sent)} kept in Collection."
+            )
+
+        self._remote("Sending selected cards…", lambda client: client.add_cards(destination, selected), done)
+
+    def _copy_deck(self) -> None:
+        if destination := self._destination():
+            self._remote(
+                "Reading notes from Anki…",
+                lambda client: [replace(card, deck=destination.deck) for card in client.read_deck(destination)],
+                self._add_imported,
+            )
+
+    def _preview_connected_deck(self) -> None:
+        deck = self.deck.currentText()
+        if not deck:
+            return
+
+        def done(preview: CardPreview) -> None:
+            self._set_status("")
+            self._show_preview(
+                deck,
+                preview,
+                "Text from cards rendered by Anki Desktop.",
+                source=("desktop", deck),
+                allow_copy=True,
+            )
+
+        self._remote("Loading cards from Anki…", lambda client: client.preview_deck(deck), done)
+
+    def _open_deck(self, *, study: bool) -> None:
+        deck = self.deck.currentText()
+        if not deck:
+            return
+
+        def work(client: AnkiConnect) -> None:
+            if study:
+                if client.invoke("guiDeckReview", name=deck) is not True:
+                    raise AnkiError("Anki could not open this deck for review.")
+            else:
+                client.invoke("guiBrowse", query=client.deck_query(deck))
+
+        self._remote("Opening Anki…", work, lambda _result: self._set_status("Continue in Anki Desktop."))
+
+    def _import_text(self) -> None:
+        filename, _ = QFileDialog.getOpenFileName(self, "Import text flashcards", "", "Text files (*.tsv *.txt *.csv)")
+        if filename:
+            self._open_text_file(Path(filename))
+
+    def _open_deck_file(self) -> None:
+        filename, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open Anki deck or collection",
+            "",
+            "Anki files (*.apkg *.colpkg *.tsv *.txt *.csv);;Anki packages (*.apkg *.colpkg);;Text files (*.tsv *.txt *.csv)",
+        )
+        if not filename:
+            return
+        path = Path(filename)
+        if path.suffix.casefold() in {".apkg", ".colpkg"}:
+            def done(preview: CardPreview) -> None:
+                self._set_status("")
+                description = "Read-only preview from the package. Anki Desktop displays full templates and media."
+                self._file_source = (str(path), path.stem, preview, description, True)
+                self._show_preview(
+                    path.stem,
+                    preview,
+                    description,
+                    source=("file", str(path)),
+                    allow_copy=True,
+                )
+
+            self._run("Opening Anki package…", lambda: read_package_preview(path), done)
+        else:
+            self._open_text_file(path)
+
+    def _open_text_file(self, path: Path) -> None:
+        target_deck = self._selected_collection_deck()
+
+        def read_with_deck() -> list[Flashcard]:
+            cards = read_text_cards(path)
+            if target_deck:
+                return [replace(card, deck=target_deck) if card.deck == DEFAULT_DECK else card for card in cards]
+            return cards
+
+        def done(cards: list[Flashcard]) -> None:
+            self._add_imported(cards)
+            if cards:
+                description = "Added to your Collection for studying or sending to Anki Desktop."
+                preview = CardPreview(cards, decks=tuple(dict.fromkeys(card.deck for card in cards if card.deck)))
+                self._file_source = (str(path), path.stem, preview, description, False)
+                self._show_preview(path.stem, preview, description, source=("file", str(path)))
+
+        self._run("Reading text file…", read_with_deck, done)
+
+    def _export_text(self) -> None:
+        filename, _ = QFileDialog.getSaveFileName(self, "Export flashcards as TSV", "flashcards.tsv", "Anki text files (*.tsv)")
+        if filename:
+            cards = list(self._cards)
+            self._run(
+                "Writing text file…",
+                lambda: write_text_cards(Path(filename), cards),
+                lambda _: self._set_status(f"Exported {len(cards)} card(s)."),
+            )
+
+    def _import_package(self) -> None:
+        filename, _ = QFileDialog.getOpenFileName(self, "Import package into Anki", "", "Anki deck packages (*.apkg)")
+        if filename:
+            path = Path(filename).resolve()
+            if path.suffix.casefold() != ".apkg" or path.name.casefold() == "collection.apkg":
+                self._set_status("Choose a deck package (.apkg). Collection backups (.colpkg) can be opened to browse or restored in Anki Desktop.")
+                return
+            self._remote(
+                "Opening the import dialog in Anki…",
+                lambda client: client.invoke("guiImportFile", path=path.as_posix()),
+                lambda _: self._set_status("Review the import in Anki Desktop, then reconnect to refresh the deck list."),
+            )
+
+    def _export_package(self) -> None:
+        deck = self.deck.currentText()
+        if not deck:
+            return
+        box = MessageBox("Export Anki package", f"Export the deck {deck} using Anki Desktop.", self.window())
+        scheduling = CheckBox("Include review history and scheduling", box.widget)
+        box.textLayout.addWidget(scheduling)
+        if not box.exec():
+            return
+        include = scheduling.isChecked()
+        filename, _ = QFileDialog.getSaveFileName(self, "Export Anki package", "deck.apkg", "Anki deck packages (*.apkg)")
+        if filename:
+            path = Path(filename).resolve()
+            if path.suffix.casefold() != ".apkg":
+                path = path.with_name(path.name + ".apkg")
+                if path.exists() and not MessageBox(
+                    "Replace deck package?", f"Replace {path.name}?", self.window()
+                ).exec():
+                    return
+            self._remote(
+                "Exporting deck from Anki…",
+                lambda client: client.export_package(deck, path, include_scheduling=include),
+                lambda _: self._set_status(f"Saved {path.name}."),
+            )

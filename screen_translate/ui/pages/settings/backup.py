@@ -112,6 +112,7 @@ def classify_setting_key(key: str) -> str:
         or lowered.startswith("deepl_")
         or lowered.startswith("argos_")
         or lowered.startswith("translators_")
+        or lowered.startswith("anki_")
         or lowered.startswith("proxy")
     ):
         return "translation"

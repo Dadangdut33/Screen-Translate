@@ -217,6 +217,7 @@ class QuickTranslatePopup(QWidget):
         self._source_text = ""
         self._translated_text = ""
         self._last_cached_key: tuple[str, str, str, str] | None = None
+        self._request_cache_key: tuple[str, str, str, str] | None = None
         self._last_cached_source: str = ""
         self._last_cached_result: str = ""
         self._request_id = 0
@@ -410,11 +411,18 @@ class QuickTranslatePopup(QWidget):
         self.btn_toggle_original.setToolTip("Show original selected text")
         self.btn_toggle_original.clicked.connect(self._toggle_original_preview)
 
+        self.btn_save = TransparentPushButton("Make card…", body_container)
+        self.btn_save.setFixedHeight(26)
+        self.btn_save.setToolTip("Make an Anki card from this translation")
+        self.btn_save.setEnabled(False)
+        self.btn_save.clicked.connect(self._show_review_menu)
+
         engine_row.addWidget(self._lbl_engine)
         engine_row.addWidget(self.cb_engine)
         engine_row.addWidget(self.lbl_status)
         engine_row.addStretch(1)
         engine_row.addWidget(self.btn_toggle_original)
+        engine_row.addWidget(self.btn_save)
         content_col.addLayout(engine_row)
 
         # Translated text output
@@ -610,6 +618,7 @@ class QuickTranslatePopup(QWidget):
             cleaned = self._last_cached_source
         self._source_text = cleaned
         self._translated_text = ""
+        self.btn_save.setEnabled(bool(cleaned))
         self._engines_dirty = False
         self._refresh_engines_and_languages(
             preferred_engine=engine,
@@ -644,8 +653,10 @@ class QuickTranslatePopup(QWidget):
 
     def show_empty_hint(self, message: str, *, anchor_pos: QPoint | None = None) -> None:
         """Show the popup with a short informational message."""
+        self._request_id += 1
         self._source_text = ""
         self._translated_text = ""
+        self.btn_save.setEnabled(False)
         self._refresh_engines_and_languages()
         self._update_original_label()
         self._set_status("Info")
@@ -911,6 +922,9 @@ class QuickTranslatePopup(QWidget):
     def _trigger_translation(self) -> None:
         if not self._source_text:
             return
+        self._request_id += 1
+        req_id = self._request_id
+        self._translated_text = ""
         engine_name = str(self.cb_engine.currentData() or self._resolve_controller_engine())
         backend = self.controller._backends.get(engine_name)
         if backend is None:
@@ -925,11 +939,10 @@ class QuickTranslatePopup(QWidget):
         src = self.controller.normalize_backend_language_code(engine_name, src_raw)
         tgt = self.controller.normalize_backend_language_code(engine_name, tgt_raw)
 
-        self._request_id += 1
-        req_id = self._request_id
         self._set_status("Translating…")
         self.lbl_result.setText("Translating selected text…")
 
+        self._request_cache_key = self._translation_cache_key()
         worker = _QuickTranslateWorker(req_id, backend, self._source_text, src, tgt)
         worker.signals.finished.connect(self._on_translation_finished)
         worker.signals.error.connect(self._on_translation_error)
@@ -944,7 +957,7 @@ class QuickTranslatePopup(QWidget):
         self.lbl_result.setText(self._translated_text or "(Empty translation)")
 
         if self._translated_text:
-            self._last_cached_key = self._translation_cache_key()
+            self._last_cached_key = self._request_cache_key
             self._last_cached_source = self._source_text
             self._last_cached_result = self._translated_text
             self.controller._last_translated_text = self._translated_text
@@ -975,6 +988,14 @@ class QuickTranslatePopup(QWidget):
             return
         self._set_status("Error")
         self.lbl_result.setText(f"Translation failed: {error}")
+
+    def _show_review_menu(self) -> None:
+        main = self.controller.main_window
+        if main is None or not self._source_text:
+            return
+        source, target = self._source_text, self._translated_text
+        languages = (str(self.cb_source.currentData() or "auto"), str(self.cb_target.currentData() or "en"))
+        main.save_translation_for_review(self, source, target, as_card=True, languages=languages)
 
     # ------------------------------------------------------------------
     # Actions & Signals

@@ -306,7 +306,7 @@ def test_dictionary_popup_displays_entries(app, monkeypatch):
         lambda *_a, **_kw: [stub_entry],
     )
 
-    ctrl = SimpleNamespace(settings=SimpleNamespace(get=lambda _k, d=None: d))
+    ctrl = SimpleNamespace(settings=SimpleNamespace(get=lambda _k, d=None: d), main_window=Mock())
     popup = DictionaryPopup(ctrl)
     try:
         popup.lookup("hello", language="en", anchor_pos=QPoint(120, 120))
@@ -319,6 +319,10 @@ def test_dictionary_popup_displays_entries(app, monkeypatch):
         assert popup.lbl_phonetic.text() == "/h\u0259\u02c8lo\u028a/"
         assert "English" in popup.lbl_subtitle.text()
         assert len(popup._entries) == 1
+        popup.btn_make_card.click()
+        ctrl.main_window.save_translation_for_review.assert_called_once_with(
+            popup, "hello", "A common greeting.", as_card=True,
+        )
     finally:
         popup.close()
         popup.deleteLater()

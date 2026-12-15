@@ -55,6 +55,23 @@ MainWindow QToolButton:disabled {
     color: rgba(244, 244, 244, 0.45);
 }
 
+MainWindow PrimaryPushButton,
+MainWindow PrimaryToolButton,
+MainWindow PrimaryPushButton:hover,
+MainWindow PrimaryToolButton:hover {
+    color: rgb(17, 17, 17);
+}
+
+MainWindow PrimaryPushButton:pressed,
+MainWindow PrimaryToolButton:pressed {
+    color: rgba(0, 0, 0, 0.63);
+}
+
+MainWindow PrimaryPushButton:disabled,
+MainWindow PrimaryToolButton:disabled {
+    color: rgba(255, 255, 255, 0.43);
+}
+
 MainWindow QToolBar {
     background-color: transparent;
     border: none;
