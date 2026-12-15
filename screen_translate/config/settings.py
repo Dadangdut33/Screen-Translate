@@ -213,6 +213,11 @@ DEFAULTS: dict[str, Any] = {
             "show_text": True,
             "enabled": True,
             "row": 1,
+            "task_settings": {
+                "override_visibility": True,
+                "show_query_after": "no",
+                "show_result_after": "no",
+            },
         },
         {
             "id": "ocr_engine_picker",

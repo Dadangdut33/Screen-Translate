@@ -20,6 +20,18 @@ from screen_translate.ui.pages.settings.custom_task_dialog import CustomActionEd
 from screen_translate.ui.pages.settings_page import SettingsPage
 
 
+def test_stock_ocr_only_quick_menu_keeps_detached_windows_hidden():
+    default = next(item for item in hotkeys.default_snip_menu_items() if item["id"] == "ocr_only")
+    legacy = {key: value for key, value in default.items() if key != "task_settings"}
+    for row in (default, legacy):
+        task = hotkeys.normalize_snip_menu_item(row)["task_settings"]
+        assert task["override_visibility"]
+        assert task["show_query_after"] == task["show_result_after"] == "no"
+
+    legacy["task_settings"] = {"override_visibility": True, "show_query_after": "yes"}
+    assert hotkeys.normalize_snip_menu_item(legacy)["task_settings"]["show_query_after"] == "yes"
+
+
 def test_quick_menu_2row_layout_and_row2_dropdown_overrides(app, monkeypatch, tmp_path):
     from qfluentwidgets import PushButton, TransparentToolButton
 

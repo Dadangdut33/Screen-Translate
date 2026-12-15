@@ -825,6 +825,9 @@ def normalize_snip_menu_item(entry: dict[str, Any]) -> dict[str, Any] | None:
     if text_color != "auto":
         item["text_color"] = text_color
     raw_ts = entry.get("task_settings")
+    if item_id == action == "ocr_only" and not (isinstance(raw_ts, dict) and raw_ts.get("override_visibility")):
+        default_item = next(item for item in DEFAULTS["snip_menu_items"] if item["id"] == action)
+        raw_ts = {**(raw_ts if isinstance(raw_ts, dict) else {}), **default_item["task_settings"]}
     if isinstance(raw_ts, dict) and (action in _AFTER_CAPTURE_SET or is_custom_action_id(action)):
         compact_ts = _compact_task_settings(raw_ts, "snip")
         if compact_ts:
