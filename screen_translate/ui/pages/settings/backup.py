@@ -134,6 +134,8 @@ def build_settings_export_payload(
             pass
 
     for key in sorted(all_keys):
+        if key == "windows_elevated_startup":
+            continue  # The scheduled task is registered on this Windows account.
         cat = classify_setting_key(key)
         if cat not in categories:
             continue
@@ -160,7 +162,7 @@ def inspect_import_payload(payload: dict[str, Any]) -> dict[str, int]:
         return {}
     counts: dict[str, int] = {}
     for key in raw_settings:
-        if not isinstance(key, str):
+        if not isinstance(key, str) or key == "windows_elevated_startup":
             continue
         cat = classify_setting_key(key)
         counts[cat] = counts.get(cat, 0) + 1
@@ -180,7 +182,7 @@ def apply_settings_import_payload(
         return 0
     written = 0
     for key, value in raw_settings.items():
-        if not isinstance(key, str):
+        if not isinstance(key, str) or key == "windows_elevated_startup":
             continue
         cat = classify_setting_key(key)
         if cat not in categories:

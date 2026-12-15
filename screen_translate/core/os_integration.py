@@ -236,15 +236,30 @@ def is_run_at_startup_enabled() -> bool:
     return _linux_autostart_path().is_file()
 
 
-def set_run_at_startup(enabled: bool, *, start_in_background: bool = False) -> None:
+def set_run_at_startup(
+    enabled: bool, *, start_in_background: bool = False, elevated: bool = False, was_elevated: bool = False
+) -> None:
     """Enable or disable launching Screen Translate automatically at OS login."""
     target, args = resolve_launch_command(silent=start_in_background)
 
     if sys.platform == "win32":
         import winreg
 
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _WIN_RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
-            if enabled:
+        from screen_translate.core.windows_admin import is_running_as_admin, set_elevated_startup_task
+
+        update_task = elevated or was_elevated
+        if update_task and not is_running_as_admin():
+            raise PermissionError("Restart Screen Translate as administrator to change elevated startup.")
+        use_task = enabled and elevated
+        access = winreg.KEY_SET_VALUE | (winreg.KEY_QUERY_VALUE if update_task else 0)
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _WIN_RUN_KEY, 0, access) as key:
+            previous = None
+            if update_task:
+                try:
+                    previous = winreg.QueryValueEx(key, _WIN_RUN_VALUE)
+                except FileNotFoundError:
+                    pass
+            if enabled and not use_task:
                 cmd = subprocess.list2cmdline([target, *args])
                 winreg.SetValueEx(key, _WIN_RUN_VALUE, 0, winreg.REG_SZ, cmd)
             else:
@@ -252,6 +267,16 @@ def set_run_at_startup(enabled: bool, *, start_in_background: bool = False) -> N
                     winreg.DeleteValue(key, _WIN_RUN_VALUE)
                 except FileNotFoundError:
                     pass
+            if update_task:
+                try:
+                    set_elevated_startup_task(use_task, start_in_background=start_in_background)
+                except (OSError, subprocess.SubprocessError):
+                    if previous is not None:
+                        value, kind = previous
+                        winreg.SetValueEx(key, _WIN_RUN_VALUE, 0, kind, value)
+                    elif enabled and not use_task:
+                        winreg.DeleteValue(key, _WIN_RUN_VALUE)
+                    raise
         return
 
     if sys.platform == "darwin":

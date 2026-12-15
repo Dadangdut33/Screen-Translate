@@ -128,6 +128,7 @@ DEFAULTS: dict[str, Any] = {
     "notify_on_minimize_to_tray": True,
     "run_at_startup": False,
     "windows_always_run_as_admin": False,
+    "windows_elevated_startup": False,
     "windows_warn_elevated_apps": True,
     "start_in_background": False,
     "ocr_onboarding_completed": False,

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QUrl
+from PyQt6.QtCore import QObject, Qt, QThreadPool, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import QFileDialog, QVBoxLayout, QWidget
 from qfluentwidgets import InfoBar, InfoBarPosition, LineEdit, PushButton
@@ -51,6 +52,10 @@ from screen_translate.ui.widgets import (
 )
 
 from .common import Debouncer, bind_combo_with_callback, bind_line, bind_spin, confirm_reset_defaults
+
+
+class _StartupResult(QObject):
+    completed = pyqtSignal(str)
 
 
 def build_general_page(dialog: Any) -> QWidget:
@@ -210,9 +215,10 @@ def build_general_page(dialog: Any) -> QWidget:
     )
     vl.addWidget(grp_app)
 
-    if sys.platform == "win32":
+    windows = sys.platform == "win32"
+    elevated = windows and is_running_as_admin()
+    if windows:
         admin = SettingsCardGroup("Administrator mode", w)
-        elevated = is_running_as_admin()
         restart = PushButton("Restart as administrator", admin)
         restart.setEnabled(not elevated)
 
@@ -254,52 +260,83 @@ def build_general_page(dialog: Any) -> QWidget:
     # ── System Integration (Startup, Background Launch, Desktop Entry) ──
     grp_sys = SettingsCardGroup("System Integration", w)
 
-    start_bg_card: Any = None
+    startup_admin = bool(windows and dialog.s.get("windows_elevated_startup", False))
+    startup_enabled = startup_admin or bool(dialog.s.get("run_at_startup", False)) or is_run_at_startup_enabled()
+    startup_background = bool(dialog.s.get("start_in_background", False))
+    startup_result = _StartupResult(w)
 
-    def _on_startup_toggled(enabled: bool) -> None:
-        dialog.s.set("run_at_startup", enabled)
-        if start_bg_card is not None:
-            start_bg_card.setEnabled(enabled)
-        try:
-            set_run_at_startup(
-                enabled,
-                start_in_background=bool(dialog.s.get("start_in_background", False)),
-            )
-            InfoBar.success(
-                "Startup updated",
-                "Screen Translate will launch at OS login." if enabled else "Removed from OS startup.",
-                parent=w.window(),
-                position=InfoBarPosition.TOP_RIGHT,
-                duration=2500,
-            )
-        except Exception as exc:
-            InfoBar.error(
-                "Startup update failed",
-                str(exc),
-                parent=w.window(),
-                position=InfoBarPosition.TOP_RIGHT,
-                duration=4000,
-            )
+    def sync_startup_cards(*, busy: bool = False) -> None:
+        editable = not busy and (elevated or not startup_admin)
+        for card, checked, enabled in (
+            (startup_card, startup_enabled, editable),
+            (start_bg_card, startup_background, editable and startup_enabled),
+            (admin_startup_card, startup_admin, not busy and elevated and startup_enabled),
+        ):
+            if card is not None:
+                card.blockSignals(True)
+                card.setChecked(checked)
+                card.setEnabled(enabled)
+                card.blockSignals(False)
 
-    def _on_start_bg_toggled(enabled: bool) -> None:
-        dialog.s.set("start_in_background", enabled)
-        if bool(dialog.s.get("run_at_startup", False)) or is_run_at_startup_enabled():
+    def update_startup(enabled: bool, background: bool, admin_mode: bool) -> None:
+        nonlocal startup_enabled, startup_background, startup_admin
+        update_task = startup_admin or admin_mode
+        was_elevated = startup_admin
+        startup_changed = startup_enabled != enabled or startup_admin != admin_mode
+
+        def register() -> str:
             try:
-                set_run_at_startup(True, start_in_background=enabled)
-            except Exception:
-                pass
+                if update_task:
+                    set_run_at_startup(enabled, start_in_background=background, elevated=admin_mode, was_elevated=was_elevated)
+                else:
+                    set_run_at_startup(enabled, start_in_background=background)
+            except (OSError, subprocess.SubprocessError) as exc:
+                return str(exc)
+            return ""
 
-    startup_checked = bool(dialog.s.get("run_at_startup", False)) or is_run_at_startup_enabled()
-    grp_sys.addSettingCard(
-        make_switch_setting_card(
-            icon=load_qta_icon("mdi6.power"),
-            title="Run at system startup",
-            content="Automatically launch Screen Translate when you log into your computer.",
-            checked=startup_checked,
-            on_changed=_on_startup_toggled,
-            parent=grp_sys,
-        )
+        def finish(error: str) -> None:
+            nonlocal startup_enabled, startup_background, startup_admin
+            if not error:
+                startup_enabled, startup_background, startup_admin = enabled, background, enabled and admin_mode
+                dialog.s.set("run_at_startup", startup_enabled)
+                dialog.s.set("start_in_background", startup_background)
+                if windows:
+                    dialog.s.set("windows_elevated_startup", startup_admin)
+            sync_startup_cards()
+            if error:
+                InfoBar.error("Startup update failed", error, parent=w.window(), position=InfoBarPosition.TOP_RIGHT, duration=5000)
+            elif startup_changed:
+                if not enabled:
+                    message = "Removed from OS startup."
+                elif admin_mode:
+                    message = "Screen Translate will launch as administrator at Windows sign-in."
+                else:
+                    message = "Screen Translate will launch at OS login."
+                InfoBar.success("Startup updated", message, parent=w.window(), position=InfoBarPosition.TOP_RIGHT, duration=2500)
+
+        if update_task:
+            sync_startup_cards(busy=True)
+
+            def done(error: str) -> None:
+                startup_result.completed.disconnect(done)
+                finish(error)
+
+            startup_result.completed.connect(done, Qt.ConnectionType.QueuedConnection)
+            pool = QThreadPool.globalInstance()
+            assert pool is not None
+            pool.start(lambda: startup_result.completed.emit(register()))
+        else:
+            finish(register())
+
+    startup_card = make_switch_setting_card(
+        icon=load_qta_icon("mdi6.power"),
+        title="Run at system startup",
+        content="Automatically launch Screen Translate when you log into your computer.",
+        checked=startup_enabled,
+        on_changed=lambda enabled: update_startup(enabled, startup_background, startup_admin and enabled),
+        parent=grp_sys,
     )
+    grp_sys.addSettingCard(startup_card)
     start_bg_card = make_switch_setting_card(
         icon=load_qta_icon("mdi6.tray-arrow-down"),
         title="Start in background on system startup",
@@ -307,12 +344,23 @@ def build_general_page(dialog: Any) -> QWidget:
             "When 'Run at system startup' is enabled, launch silently in the system tray "
             "at OS login without opening the main window."
         ),
-        checked=bool(dialog.s.get("start_in_background", False)),
-        on_changed=_on_start_bg_toggled,
+        checked=startup_background,
+        on_changed=lambda background: update_startup(startup_enabled, background, startup_admin),
         parent=grp_sys,
     )
-    start_bg_card.setEnabled(startup_checked)
     grp_sys.addSettingCard(start_bg_card)
+    admin_startup_card = None
+    if windows:
+        admin_startup_card = make_switch_setting_card(
+            icon=load_qta_icon("mdi6.shield-account-outline"),
+            title="Run as administrator at system startup",
+            content="Launch elevated at Windows sign-in. Change this setting while running as administrator.",
+            checked=startup_admin,
+            on_changed=lambda enabled: update_startup(startup_enabled, startup_background, enabled),
+            parent=grp_sys,
+        )
+        grp_sys.addSettingCard(admin_startup_card)
+    sync_startup_cards()
 
     if is_cli_install():
         entry_installed = is_desktop_entry_installed()

@@ -1,15 +1,62 @@
 """Windows UAC launch and foreground elevation checks."""
 
 import ctypes
+import json
+import os
 import subprocess
 import sys
 from ctypes import wintypes
+from pathlib import Path
 
 from screen_translate.core.os_integration import resolve_launch_command
+
+_STARTUP_TASK_SCRIPT = """
+$ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+$request = ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd())
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$taskName = 'Screen Translate elevated startup ' + $sid
+if ($request.enabled) {
+    $command = @{ Execute = $request.executable; WorkingDirectory = $request.directory }
+    if ($request.arguments) { $command.Argument = $request.arguments }
+    $action = New-ScheduledTaskAction @command
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $sid
+    $principal = New-ScheduledTaskPrincipal -UserId $sid -LogonType Interactive -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskName $taskName -TaskPath '\\' -Action $action -Trigger $trigger `
+        -Principal $principal -Settings $settings -Force | Out-Null
+} else {
+    $task = Get-ScheduledTask -TaskPath '\\' | Where-Object TaskName -eq $taskName
+    if ($task) { $task | Unregister-ScheduledTask -Confirm:$false }
+}
+"""
 
 
 def is_running_as_admin() -> bool:
     return sys.platform == "win32" and bool(ctypes.windll.shell32.IsUserAnAdmin())
+
+
+def set_elevated_startup_task(enabled: bool, *, start_in_background: bool = False) -> None:
+    """Register the app for the current user's interactive Windows logon."""
+    if not is_running_as_admin():
+        raise PermissionError("Restart Screen Translate as administrator to change elevated startup.")
+    executable, args = resolve_launch_command(silent=start_in_background)
+    request = json.dumps({
+        "enabled": enabled,
+        "executable": executable,
+        "directory": str(Path(executable).parent),
+        "arguments": subprocess.list2cmdline(args),
+    })
+    powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    result = subprocess.run(
+        [str(powershell), "-NoProfile", "-NonInteractive", "-Command", _STARTUP_TASK_SCRIPT],
+        input=request.encode("utf-8"), capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=20,
+        check=False,
+    )
+    if result.returncode:
+        detail = result.stderr.decode(errors="replace").strip()
+        raise OSError(detail or "Windows Task Scheduler could not update Screen Translate's startup task.")
 
 
 def launch_as_admin(*, silent: bool = False, wait_for_pid: int = 0) -> bool:
