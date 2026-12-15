@@ -538,6 +538,7 @@ DEFAULTS: dict[str, Any] = {
     "capture_window_geometry": "",
     "capture_region_geometry": "",
     "capture_presets": [],
+    "capture_window_toolbar_items": [],
     # Query/result window geometries
     "ex_qw_geometry": "",
     "ex_resw_geometry": "",

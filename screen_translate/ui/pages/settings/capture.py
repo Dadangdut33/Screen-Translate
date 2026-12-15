@@ -5,16 +5,36 @@ from __future__ import annotations
 import sys
 from typing import Any
 
-from PyQt6.QtGui import QColor
-from PyQt6.QtWidgets import QColorDialog, QVBoxLayout, QWidget
-from qfluentwidgets import ComboBox, PushButton, SpinBox
+from PyQt6.QtGui import QColor, QShowEvent
+from PyQt6.QtWidgets import QColorDialog, QFrame, QHBoxLayout, QVBoxLayout, QWidget
+from qfluentwidgets import (
+    Action,
+    CaptionLabel,
+    ComboBox,
+    PrimaryPushButton,
+    PushButton,
+    RoundMenu,
+    SpinBox,
+    StrongBodyLabel,
+    ToolButton,
+    TransparentToolButton,
+    qconfig,
+)
 
+from screen_translate.config.capture_presets import (
+    CAPTURE_PRESET_ACTION,
+    CapturePreset,
+    load_capture_presets,
+)
+from screen_translate.ui.hotkeys import load_hotkey_bindings
 from screen_translate.ui.widgets import (
     SettingsCardGroup,
     WidgetSettingCard,
     load_qta_icon,
     make_switch_setting_card,
 )
+from screen_translate.ui.widgets.capture_preset_dialog import format_preset_summary
+from screen_translate.ui.widgets.icons import load_primary_qta_icon
 from screen_translate.ui.windows.capture_window import LIVE_SENSITIVITY_PRESETS
 
 from .common import Debouncer, bind_combo, bind_combo_with_callback
@@ -102,6 +122,15 @@ def _build_lens_appearance_button(dialog: Any) -> PushButton:
     return btn
 
 
+def _build_capture_toolbar_button(dialog: Any) -> PushButton:
+    btn = PushButton("Open Capture Toolbar settings…")
+    btn.setIcon(load_qta_icon("mdi6.dock-top"))
+    btn.clicked.connect(
+        lambda: dialog.open_page("Capture Toolbar") if hasattr(dialog, "open_page") else None
+    )
+    return btn
+
+
 def _build_snip_default_action_combo(dialog: Any) -> ComboBox:
     combo = ComboBox()
     for label, action_id in _SNIP_ACTION_ITEMS:
@@ -117,12 +146,235 @@ def _build_snip_default_action_combo(dialog: Any) -> ComboBox:
     return combo
 
 
+class CapturePresetsSection(QFrame):
+    """Fluent card embedded inside Settings -> Capture to save, launch, and manage presets."""
+
+    def __init__(self, dialog: Any, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._dialog = dialog
+        self.controller = dialog.controller
+        self.setObjectName("CapturePresetsCard")
+
+        card_layout = QVBoxLayout(self)
+        card_layout.setContentsMargins(16, 16, 16, 16)
+        card_layout.setSpacing(12)
+
+        header = QHBoxLayout()
+        header.setSpacing(10)
+        title_col = QVBoxLayout()
+        title_col.setContentsMargins(0, 0, 0, 0)
+        title_col.setSpacing(2)
+        title_col.addWidget(StrongBodyLabel("Capture Presets", self))
+        subtitle = CaptionLabel(
+            "Save Capture Window size, position, languages, and mode to switch setups in one click.",
+            self,
+        )
+        subtitle.setObjectName("PresetSubtitle")
+        subtitle.setWordWrap(True)
+        title_col.addWidget(subtitle)
+        header.addLayout(title_col, 1)
+
+        self._btn_hotkeys = PushButton("Hotkeys…", self)
+        self._btn_hotkeys.setIcon(load_qta_icon("mdi6.keyboard-outline"))
+        self._btn_hotkeys.setToolTip("Assign keyboard shortcuts to presets in Settings → Hotkeys")
+        self._btn_hotkeys.clicked.connect(self._open_hotkeys_settings)
+        header.addWidget(self._btn_hotkeys)
+
+        self._btn_save = PrimaryPushButton("Save Current…", self)
+        self._btn_save.setIcon(load_primary_qta_icon("mdi6.bookmark-plus-outline"))
+        self._btn_save.setToolTip("Save current Capture Window geometry, languages, OCR, and output mode")
+        self._btn_save.clicked.connect(self._save_current_preset)
+        header.addWidget(self._btn_save)
+        card_layout.addLayout(header)
+
+        rows_host = QWidget(self)
+        self._rows_layout = QVBoxLayout(rows_host)
+        self._rows_layout.setContentsMargins(0, 0, 0, 0)
+        self._rows_layout.setSpacing(8)
+        card_layout.addWidget(rows_host)
+
+        sig = getattr(self.controller, "capture_presets_changed", None)
+        if sig is not None:
+            sig.connect(self.refresh_presets)
+        qconfig.themeChanged.connect(self._on_theme_changed)
+        self.destroyed.connect(self._disconnect_signals)
+        self.refresh_presets()
+
+    def _disconnect_signals(self, *_args: object) -> None:
+        try:
+            qconfig.themeChanged.disconnect(self._on_theme_changed)
+        except (TypeError, RuntimeError):
+            pass
+
+    def _on_theme_changed(self, *_args: object) -> None:
+        self._btn_save.setIcon(load_primary_qta_icon("mdi6.bookmark-plus-outline"))
+        self._btn_hotkeys.setIcon(load_qta_icon("mdi6.keyboard-outline"))
+        self.refresh_presets()
+
+    def showEvent(self, event: QShowEvent | None) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        self.refresh_presets()
+
+    def _clear_rows(self) -> None:
+        while self._rows_layout.count():
+            item = self._rows_layout.takeAt(0)
+            if item is None:
+                continue
+            child = item.widget()
+            if child is not None:
+                child.hide()
+                child.deleteLater()
+
+    def refresh_presets(self) -> None:
+        """Rebuild preset rows from settings and active hotkey bindings."""
+        self._clear_rows()
+        presets = load_capture_presets(self.controller.settings)
+        cap_win = getattr(self.controller, "capture_window", None)
+        active_id = cap_win.active_preset_id() if cap_win is not None and hasattr(cap_win, "active_preset_id") else None
+
+        hotkey_map: dict[str, str] = {}
+        for binding in load_hotkey_bindings(self.controller.settings):
+            action = str(binding.get("action", "")).strip()
+            shortcut = str(binding.get("shortcut", "")).strip()
+            if binding.get("enabled", True) and action.startswith(CAPTURE_PRESET_ACTION) and shortcut:
+                hotkey_map[action] = "+".join(part.capitalize() for part in shortcut.split("+") if part)
+
+        if not presets:
+            empty_card = QFrame(self)
+            empty_card.setObjectName("PresetEmptyCard")
+            empty_layout = QHBoxLayout(empty_card)
+            empty_layout.setContentsMargins(14, 12, 14, 12)
+            empty_layout.setSpacing(12)
+            empty_text = CaptionLabel(
+                "No presets yet. Open Capture Window, frame a region, and click Save Current….",
+                empty_card,
+            )
+            empty_text.setObjectName("PresetSubtitle")
+            empty_text.setWordWrap(True)
+            empty_layout.addWidget(empty_text, 1)
+            open_cap_btn = PushButton("Open Capture Window", empty_card)
+            open_cap_btn.setIcon(load_qta_icon("mdi6.open-in-app"))
+            open_cap_btn.clicked.connect(self._open_capture_window)
+            empty_layout.addWidget(open_cap_btn)
+            self._rows_layout.addWidget(empty_card)
+            return
+
+        for preset in presets:
+            row = QFrame(self)
+            row.setObjectName("PresetRowCard")
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(12, 10, 12, 10)
+            row_layout.setSpacing(10)
+
+            info_col = QVBoxLayout()
+            info_col.setContentsMargins(0, 0, 0, 0)
+            info_col.setSpacing(3)
+
+            top_meta = QHBoxLayout()
+            top_meta.setContentsMargins(0, 0, 0, 0)
+            top_meta.setSpacing(8)
+            top_meta.addWidget(StrongBodyLabel(preset.name, row))
+            if active_id == preset.id:
+                active_badge = CaptionLabel("Active", row)
+                active_badge.setObjectName("PresetActiveBadge")
+                top_meta.addWidget(active_badge)
+            hotkey_str = hotkey_map.get(f"{CAPTURE_PRESET_ACTION}{preset.id}")
+            if hotkey_str:
+                hk_badge = CaptionLabel(hotkey_str, row)
+                hk_badge.setObjectName("PresetHotkeyBadge")
+                top_meta.addWidget(hk_badge)
+            top_meta.addStretch(1)
+            info_col.addLayout(top_meta)
+
+            px, py, _pw, _ph = preset.region
+            meta_lbl = CaptionLabel(f"{format_preset_summary(preset)} · ({px}, {py})", row)
+            meta_lbl.setObjectName("PresetSubtitle")
+            meta_lbl.setWordWrap(True)
+            info_col.addWidget(meta_lbl)
+            row_layout.addLayout(info_col, 1)
+
+            apply_btn = PushButton("Apply", row)
+            apply_btn.setIcon(load_qta_icon("mdi6.play-outline"))
+            apply_btn.setToolTip("Restore Capture Window position, size, languages, and mode")
+            apply_btn.clicked.connect(lambda _c=False, p=preset: self._apply_preset(p))
+            row_layout.addWidget(apply_btn)
+
+            capture_btn = ToolButton(load_qta_icon("mdi6.camera-outline"), row)
+            capture_btn.setFixedSize(32, 32)
+            capture_btn.setToolTip("Apply preset and capture immediately")
+            capture_btn.clicked.connect(lambda _c=False, p=preset: self._apply_preset(p, trigger_capture=True))
+            row_layout.addWidget(capture_btn)
+
+            more_btn = TransparentToolButton(load_qta_icon("mdi6.dots-horizontal"), row)
+            more_btn.setFixedSize(32, 32)
+            more_btn.setToolTip("Update, rename, or delete preset")
+            more_btn.clicked.connect(lambda _c=False, p=preset, b=more_btn: self._show_row_menu(p, b))
+            row_layout.addWidget(more_btn)
+
+            self._rows_layout.addWidget(row)
+
+    def _show_row_menu(self, preset: CapturePreset, anchor: QWidget) -> None:
+        menu = RoundMenu(parent=self)
+        upd_act = Action(load_qta_icon("mdi6.content-save-edit-outline"), "Update from Current Setup", menu)
+        upd_act.triggered.connect(lambda _c=False, p=preset: self._update_preset(p))
+        menu.addAction(upd_act)
+
+        ren_act = Action(load_qta_icon("mdi6.pencil-outline"), "Rename…", menu)
+        ren_act.triggered.connect(lambda _c=False, p=preset: self._rename_preset(p))
+        menu.addAction(ren_act)
+
+        menu.addSeparator()
+        del_act = Action(load_qta_icon("mdi6.trash-can-outline"), "Delete", menu)
+        del_act.triggered.connect(lambda _c=False, p=preset: self._delete_preset(p))
+        menu.addAction(del_act)
+
+        menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+
+    def _open_capture_window(self) -> None:
+        cap_win = getattr(self.controller, "capture_window", None)
+        if cap_win is not None and hasattr(cap_win, "show_and_raise"):
+            cap_win.show_and_raise()
+
+    def _save_current_preset(self) -> None:
+        cap_win = getattr(self.controller, "capture_window", None)
+        if cap_win is not None and hasattr(cap_win, "save_capture_preset"):
+            cap_win.save_capture_preset(parent=self)
+
+    def _apply_preset(self, preset: CapturePreset, *, trigger_capture: bool = False) -> None:
+        cap_win = getattr(self.controller, "capture_window", None)
+        if cap_win is not None and hasattr(cap_win, "apply_capture_preset"):
+            cap_win.apply_capture_preset(preset, trigger_capture=trigger_capture, parent=self)
+
+    def _update_preset(self, preset: CapturePreset) -> None:
+        cap_win = getattr(self.controller, "capture_window", None)
+        if cap_win is not None and hasattr(cap_win, "save_capture_preset"):
+            cap_win.save_capture_preset(preset, parent=self)
+
+    def _rename_preset(self, preset: CapturePreset) -> None:
+        cap_win = getattr(self.controller, "capture_window", None)
+        if cap_win is not None and hasattr(cap_win, "rename_capture_preset"):
+            cap_win.rename_capture_preset(preset, parent=self)
+
+    def _delete_preset(self, preset: CapturePreset) -> None:
+        cap_win = getattr(self.controller, "capture_window", None)
+        if cap_win is not None and hasattr(cap_win, "delete_capture_preset"):
+            cap_win.delete_capture_preset(preset, parent=self)
+
+    def _open_hotkeys_settings(self) -> None:
+        if hasattr(self._dialog, "open_page"):
+            self._dialog.open_page("Hotkeys")
+
+
 def build_capture_page(dialog: Any) -> QWidget:
     """Build the Capture settings page."""
     w = QWidget()
     vl = QVBoxLayout(w)
     vl.setContentsMargins(0, 0, 0, 0)
     vl.setSpacing(20)
+
+    presets_section = CapturePresetsSection(dialog, w)
+    dialog._capture_presets_section = presets_section
+    vl.addWidget(presets_section)
 
     grp_mode = SettingsCardGroup("Capture Backend", w)
     grp_mode.addSettingCard(
@@ -310,6 +562,13 @@ def build_capture_page(dialog: Any) -> QWidget:
                 "Lens overlay appearance",
                 "Enable text-only mode and customize Lens translated text fonts, colors, borders, and outlines.",
                 _build_lens_appearance_button(dialog),
+                grp_overlay,
+            ),
+            WidgetSettingCard(
+                load_qta_icon("mdi6.dock-top"),
+                "Customize capture window toolbar",
+                "Reorder buttons, toggle visibility, edit icons and labels, organize rows, or add quick actions and presets.",
+                _build_capture_toolbar_button(dialog),
                 grp_overlay,
             ),
         ]

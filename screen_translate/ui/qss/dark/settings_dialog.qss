@@ -40,3 +40,42 @@ QDialog TableWidget {
     border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: 8px;
 }
+
+#CapturePresetsCard {
+    background-color: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 10px;
+}
+
+#PresetRowCard, #PresetEmptyCard {
+    background-color: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 8px;
+}
+
+#PresetRowCard:hover {
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+#PresetSubtitle {
+    color: rgba(255, 255, 255, 0.72);
+}
+
+#PresetActiveBadge {
+    background-color: rgba(45, 226, 255, 0.16);
+    border: 1px solid rgba(45, 226, 255, 0.45);
+    border-radius: 6px;
+    color: rgb(140, 238, 255);
+    padding: 1px 7px;
+    font: 600 11px --FontFamilies;
+}
+
+#PresetHotkeyBadge {
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 6px;
+    color: rgba(244, 244, 244, 0.88);
+    padding: 1px 7px;
+    font: 600 11px --FontFamilies;
+}

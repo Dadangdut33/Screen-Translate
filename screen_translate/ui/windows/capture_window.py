@@ -44,10 +44,8 @@ from PyQt6.QtWidgets import (
     QColorDialog,
     QFrame,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QMenu,
-    QMessageBox,
     QSizeGrip,
     QVBoxLayout,
     QWidget,
@@ -75,6 +73,10 @@ from screen_translate.config.capture_presets import (
     new_preset_id,
     save_capture_presets,
 )
+from screen_translate.config.capture_toolbar import (
+    CAPTURE_TOOLBAR_MAX_ROWS,
+    load_capture_toolbar_items,
+)
 from screen_translate.core.ocr_images import new_ocr_run_id
 from screen_translate.ui.screen_capture import (
     capture_rect_image,
@@ -85,6 +87,14 @@ from screen_translate.ui.screen_capture import (
 )
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
+from screen_translate.ui.widgets.capture_preset_dialog import (
+    CapturePresetNameDialog,
+    confirm_delete_preset,
+    format_preset_languages,
+    format_preset_output,
+    show_preset_notice,
+    suggest_preset_name,
+)
 from screen_translate.ui.widgets.icons import (
     load_colored_qta_icon,
     load_primary_qta_icon,
@@ -105,6 +115,11 @@ LIVE_SENSITIVITY_PRESETS: tuple[tuple[str, str, int, int], ...] = (
     ("medium", "Medium (Balanced)", 5, 28),
     ("high", "High (Subtle / small text)", 2, 20),
 )
+
+_MIN_CAPTURE_WIDTH = 32
+_MIN_CAPTURE_HEIGHT = 24
+_WAYLAND_MIN_CAPTURE_WIDTH = 260
+_WAYLAND_MIN_CAPTURE_HEIGHT = 110
 
 _WDA_NONE = 0x00000000
 _WDA_EXCLUDEFROMCAPTURE = 0x00000011
@@ -234,17 +249,24 @@ class CaptureWindow(QWidget):
         self._live_timer.timeout.connect(self._on_live_tick)
         self._hover_leave_timer = QTimer(self)
         self._hover_leave_timer.setSingleShot(True)
-        self._hover_leave_timer.setInterval(180)
+        self._hover_leave_timer.setInterval(240)
         self._hover_leave_timer.timeout.connect(self._on_hover_leave_timeout)
         self._engines_dirty = False
         self._lang_request_id = 0
+        self._active_preset_id: str | None = None
+        self._dynamic_toolbar_widgets: list[QWidget] = []
+        self._visible_toolbar_builtins: set[str] = set()
+        self._toolbar_builtin_cfg: dict[str, dict[str, Any]] = {}
         StyleSheet.FLOATING_WINDOW.apply(self)
 
         icon = load_icon()
         if not icon.isNull():
             self.setWindowIcon(icon)
 
-        self.setMinimumSize(260, 110)
+        if self._is_wayland:
+            self.setMinimumSize(_WAYLAND_MIN_CAPTURE_WIDTH, _WAYLAND_MIN_CAPTURE_HEIGHT)
+        else:
+            self.setMinimumSize(_MIN_CAPTURE_WIDTH, _MIN_CAPTURE_HEIGHT)
         self.resize(620, 180)
         self.setMouseTracking(True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -264,6 +286,8 @@ class CaptureWindow(QWidget):
             self.controller.status_busy.connect(self._on_live_pipeline_busy)
         if hasattr(self.controller, "status_idle"):
             self.controller.status_idle.connect(self._on_live_pipeline_idle)
+        if hasattr(self.controller, "capture_toolbar_changed"):
+            self.controller.capture_toolbar_changed.connect(self.reload_toolbar_layout)
         ocr_ctrl = getattr(self.controller, "ocr", None)
         if ocr_ctrl is not None and hasattr(ocr_ctrl, "changed"):
             ocr_ctrl.changed.connect(self._refresh_engine_and_languages)
@@ -289,8 +313,12 @@ class CaptureWindow(QWidget):
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 6, 6, 6)
-        layout.setSpacing(4)
+        if self._is_wayland:
+            layout.setContentsMargins(6, 6, 6, 6)
+            layout.setSpacing(4)
+        else:
+            layout.setContentsMargins(2, 2, 2, 2)
+            layout.setSpacing(0)
 
         toolbar_flags = (
             Qt.WindowType.Widget
@@ -309,15 +337,11 @@ class CaptureWindow(QWidget):
             self._controls_bar.setAttribute(
                 Qt.WidgetAttribute.WA_TranslucentBackground, False
             )
-        controls_outer = QVBoxLayout(self._controls_bar)
-        controls_outer.setContentsMargins(8, 6, 8, 6)
-        controls_outer.setSpacing(6)
+        self._controls_outer = QVBoxLayout(self._controls_bar)
+        self._controls_outer.setContentsMargins(8, 6, 8, 6)
+        self._controls_outer.setSpacing(6)
 
-        # --- Row 1: Primary capture actions + QTranslate-style utility buttons ---
-        top_row = QHBoxLayout()
-        top_row.setContentsMargins(0, 0, 0, 0)
-        top_row.setSpacing(5)
-
+        # Persistent built-in toolbar widgets (rearranged cleanly by reload_toolbar_layout)
         self._btn_drag = TransparentToolButton(
             load_qta_icon("mdi6.drag"), self._controls_bar
         )
@@ -326,7 +350,6 @@ class CaptureWindow(QWidget):
         self._btn_drag.setIconSize(QSize(15, 15))
         self._btn_drag.setToolTip("Drag to move the capture window")
         self._btn_drag.setCursor(Qt.CursorShape.OpenHandCursor)
-        top_row.addWidget(self._btn_drag)
 
         # Unified Mode Switch: Lens (in-window overlay) vs Capture (window/text)
         self._mode_switch = QFrame(self._controls_bar)
@@ -358,8 +381,6 @@ class CaptureWindow(QWidget):
         )
         mode_layout.addWidget(self._btn_mode_capture)
 
-        top_row.addWidget(self._mode_switch)
-
         self._btn_mode_lens_icon = ToggleToolButton(self._controls_bar)
         self._btn_mode_lens_icon.setFixedSize(28, 28)
         self._btn_mode_lens_icon.setIconSize(QSize(18, 18))
@@ -368,7 +389,6 @@ class CaptureWindow(QWidget):
             lambda: self.set_live_output_mode("lens")
         )
         self._btn_mode_lens_icon.hide()
-        top_row.addWidget(self._btn_mode_lens_icon)
 
         self._btn_mode_capture_icon = ToggleToolButton(self._controls_bar)
         self._btn_mode_capture_icon.setFixedSize(28, 28)
@@ -378,7 +398,6 @@ class CaptureWindow(QWidget):
             lambda: self.set_live_output_mode("translate")
         )
         self._btn_mode_capture_icon.hide()
-        top_row.addWidget(self._btn_mode_capture_icon)
 
         # One-shot action button executing whichever mode is active (or stopping live mode).
         self._btn_capture_trigger = PushButton("Translate", self._controls_bar)
@@ -386,7 +405,6 @@ class CaptureWindow(QWidget):
         self._btn_capture_trigger.setIcon(load_qta_icon("mdi6.play-outline"))
         self._btn_capture_trigger.setToolTip("Run selected mode")
         self._btn_capture_trigger.clicked.connect(self._on_capture_trigger_clicked)
-        top_row.addWidget(self._btn_capture_trigger)
 
         self._btn_capture_trigger_icon = ToolButton(
             load_qta_icon("mdi6.play-outline"), self._controls_bar
@@ -396,7 +414,6 @@ class CaptureWindow(QWidget):
         self._btn_capture_trigger_icon.setToolTip("Run selected mode")
         self._btn_capture_trigger_icon.clicked.connect(self._on_capture_trigger_clicked)
         self._btn_capture_trigger_icon.hide()
-        top_row.addWidget(self._btn_capture_trigger_icon)
 
         # Keep live monitoring available as a compact toolbar toggle.
         self._btn_live = ToggleToolButton(self._controls_bar)
@@ -415,7 +432,6 @@ class CaptureWindow(QWidget):
         self._btn_set_region.setIcon(load_qta_icon("mdi6.selection-drag"))
         self._btn_set_region.setToolTip("Select capture region on screen")
         self._btn_set_region.clicked.connect(self._open_virtual_region_selector)
-        top_row.addWidget(self._btn_set_region)
 
         self._btn_set_region_icon = ToolButton(
             load_qta_icon("mdi6.selection-drag"), self._controls_bar
@@ -425,26 +441,16 @@ class CaptureWindow(QWidget):
         self._btn_set_region_icon.setToolTip("Select capture region on screen")
         self._btn_set_region_icon.clicked.connect(self._open_virtual_region_selector)
         self._btn_set_region_icon.hide()
-        top_row.addWidget(self._btn_set_region_icon)
 
-        # Embedded Lens result controls (visible only when a Lens result is displayed inside CaptureWindow)
-        self._btn_lens_toggle = PushButton("Show Original", self._controls_bar)
-        self._btn_lens_toggle.setFixedHeight(28)
-        self._btn_lens_toggle.setIcon(load_qta_icon("mdi6.image-outline"))
-        self._btn_lens_toggle.setToolTip("Show original captured screenshot")
+        # Compact icon-only switch button for Original vs Translation Lens overlay
+        self._btn_lens_toggle = ToggleToolButton(self._controls_bar)
+        self._btn_lens_toggle.setObjectName("capture_lens_switch_button")
+        self._btn_lens_toggle.setFixedSize(28, 28)
+        self._btn_lens_toggle.setIconSize(QSize(16, 16))
+        self._btn_lens_toggle.setIcon(load_primary_qta_icon("mdi6.toggle-switch-outline"))
+        self._btn_lens_toggle.setToolTip("Translation overlay ON — click to switch to original image")
         self._btn_lens_toggle.clicked.connect(self.toggle_lens_original)
         self._btn_lens_toggle.hide()
-        top_row.addWidget(self._btn_lens_toggle)
-
-        self._btn_lens_toggle_icon = ToolButton(
-            load_qta_icon("mdi6.image-outline"), self._controls_bar
-        )
-        self._btn_lens_toggle_icon.setFixedSize(28, 28)
-        self._btn_lens_toggle_icon.setIconSize(QSize(15, 15))
-        self._btn_lens_toggle_icon.setToolTip("Show original captured screenshot")
-        self._btn_lens_toggle_icon.clicked.connect(self.toggle_lens_original)
-        self._btn_lens_toggle_icon.hide()
-        top_row.addWidget(self._btn_lens_toggle_icon)
 
         self._btn_lens_clear = TransparentToolButton(
             load_qta_icon("mdi6.eraser"), self._controls_bar
@@ -456,19 +462,12 @@ class CaptureWindow(QWidget):
         )
         self._btn_lens_clear.clicked.connect(self.clear_lens_result)
         self._btn_lens_clear.hide()
-        top_row.addWidget(self._btn_lens_clear)
-
-        top_row.addStretch(1)
-
-        # QTranslate-style utility buttons on the right
-        top_row.addWidget(self._btn_live)
 
         self._btn_presets = TransparentToolButton(load_qta_icon("mdi6.bookmark-multiple-outline"), self._controls_bar)
         self._btn_presets.setFixedSize(28, 28)
         self._btn_presets.setAccessibleName("Capture presets")
         self._btn_presets.setToolTip("Capture presets\nSave or restore a region, languages, and translation setup.")
         self._btn_presets.clicked.connect(self._show_presets_menu)
-        top_row.addWidget(self._btn_presets)
 
         self._btn_dict_mode = ToggleToolButton(self._controls_bar)
         self._btn_dict_mode.setFixedSize(28, 28)
@@ -479,7 +478,6 @@ class CaptureWindow(QWidget):
             "Dictionary hover mode (click words in Lens overlay for definitions)"
         )
         self._btn_dict_mode.toggled.connect(self._on_dict_mode_toggled)
-        top_row.addWidget(self._btn_dict_mode)
 
         self._btn_click_through = ToggleToolButton(self._controls_bar)
         self._btn_click_through.setObjectName("capture_click_through_button")
@@ -487,48 +485,32 @@ class CaptureWindow(QWidget):
         self._btn_click_through.setIconSize(QSize(15, 15))
         self._btn_click_through.setChecked(self.is_click_through())
         self._btn_click_through.toggled.connect(self.set_click_through)
-        top_row.addWidget(self._btn_click_through)
 
         self._btn_open_main = TransparentToolButton(self._controls_bar)
         self._btn_open_main.setFixedSize(28, 28)
         self._btn_open_main.setIconSize(QSize(15, 15))
         self._btn_open_main.setToolTip("Open Main Window")
         self._btn_open_main.clicked.connect(self._open_main_window)
-        top_row.addWidget(self._btn_open_main)
 
         self._btn_lens_copy = TransparentToolButton(self._controls_bar)
         self._btn_lens_copy.setFixedSize(28, 28)
         self._btn_lens_copy.setIconSize(QSize(15, 15))
         self._btn_lens_copy.setToolTip("Copy translated text")
         self._btn_lens_copy.clicked.connect(self.copy_lens_text)
-        top_row.addWidget(self._btn_lens_copy)
-
-        self._vsep = QFrame(self._controls_bar)
-        self._vsep.setObjectName("CaptureVSep")
-        self._vsep.setFixedSize(1, 18)
-        top_row.addWidget(self._vsep)
 
         self._btn_close = TransparentToolButton(self._controls_bar)
         self._btn_close.setFixedSize(28, 28)
         self._btn_close.setIconSize(QSize(15, 15))
         self._btn_close.setToolTip("Hide Capture Window")
         self._btn_close.clicked.connect(self.hide)
-        top_row.addWidget(self._btn_close)
 
-        controls_outer.addLayout(top_row)
+        # Language group container so all 3 language controls move together cleanly
+        self._lang_group = QWidget(self._controls_bar)
+        lang_group_layout = QHBoxLayout(self._lang_group)
+        lang_group_layout.setContentsMargins(0, 0, 0, 0)
+        lang_group_layout.setSpacing(5)
 
-        # --- Hairline Divider ---
-        self._hsep = QFrame(self._controls_bar)
-        self._hsep.setObjectName("CaptureHSep")
-        self._hsep.setFixedHeight(1)
-        controls_outer.addWidget(self._hsep)
-
-        # --- Row 2: Compact Language & Engine Selector Bar ---
-        lang_row = QHBoxLayout()
-        lang_row.setContentsMargins(0, 0, 0, 0)
-        lang_row.setSpacing(5)
-
-        self.cb_source = SuggestionComboBox(self._controls_bar)
+        self.cb_source = SuggestionComboBox(self._lang_group)
         self.cb_source.setMinimumWidth(90)
         self.cb_source.setMaximumWidth(155)
         self.cb_source.setFixedHeight(26)
@@ -538,13 +520,13 @@ class CaptureWindow(QWidget):
         self.cb_source.currentIndexChanged.connect(self._on_source_lang_changed)
         self.cb_source.committed.connect(self._on_source_lang_changed)
 
-        self._btn_swap = TransparentToolButton(self._controls_bar)
+        self._btn_swap = TransparentToolButton(self._lang_group)
         self._btn_swap.setFixedSize(26, 26)
         self._btn_swap.setIconSize(QSize(14, 14))
         self._btn_swap.setToolTip("Swap source and target languages")
         self._btn_swap.clicked.connect(self._swap_languages)
 
-        self.cb_target = SuggestionComboBox(self._controls_bar)
+        self.cb_target = SuggestionComboBox(self._lang_group)
         self.cb_target.setMinimumWidth(90)
         self.cb_target.setMaximumWidth(155)
         self.cb_target.setFixedHeight(26)
@@ -554,9 +536,9 @@ class CaptureWindow(QWidget):
         self.cb_target.currentIndexChanged.connect(self._on_target_lang_changed)
         self.cb_target.committed.connect(self._on_target_lang_changed)
 
-        self._vsep_lang = QFrame(self._controls_bar)
-        self._vsep_lang.setObjectName("CaptureVSep")
-        self._vsep_lang.setFixedSize(1, 16)
+        lang_group_layout.addWidget(self.cb_source, 1)
+        lang_group_layout.addWidget(self._btn_swap)
+        lang_group_layout.addWidget(self.cb_target, 1)
 
         # Compact icon-button dropdown pickers for OCR & Translation engines (keeps bar narrow)
         self._btn_ocr_picker = TransparentToolButton(self._controls_bar)
@@ -590,15 +572,6 @@ class CaptureWindow(QWidget):
         )
         self.chk_no_translation.toggled.connect(self._on_no_translation_toggled)
 
-        lang_row.addWidget(self.cb_source, 1)
-        lang_row.addWidget(self._btn_swap)
-        lang_row.addWidget(self.cb_target, 1)
-        lang_row.addWidget(self._vsep_lang)
-        lang_row.addWidget(self._btn_ocr_picker)
-        lang_row.addWidget(self._btn_engine_picker)
-        lang_row.addWidget(self.chk_no_translation)
-        controls_outer.addLayout(lang_row)
-
         if self._is_wayland:
             layout.addWidget(self._controls_bar)
         else:
@@ -610,6 +583,7 @@ class CaptureWindow(QWidget):
         grip_row.setContentsMargins(0, 0, 0, 0)
         grip_row.addStretch()
         self._size_grip = QSizeGrip(self)
+        self._size_grip.setFixedSize(12, 12)
         grip_row.addWidget(self._size_grip)
         layout.addLayout(grip_row)
 
@@ -618,9 +592,8 @@ class CaptureWindow(QWidget):
         self._btn_drag.mouseMoveEvent = self._drag_move  # type: ignore[method-assign]
         self._btn_drag.mouseReleaseEvent = self._drag_release  # type: ignore[method-assign]
 
-        self._refresh_button_icons()
+        self.reload_toolbar_layout()
         self._refresh_engine_and_languages()
-        self._update_compact_buttons()
 
     def has_lens_result(self) -> bool:
         """Return True when a Lens translated overlay is currently displayed inside CaptureWindow."""
@@ -902,16 +875,17 @@ class CaptureWindow(QWidget):
             self._syncing_combos = False
 
     def _refresh_ocr_only_button_icon(self, no_translation: bool) -> None:
-        icon_name = "mdi6.translate-off"
+        icon_name = self._toolbar_icon_name("ocr_only", "mdi6.translate-off")
         self.chk_no_translation.setIcon(
             load_primary_qta_icon(icon_name)
             if no_translation
             else load_qta_icon(icon_name)
         )
+        base_label = self._toolbar_label("ocr_only", "OCR Only (No Translation)")
         self.chk_no_translation.setToolTip(
-            "OCR Only (No Translation): ON (click to re-enable translation)"
+            f"{base_label}: ON (click to re-enable translation)"
             if no_translation
-            else "OCR Only (No Translation): OFF (click to skip translation)"
+            else f"{base_label}: OFF (click to skip translation)"
         )
         if hasattr(self, "_btn_capture_trigger"):
             self._sync_live_buttons()
@@ -1249,13 +1223,13 @@ class CaptureWindow(QWidget):
                 self.update()
 
     def _refresh_dict_button_icon(self, enabled: bool) -> None:
-        icon_name = "mdi6.book-open-page-variant-outline"
+        icon_name = self._toolbar_icon_name("dict_mode", "mdi6.book-open-page-variant-outline")
         self._btn_dict_mode.setIcon(
             load_primary_qta_icon(icon_name) if enabled else load_qta_icon(icon_name)
         )
 
     def _refresh_click_through_button_icon(self, enabled: bool) -> None:
-        icon_name = "mdi6.cursor-default-click-outline"
+        icon_name = self._toolbar_icon_name("click_through", "mdi6.cursor-default-click-outline")
         self._btn_click_through.setIcon(
             load_primary_qta_icon(icon_name) if enabled else load_qta_icon(icon_name)
         )
@@ -1293,33 +1267,319 @@ class CaptureWindow(QWidget):
                 word, language=lang, anchor_pos=global_pos
             )
 
+    def _toolbar_icon_name(self, action: str, default: str) -> str:
+        cfg = self._toolbar_builtin_cfg.get(action)
+        if cfg is not None:
+            icon = str(cfg.get("icon", "") or "").strip()
+            if icon:
+                return icon
+        return default
+
+    def _toolbar_label(self, action: str, default: str) -> str:
+        cfg = self._toolbar_builtin_cfg.get(action)
+        if cfg is not None:
+            label = str(cfg.get("label", "") or "").strip()
+            if label:
+                return label
+        return default
+
+    def _toolbar_show_text(self, action: str, default: bool = True) -> bool:
+        cfg = self._toolbar_builtin_cfg.get(action)
+        if cfg is not None:
+            return bool(cfg.get("show_text", default))
+        return default
+
+    def _clear_controls_outer(self) -> None:
+        dynamic_set = set(self._dynamic_toolbar_widgets)
+        while self._controls_outer.count():
+            item = self._controls_outer.takeAt(0)
+            if item is None:
+                continue
+            sub_layout = item.layout()
+            if sub_layout is not None:
+                while sub_layout.count():
+                    sub_item = sub_layout.takeAt(0)
+                    if sub_item is None:
+                        continue
+                    w = sub_item.widget()
+                    if w is not None:
+                        w.hide()
+                        if w in dynamic_set:
+                            w.deleteLater()
+                sub_layout.deleteLater()
+                continue
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                if w in dynamic_set:
+                    w.deleteLater()
+        self._dynamic_toolbar_widgets.clear()
+
+    def _trigger_custom_toolbar_action(self, action: str) -> None:
+        if action == "capture_translate":
+            self.trigger_capture(lens=False, after_action="translate")
+        elif action == "capture_lens":
+            self.trigger_capture(lens=True, after_action="lens")
+        elif action == "capture_ocr_only":
+            self.trigger_capture(lens=False, after_action="ocr_only")
+        elif action == "snip":
+            self.controller.start_snip_capture()
+        elif action == "open_settings":
+            self._open_manage_presets()
+        else:
+            self.controller.execute_task_binding({"action": action, "enabled": True})
+
+    def reload_toolbar_layout(self) -> None:
+        """Rebuild the Capture Window toolbar rows cleanly from persisted toolbar settings."""
+        if not hasattr(self, "_controls_outer"):
+            return
+        self._clear_controls_outer()
+        self._visible_toolbar_builtins.clear()
+        self._toolbar_builtin_cfg.clear()
+
+        items = load_capture_toolbar_items(self.controller.settings)
+        rows: dict[int, list[dict[str, Any]]] = {r: [] for r in range(1, CAPTURE_TOOLBAR_MAX_ROWS + 1)}
+        for item in items:
+            if bool(item.get("enabled", True)):
+                row_num = int(item.get("row", 1))
+                rows.setdefault(row_num, []).append(item)
+
+        non_empty_rows = [r for r in range(1, CAPTURE_TOOLBAR_MAX_ROWS + 1) if rows[r]]
+        if not non_empty_rows:
+            return
+
+        placed_builtins: set[str] = set()
+        for idx_row, row_num in enumerate(non_empty_rows):
+            if idx_row > 0:
+                hsep = QFrame(self._controls_bar)
+                hsep.setObjectName("CaptureHSep")
+                hsep.setFixedHeight(1)
+                self._dynamic_toolbar_widgets.append(hsep)
+                self._controls_outer.addWidget(hsep)
+
+            row_layout = QHBoxLayout()
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(5)
+
+            for item in rows[row_num]:
+                action = str(item.get("action", "")).strip()
+                if not action:
+                    continue
+                if action == "spacer":
+                    row_layout.addStretch(1)
+                    continue
+                if action == "separator":
+                    vsep = QFrame(self._controls_bar)
+                    vsep.setObjectName("CaptureVSep")
+                    vsep.setFixedSize(1, 18 if row_num == 1 else 16)
+                    self._dynamic_toolbar_widgets.append(vsep)
+                    row_layout.addWidget(vsep)
+                    continue
+
+                if action in placed_builtins:
+                    continue
+
+                if action == "drag":
+                    placed_builtins.add(action)
+                    self._visible_toolbar_builtins.add(action)
+                    self._toolbar_builtin_cfg[action] = item
+                    self._btn_drag.setToolTip(self._toolbar_label("drag", "Drag to move the capture window"))
+                    row_layout.addWidget(self._btn_drag)
+                elif action == "mode_switch":
+                    placed_builtins.add(action)
+                    self._visible_toolbar_builtins.add(action)
+                    self._toolbar_builtin_cfg[action] = item
+                    row_layout.addWidget(self._mode_switch)
+                    row_layout.addWidget(self._btn_mode_lens_icon)
+                    row_layout.addWidget(self._btn_mode_capture_icon)
+                elif action == "capture_trigger":
+                    placed_builtins.add(action)
+                    self._visible_toolbar_builtins.add(action)
+                    self._toolbar_builtin_cfg[action] = item
+                    row_layout.addWidget(self._btn_capture_trigger)
+                    row_layout.addWidget(self._btn_capture_trigger_icon)
+                elif action == "set_region":
+                    placed_builtins.add(action)
+                    self._visible_toolbar_builtins.add(action)
+                    self._toolbar_builtin_cfg[action] = item
+                    self._btn_set_region.setText(self._toolbar_label("set_region", "Region"))
+                    row_layout.addWidget(self._btn_set_region)
+                    row_layout.addWidget(self._btn_set_region_icon)
+                elif action == "lens_toggle":
+                    placed_builtins.add(action)
+                    self._visible_toolbar_builtins.add(action)
+                    self._toolbar_builtin_cfg[action] = item
+                    row_layout.addWidget(self._btn_lens_toggle)
+                elif action == "lens_clear":
+                    placed_builtins.add(action)
+                    self._visible_toolbar_builtins.add(action)
+                    self._toolbar_builtin_cfg[action] = item
+                    self._btn_lens_clear.setToolTip(
+                        self._toolbar_label(
+                            "lens_clear", "Clear Lens overlay and return to transparent capture box (Esc)"
+                        )
+                    )
+                    row_layout.addWidget(self._btn_lens_clear)
+                elif action == "live":
+                    placed_builtins.add(action)
+                    self._visible_toolbar_builtins.add(action)
+                    self._toolbar_builtin_cfg[action] = item
+                    row_layout.addWidget(self._btn_live)
+                elif action == "presets":
+                    placed_builtins.add(action)
+                    self._visible_toolbar_builtins.add(action)
+                    self._toolbar_builtin_cfg[action] = item
+                    row_layout.addWidget(self._btn_presets)
+                elif action == "dict_mode":
+                    placed_builtins.add(action)
+                    self._visible_toolbar_builtins.add(action)
+                    self._toolbar_builtin_cfg[action] = item
+                    self._btn_dict_mode.setToolTip(
+                        self._toolbar_label(
+                            "dict_mode", "Dictionary hover mode (click words in Lens overlay for definitions)"
+                        )
+                    )
+                    row_layout.addWidget(self._btn_dict_mode)
+                elif action == "click_through":
+                    placed_builtins.add(action)
+                    self._visible_toolbar_builtins.add(action)
+                    self._toolbar_builtin_cfg[action] = item
+                    row_layout.addWidget(self._btn_click_through)
+                elif action == "open_main":
+                    placed_builtins.add(action)
+                    self._visible_toolbar_builtins.add(action)
+                    self._toolbar_builtin_cfg[action] = item
+                    self._btn_open_main.setToolTip(self._toolbar_label("open_main", "Open Main Window"))
+                    row_layout.addWidget(self._btn_open_main)
+                elif action == "copy":
+                    placed_builtins.add(action)
+                    self._visible_toolbar_builtins.add(action)
+                    self._toolbar_builtin_cfg[action] = item
+                    self._btn_lens_copy.setToolTip(self._toolbar_label("copy", "Copy translated text"))
+                    row_layout.addWidget(self._btn_lens_copy)
+                elif action == "close":
+                    placed_builtins.add(action)
+                    self._visible_toolbar_builtins.add(action)
+                    self._toolbar_builtin_cfg[action] = item
+                    self._btn_close.setToolTip(self._toolbar_label("close", "Hide Capture Window"))
+                    row_layout.addWidget(self._btn_close)
+                elif action == "languages":
+                    placed_builtins.add(action)
+                    self._visible_toolbar_builtins.add(action)
+                    self._toolbar_builtin_cfg[action] = item
+                    row_layout.addWidget(self._lang_group, 1)
+                elif action == "ocr_picker":
+                    placed_builtins.add(action)
+                    self._visible_toolbar_builtins.add(action)
+                    self._toolbar_builtin_cfg[action] = item
+                    row_layout.addWidget(self._btn_ocr_picker)
+                elif action == "engine_picker":
+                    placed_builtins.add(action)
+                    self._visible_toolbar_builtins.add(action)
+                    self._toolbar_builtin_cfg[action] = item
+                    row_layout.addWidget(self._btn_engine_picker)
+                elif action == "ocr_only":
+                    placed_builtins.add(action)
+                    self._visible_toolbar_builtins.add(action)
+                    self._toolbar_builtin_cfg[action] = item
+                    row_layout.addWidget(self.chk_no_translation)
+                else:
+                    label = str(item.get("label", "") or action).strip()
+                    icon_name = str(item.get("icon", "") or "mdi6.play-outline").strip()
+                    show_text = bool(item.get("show_text", False))
+                    if show_text:
+                        extra_btn: PushButton | ToolButton = PushButton(label, self._controls_bar)
+                        extra_btn.setFixedHeight(28)
+                    else:
+                        extra_btn = ToolButton(self._controls_bar)
+                        extra_btn.setFixedSize(28, 28)
+                        extra_btn.setIconSize(QSize(15, 15))
+                    extra_btn.setIcon(load_qta_icon(icon_name))
+                    extra_btn.setToolTip(label)
+                    extra_btn.setProperty("toolbarItem", item)
+                    extra_btn.clicked.connect(
+                        lambda _c=False, act_id=action: self._trigger_custom_toolbar_action(act_id)
+                    )
+                    self._dynamic_toolbar_widgets.append(extra_btn)
+                    row_layout.addWidget(extra_btn)
+
+            self._controls_outer.addLayout(row_layout)
+
+        self._refresh_button_icons()
+        self._sync_mode_ui()
+        self._update_controls_visibility()
+
+    def _refresh_lens_toggle_button(self) -> None:
+        if not hasattr(self, "_btn_lens_toggle"):
+            return
+        showing_trans = self._lens_showing_translated
+        custom_icon = self._toolbar_icon_name("lens_toggle", "")
+        default_icon = "mdi6.toggle-switch-outline" if showing_trans else "mdi6.toggle-switch-off-outline"
+        icon_name = (
+            custom_icon
+            if custom_icon and custom_icon not in {"mdi6.toggle-switch-outline", "mdi6.toggle-switch-off-outline"}
+            else default_icon
+        )
+        base_label = self._toolbar_label("lens_toggle", "Switch Original / Translation")
+        tip = (
+            f"{base_label}: Translation overlay ON (click to show original)"
+            if showing_trans
+            else f"{base_label}: Showing original image (click to show translation)"
+        )
+        self._btn_lens_toggle.blockSignals(True)
+        self._btn_lens_toggle.setChecked(showing_trans)
+        self._btn_lens_toggle.setIcon(
+            load_primary_qta_icon(icon_name) if showing_trans else load_qta_icon(icon_name)
+        )
+        self._btn_lens_toggle.setToolTip(tip)
+        self._btn_lens_toggle.blockSignals(False)
+
     def _refresh_button_icons(self) -> None:
         """Keep primary and standard toolbar icons high-contrast for the active theme."""
         self._sync_live_buttons()
-        self._btn_drag.setIcon(load_qta_icon("mdi6.drag"))
-        reg_ico = load_qta_icon("mdi6.selection-drag")
+        self._btn_drag.setIcon(load_qta_icon(self._toolbar_icon_name("drag", "mdi6.drag")))
+        reg_ico = load_qta_icon(self._toolbar_icon_name("set_region", "mdi6.selection-drag"))
         self._btn_set_region.setIcon(reg_ico)
         self._btn_set_region_icon.setIcon(reg_ico)
-        toggle_ico = load_qta_icon(
-            "mdi6.image-outline" if self._lens_showing_translated else "mdi6.translate"
-        )
-        self._btn_lens_toggle.setIcon(toggle_ico)
-        self._btn_lens_toggle_icon.setIcon(toggle_ico)
-        self._btn_lens_clear.setIcon(load_qta_icon("mdi6.eraser"))
+        self._refresh_lens_toggle_button()
+        self._btn_lens_clear.setIcon(load_qta_icon(self._toolbar_icon_name("lens_clear", "mdi6.eraser")))
         self._refresh_dict_button_icon(self._btn_dict_mode.isChecked())
         self._refresh_click_through_button_icon(self.is_click_through())
         self._refresh_ocr_only_button_icon(self.chk_no_translation.isChecked())
-        self._btn_ocr_picker.setIcon(load_qta_icon("mdi6.text-recognition"))
-        self._btn_engine_picker.setIcon(load_qta_icon("mdi6.translate"))
-        self._btn_open_main.setIcon(load_qta_icon("mdi6.open-in-new"))
-        self._btn_lens_copy.setIcon(load_qta_icon("mdi6.content-copy"))
-        self._btn_close.setIcon(load_qta_icon("mdi6.close"))
+        self._btn_ocr_picker.setIcon(load_qta_icon(self._toolbar_icon_name("ocr_picker", "mdi6.text-recognition")))
+        self._btn_engine_picker.setIcon(load_qta_icon(self._toolbar_icon_name("engine_picker", "mdi6.translate")))
+        self._btn_open_main.setIcon(load_qta_icon(self._toolbar_icon_name("open_main", "mdi6.open-in-new")))
+        self._btn_lens_copy.setIcon(load_qta_icon(self._toolbar_icon_name("copy", "mdi6.content-copy")))
+        self._btn_close.setIcon(load_qta_icon(self._toolbar_icon_name("close", "mdi6.close")))
         self._btn_swap.setIcon(load_qta_icon("mdi6.swap-horizontal"))
+        live_icon_name = self._toolbar_icon_name("live", "mdi6.radar")
         self._btn_live.setIcon(
-            load_primary_qta_icon("mdi6.radar")
+            load_primary_qta_icon(live_icon_name)
             if self._live_monitoring
-            else load_qta_icon("mdi6.radar")
+            else load_qta_icon(live_icon_name)
         )
+        for widget in self._dynamic_toolbar_widgets:
+            meta = widget.property("toolbarItem")
+            if isinstance(meta, dict) and isinstance(widget, (PushButton, ToolButton)):
+                widget.setIcon(load_qta_icon(str(meta.get("icon", "mdi6.play-outline"))))
+        self._refresh_presets_button()
+
+    def _refresh_presets_button(self) -> None:
+        """Update toolbar preset icon and tooltip based on active preset state."""
+        active = self._find_active_preset()
+        if active is not None:
+            self._btn_presets.setIcon(load_qta_icon("mdi6.bookmark-check"))
+            self._btn_presets.setToolTip(
+                f"Capture presets (Active: {active.name})\nSwitch presets, update, or save the current setup."
+            )
+        else:
+            if self._active_preset_id is not None:
+                self._active_preset_id = None
+            custom_ico = self._toolbar_icon_name("presets", "mdi6.bookmark-multiple-outline")
+            self._btn_presets.setIcon(load_qta_icon(custom_ico))
+            self._btn_presets.setToolTip(
+                "Capture presets\nSave or restore a region, languages, and translation setup."
+            )
 
     def _on_theme_changed(self) -> None:
         self._refresh_button_icons()
@@ -1328,22 +1588,30 @@ class CaptureWindow(QWidget):
     def _update_compact_buttons(self) -> None:
         """Swap between full text+icon buttons and centered icon ToolButtons based on width."""
         compact = self.width() < 520
-        has_lens = self.has_lens_result()
-        lens_label = (
-            "Show Original" if self._lens_showing_translated else "Show Translation"
-        )
-        lens_tip = (
-            "Show original captured screenshot"
-            if self._lens_showing_translated
-            else "Show translated Lens overlay"
-        )
-        toggle_ico = load_qta_icon(
-            "mdi6.image-outline" if self._lens_showing_translated else "mdi6.translate"
-        )
+        vis = self._visible_toolbar_builtins
 
+        self._btn_drag.setVisible("drag" in vis)
+        self._btn_live.setVisible("live" in vis)
+        self._btn_presets.setVisible("presets" in vis)
+        self._btn_dict_mode.setVisible("dict_mode" in vis)
+        self._btn_click_through.setVisible("click_through" in vis)
+        self._btn_open_main.setVisible("open_main" in vis)
+        self._btn_lens_copy.setVisible("copy" in vis)
+        self._btn_close.setVisible("close" in vis)
+        self._lang_group.setVisible("languages" in vis)
+        self._btn_ocr_picker.setVisible("ocr_picker" in vis)
+        self._btn_engine_picker.setVisible("engine_picker" in vis)
+        self.chk_no_translation.setVisible("ocr_only" in vis)
+
+        show_mode_switch = "mode_switch" in vis
+        use_full_switch = show_mode_switch and not compact and self._toolbar_show_text("mode_switch", True)
         self._btn_mode_lens.setText("" if compact else "Lens")
         self._btn_mode_capture.setText("" if compact else "Capture")
-        if compact:
+        if not show_mode_switch:
+            self._mode_switch.hide()
+            self._btn_mode_lens_icon.hide()
+            self._btn_mode_capture_icon.hide()
+        elif not use_full_switch:
             self._mode_switch.hide()
             self._btn_mode_lens_icon.show()
             self._btn_mode_capture_icon.show()
@@ -1361,19 +1629,17 @@ class CaptureWindow(QWidget):
                 seg.adjustSize()
             self._mode_switch.adjustSize()
 
-        self._btn_capture_trigger.setVisible(not compact)
-        self._btn_capture_trigger_icon.setVisible(compact)
+        show_trigger = "capture_trigger" in vis
+        use_full_trigger = show_trigger and not compact and self._toolbar_show_text("capture_trigger", True)
+        self._btn_capture_trigger.setVisible(use_full_trigger)
+        self._btn_capture_trigger_icon.setVisible(show_trigger and not use_full_trigger)
 
-        self._btn_set_region.setVisible(not compact)
-        self._btn_set_region_icon.setVisible(compact)
+        show_region = "set_region" in vis
+        use_full_region = show_region and not compact and self._toolbar_show_text("set_region", True)
+        self._btn_set_region.setVisible(use_full_region)
+        self._btn_set_region_icon.setVisible(show_region and not use_full_region)
 
-        self._btn_lens_toggle.setText(lens_label)
-        self._btn_lens_toggle.setIcon(toggle_ico)
-        self._btn_lens_toggle.setToolTip(lens_tip)
-        self._btn_lens_toggle.setVisible(has_lens and not compact)
-        self._btn_lens_toggle_icon.setIcon(toggle_ico)
-        self._btn_lens_toggle_icon.setVisible(has_lens and compact)
-        self._btn_lens_toggle_icon.setToolTip(lens_tip)
+        self._refresh_lens_toggle_button()
 
         for cb in (self.cb_source, self.cb_target):
             cb.set_compact_mode(compact)
@@ -1418,7 +1684,9 @@ class CaptureWindow(QWidget):
         )
         self._size_grip.setVisible(show_controls and not click_through)
         has_lens = self.has_lens_result()
-        self._btn_lens_clear.setVisible(has_lens)
+        vis = self._visible_toolbar_builtins
+        self._btn_lens_toggle.setVisible(has_lens and "lens_toggle" in vis)
+        self._btn_lens_clear.setVisible(has_lens and "lens_clear" in vis)
         self._update_compact_buttons()
         if isDarkTheme():
             bar_bg = "rgba(20, 20, 22, 244)"
@@ -1792,48 +2060,191 @@ class CaptureWindow(QWidget):
                 act.setCheckable(True)
                 act.setChecked(abs(cur_pct - pct) <= 3)
 
+    def active_preset_id(self) -> str | None:
+        """Return the ID of the currently active preset, if still present in settings."""
+        active = self._find_active_preset()
+        return active.id if active is not None else None
+
+    def _find_active_preset(self) -> CapturePreset | None:
+        if not self._active_preset_id:
+            return None
+        for preset in load_capture_presets(self.controller.settings):
+            if preset.id == self._active_preset_id:
+                return preset
+        return None
+
+    def notify_presets_changed(self) -> None:
+        """Refresh preset indicator and notify listeners such as ToolsPage."""
+        self._refresh_presets_button()
+        sig = getattr(self.controller, "capture_presets_changed", None)
+        if sig is not None:
+            sig.emit()
+
+    def _open_manage_presets(self) -> None:
+        mw = getattr(self.controller, "main_window", None)
+        if mw is None:
+            return
+        if hasattr(mw, "_open_capture_presets"):
+            mw._open_capture_presets()
+        elif hasattr(mw, "_open_settings"):
+            mw._open_settings()
+
+    def _open_customize_toolbar(self) -> None:
+        mw = getattr(self.controller, "main_window", None)
+        if mw is None:
+            return
+        if hasattr(mw, "_open_capture_toolbar_settings"):
+            mw._open_capture_toolbar_settings()
+        elif hasattr(mw, "_open_settings"):
+            mw._open_settings()
+
+    def _preset_summary_lines(
+        self, rect: QRect, mode: str, ocr_name: str, provider: str, source: str, target: str, output: str
+    ) -> list[tuple[str, str]]:
+        engine_text = "None" if output == "ocr_only" else _friendly_engine_name(provider)
+        return [
+            ("Region", f"{rect.width()}x{rect.height()} at ({rect.x()}, {rect.y()}) · {mode}"),
+            ("Languages", format_preset_languages(source, target, output)),
+            ("Mode", f"{format_preset_output(output)} · {ocr_name} · {engine_text}"),
+        ]
+
     def _show_presets_menu(self) -> None:
-        menu = QMenu(self)
-        self._populate_presets_menu(menu)
+        menu = RoundMenu(parent=self._controls_bar)
+        menu.setMaxVisibleItems(12)
+        presets = load_capture_presets(self.controller.settings)
+        active_preset = self._find_active_preset()
+
+        if presets:
+            for preset in presets:
+                w, h = preset.region[2], preset.region[3]
+                langs = format_preset_languages(preset.source, preset.target, preset.output)
+                is_active = active_preset is not None and preset.id == active_preset.id
+                act = Action(
+                    load_qta_icon("mdi6.check" if is_active else "mdi6.bookmark-outline"),
+                    f"{preset.name}  ({w}x{h} · {langs})",
+                    menu,
+                )
+                act.triggered.connect(lambda _c=False, p=preset: self.apply_capture_preset(p))
+                menu.addAction(act)
+        else:
+            empty_act = Action(load_qta_icon("mdi6.bookmark-off-outline"), "No saved presets yet", menu)
+            empty_act.setEnabled(False)
+            menu.addAction(empty_act)
+
+        menu.addSeparator()
+        save_act = Action(load_qta_icon("mdi6.bookmark-plus-outline"), "Save Current Setup…", menu)
+        save_act.triggered.connect(lambda: self.save_capture_preset())
+        menu.addAction(save_act)
+
+        if active_preset is not None:
+            upd_act = Action(
+                load_qta_icon("mdi6.content-save-edit-outline"),
+                f'Update "{active_preset.name}"',
+                menu,
+            )
+            upd_act.triggered.connect(lambda _c=False, p=active_preset: self.save_capture_preset(p))
+            menu.addAction(upd_act)
+
+        manage_act = Action(load_qta_icon("mdi6.tune-variant"), "Manage Presets…", menu)
+        manage_act.triggered.connect(self._open_manage_presets)
+        menu.addAction(manage_act)
+
+        self._menu_open = True
+        menu.closedSignal.connect(self._on_picker_menu_closed)
         menu.exec(self._btn_presets.mapToGlobal(QPoint(0, self._btn_presets.height())))
 
     def _populate_presets_menu(self, menu: QMenu) -> None:
-        menu.addAction("Save current capture setup…", lambda: self._save_capture_preset())
         presets = load_capture_presets(self.controller.settings)
-        if presets:
-            menu.addSeparator()
+        active_id = self.active_preset_id()
         for preset in presets:
-            entry = menu.addMenu(preset.name)
-            entry.addAction("Restore", lambda _checked=False, p=preset: self.apply_capture_preset(p))
-            entry.addAction("Update from current setup", lambda _checked=False, p=preset: self._save_capture_preset(p))
-            entry.addAction("Rename…", lambda _checked=False, p=preset: self._rename_capture_preset(p))
-            entry.addAction("Delete…", lambda _checked=False, p=preset: self._delete_capture_preset(p))
+            w, h = preset.region[2], preset.region[3]
+            langs = format_preset_languages(preset.source, preset.target, preset.output)
+            act = menu.addAction(
+                f"{preset.name}  ({w}x{h} · {langs})",
+                lambda _checked=False, p=preset: self.apply_capture_preset(p),
+            )
+            if act is not None and active_id == preset.id:
+                act.setCheckable(True)
+                act.setChecked(True)
+        if not presets:
+            if (empty := menu.addAction("No saved presets yet")) is not None:
+                empty.setEnabled(False)
+        menu.addSeparator()
+        menu.addAction("Save Current Setup…", lambda: self.save_capture_preset())
+        active_preset = self._find_active_preset()
+        if active_preset is not None:
+            menu.addAction(
+                f'Update "{active_preset.name}"',
+                lambda _c=False, p=active_preset: self.save_capture_preset(p),
+            )
+        menu.addAction("Manage Presets…", self._open_manage_presets)
 
-    def _preset_name(self, current: CapturePreset | None = None) -> str:
-        text, ok = QInputDialog.getText(self, "Capture preset", "Preset name", text=current.name if current else "")
-        name = text.strip()
-        if not ok or not name:
-            return ""
+    def _dialog_host(self, parent: QWidget | None = None) -> QWidget:
+        if parent is not None:
+            return parent
+        return self
+
+    def _preset_name(
+        self,
+        current: CapturePreset | None = None,
+        *,
+        parent: QWidget | None = None,
+        initial_name: str = "",
+        summary_lines: list[tuple[str, str]] | None = None,
+    ) -> str:
         presets = load_capture_presets(self.controller.settings)
-        if any(p.name.casefold() == name.casefold() and (current is None or p.id != current.id) for p in presets):
-            QMessageBox.warning(self, "Preset name is in use", "Choose a different name.")
-            return ""
-        return name
+        existing = {
+            p.name for p in presets if current is None or p.id != current.id
+        }
+        dlg = CapturePresetNameDialog(
+            self._dialog_host(parent),
+            title="Rename Capture Preset" if current is not None else "Save Capture Preset",
+            initial_name=current.name if current is not None else initial_name,
+            existing_names=existing,
+            summary_lines=summary_lines,
+            confirm_label="Rename" if current is not None else "Save",
+        )
+        if dlg.exec() == int(dlg.DialogCode.Accepted):
+            return dlg.preset_name()
+        return ""
 
-    def _save_capture_preset(self, current: CapturePreset | None = None) -> None:
+    def save_capture_preset(
+        self, current: CapturePreset | None = None, *, parent: QWidget | None = None
+    ) -> CapturePreset | None:
+        """Save current CaptureWindow setup as a new preset or update an existing one."""
+        host = self._dialog_host(parent)
         settings = self.controller.settings
         mode = str(settings.get("capture_mode", "Floating Window"))
         region = self.controller.get_capture_region() if mode == "Virtual Overlay" else self.geometry()
         if region is None or region.isEmpty():
-            QMessageBox.information(self, "Select a capture region", "Select a region before saving a preset.")
-            return
-        name = current.name if current else self._preset_name()
+            show_preset_notice(host, "Select a capture region", "Select a region before saving a preset.")
+            return None
+        ocr_name = self.controller.active_ocr_backend_name()
+        provider = self.controller.active_backend_name()
+        source = str(settings.get("sourceLang", "auto"))
+        target = str(settings.get("targetLang", "en"))
+        output = self.live_output_mode()
+        name = (
+            current.name
+            if current
+            else self._preset_name(
+                parent=host,
+                initial_name=suggest_preset_name(source, target, region, output),
+                summary_lines=self._preset_summary_lines(region, mode, ocr_name, provider, source, target, output),
+            )
+        )
         if not name:
-            return
+            return None
         preset = CapturePreset(
-            current.id if current else new_preset_id(), name, region.getRect(), mode,
-            self.controller.active_ocr_backend_name(), self.controller.active_backend_name(),
-            str(settings.get("sourceLang", "auto")), str(settings.get("targetLang", "en")), self.live_output_mode(),
+            current.id if current else new_preset_id(),
+            name,
+            region.getRect(),
+            mode,
+            ocr_name,
+            provider,
+            source,
+            target,
+            output,
         )
         presets = load_capture_presets(settings)
         if current is None:
@@ -1841,18 +2252,47 @@ class CaptureWindow(QWidget):
         else:
             presets = [preset if p.id == preset.id else p for p in presets]
         save_capture_presets(settings, presets)
+        self._active_preset_id = preset.id
+        self.notify_presets_changed()
+        return preset
+
+    def _save_capture_preset(self, current: CapturePreset | None = None) -> None:
+        self.save_capture_preset(current)
+
+    def rename_capture_preset(self, preset: CapturePreset, *, parent: QWidget | None = None) -> bool:
+        """Rename an existing Capture Preset via a Fluent dialog."""
+        if name := self._preset_name(preset, parent=parent):
+            settings = self.controller.settings
+            save_capture_presets(
+                settings,
+                [replace(p, name=name) if p.id == preset.id else p for p in load_capture_presets(settings)],
+            )
+            self.notify_presets_changed()
+            return True
+        return False
 
     def _rename_capture_preset(self, preset: CapturePreset) -> None:
-        if name := self._preset_name(preset):
-            settings = self.controller.settings
-            save_capture_presets(settings, [replace(p, name=name) if p.id == preset.id else p for p in load_capture_presets(settings)])
+        self.rename_capture_preset(preset)
 
-    def _delete_capture_preset(self, preset: CapturePreset) -> None:
-        if QMessageBox.question(self, "Delete capture preset?", f"Delete {preset.name}?") == QMessageBox.StandardButton.Yes:
+    def delete_capture_preset(self, preset: CapturePreset, *, parent: QWidget | None = None) -> bool:
+        """Delete an existing Capture Preset after Fluent confirmation."""
+        if confirm_delete_preset(self._dialog_host(parent), preset.name):
             settings = self.controller.settings
             save_capture_presets(settings, [p for p in load_capture_presets(settings) if p.id != preset.id])
+            if self._active_preset_id == preset.id:
+                self._active_preset_id = None
+            self.notify_presets_changed()
+            return True
+        return False
 
-    def apply_capture_preset(self, preset: CapturePreset) -> bool:
+    def _delete_capture_preset(self, preset: CapturePreset) -> None:
+        self.delete_capture_preset(preset)
+
+    def apply_capture_preset(
+        self, preset: CapturePreset, *, trigger_capture: bool = False, parent: QWidget | None = None
+    ) -> bool:
+        """Restore a saved CapturePreset and optionally trigger capture immediately."""
+        host = self._dialog_host(parent)
         controller = self.controller
         if controller.ocr.busy:
             return False
@@ -1861,10 +2301,14 @@ class CaptureWindow(QWidget):
         for screen in QApplication.screens():
             screens |= QRegion(screen.geometry())
         if not QRegion(rect).subtracted(screens).isEmpty():
-            QMessageBox.warning(self, "Capture region is unavailable", "The saved region is outside the current displays.")
+            show_preset_notice(host, "Capture region is unavailable", "The saved region is outside the current displays.")
             return False
         if not controller.ocr.is_ready(preset.ocr) or preset.provider not in controller.available_backend_names():
-            QMessageBox.warning(self, "Capture preset is unavailable", "Set up the saved OCR model and translation provider first.")
+            show_preset_notice(
+                host,
+                "Capture preset is unavailable",
+                "Set up the saved OCR model and translation provider first.",
+            )
             return False
         self.set_live_monitoring(False)
         self._live_armed = False
@@ -1883,9 +2327,16 @@ class CaptureWindow(QWidget):
         self.set_live_output_mode(preset.output)
         if controller.main_window is not None:
             controller.main_window._restore_state()
+        self._active_preset_id = preset.id
         self.refresh_appearance()
+        self.notify_presets_changed()
         self.show()
         self.raise_()
+        if trigger_capture:
+            QTimer.singleShot(
+                80,
+                lambda out=preset.output: self.trigger_capture(lens=(out == "lens"), after_action=out),
+            )
         return True
 
     def _build_context_menu(self) -> QMenu:
@@ -2043,6 +2494,7 @@ class CaptureWindow(QWidget):
             menu.addAction(
                 "Show Main Window", self.controller.main_window.show_and_raise
             )
+            menu.addAction("Customize Toolbar…", self._open_customize_toolbar)
             menu.addAction("Settings", self.controller.main_window._open_settings)
         menu.addAction("Close", self.hide)
         return menu
@@ -2073,6 +2525,7 @@ class CaptureWindow(QWidget):
         outer = QRectF(
             1.5, 1.5, max(1.0, self.width() - 3.0), max(1.0, self.height() - 3.0)
         )
+        radius = min(6.0, outer.width() / 4.0, outer.height() / 4.0)
         if self.has_lens_result():
             if self._lens_showing_translated and bool(
                 self.controller.settings.get("lens_text_only_overlay", False)
@@ -2080,7 +2533,7 @@ class CaptureWindow(QWidget):
                 # Keep alpha >= 1 so Windows/Qt still hit-test the capture frame for hover/drag/dict.
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor(0, 0, 0, 1))
-                painter.drawRoundedRect(outer, 6.0, 6.0)
+                painter.drawRoundedRect(outer, radius, radius)
             active_pm = (
                 self._lens_translated_pixmap
                 if self._lens_showing_translated
@@ -2130,7 +2583,7 @@ class CaptureWindow(QWidget):
         else:
             painter.setBrush(fill_color)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawRoundedRect(outer, 6.0, 6.0)
+            painter.drawRoundedRect(outer, radius, radius)
 
         border_opacity = self.border_opacity()
         if self._hovered and border_opacity > 0.0:
@@ -2140,11 +2593,11 @@ class CaptureWindow(QWidget):
         pen_width = 2.5 if self._hovered else 2.0
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(border_color, pen_width))
-        painter.drawRoundedRect(outer, 6.0, 6.0)
+        painter.drawRoundedRect(outer, radius, radius)
 
         # Subtle corner brackets so the exact capture boundary stays unmistakable even at very low fill opacity
         corner_len = min(14.0, outer.width() / 4.0, outer.height() / 4.0)
-        if corner_len >= 6.0:
+        if corner_len >= 4.0:
             bracket_pen = QPen(border_color, pen_width + 0.8)
             painter.setPen(bracket_pen)
             left, top, right, bottom = (
@@ -2187,22 +2640,29 @@ class CaptureWindow(QWidget):
             )
 
         if self._live_monitoring and self.show_live_indicator():
-            pill_rect = QRectF(7.0, 7.0, 42.0, 14.0)
-            painter.setBrush(QColor(18, 22, 26, 72))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawRoundedRect(pill_rect, 7.0, 7.0)
-            painter.setBrush(QColor(34, 197, 94, 48))
-            painter.drawEllipse(QRectF(10.5, 10.5, 7.0, 7.0))
-            painter.setBrush(QColor(34, 197, 94, 175))
-            painter.drawEllipse(QRectF(11.5, 11.5, 5.0, 5.0))
-            painter.setPen(QColor(245, 245, 248, 155))
-            font = QFont(self.font())
-            font.setPointSize(7)
-            font.setWeight(QFont.Weight.DemiBold)
-            painter.setFont(font)
-            painter.drawText(
-                QRectF(19.0, 7.0, 27.0, 14.0), Qt.AlignmentFlag.AlignCenter, "LIVE"
-            )
+            if self.width() < 56 or self.height() < 28:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(18, 22, 26, 120))
+                painter.drawEllipse(QRectF(4.0, 4.0, 10.0, 10.0))
+                painter.setBrush(QColor(34, 197, 94, 210))
+                painter.drawEllipse(QRectF(6.0, 6.0, 6.0, 6.0))
+            else:
+                pill_rect = QRectF(7.0, 7.0, 42.0, 14.0)
+                painter.setBrush(QColor(18, 22, 26, 72))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawRoundedRect(pill_rect, 7.0, 7.0)
+                painter.setBrush(QColor(34, 197, 94, 48))
+                painter.drawEllipse(QRectF(10.5, 10.5, 7.0, 7.0))
+                painter.setBrush(QColor(34, 197, 94, 175))
+                painter.drawEllipse(QRectF(11.5, 11.5, 5.0, 5.0))
+                painter.setPen(QColor(245, 245, 248, 155))
+                font = QFont(self.font())
+                font.setPointSize(7)
+                font.setWeight(QFont.Weight.DemiBold)
+                painter.setFont(font)
+                painter.drawText(
+                    QRectF(19.0, 7.0, 27.0, 14.0), Qt.AlignmentFlag.AlignCenter, "LIVE"
+                )
 
     def _drag_press(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -2458,10 +2918,18 @@ class CaptureWindow(QWidget):
                 setCustomStyleSheet(self._btn_capture_trigger, trigger_live_qss, trigger_live_qss)
                 setCustomStyleSheet(self._btn_capture_trigger_icon, tool_live_qss, tool_live_qss)
             else:
-                action_label = "Read OCR" if ocr_only else "Translate"
-                action_ico = load_qta_icon(
-                    "mdi6.google-lens" if is_lens else "mdi6.camera-outline"
-                )
+                custom_trigger_label = self._toolbar_label("capture_trigger", "Translate")
+                if ocr_only and custom_trigger_label == "Translate":
+                    action_label = "Read OCR"
+                else:
+                    action_label = custom_trigger_label
+                custom_trigger_ico = self._toolbar_icon_name("capture_trigger", "")
+                if custom_trigger_ico and custom_trigger_ico != "mdi6.play-outline":
+                    action_ico = load_qta_icon(custom_trigger_ico)
+                else:
+                    action_ico = load_qta_icon(
+                        "mdi6.google-lens" if is_lens else "mdi6.camera-outline"
+                    )
                 if self._live_armed:
                     action_tip = reason or f"Run {mode_name} and start Live monitoring"
                 else:

@@ -377,6 +377,8 @@ class AppController(QObject):
     ocr_unavailable_notified: pyqtSignal = pyqtSignal(str, str)  # (title, reason)
     translation_backends_loading: pyqtSignal = pyqtSignal(bool)
     translation_backends_reloaded: pyqtSignal = pyqtSignal()
+    capture_presets_changed: pyqtSignal = pyqtSignal()
+    capture_toolbar_changed: pyqtSignal = pyqtSignal()
 
     def __init__(
         self, settings: SettingsManager, parent: QObject | None = None

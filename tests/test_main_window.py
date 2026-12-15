@@ -318,6 +318,7 @@ def test_tray_menu_layout_and_ocr_readiness(app, monkeypatch):
             f"Screen Translate v{__version__}",
             "Open Capture Window",
             "Capture Region",
+            "Capture Presets",
             "View",
             "Toggle Main Window",
             "Exit",

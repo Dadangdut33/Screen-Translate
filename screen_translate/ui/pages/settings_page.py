@@ -27,6 +27,7 @@ from screen_translate.ui.pages.settings import (
     build_appearance_page,
     build_backup_page,
     build_capture_page,
+    build_capture_toolbar_page,
     build_dictionary_page,
     build_general_page,
     build_hotkeys_page,
@@ -138,7 +139,7 @@ _SETTINGS_NAV_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Capture & OCR", ("Capture", "OCR", "OCR Key Override")),
     ("Translation & Lookup", ("Translation", "Dictionary")),
     ("Network", ("Proxy",)),
-    ("Shortcuts & Menus", ("Hotkeys", "Quick Menu")),
+    ("Shortcuts & Menus", ("Hotkeys", "Quick Menu", "Capture Toolbar")),
     ("Data & Diagnostics", ("Backup & Import", "Monitor Debug")),
 )
 
@@ -152,6 +153,7 @@ _SETTINGS_NAV_ICONS: dict[str, str] = {
     "Dictionary": "mdi6.book-open-variant",
     "Hotkeys": "mdi6.keyboard-outline",
     "Quick Menu": "mdi6.menu",
+    "Capture Toolbar": "mdi6.dock-top",
     "Sound": "mdi6.volume-high",
     "Appearance": "mdi6.palette-outline",
     "Backup & Import": "mdi6.database-export-outline",
@@ -299,6 +301,7 @@ class SettingsPage(QWidget):
             "Dictionary": build_dictionary_page(self),
             "Hotkeys": lambda: build_hotkeys_page(self),
             "Quick Menu": lambda: build_snip_menu_page(self),
+            "Capture Toolbar": lambda: build_capture_toolbar_page(self),
             "Sound": lambda: build_sound_page(self),
             "Appearance": lambda: build_appearance_page(self),
             "Backup & Import": lambda: build_backup_page(self),

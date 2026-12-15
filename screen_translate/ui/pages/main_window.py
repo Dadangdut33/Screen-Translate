@@ -53,6 +53,7 @@ from qfluentwidgets import (
 from qfluentwidgets.common.router import qrouter
 
 from screen_translate import __version__
+from screen_translate.config.capture_presets import load_capture_presets
 from screen_translate.core.ocr.catalog import NEURAL_ENGINES, VISION_ENGINE, parse_ocr_model_entry
 from screen_translate.ui.pages.anki_page import AnkiPage, edit_flashcard
 from screen_translate.ui.theme.style_sheet import StyleSheet
@@ -62,6 +63,7 @@ from screen_translate.ui.widgets import (
     SuggestionComboBox,
     language_flag_icon,
 )
+from screen_translate.ui.widgets.capture_preset_dialog import format_preset_languages
 from screen_translate.ui.widgets.icons import (
     load_colored_qta_icon,
     load_primary_qta_icon,
@@ -500,7 +502,8 @@ class MainWindow(FluentWindow):
 
         self._workspace_page = self._wrap_scroll_page(self._build_workspace_page())
         self._workspace_page.setObjectName("translate")
-        self._tools_page = self._wrap_scroll_page(ToolsPage(self))
+        self._tools_content = ToolsPage(self)
+        self._tools_page = self._wrap_scroll_page(self._tools_content)
         self._tools_page.setObjectName("tools")
 
         self.navigationInterface.addItemHeader("Pages", NavigationItemPosition.SCROLL)
@@ -935,6 +938,13 @@ class MainWindow(FluentWindow):
         self._tray_snip_action = tray_menu.addAction(
             "Capture Region", self._trigger_snip
         )
+        self._tray_presets_menu = tray_menu.addMenu("Capture Presets")
+        if self._tray_presets_menu is not None:
+            self._tray_presets_menu.aboutToShow.connect(self._populate_tray_presets_menu)
+            self._populate_tray_presets_menu()
+            preset_sig = getattr(self.controller, "capture_presets_changed", None)
+            if preset_sig is not None:
+                preset_sig.connect(self._populate_tray_presets_menu)
         tray_menu.addSeparator()
         view_sub = tray_menu.addMenu("View")
         if view_sub is not None:
@@ -1990,6 +2000,57 @@ class MainWindow(FluentWindow):
 
     def _open_page_from_tray(self, opener: Callable[[], None]) -> None:
         opener()
+        self.show_and_raise()
+
+    def _populate_tray_presets_menu(self) -> None:
+        """Populate the system tray Capture Presets submenu."""
+        menu = getattr(self, "_tray_presets_menu", None)
+        if menu is None:
+            return
+        menu.clear()
+        presets = load_capture_presets(self.controller.settings)
+        cap_win = getattr(self.controller, "capture_window", None)
+        active_id = cap_win.active_preset_id() if cap_win is not None and hasattr(cap_win, "active_preset_id") else None
+        if presets:
+            for preset in presets:
+                w, h = preset.region[2], preset.region[3]
+                langs = format_preset_languages(preset.source, preset.target, preset.output)
+                act = menu.addAction(
+                    f"{preset.name}  ({w}x{h} · {langs})",
+                    lambda _c=False, pid=preset.id: self._apply_preset_from_tray(pid),
+                )
+                if act is not None and active_id == preset.id:
+                    act.setCheckable(True)
+                    act.setChecked(True)
+        else:
+            empty_act = menu.addAction("No saved presets yet")
+            if empty_act is not None:
+                empty_act.setEnabled(False)
+        menu.addSeparator()
+        menu.addAction("Manage Presets…", self._open_capture_presets)
+
+    def _apply_preset_from_tray(self, preset_id: str) -> None:
+        presets = load_capture_presets(self.controller.settings)
+        preset = next((p for p in presets if p.id == preset_id), None)
+        cap_win = getattr(self.controller, "capture_window", None)
+        if preset is not None and cap_win is not None and hasattr(cap_win, "apply_capture_preset"):
+            cap_win.apply_capture_preset(preset)
+
+    def _open_capture_presets(self) -> None:
+        self._open_settings()
+        sp = self.controller.settings_page
+        if sp is not None:
+            sp.open_page("Capture")
+            sec = getattr(sp, "_capture_presets_section", None)
+            if sec is not None and hasattr(sec, "refresh_presets"):
+                sec.refresh_presets()
+        self.show_and_raise()
+
+    def _open_capture_toolbar_settings(self) -> None:
+        self._open_settings()
+        sp = self.controller.settings_page
+        if sp is not None:
+            sp.open_page("Capture Toolbar")
         self.show_and_raise()
 
     def _open_tools_from_tray(self) -> None:
