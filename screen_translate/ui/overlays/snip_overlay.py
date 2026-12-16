@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from PyQt6.QtCore import QPoint, QRect, QSize, Qt
+from PyQt6.QtCore import QPoint, QRect, QSize, Qt, QTimer
 from PyQt6.QtGui import QColor, QIcon, QKeyEvent, QMouseEvent, QPainter, QPen, QPixmap
-from PyQt6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     Action,
     ComboBox,
@@ -63,6 +64,7 @@ class _SnipActionBar(QFrame):
         self.setObjectName("SnipActionBar")
         self.setCursor(Qt.CursorShape.ArrowCursor)
         self._layout = QVBoxLayout(self)
+        self._layout.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
         self._layout.setContentsMargins(6, 5, 6, 5)
         self._layout.setSpacing(4)
         self._row_widgets: dict[int, QWidget] = {}
@@ -90,6 +92,8 @@ class _SnipActionBar(QFrame):
         self._action_buttons: dict[str, QWidget] = {}
         self._dropdown_overrides: dict[str, str] = {}
         self._remembered_languages: dict[str, str] = {}
+        self._applied_bar_theme_dark: bool | None = None
+        self._last_build_sig: tuple[object, ...] | None = None
         self._ocr_picker_label: str = "OCR Engine"
         self._ocr_picker_show_text: bool = False
         self._selected_mode: str = normalize_snip_quick_menu_mode(
@@ -120,7 +124,11 @@ class _SnipActionBar(QFrame):
         self.rebuild_actions()
 
     def _apply_bar_theme(self) -> None:
-        if isDarkTheme():
+        dark = isDarkTheme()
+        if self._applied_bar_theme_dark == dark:
+            return
+        self._applied_bar_theme_dark = dark
+        if dark:
             self.setStyleSheet(
                 """
                 QFrame#SnipActionBar {
@@ -137,8 +145,8 @@ class _SnipActionBar(QFrame):
                     padding: 0 7px;
                     font-size: 12px;
                 }
-                QFrame#SnipActionBarHSep {
-                    background-color: rgba(255, 255, 255, 28);
+                QFrame#SnipActionBarHSep, QFrame#SnipActionBarVSep {
+                    background-color: rgba(255, 255, 255, 32);
                     border: none;
                 }
                 """
@@ -160,8 +168,8 @@ class _SnipActionBar(QFrame):
                     padding: 0 7px;
                     font-size: 12px;
                 }
-                QFrame#SnipActionBarHSep {
-                    background-color: rgba(0, 0, 0, 24);
+                QFrame#SnipActionBarHSep, QFrame#SnipActionBarVSep {
+                    background-color: rgba(0, 0, 0, 26);
                     border: none;
                 }
                 """
@@ -173,6 +181,8 @@ class _SnipActionBar(QFrame):
             item = layout.takeAt(0)
             widget = item.widget() if item is not None else None
             if widget is not None:
+                widget.hide()
+                widget.setParent(None)
                 widget.deleteLater()
 
     def _language_backend_name(self, task_context: dict[str, Any] | None) -> str:
@@ -303,6 +313,13 @@ class _SnipActionBar(QFrame):
         )
         icon = load_colored_qta_icon(str(entry.get("icon", "")), icon_hex)
 
+        if action == "separator":
+            vsep = QFrame(row_parent)
+            vsep.setObjectName("SnipActionBarVSep")
+            vsep.setFixedSize(1, 18)
+            row_layout.addWidget(vsep)
+            return vsep
+
         if action == "mode_picker":
             switch = QFrame(row_parent)
             switch.setObjectName("SnipModeSwitch")
@@ -394,7 +411,7 @@ class _SnipActionBar(QFrame):
                 self._apply_button_color_qss(btn_run, bg_hex, text_hex, dark=dark)
             btn_run.clicked.connect(self._run_selected_mode)  # type: ignore[attr-defined]
             self.btn_run_mode = btn_run
-            self._sync_run_mode_button()
+            self._sync_run_mode_button(resize=False)
             row_layout.addWidget(btn_run)
             return btn_run
 
@@ -619,7 +636,25 @@ class _SnipActionBar(QFrame):
         raw = self._run_mode_label.strip()
         return self._current_mode_label() if raw.lower() in {"", "run"} else raw
 
-    def _sync_run_mode_button(self) -> None:
+    def sync_size(self) -> None:
+        """Force immediate layout activation so first-draw size matches all child rows."""
+        for row_w in self._row_widgets.values():
+            if not row_w.isHidden():
+                row_w.ensurePolished()
+                rl = row_w.layout()
+                if rl is not None:
+                    rl.invalidate()
+                    rl.activate()
+                row_w.adjustSize()
+        self.ensurePolished()
+        self._layout.invalidate()
+        self._layout.activate()
+        self.adjustSize()
+        target = self._layout.sizeHint().expandedTo(self.minimumSizeHint())
+        if target.isValid():
+            self.resize(target)
+
+    def _sync_run_mode_button(self, *, resize: bool = True) -> None:
         if self.btn_run_mode is None:
             return
         mode_lbl = self._current_mode_label()
@@ -628,7 +663,8 @@ class _SnipActionBar(QFrame):
         if self._run_mode_show_text and hasattr(self.btn_run_mode, "setText"):
             self.btn_run_mode.setText(self._effective_run_mode_text())  # type: ignore[attr-defined]
             self.btn_run_mode.adjustSize()
-            self.adjustSize()
+            if resize:
+                self.sync_size()
 
     def _run_selected_mode(self) -> None:
         self._emit_action(self._selected_mode, self._run_mode_task_overrides)
@@ -715,6 +751,7 @@ class _SnipActionBar(QFrame):
         items = [item for item in load_snip_menu_items(self.controller.settings) if item.get("enabled", True)]
         lang_choices_cache: list[tuple[list[tuple[str, str]], list[tuple[str, str]]]] = []
 
+        has_run_mode = any(str(e.get("action", "")) == "run_mode" for e in items)
         first_action_seen = False
         for entry in items:
             action = str(entry.get("action", "translate"))
@@ -739,7 +776,14 @@ class _SnipActionBar(QFrame):
             label = str(entry.get("label", action))
             show_text = bool(entry.get("show_text", True))
             task_overrides = entry.get("task_settings") if isinstance(entry.get("task_settings"), dict) else None
-            is_primary = (not first_action_seen) and str(entry.get("button_color", "auto")) in {"auto", "primary"}
+            has_custom_btn = str(entry.get("button_color", "auto") or "auto") != "auto"
+            has_custom_icon = str(entry.get("icon_color", "auto") or "auto") != "auto"
+            is_primary = (
+                (not has_run_mode)
+                and (not first_action_seen)
+                and show_text
+                and str(entry.get("button_color", "auto") or "auto") in {"auto", "primary"}
+            )
             first_action_seen = True
             bg_hex, icon_hex, text_hex = resolve_snip_item_colors(
                 entry,
@@ -747,7 +791,13 @@ class _SnipActionBar(QFrame):
                 is_primary=is_primary,
                 accent_hex=accent_hex,
             )
-            icon = load_colored_qta_icon(str(entry.get("icon", "")), icon_hex)
+            ico_name = str(entry.get("icon", ""))
+            if is_primary and not has_custom_icon:
+                icon = load_primary_qta_icon(ico_name)
+            elif has_custom_btn or has_custom_icon:
+                icon = load_colored_qta_icon(ico_name, icon_hex)
+            else:
+                icon = load_qta_icon(ico_name)
 
             if show_text:
                 btn: QWidget = (
@@ -756,10 +806,13 @@ class _SnipActionBar(QFrame):
                 btn.setIcon(icon)  # type: ignore[attr-defined]
             else:
                 btn = ToolButton(icon, row_parent)
+                btn.setFixedSize(28, 28)
+                btn.setIconSize(QSize(15, 15))
                 btn.setToolTip(label)
             if not is_primary or not show_text:
                 btn.setToolTip(label)
-            self._apply_button_color_qss(btn, bg_hex, text_hex, dark=dark)
+            if has_custom_btn or str(entry.get("text_color", "auto") or "auto") != "auto":
+                self._apply_button_color_qss(btn, bg_hex, text_hex, dark=dark)
             btn.setObjectName(f"snip_action_{action}")
             btn.clicked.connect(  # type: ignore[attr-defined]
                 lambda _checked=False, act=action, ov=task_overrides: self._emit_action(act, ov)
@@ -788,8 +841,149 @@ class _SnipActionBar(QFrame):
         self.btn_save_img = self._action_buttons.get("save_image")
         self.btn_reselect = self._action_buttons.get("reselect")
         self.btn_cancel = self._action_buttons.get("cancel")
-        self._sync_run_mode_button()
-        self.adjustSize()
+        self._sync_run_mode_button(resize=False)
+        self.sync_size()
+        self._last_build_sig = self._compute_build_signature(items, task_context)
+
+    def _compute_build_signature(
+        self,
+        items: list[dict[str, Any]],
+        task_context: dict[str, Any] | None,
+    ) -> tuple[object, ...]:
+        settings = self.controller.settings
+        backend_name = self._language_backend_name(task_context)
+        backend = self.controller._backends.get(backend_name)
+        lang_count = 0
+        if backend is not None and hasattr(backend, "available_languages"):
+            try:
+                lang_count = len(backend.available_languages())
+            except Exception:
+                lang_count = 0
+        has_ocr_picker = any(str(e.get("action", "")) == "ocr_engine_picker" for e in items)
+        ocr_sig: tuple[tuple[str, bool], ...] = ()
+        if has_ocr_picker:
+            ocr_ctrl = getattr(self.controller, "ocr", None)
+            avail_fn = getattr(self.controller, "available_ocr_backend_names", None)
+            if callable(avail_fn):
+                engs = list(avail_fn())
+            elif ocr_ctrl is not None and hasattr(ocr_ctrl, "available_engines"):
+                engs = list(ocr_ctrl.available_engines())
+            else:
+                engs = list(OCR_ENGINES)
+            if ocr_ctrl is not None and hasattr(ocr_ctrl, "is_ready"):
+                ocr_sig = tuple((eng, bool(ocr_ctrl.is_ready(eng))) for eng in engs)
+            else:
+                ocr_sig = tuple((eng, True) for eng in engs)
+        return (
+            isDarkTheme(),
+            themeColor().name(),
+            json.dumps(items, sort_keys=True, ensure_ascii=False),
+            backend_name,
+            lang_count,
+            bool(settings.get("show_language_flags", True)),
+            bool(settings.get("show_source_language_codes", True)),
+            ocr_sig,
+        )
+
+    def _refresh_in_place(self, task_context: dict[str, Any] | None) -> None:
+        """Fast-path refresh when cached bar widgets match current config."""
+        settings = self.controller.settings
+        self._dropdown_overrides.clear()
+        self._remembered_languages.clear()
+
+        size_dirty = False
+        mode = normalize_snip_quick_menu_mode(settings.get("snip_quick_menu_mode", "lens"))
+        if self.mode_buttons or self.btn_run_mode is not None:
+            self._selected_mode = mode
+            for mid, mbtn in self.mode_buttons.items():
+                checked = mid == mode
+                mbtn.blockSignals(True)
+                mbtn.setChecked(checked)  # type: ignore[attr-defined]
+                mbtn.setIcon(self._icon_for_mode_button(mid, checked=checked))  # type: ignore[attr-defined]
+                mbtn.blockSignals(False)
+            if self.btn_run_mode is not None:
+                old_txt = (
+                    self.btn_run_mode.text()  # type: ignore[attr-defined]
+                    if self._run_mode_show_text and hasattr(self.btn_run_mode, "text")
+                    else ""
+                )
+                self._sync_run_mode_button(resize=False)
+                if self._run_mode_show_text and hasattr(self.btn_run_mode, "text"):
+                    if self.btn_run_mode.text() != old_txt:  # type: ignore[attr-defined]
+                        size_dirty = True
+
+        tctx_lang_on = bool(task_context and task_context.get("override_languages"))
+        preferences = self.controller.snip_language_preferences.setdefault(
+            self._language_backend_name(task_context), {}
+        )
+        for key_name, setting_key, fallback, cb in (
+            ("source_lang", "sourceLang", "auto", self.cb_source_lang),
+            ("target_lang", "targetLang", "en", self.cb_target_lang),
+        ):
+            if cb is None:
+                continue
+            cur_val = (
+                str(task_context.get(key_name, "") or "").strip()
+                if tctx_lang_on and task_context is not None
+                else ""
+            )
+            remembered = preferences.get(key_name, "")
+            if not cur_val and remembered and cb.findData(remembered) >= 0:
+                cur_val = remembered
+                self._remembered_languages[key_name] = remembered
+            if not cur_val:
+                cur_val = str(settings.get(setting_key, fallback) or fallback)
+            idx = cb.findData(cur_val)
+            if idx < 0 and cur_val:
+                cb.addItem(cur_val, userData=cur_val)
+                cb.refresh_completer()
+                idx = cb.count() - 1
+            if idx >= 0 and cb.currentIndex() != idx:
+                cb.blockSignals(True)
+                cb.setCurrentIndex(idx)
+                cb.blockSignals(False)
+
+        if self.cb_ocr_engine is not None:
+            cur_ocr = (
+                str(task_context.get("ocr_engine", "") or "").strip()
+                if tctx_lang_on and task_context is not None
+                else ""
+            )
+            if not cur_ocr:
+                cur_ocr = (
+                    str(self.controller.active_ocr_backend_name() or "").strip()
+                    if hasattr(self.controller, "active_ocr_backend_name")
+                    else str(settings.get("ocr_backend", "Tesseract") or "Tesseract")
+                )
+            ocr_idx = self.cb_ocr_engine.findData(cur_ocr)
+            if ocr_idx >= 0 and self.cb_ocr_engine.currentIndex() != ocr_idx:
+                self.cb_ocr_engine.blockSignals(True)
+                self.cb_ocr_engine.setCurrentIndex(ocr_idx)
+                self.cb_ocr_engine.blockSignals(False)
+            if self.btn_ocr_picker is not None:
+                cur_text = self.cb_ocr_engine.currentText()
+                self.btn_ocr_picker.setToolTip(f"{self._ocr_picker_label}: {cur_text}")
+                if self._ocr_picker_show_text and hasattr(self.btn_ocr_picker, "setText"):
+                    target_text = f"{self._ocr_picker_label}: {cur_text}"
+                    if self.btn_ocr_picker.text() != target_text:  # type: ignore[attr-defined]
+                        self.btn_ocr_picker.setText(target_text)  # type: ignore[attr-defined]
+                        size_dirty = True
+
+        if size_dirty:
+            self.sync_size()
+
+    def ensure_ready(self, task_context: dict[str, Any] | None = None) -> None:
+        """Refresh existing bar widgets in place when possible, else rebuild."""
+        items = [
+            item
+            for item in load_snip_menu_items(self.controller.settings)
+            if item.get("enabled", True)
+        ]
+        sig = self._compute_build_signature(items, task_context)
+        if self._last_build_sig == sig and self._action_buttons:
+            self._refresh_in_place(task_context)
+        else:
+            self.rebuild_actions(task_context=task_context)
 
 
 class SnipOverlay(QWidget):
@@ -878,6 +1072,14 @@ class SnipOverlay(QWidget):
         self.raise_()
         self.activateWindow()
         self.setFocus()
+        if self._should_show_action_menu():
+            QTimer.singleShot(0, self._prepare_action_bar)
+
+    def _prepare_action_bar(self) -> None:
+        if not self._active or not self._action_bar_dirty or not self._should_show_action_menu():
+            return
+        self.action_bar.ensure_ready(task_context=self._task_context)
+        self._action_bar_dirty = False
 
     def cancel(self) -> None:
         """Hide the overlay without capturing."""
@@ -936,7 +1138,7 @@ class SnipOverlay(QWidget):
                 return
             if self._should_show_action_menu():
                 if self._action_bar_dirty:
-                    self.action_bar.rebuild_actions(task_context=self._task_context)
+                    self.action_bar.ensure_ready(task_context=self._task_context)
                     self._action_bar_dirty = False
                 self._position_action_bar(sel)
                 self.update()
@@ -951,7 +1153,7 @@ class SnipOverlay(QWidget):
         return self._mode == "menu" and bool(self.controller.settings.get("snip_show_action_menu", True))
 
     def _position_action_bar(self, sel: QRect) -> None:
-        self.action_bar.adjustSize()
+        self.action_bar.sync_size()
         bar_w = self.action_bar.width()
         bar_h = self.action_bar.height()
         margin = 8

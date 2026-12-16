@@ -59,11 +59,19 @@ def test_quick_menu_defaults_modes_and_legacy_stock_migration(monkeypatch, tmp_p
         {"id": "lens", "label": "Overlay (Lens)", "action": "lens", "row": 1},
         {"id": "grab_result", "label": "Grab Result", "action": "grab_result", "row": 1},
         {"id": "ocr_only", "label": "OCR Only", "action": "ocr_only", "row": 1},
+        {"id": "copy_image", "label": "Copy Image", "action": "copy_image", "row": 2},
+        {"id": "save_image", "label": "Save Image…", "action": "save_image", "row": 2},
         {"id": "cancel", "label": "Cancel", "action": "cancel", "row": 2},
     ]
     settings.set("snip_menu_items", legacy_stock)
     migrated = hotkeys.load_snip_menu_items(settings)
-    assert [it["action"] for it in migrated if it["row"] == 1] == ["mode_picker", "run_mode"]
+    assert [it["action"] for it in migrated if it["row"] == 1] == [
+        "mode_picker",
+        "run_mode",
+        "separator",
+        "copy_image",
+        "save_image",
+    ]
     assert [it["action"] for it in migrated if it["row"] == 2] == ["cancel"]
 
     customized = [
@@ -535,14 +543,12 @@ def test_default_quick_menu_row2_order_and_capture_click_through_and_table_hover
     defaults = hotkeys.load_snip_menu_items(settings)
     row1 = [e["action"] for e in defaults if e["row"] == 1]
     row2 = [e["action"] for e in defaults if e["row"] == 2]
-    assert row1 == ["mode_picker", "run_mode"]
+    assert row1 == ["mode_picker", "run_mode", "separator", "copy_image", "save_image"]
     assert row2 == [
         "ocr_engine_picker",
         "source_lang_picker",
         "swap_languages",
         "target_lang_picker",
-        "copy_image",
-        "save_image",
         "reselect",
         "cancel",
     ]
@@ -775,6 +781,162 @@ def test_quick_menu_modes_visibility_and_grab_behavior(app, monkeypatch, tmp_pat
         rw.deleteLater()
         mw.close()
         mw.deleteLater()
+        ctrl.ocr._closed = True
+        ctrl.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
+def test_snip_overlay_first_draw_quick_menu_geometry_divider_and_copy_icon_contrast(
+    app, monkeypatch, tmp_path
+):
+    from PyQt6.QtCore import QPoint, QPointF, Qt
+    from PyQt6.QtGui import QMouseEvent, QPixmap, QScreen
+    from PyQt6.QtWidgets import QFrame
+    from qfluentwidgets import Theme, setTheme
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
+    monkeypatch.setattr(QScreen, "grabWindow", lambda _self, *_a: QPixmap(800, 600))
+
+    settings = SettingsManager()
+    ctrl = AppController(settings)
+    ctrl._backends = {
+        "translators-google": SimpleNamespace(
+            available_languages=lambda: ["auto", "en", "ja"],
+            language_display_name=lambda code: {"en": "English", "ja": "Japanese"}.get(code, code),
+        )
+    }
+    ctrl._active_backend_name = "translators-google"
+
+    def _avg_icon_lum(icon) -> float:
+        img = icon.pixmap(24, 24).toImage()
+        vals = [
+            0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
+            for y in range(img.height())
+            for x in range(img.width())
+            if (c := img.pixelColor(x, y)).alpha() >= 180
+        ]
+        assert vals
+        return sum(vals) / len(vals)
+
+    setTheme(Theme.DARK, save=False)
+    overlay = SnipOverlay(ctrl, screen_index=0)
+    ctrl.snip_overlays = [overlay]
+    try:
+        overlay.start_snip(mode="menu")
+        p1 = QPoint(40, 40)
+        p2 = QPoint(260, 140)
+        gp1 = overlay.mapToGlobal(p1)
+        gp2 = overlay.mapToGlobal(p2)
+        overlay.mousePressEvent(
+            QMouseEvent(
+                QMouseEvent.Type.MouseButtonPress,
+                QPointF(p1),
+                QPointF(gp1),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        overlay.mouseMoveEvent(
+            QMouseEvent(
+                QMouseEvent.Type.MouseMove,
+                QPointF(p2),
+                QPointF(gp2),
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        overlay.mouseReleaseEvent(
+            QMouseEvent(
+                QMouseEvent.Type.MouseButtonRelease,
+                QPointF(p2),
+                QPointF(gp2),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        app.processEvents()
+
+        bar = overlay.action_bar
+        assert bar.isVisible() is True
+        assert bar.height() >= 64
+        assert bar.width() >= 300
+        assert bar.mode_switch is not None and bar.btn_run_mode is not None
+        assert bar.mode_switch.height() == 30
+        assert bar.btn_run_mode.height() == 30
+        assert bar.mode_switch.geometry().right() < bar.btn_run_mode.geometry().left()
+
+        row1 = bar._row_widgets[1]
+        vseps = row1.findChildren(QFrame, "SnipActionBarVSep")
+        assert len(vseps) == 1
+        assert bar.btn_copy_img is not None and bar.btn_copy_img.parent() is row1
+        assert bar.btn_save_img is not None and bar.btn_save_img.parent() is row1
+        assert bar.btn_run_mode.geometry().right() < vseps[0].geometry().left()
+        assert vseps[0].geometry().right() < bar.btn_copy_img.geometry().left()
+        assert bar.btn_copy_img.geometry().right() < bar.btn_save_img.geometry().left()
+
+        assert _avg_icon_lum(bar.btn_copy_img.icon()) > 180.0
+
+        # Consecutive snip reuses cached controls via ensure_ready without teardown
+        cached_switch = bar.mode_switch
+        cached_src_combo = bar.cb_source_lang
+        rebuild_spy = Mock(wraps=bar.rebuild_actions)
+        bar.rebuild_actions = rebuild_spy  # type: ignore[method-assign]
+        overlay.cancel()
+        settings.set("snip_quick_menu_mode", "ocr_only")
+        overlay.start_snip(mode="menu")
+        app.processEvents()
+        assert overlay._action_bar_dirty is False
+        overlay.mousePressEvent(
+            QMouseEvent(
+                QMouseEvent.Type.MouseButtonPress,
+                QPointF(p1),
+                QPointF(gp1),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        overlay.mouseMoveEvent(
+            QMouseEvent(
+                QMouseEvent.Type.MouseMove,
+                QPointF(p2),
+                QPointF(gp2),
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        overlay.mouseReleaseEvent(
+            QMouseEvent(
+                QMouseEvent.Type.MouseButtonRelease,
+                QPointF(p2),
+                QPointF(gp2),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert rebuild_spy.call_count == 0
+        assert bar.mode_switch is cached_switch
+        assert bar.cb_source_lang is cached_src_combo
+        assert bar.selected_mode() == "ocr_only"
+        assert bar.btn_run_mode.text() == "OCR Only"
+
+        # Changing theme triggers a clean rebuild through ensure_ready
+        setTheme(Theme.LIGHT, save=False)
+        bar.ensure_ready()
+        app.processEvents()
+        assert rebuild_spy.call_count == 1
+        assert _avg_icon_lum(bar.btn_copy_img.icon()) < 80.0
+    finally:
+        setTheme(Theme.DARK, save=False)
+        overlay.cancel()
+        overlay.deleteLater()
         ctrl.ocr._closed = True
         ctrl.deleteLater()
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)

@@ -450,6 +450,10 @@ class _SnipMenuPreviewBar(QFrame):
             self._outer.addWidget(empty)
             return
 
+        has_run_mode = any(
+            str(e.get("action", "")) == "run_mode" and bool(e.get("enabled", True))
+            for e in items
+        )
         first_action_seen = False
         for idx_row, row_num in enumerate(non_empty):
             if idx_row > 0:
@@ -471,6 +475,12 @@ class _SnipMenuPreviewBar(QFrame):
                 has_custom_colors = any(c != "auto" for c in (btn_color, icon_color, text_color))
 
                 if action in SNIP_MENU_CONTROL_IDS:
+                    if action == "separator":
+                        vsep = QFrame(self)
+                        vsep.setFixedSize(1, 18)
+                        vsep.setStyleSheet(f"background-color: {sep_color}; border: none;")
+                        rl.addWidget(vsep)
+                        continue
                     bg_hex, fg_hex, txt_hex = resolve_snip_item_colors(
                         it, is_dark=dark, is_primary=False, accent_hex=accent
                     )
@@ -641,7 +651,7 @@ class _SnipMenuPreviewBar(QFrame):
                         rl.addWidget(ocr_w)
                     continue
 
-                is_primary = not first_action_seen
+                is_primary = (not has_run_mode) and (not first_action_seen) and show_text
                 first_action_seen = True
                 bg_hex, fg_hex, txt_hex = resolve_snip_item_colors(
                     it, is_dark=dark, is_primary=is_primary, accent_hex=accent
@@ -1036,7 +1046,7 @@ class SnipMenuEditorWidget(QWidget):
         btn_colors.setProperty("buttonColor", str(entry.get("button_color", "auto") or "auto"))
         btn_colors.setProperty("iconColor", str(entry.get("icon_color", "auto") or "auto"))
         btn_colors.setProperty("textColor", str(entry.get("text_color", "auto") or "auto"))
-        self._refresh_color_button(btn_colors, is_primary=(action == "run_mode" or item_idx == 0))
+        self._refresh_color_button(btn_colors, is_primary=(action == "run_mode"))
         btn_colors.clicked.connect(
             lambda _c=False, b=btn_colors, lbl=ed_label, act_c=cb_act, ib=icon_btn: self._edit_item_colors(
                 b, lbl, act_c, ib
@@ -1099,13 +1109,6 @@ class SnipMenuEditorWidget(QWidget):
         cb_act: ComboBox,
         icon_btn: IconPickerToolButton,
     ) -> None:
-        item_idx = 0
-        for r in range(self.table.rowCount()):
-            if self.table.cellWidget(r, 7) is btn_colors:
-                mapped = self._item_index_for_table_row(r)
-                if mapped is not None:
-                    item_idx = mapped
-                break
         action_val = str(cb_act.currentData() or "translate")
         pseudo = {
             "label": ed_label.text().strip() or str(cb_act.currentText()),
@@ -1117,7 +1120,7 @@ class SnipMenuEditorWidget(QWidget):
         }
         dlg = SnipItemStyleDialog(
             pseudo,
-            is_primary=(action_val == "run_mode" or item_idx == 0),
+            is_primary=(action_val == "run_mode"),
             parent=self,
         )
         if dlg.exec() == int(QDialog.DialogCode.Accepted):
@@ -1127,7 +1130,7 @@ class SnipMenuEditorWidget(QWidget):
             btn_colors.setProperty("textColor", t_col)
             self._refresh_color_button(
                 btn_colors,
-                is_primary=(action_val == "run_mode" or item_idx == 0),
+                is_primary=(action_val == "run_mode"),
             )
             self._commit_if_auto()
 

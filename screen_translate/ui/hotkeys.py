@@ -355,6 +355,7 @@ _BUILTIN_SNIP_ACTIONS: tuple[tuple[str, str], ...] = (
 SNIP_MENU_CONTROLS: tuple[tuple[str, str], ...] = (
     ("mode_picker", "Mode Switch (Overlay / Grab / Windows)"),
     ("run_mode", "Run Selected Mode"),
+    ("separator", "Divider Line"),
     ("source_lang_picker", "Language From (Dropdown)"),
     ("swap_languages", "Switch Languages (From ↔ To)"),
     ("target_lang_picker", "Language To (Dropdown)"),
@@ -401,6 +402,7 @@ DEFAULT_ACTION_ICONS: dict[str, str] = {
     "translate_only": "mdi6.message-text-outline",
     "mode_picker": "mdi6.google-lens",
     "run_mode": "mdi6.play-outline",
+    "separator": "mdi6.minus",
     "copy_image": "mdi6.content-copy",
     "save_image": "mdi6.content-save-outline",
     "reselect": "mdi6.selection-drag",
@@ -913,7 +915,7 @@ _LEGACY_STOCK_ROW1: tuple[tuple[str, str, str], ...] = (
 
 
 def _migrate_legacy_stock_row1(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Upgrade untouched stock Row 1 quick-menu items to Mode Selector + Run while preserving Row 2+."""
+    """Upgrade untouched stock Row 1 quick-menu items to Mode Switch + Run + Image actions."""
     row1 = [it for it in items if it.get("row", 1) == 1]
     if tuple((str(it.get("id", "")), str(it.get("action", "")), str(it.get("label", ""))) for it in row1) != _LEGACY_STOCK_ROW1:
         return items
@@ -923,7 +925,19 @@ def _migrate_legacy_stock_row1(items: list[dict[str, Any]]) -> list[dict[str, An
     ):
         return items
     new_row1 = [it for it in default_snip_menu_items() if normalize_snip_menu_row(it.get("row", 1)) == 1]
-    other_rows = [it for it in items if it.get("row", 1) != 1]
+    other_rows = [
+        it
+        for it in items
+        if it.get("row", 1) != 1
+        and not (
+            str(it.get("id", "")) == str(it.get("action", ""))
+            and str(it.get("action", "")) in {"copy_image", "save_image"}
+            and not it.get("button_color")
+            and not it.get("icon_color")
+            and not it.get("text_color")
+            and not it.get("task_settings")
+        )
+    ]
     return [*new_row1, *other_rows]
 
 
