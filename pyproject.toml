@@ -14,11 +14,11 @@ dependencies = [
     "pytesseract>=0.3.13",
     "Pillow>=13.0.0",
     "translators>=6.0.4",
-    "deepl>=2.0.1",
+    "deepl>=2.1.0",
     "arabic-reshaper>=3.1.0",
     "pyperclip>=1.11.0",
     "pynput>=1.8.2",
-    "platformdirs>=4.14.10",
+    "platformdirs>=4.15.1",
     "requests>=2.34.2",
     "pycountry>=26.2.16",
     "pyqt6-fluent-widgets>=1.11.3",
@@ -27,7 +27,7 @@ dependencies = [
     "loguru>=0.8.0",
     "qtawesome>=1.4.2",
     "semver>=3.2.1",
-    "janome>=0.5.2",
+    "janome>=0.5.3",
     "budoux>=0.10.5",
 ]
 
@@ -75,6 +75,6 @@ testpaths = ["tests"]
 dev = [
     "pytest>=9.2.0",
     "pyinstaller>=6.22.3",
-    "ruff>=0.17.6",
+    "ruff>=0.17.7",
     "mypy>=2.4.1",
 ]
