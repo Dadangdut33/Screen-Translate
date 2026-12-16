@@ -369,3 +369,64 @@ def test_storage_upgrade_dialog_and_backup_storage_card(app, monkeypatch, tmp_pa
         bw.close()
         bw.deleteLater()
         app.processEvents()
+
+
+def test_sqlite_v1_to_v2_migration_and_wal_pragma_reads(monkeypatch, tmp_path):
+    ini_path = tmp_path / "settings.ini"
+    db_path = tmp_path / "app_data.db"
+    monkeypatch.setattr(settings_mod, "SETTINGS_PATH", str(ini_path))
+
+    # Build a legacy schema v1 database (PRAGMA user_version = 1 and pre-v2 anki_cards columns).
+    with closing(sqlite3.connect(str(db_path))) as conn:
+        conn.executescript(
+            """
+            PRAGMA user_version = 1;
+            CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE anki_decks (name TEXT PRIMARY KEY, position INTEGER NOT NULL);
+            CREATE TABLE anki_cards (
+                id TEXT PRIMARY KEY,
+                position INTEGER NOT NULL,
+                deck_name TEXT NOT NULL REFERENCES anki_decks(name) ON DELETE CASCADE,
+                front TEXT NOT NULL,
+                back TEXT NOT NULL,
+                tags_json TEXT NOT NULL DEFAULT '[]'
+            );
+            INSERT INTO schema_meta (key, value)
+            VALUES ('schema_version', '1'), ('seeded:anki_decks', '1'), ('seeded:anki_drafts', '1');
+            INSERT INTO anki_decks (name, position) VALUES ('Default', 0);
+            INSERT INTO anki_cards (id, position, deck_name, front, back, tags_json)
+            VALUES ('v1card', 0, 'Default', '火', 'fire', '["kanji"]');
+            """
+        )
+
+    mgr = SettingsManager()
+    assert mgr.storage_mode == "sqlite"
+    assert mgr.db is not None
+    assert mgr.db.verify_integrity() == (True, "ok")
+
+    with closing(sqlite3.connect(str(db_path))) as conn:
+        uv = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        meta_ver = str(
+            conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()[0]
+        )
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(anki_cards)").fetchall()}
+        jm = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+    assert uv == db_mod.SCHEMA_VERSION == 2
+    assert meta_ver == "2"
+    assert {"sentence", "image_path", "study_status", "review_count", "last_reviewed_at"} <= cols
+    assert jm == "wal"
+
+    # Repeated single-connection get_setting() reads preserve WAL mode and return migrated rows.
+    for _ in range(3):
+        decks = mgr.get("anki_decks")
+        cards = mgr.get("anki_drafts")
+        assert decks == ["Default"]
+        assert len(cards) == 1
+        assert cards[0]["id"] == "v1card"
+        assert cards[0]["front"] == "火"
+        assert cards[0]["study_status"] == "new"
+        assert mgr.get("nonexistent_key", "fallback") == "fallback"
+
+    with closing(sqlite3.connect(str(db_path))) as conn:
+        assert str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
+

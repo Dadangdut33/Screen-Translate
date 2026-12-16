@@ -23,6 +23,7 @@ from qfluentwidgets import (
     StrongBodyLabel,
 )
 
+from screen_translate.config.database import SCHEMA_VERSION
 from screen_translate.config.settings import DEFAULTS
 from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
 
@@ -388,7 +389,7 @@ class BackupImportWidget(QWidget):
         if mode == "sqlite" and db is not None and db_path is not None:
             size_kb = (db_path.stat().st_size / 1024.0) if db_path.is_file() else 0.0
             self._lbl_storage_status.setText(
-                f"Mode: SQLite Database (Schema v1) · {db_path} ({size_kb:.1f} KB)"
+                f"Mode: SQLite Database (Schema v{SCHEMA_VERSION}) · {db_path} ({size_kb:.1f} KB)"
             )
             counts = db.summary_counts()
             self._lbl_storage_counts.setText(

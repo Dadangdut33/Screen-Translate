@@ -13,6 +13,7 @@ from platformdirs import user_config_dir, user_data_dir
 from PyQt6.QtCore import QSettings
 
 from screen_translate.config.database import (
+    SCHEMA_VERSION,
     SQLITE_ROUTED_KEYS,
     AppDatabase,
     ProgressCallback,
@@ -694,7 +695,7 @@ class SettingsManager:
             ok=False,
             upgraded=False,
             fallback_active=True,
-            schema_version=1,
+            schema_version=SCHEMA_VERSION,
             db_path=str(self._db_path),
             error=error,
         )

@@ -20,7 +20,7 @@ from qfluentwidgets import (
     qconfig,
 )
 
-from screen_translate.config.database import StorageUpgradeReport
+from screen_translate.config.database import SCHEMA_VERSION, StorageUpgradeReport
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.widgets.icons import (
     load_colored_qta_icon,
@@ -86,7 +86,7 @@ class StorageUpgradeDialog(QDialog):
         self._hdr_icon.setFixedSize(28, 28)
         self._hdr_icon.setPixmap(load_qta_icon("mdi6.database-arrow-up-outline").pixmap(26, 26))
         hdr.addWidget(self._hdr_icon)
-        hdr.addWidget(SubtitleLabel("Storage Upgrade (SQLite v1)", self), 1)
+        hdr.addWidget(SubtitleLabel(f"Storage Upgrade (SQLite v{SCHEMA_VERSION})", self), 1)
         root.addLayout(hdr)
 
         self._desc = BodyLabel(
