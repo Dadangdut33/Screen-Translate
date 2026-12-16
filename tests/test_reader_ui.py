@@ -185,3 +185,105 @@ def test_reader_window_split_sync_on_demand_translate_edit_notes_and_dict(app, m
         page.close()
         ctrl.shutdown()
         app.processEvents()
+
+
+def test_reader_window_reopen_pdf_and_middle_click_autoscroll(app, monkeypatch, tmp_path: Path) -> None:
+    from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PyQt6.QtGui import QMouseEvent
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.refresh_all", lambda _s: None)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.is_ready", lambda *_a: True)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.warmup_active_engine", lambda _s: None)
+
+    s = SettingsManager()
+    ctrl = AppController(s)
+    page = ReaderPage(ctrl)
+    pdf_path = _make_sample_pdf(tmp_path / "reopen_test.pdf")
+    book, = page.import_paths([pdf_path], storage_mode="copy")
+
+    win1 = page.open_book(book.id)
+    assert win1 is not None
+    try:
+        win1.show()
+        app.processEvents()
+        win1._apply_view_mode("original")
+        app.processEvents()
+
+        # Close and reopen the same book -> must create a healthy new window, not reuse closed zombie
+        win1.close()
+        app.processEvents()
+        assert book.id not in page._open_windows
+
+        win2 = page.open_book(book.id)
+        assert win2 is not None
+        assert win2 is not win1
+        assert win2._doc is not None
+        win2.show()
+        app.processEvents()
+
+        # Toolbar buttons & PDF page changes work after reopen without AssertionError
+        assert win2._current_unit == 0
+        win2.next_btn.click()
+        app.processEvents()
+        assert win2._current_unit == 1
+        win2.prev_btn.click()
+        app.processEvents()
+        assert win2._current_unit == 0
+
+        # Middle-click auto-scroll toggles on, pans downward on _tick, and toggles off cleanly
+        vp = win2.pdf_canvas_scroll.viewport()
+        assert vp is not None
+        win2.resize(900, 500)
+        win2._set_zoom(1.5)
+        app.processEvents()
+
+        anchor = QPoint(120, 120)
+        press_ev = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            QPointF(anchor),
+            QPointF(vp.mapToGlobal(anchor)),
+            Qt.MouseButton.MiddleButton,
+            Qt.MouseButton.MiddleButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        assert win2._pdf_autoscroll.eventFilter(vp, press_ev) is True
+        assert win2._pdf_autoscroll.is_active() is True
+        assert win2._pdf_autoscroll._overlay.isVisible() is True
+
+        release_ev = QMouseEvent(
+            QEvent.Type.MouseButtonRelease,
+            QPointF(anchor),
+            QPointF(vp.mapToGlobal(anchor)),
+            Qt.MouseButton.MiddleButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        assert win2._pdf_autoscroll.eventFilter(vp, release_ev) is True
+        assert win2._pdf_autoscroll.is_active() is True  # quick click keeps auto-scroll latched
+
+        vsb = win2.pdf_canvas_scroll.verticalScrollBar()
+        assert vsb is not None
+        start_val = vsb.value()
+        move_pt = QPoint(120, 220)
+        move_ev = QMouseEvent(
+            QEvent.Type.MouseMove,
+            QPointF(move_pt),
+            QPointF(vp.mapToGlobal(move_pt)),
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        assert win2._pdf_autoscroll.eventFilter(vp, move_ev) is True
+        win2._pdf_autoscroll._tick()
+        assert vsb.value() > start_val
+
+        # Second middle-click stops auto-scroll
+        assert win2._pdf_autoscroll.eventFilter(vp, press_ev) is True
+        assert win2._pdf_autoscroll.is_active() is False
+        assert win2._pdf_autoscroll._overlay.isVisible() is False
+    finally:
+        page.shutdown()
+        page.close()
+        ctrl.shutdown()
+        app.processEvents()

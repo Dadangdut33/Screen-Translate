@@ -15,6 +15,7 @@ from PyQt6.QtCore import (
     QEvent,
     QObject,
     QPoint,
+    QPointF,
     QRect,
     QRunnable,
     Qt,
@@ -28,11 +29,16 @@ from PyQt6.QtGui import (
     QCloseEvent,
     QColor,
     QContextMenuEvent,
+    QCursor,
     QImage,
+    QKeyEvent,
     QKeySequence,
+    QMouseEvent,
     QPainter,
     QPaintEvent,
+    QPen,
     QPixmap,
+    QPolygonF,
     QResizeEvent,
     QShortcut,
     QTextCharFormat,
@@ -123,6 +129,250 @@ _HIGHLIGHT_RGBA: dict[str, QColor] = {
     "blue": QColor(56, 189, 248, 88),
     "pink": QColor(244, 114, 182, 88),
 }
+
+
+class _AutoScrollAnchorOverlay(QWidget):
+    """Translucent directional badge centered at the middle-click auto-scroll anchor."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setFixedSize(28, 28)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._allow_x = False
+        self.hide()
+
+    def set_directions(self, allow_x: bool) -> None:
+        if self._allow_x != allow_x:
+            self._allow_x = allow_x
+            self.update()
+
+    def paintEvent(self, event: QPaintEvent | None) -> None:
+        del event
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        dark = isDarkTheme()
+        bg = QColor(28, 30, 36, 222) if dark else QColor(250, 250, 252, 232)
+        border = QColor(255, 255, 255, 85) if dark else QColor(0, 0, 0, 75)
+        fg = QColor(242, 244, 248) if dark else QColor(36, 40, 48)
+
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+        p.setBrush(bg)
+        p.setPen(QPen(border, 1.2))
+        p.drawEllipse(QPointF(cx, cy), 12.5, 12.5)
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(fg)
+        p.drawEllipse(QPointF(cx, cy), 2.1, 2.1)
+
+        # Up / Down triangles
+        p.drawPolygon(QPolygonF([QPointF(cx, cy - 9.0), QPointF(cx - 3.0, cy - 5.2), QPointF(cx + 3.0, cy - 5.2)]))
+        p.drawPolygon(QPolygonF([QPointF(cx, cy + 9.0), QPointF(cx - 3.0, cy + 5.2), QPointF(cx + 3.0, cy + 5.2)]))
+
+        if self._allow_x:
+            p.drawPolygon(QPolygonF([QPointF(cx - 9.0, cy), QPointF(cx - 5.2, cy - 3.0), QPointF(cx - 5.2, cy + 3.0)]))
+            p.drawPolygon(QPolygonF([QPointF(cx + 9.0, cy), QPointF(cx + 5.2, cy - 3.0), QPointF(cx + 5.2, cy + 3.0)]))
+
+
+class _AutoScrollController(QObject):
+    """Browser-style middle-click continuous pan / auto-scroll controller for QAbstractScrollArea."""
+
+    _DEADZONE_PX = 12
+    _CLICK_HOLD_SEC = 0.26
+    _CLICK_MOVE_PX = 10
+
+    def __init__(
+        self,
+        area: QAbstractScrollArea,
+        *,
+        near_top_cb: Callable[[], None] | None = None,
+        near_bottom_cb: Callable[[], None] | None = None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent or area)
+        self._area = area
+        vp = area.viewport()
+        assert vp is not None
+        self._vp = vp
+        self._near_top_cb = near_top_cb
+        self._near_bottom_cb = near_bottom_cb
+
+        self._overlay = _AutoScrollAnchorOverlay(self._vp)
+        self._timer = QTimer(self)
+        self._timer.setInterval(16)
+        self._timer.timeout.connect(self._tick)
+
+        self._active = False
+        self._anchor_vp = QPoint()
+        self._cur_vp = QPoint()
+        self._last_global_cursor = QPoint()
+        self._started_at = 0.0
+        self._accum_x = 0.0
+        self._accum_y = 0.0
+        self._top_window: QWidget | None = None
+        self._last_cursor_shape: Qt.CursorShape | None = None
+
+        self._vp.installEventFilter(self)
+        self._area.installEventFilter(self)
+
+    def is_active(self) -> bool:
+        return self._active
+
+    def start(self, pos_vp: QPoint) -> None:
+        if self._active:
+            self.stop()
+        hsb = self._area.horizontalScrollBar()
+        allow_x = hsb is not None and hsb.maximum() > 0
+
+        self._active = True
+        self._anchor_vp = QPoint(pos_vp)
+        self._cur_vp = QPoint(pos_vp)
+        self._last_global_cursor = QCursor.pos()
+        self._started_at = time.monotonic()
+        self._accum_x = 0.0
+        self._accum_y = 0.0
+
+        self._overlay.set_directions(allow_x)
+        self._overlay.move(
+            self._anchor_vp.x() - self._overlay.width() // 2,
+            self._anchor_vp.y() - self._overlay.height() // 2,
+        )
+        self._overlay.show()
+        self._overlay.raise_()
+
+        shape = Qt.CursorShape.SizeAllCursor if allow_x else Qt.CursorShape.SizeVerCursor
+        self._last_cursor_shape = shape
+        self._vp.setCursor(shape)
+
+        win = self._area.window()
+        if win is not None and win is not self._area and win is not self._vp:
+            self._top_window = win
+            win.installEventFilter(self)
+
+        self._timer.start()
+
+    def stop(self) -> None:
+        if not self._active:
+            return
+        self._active = False
+        self._timer.stop()
+        self._overlay.hide()
+        self._accum_x = 0.0
+        self._accum_y = 0.0
+        self._last_cursor_shape = None
+        self._vp.unsetCursor()
+        if self._top_window is not None:
+            try:
+                self._top_window.removeEventFilter(self)
+            except RuntimeError:
+                pass
+            self._top_window = None
+
+    def eventFilter(self, a0: QObject | None, a1: QEvent | None) -> bool:
+        if a0 is None or a1 is None:
+            return super().eventFilter(a0, a1)
+        et = a1.type()
+
+        if et == QEvent.Type.MouseButtonPress and isinstance(a1, QMouseEvent):
+            if a1.button() == Qt.MouseButton.MiddleButton:
+                if a0 is self._vp:
+                    if self._active:
+                        self.stop()
+                    else:
+                        self.start(a1.position().toPoint())
+                    return True
+                if self._active:
+                    self.stop()
+                    return True
+            elif self._active:
+                self.stop()
+                return True
+
+        elif self._active:
+            if et == QEvent.Type.MouseButtonRelease and isinstance(a1, QMouseEvent):
+                if a1.button() == Qt.MouseButton.MiddleButton:
+                    if a0 is self._vp:
+                        dist = (a1.position().toPoint() - self._anchor_vp).manhattanLength()
+                    else:
+                        dist = (self._cur_vp - self._anchor_vp).manhattanLength()
+                    if dist > self._CLICK_MOVE_PX or (time.monotonic() - self._started_at) >= self._CLICK_HOLD_SEC:
+                        self.stop()
+                    return True
+            elif et == QEvent.Type.MouseMove and isinstance(a1, QMouseEvent):
+                if a0 is self._vp:
+                    self._cur_vp = a1.position().toPoint()
+                    self._last_global_cursor = QCursor.pos()
+                    return True
+            elif et == QEvent.Type.KeyPress and isinstance(a1, QKeyEvent):
+                if a1.key() == Qt.Key.Key_Escape:
+                    self.stop()
+                    return True
+            elif et in {QEvent.Type.Hide, QEvent.Type.FocusOut, QEvent.Type.WindowDeactivate}:
+                if a0 in {self._vp, self._area, self._top_window}:
+                    self.stop()
+
+        return super().eventFilter(a0, a1)
+
+    @classmethod
+    def _velocity_for_delta(cls, delta: int) -> float:
+        mag = abs(delta) - cls._DEADZONE_PX
+        if mag <= 0:
+            return 0.0
+        speed = min(55.0, (mag**1.35) * 0.085)
+        return speed if delta > 0 else -speed
+
+    def _tick(self) -> None:
+        if not self._active:
+            return
+        gpos = QCursor.pos()
+        if gpos != self._last_global_cursor:
+            self._last_global_cursor = gpos
+            self._cur_vp = self._vp.mapFromGlobal(gpos)
+
+        dx = self._cur_vp.x() - self._anchor_vp.x()
+        dy = self._cur_vp.y() - self._anchor_vp.y()
+
+        hsb = self._area.horizontalScrollBar()
+        vsb = self._area.verticalScrollBar()
+        allow_x = hsb is not None and hsb.maximum() > 0
+
+        vx = self._velocity_for_delta(dx) if allow_x else 0.0
+        vy = self._velocity_for_delta(dy)
+
+        if vx != 0.0 and vy != 0.0:
+            shape = Qt.CursorShape.SizeAllCursor
+        elif vx != 0.0:
+            shape = Qt.CursorShape.SizeHorCursor
+        elif vy != 0.0:
+            shape = Qt.CursorShape.SizeVerCursor
+        else:
+            shape = Qt.CursorShape.SizeAllCursor if allow_x else Qt.CursorShape.SizeVerCursor
+        if shape != self._last_cursor_shape:
+            self._last_cursor_shape = shape
+            self._vp.setCursor(shape)
+
+        if hsb is not None and vx != 0.0:
+            self._accum_x += vx
+            step_x = int(self._accum_x)
+            if step_x != 0:
+                self._accum_x -= step_x
+                hsb.setValue(hsb.value() + step_x)
+        else:
+            self._accum_x = 0.0
+
+        if vsb is not None and vy != 0.0:
+            self._accum_y += vy
+            step_y = int(self._accum_y)
+            if step_y != 0:
+                self._accum_y -= step_y
+                vsb.setValue(vsb.value() + step_y)
+            if vy > 0 and self._near_bottom_cb is not None:
+                if vsb.maximum() == 0 or vsb.value() >= vsb.maximum() - 180:
+                    self._near_bottom_cb()
+            elif vy < 0 and self._near_top_cb is not None and vsb.value() <= 120:
+                self._near_top_cb()
+        else:
+            self._accum_y = 0.0
 
 
 class _ReaderTaskSignals(QObject):
@@ -958,6 +1208,7 @@ class ReaderWindow(QWidget):
     progress_saved = pyqtSignal(str)
     book_data_changed = pyqtSignal(str)
     queue_whole_book_requested = pyqtSignal(str, str)
+    window_closed = pyqtSignal(str)
 
     def __init__(
         self,
@@ -967,6 +1218,7 @@ class ReaderWindow(QWidget):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent, Qt.WindowType.Window)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.book_id = book_id
         self.controller = controller
         self.store = store
@@ -1491,6 +1743,21 @@ class ReaderWindow(QWidget):
         if sb_tr := self.translated_pane.verticalScrollBar():
             sb_tr.valueChanged.connect(lambda _v: self._on_pane_scrolled(source_is_orig=False))
 
+        # Browser-style middle-click continuous auto-scroll across reading panes
+        self._orig_autoscroll = _AutoScrollController(
+            self.original_pane,
+            near_top_cb=self._maybe_load_prev_unit,
+            near_bottom_cb=self._maybe_load_next_unit,
+            parent=self,
+        )
+        self._pdf_autoscroll = _AutoScrollController(self.pdf_canvas_scroll, parent=self)
+        self._tr_autoscroll = _AutoScrollController(
+            self.translated_pane,
+            near_top_cb=self._maybe_load_prev_unit,
+            near_bottom_cb=self._maybe_load_next_unit,
+            parent=self,
+        )
+
         # Right docked Markdown Notes panel
         self.notes_panel = SimpleCardWidget(self)
         self.notes_panel.setFixedWidth(295)
@@ -1562,6 +1829,11 @@ class ReaderWindow(QWidget):
             self.toolbar_host.updateGeometry()
 
     def closeEvent(self, event: QCloseEvent | None) -> None:
+        self._orig_autoscroll.stop()
+        self._pdf_autoscroll.stop()
+        self._tr_autoscroll.stop()
+        self._note_save_timer.stop()
+        self._progress_save_timer.stop()
         self.pdf_canvas_scroll.dispose()
         self._flush_active_note()
         self._persist_current_progress()
@@ -1572,6 +1844,7 @@ class ReaderWindow(QWidget):
             self._doc.close()
             self._doc = None
         self._disconnect_theme()
+        self.window_closed.emit(self.book_id)
         super().closeEvent(event)
 
     def _persist_current_progress(self) -> None:
@@ -1808,7 +2081,8 @@ class ReaderWindow(QWidget):
         self._sync_active_toc_row()
 
     def _extract_unit_blocks(self, unit_index: int) -> list[ReaderBlock]:
-        assert self._doc is not None
+        if self._doc is None:
+            return []
         reflow_mode = str(self.controller.settings.get("reader_reflow_mode", "auto") or "auto")
         strip_hf = bool(self.controller.settings.get("reader_strip_headers_footers", True))
         cross_merge = bool(self.controller.settings.get("reader_cross_page_merge", False))
@@ -2083,7 +2357,7 @@ class ReaderWindow(QWidget):
             self._syncing_scroll = False
 
     def _on_virtual_pdf_page_changed(self, page_idx: int) -> None:
-        if page_idx == self._current_unit:
+        if self._doc is None or page_idx == self._current_unit:
             return
         self._current_unit = page_idx
         self._units_visited.add(page_idx)

@@ -1695,11 +1695,20 @@ class ReaderPage(QWidget):
             self.refresh_library()
 
         win = self._open_windows.get(book_id)
+        if win is not None:
+            try:
+                alive = win._doc is not None and win.isVisible()
+            except RuntimeError:
+                alive = False
+            if not alive:
+                self._open_windows.pop(book_id, None)
+                win = None
         if win is None:
             win = ReaderWindow(book_id, self.controller, self.store)
             win.progress_saved.connect(lambda _bid: self.refresh_library())
             win.book_data_changed.connect(lambda _bid: self.refresh_library())
             win.queue_whole_book_requested.connect(self._on_queue_whole_book)
+            win.window_closed.connect(lambda bid: self._open_windows.pop(bid, None))
             win.destroyed.connect(lambda _obj=None, bid=book_id: self._open_windows.pop(bid, None))
             self._open_windows[book_id] = win
         if unit_index is not None:
