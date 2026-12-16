@@ -20,20 +20,77 @@ from screen_translate.ui.pages.settings.custom_task_dialog import CustomActionEd
 from screen_translate.ui.pages.settings_page import SettingsPage
 
 
-def test_stock_ocr_only_quick_menu_keeps_detached_windows_hidden():
-    default = next(item for item in hotkeys.default_snip_menu_items() if item["id"] == "ocr_only")
-    legacy = {key: value for key, value in default.items() if key != "task_settings"}
-    for row in (default, legacy):
-        task = hotkeys.normalize_snip_menu_item(row)["task_settings"]
-        assert task["override_visibility"]
-        assert task["show_query_after"] == task["show_result_after"] == "no"
+def test_quick_menu_defaults_modes_and_legacy_stock_migration(monkeypatch, tmp_path):
+    assert [aid for aid, _lbl in hotkeys.SNIP_MODE_ACTIONS] == [
+        "lens",
+        "grab_ocr",
+        "grab_result",
+        "translate",
+        "ocr_only",
+        "translate_only",
+    ]
+    assert [lbl for _aid, lbl in hotkeys.SNIP_MODE_ACTIONS] == [
+        "Overlay",
+        "Grab OCR",
+        "Grab Translated",
+        "OCR and Translate",
+        "OCR Only",
+        "Translate Only",
+    ]
 
-    legacy["task_settings"] = {"override_visibility": True, "show_query_after": "yes"}
-    assert hotkeys.normalize_snip_menu_item(legacy)["task_settings"]["show_query_after"] == "yes"
+    ocr_only_item = hotkeys.normalize_snip_menu_item(
+        {
+            "id": "ocr_only",
+            "label": "OCR Only",
+            "action": "ocr_only",
+            "icon": "mdi6.text-recognition",
+            "show_text": True,
+            "enabled": True,
+            "row": 1,
+        }
+    )
+    assert ocr_only_item is not None
+    assert "task_settings" not in ocr_only_item
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    settings = SettingsManager()
+    legacy_stock = [
+        {"id": "translate", "label": "OCR and Translate", "action": "translate", "row": 1},
+        {"id": "lens", "label": "Overlay (Lens)", "action": "lens", "row": 1},
+        {"id": "grab_result", "label": "Grab Result", "action": "grab_result", "row": 1},
+        {"id": "ocr_only", "label": "OCR Only", "action": "ocr_only", "row": 1},
+        {"id": "cancel", "label": "Cancel", "action": "cancel", "row": 2},
+    ]
+    settings.set("snip_menu_items", legacy_stock)
+    migrated = hotkeys.load_snip_menu_items(settings)
+    assert [it["action"] for it in migrated if it["row"] == 1] == ["mode_picker", "run_mode"]
+    assert [it["action"] for it in migrated if it["row"] == 2] == ["cancel"]
+
+    customized = [
+        {"id": "translate", "label": "Custom Label", "action": "translate", "row": 1},
+        {"id": "lens", "label": "Overlay (Lens)", "action": "lens", "row": 1},
+        {"id": "grab_result", "label": "Grab Result", "action": "grab_result", "row": 1},
+        {"id": "ocr_only", "label": "OCR Only", "action": "ocr_only", "row": 1},
+    ]
+    settings.set("snip_menu_items", customized)
+    kept = hotkeys.load_snip_menu_items(settings)
+    assert [it["label"] for it in kept] == [
+        "Custom Label",
+        "Overlay (Lens)",
+        "Grab Result",
+        "OCR Only",
+    ]
 
 
 def test_quick_menu_2row_layout_and_row2_dropdown_overrides(app, monkeypatch, tmp_path):
-    from qfluentwidgets import PushButton, TransparentToolButton
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QKeyEvent
+    from qfluentwidgets import (
+        PushButton,
+        TransparentTogglePushButton,
+        TransparentToggleToolButton,
+        TransparentToolButton,
+    )
 
     monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
     monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
@@ -41,7 +98,17 @@ def test_quick_menu_2row_layout_and_row2_dropdown_overrides(app, monkeypatch, tm
     settings.set("snip_menu_max_rows", 2)
 
     items = hotkeys.load_snip_menu_items(settings)
-    items[1]["row"] = 2  # Place lens on Row 2 alongside quick controls
+    items.append(
+        {
+            "id": "extra_lens",
+            "label": "Overlay",
+            "action": "lens",
+            "icon": "mdi6.google-lens",
+            "show_text": True,
+            "enabled": True,
+            "row": 2,
+        }
+    )
     hotkeys.save_snip_menu_items(settings, items)
 
     ctrl = AppController(settings)
@@ -59,6 +126,20 @@ def test_quick_menu_2row_layout_and_row2_dropdown_overrides(app, monkeypatch, tm
         overlay.action_bar.rebuild_actions()
         assert overlay.action_bar._row2_widget.isHidden() is False
         assert overlay.action_bar._hsep.isHidden() is False
+        assert overlay.action_bar.mode_switch is not None
+        assert overlay.action_bar.btn_run_mode is not None
+        assert list(overlay.action_bar.mode_buttons.keys()) == [
+            "lens",
+            "grab_ocr",
+            "grab_result",
+            "translate",
+            "ocr_only",
+            "translate_only",
+        ]
+        assert overlay.action_bar.selected_mode() == "lens"
+        assert isinstance(overlay.action_bar.mode_buttons["lens"], TransparentToggleToolButton)
+        assert overlay.action_bar.mode_buttons["lens"].isChecked() is True
+        assert overlay.action_bar.btn_run_mode.text() == "Overlay"
         assert overlay.action_bar.cb_ocr_engine is not None
         assert overlay.action_bar.btn_ocr_picker is not None
         assert isinstance(overlay.action_bar.btn_ocr_picker, TransparentToolButton)
@@ -69,7 +150,7 @@ def test_quick_menu_2row_layout_and_row2_dropdown_overrides(app, monkeypatch, tm
         assert overlay.action_bar.btn_lens is not None
         assert overlay.action_bar.btn_lens.parent() is overlay.action_bar._row2_widget
 
-        # Select specific dropdown values -> test swap languages -> merged into task_context
+        # Select mode + Row 2 dropdown values -> Run dispatches chosen mode with merged context
         from screen_translate.ui.widgets.suggestion_combo import SuggestionComboBox
 
         cb_ocr = overlay.action_bar.cb_ocr_engine
@@ -80,6 +161,11 @@ def test_quick_menu_2row_layout_and_row2_dropdown_overrides(app, monkeypatch, tm
         assert cb_src.is_compact_mode() is True
         assert cb_tgt.is_compact_mode() is True
         assert cb_src.completer() is not None and cb_tgt.completer() is not None
+        overlay.action_bar.mode_buttons["translate_only"].click()
+        assert settings.get("snip_quick_menu_mode") == "translate_only"
+        assert overlay.action_bar.mode_buttons["translate_only"].isChecked() is True
+        assert overlay.action_bar.mode_buttons["lens"].isChecked() is False
+        assert overlay.action_bar.btn_run_mode.text() == "Translate Only"
         cb_ocr.setCurrentIndex(cb_ocr.findData("PaddleOCR"))
         # Typing into the searchable Quick Menu combo commits selection and updates overrides
         cb_src.setText("Japanese")
@@ -99,8 +185,10 @@ def test_quick_menu_2row_layout_and_row2_dropdown_overrides(app, monkeypatch, tm
 
         overlay._start = QPoint(10, 10)
         overlay._current = QPoint(120, 80)
-        overlay.action_bar.btn_translate.click()
+        overlay.action_bar.show()
+        overlay.action_bar.btn_run_mode.click()
         ctrl.execute_snip_action.assert_called_once()
+        assert ctrl.execute_snip_action.call_args.args[0] == "translate_only"
         ctx = ctrl.execute_snip_action.call_args.kwargs["task_context"]
         assert ctx is not None
         assert ctx["override_languages"] is True
@@ -108,13 +196,35 @@ def test_quick_menu_2row_layout_and_row2_dropdown_overrides(app, monkeypatch, tm
         assert ctx["source_lang"] == "id"
         assert ctx["target_lang"] == "ja"
 
+        # Pressing Enter while action_bar is visible also runs the selected mode
+        ctrl.execute_snip_action.reset_mock()
+        overlay._start = QPoint(10, 10)
+        overlay._current = QPoint(120, 80)
+        overlay.show()
+        overlay.action_bar.show()
+        overlay.action_bar.mode_buttons["grab_ocr"].click()
+        assert settings.get("snip_quick_menu_mode") == "grab_ocr"
+        assert overlay.action_bar.btn_run_mode.text() == "Grab OCR"
+        enter_ev = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier)
+        overlay.keyPressEvent(enter_ev)
+        ctrl.execute_snip_action.assert_called_once()
+        assert ctrl.execute_snip_action.call_args.args[0] == "grab_ocr"
+
         # Enabling show_text on Row 2 controls switches them to labeled buttons / labeled pickers
+        # and enabling show_text on mode_picker switches it to labeled TransparentTogglePushButtons
         custom_items = hotkeys.load_snip_menu_items(settings)
         for entry in custom_items:
             if entry["action"] in {"swap_languages", "ocr_engine_picker", "source_lang_picker"}:
                 entry["show_text"] = True
+            elif entry["action"] == "mode_picker":
+                entry["show_text"] = True
         hotkeys.save_snip_menu_items(settings, custom_items)
         overlay.action_bar.rebuild_actions()
+        assert overlay.action_bar.mode_switch is not None
+        assert overlay.action_bar.selected_mode() == "grab_ocr"
+        assert isinstance(overlay.action_bar.mode_buttons["grab_ocr"], TransparentTogglePushButton)
+        assert overlay.action_bar.mode_buttons["grab_ocr"].isChecked() is True
+        assert overlay.action_bar.btn_run_mode.text() == "Grab OCR"
         assert overlay.action_bar.cb_source_lang.currentData() == "id"
         assert overlay.action_bar.cb_target_lang.currentData() == "ja"
         assert settings.get("sourceLang") == "auto"
@@ -124,19 +234,21 @@ def test_quick_menu_2row_layout_and_row2_dropdown_overrides(app, monkeypatch, tm
 
         # Assigning an item to Row 7 renders it dynamically in row 7
         row7_items = hotkeys.load_snip_menu_items(settings)
-        row7_items[2]["row"] = 7
+        for entry in row7_items:
+            if entry["action"] == "copy_image":
+                entry["row"] = 7
         hotkeys.save_snip_menu_items(settings, row7_items)
         overlay.action_bar.rebuild_actions()
         assert overlay.action_bar._row_widgets[7].isHidden() is False
         assert overlay.action_bar._row_widgets[3].isHidden() is True
-        assert overlay.action_bar.btn_grab_result is not None
-        assert overlay.action_bar.btn_grab_result.parent() is overlay.action_bar._row_widgets[7]
+        assert overlay.action_bar.btn_copy_img is not None
+        assert overlay.action_bar.btn_copy_img.parent() is overlay.action_bar._row_widgets[7]
 
         # Moving all enabled items to Row 1 dynamically collapses extra rows and dividers
         single_row_items = [
             {**entry, "row": 1}
             for entry in hotkeys.load_snip_menu_items(settings)
-            if entry["action"] not in {"source_lang_picker", "swap_languages", "target_lang_picker", "ocr_engine_picker", "lens"}
+            if entry["action"] in {"mode_picker", "run_mode", "copy_image", "cancel"}
         ]
         hotkeys.save_snip_menu_items(settings, single_row_items)
         overlay.action_bar.rebuild_actions()
@@ -423,7 +535,7 @@ def test_default_quick_menu_row2_order_and_capture_click_through_and_table_hover
     defaults = hotkeys.load_snip_menu_items(settings)
     row1 = [e["action"] for e in defaults if e["row"] == 1]
     row2 = [e["action"] for e in defaults if e["row"] == 2]
-    assert row1 == ["translate", "lens", "grab_result", "ocr_only"]
+    assert row1 == ["mode_picker", "run_mode"]
     assert row2 == [
         "ocr_engine_picker",
         "source_lang_picker",
@@ -555,6 +667,114 @@ def test_dynamic_icons_and_live_theme_switch_without_restart(app, monkeypatch, t
         QThreadPool.globalInstance().waitForDone(3000)
         page.close()
         page.deleteLater()
+        ctrl.ocr._closed = True
+        ctrl.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
+def test_quick_menu_modes_visibility_and_grab_behavior(app, monkeypatch, tmp_path):
+    from PIL import Image
+
+    from screen_translate.ui import controller as controller_module
+    from screen_translate.ui.pages.main_window import MainWindow
+    from screen_translate.ui.windows.floating_text_window import FloatingTextWindow
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
+    copied: list[str] = []
+    monkeypatch.setattr(controller_module.pyperclip, "copy", copied.append)
+
+    settings = SettingsManager()
+    settings.set("save_history", False)
+    settings.set("auto_copy_captured", False)
+    settings.set("auto_copy_translated", False)
+    settings.set("show_query_window_after_capture", True)
+    settings.set("show_result_window_after_capture", True)
+
+    ctrl = AppController(settings)
+    mw = MainWindow(ctrl)
+    qw = FloatingTextWindow(ctrl, role="q")
+    rw = FloatingTextWindow(ctrl, role="res")
+    ctrl.main_window = mw
+    ctrl.query_window = qw
+    ctrl.result_window = rw
+    mw.show()
+
+    recorded_runs: list[tuple[bool, bool]] = []
+
+    def fake_run_ocr(
+        _img,
+        *,
+        run_id=None,
+        translate=True,
+        grab_result=False,
+        task_context=None,
+    ):
+        _ = run_id
+        ctrl._active_task_context = dict(task_context) if task_context is not None else None
+        ctrl._pending_ocr_translate = translate
+        ctrl._pending_ocr_grab_result = grab_result
+        recorded_runs.append((translate, grab_result))
+        return True
+
+    ctrl.run_ocr = fake_run_ocr  # type: ignore[method-assign]
+    ctrl.run_translation = Mock(side_effect=lambda txt: ctrl._on_translation_done(f"TR:{txt}"))  # type: ignore[method-assign]
+
+    img = Image.new("RGB", (20, 20), (10, 10, 10))
+    try:
+        # 1. grab_ocr -> OCR without translation, copies OCR text, keeps windows hidden
+        qw.hide()
+        rw.hide()
+        copied.clear()
+        ctrl.execute_snip_action("grab_ocr", img)
+        assert recorded_runs[-1] == (False, True)
+        ctrl._on_ocr_done("Hello OCR")
+        app.processEvents()
+        assert copied == ["Hello OCR"]
+        assert qw.isVisible() is False
+        assert rw.isVisible() is False
+
+        # 2. grab_result (Grab Translated) -> OCR + translation, copies translated text, keeps windows hidden
+        copied.clear()
+        ctrl.execute_snip_action("grab_result", img)
+        assert recorded_runs[-1] == (True, True)
+        ctrl._on_ocr_done("Bonjour")
+        app.processEvents()
+        assert copied == ["TR:Bonjour"]
+        assert qw.isVisible() is False
+        assert rw.isVisible() is False
+
+        # 3. ocr_only -> shows Query/OCR window ONLY and hides Result window
+        rw.show()
+        qw.hide()
+        copied.clear()
+        ctrl.execute_snip_action("ocr_only", img)
+        assert recorded_runs[-1] == (False, False)
+        assert rw.isVisible() is False
+        ctrl._on_ocr_done("Only Source")
+        app.processEvents()
+        assert qw.isVisible() is True
+        assert rw.isVisible() is False
+        assert copied == []
+
+        # 4. translate_only -> shows Result/Translate window ONLY and hides Query window
+        qw.show()
+        rw.hide()
+        ctrl.execute_snip_action("translate_only", img)
+        assert recorded_runs[-1] == (True, False)
+        assert qw.isVisible() is False
+        ctrl._on_ocr_done("Only Dest")
+        app.processEvents()
+        assert qw.isVisible() is False
+        assert rw.isVisible() is True
+    finally:
+        qw.close()
+        qw.deleteLater()
+        rw.close()
+        rw.deleteLater()
+        mw.close()
+        mw.deleteLater()
         ctrl.ocr._closed = True
         ctrl.deleteLater()
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)

@@ -432,6 +432,7 @@ class AppController(QObject):
         self._pending_ocr_translate: bool = True
         self._last_ocr_will_translate: bool = False
         self._pending_ocr_grab_result: bool = False
+        self._pending_ocr_mode: str = "translate"
         self._active_task_context: dict[str, Any] | None = None
         self._task_hid_main_window: bool = False
         self._last_translated_text: str = ""
@@ -2062,6 +2063,7 @@ class AppController(QObject):
                 )
                 self._pending_ocr_translate = True
                 self._pending_ocr_grab_result = False
+                self._pending_ocr_mode = "translate"
                 self._pending_ocr_run_id = ""
                 self._active_task_context = None
                 self._task_hid_main_window = False
@@ -2108,10 +2110,22 @@ class AppController(QObject):
             self._pending_history_query = text
             self.run_translation(text)
         else:
-            if not should_translate and text.strip():
+            pending_mode = self._pending_ocr_mode
+            self._pending_ocr_mode = "translate"
+            if is_grab_result and text.strip():
                 pyperclip.copy(text)
+                if not is_live:
+                    play_action_sound(
+                        self.settings,
+                        "copy",
+                        task_context=self._active_task_context,
+                    )
             self._finalize_post_task_visibility(
-                kind="grab_result" if is_grab_result else "ocr_only",
+                kind=(
+                    "grab_ocr"
+                    if pending_mode == "grab_ocr"
+                    else ("grab_result" if is_grab_result else "ocr_only")
+                ),
                 original_text=text,
                 translated_text="",
             )
@@ -2128,6 +2142,7 @@ class AppController(QObject):
         self._pending_ocr_translate = True
         self._last_ocr_will_translate = False
         self._pending_ocr_grab_result = False
+        self._pending_ocr_mode = "translate"
         self._active_task_context = None
         self._task_hid_main_window = False
         self._pending_lens_image = None
@@ -2309,10 +2324,20 @@ class AppController(QObject):
         if not self._is_live_context():
             play_action_sound(self.settings, "translate_complete", task_context=self._active_task_context)
 
+        pending_mode = self._pending_ocr_mode
+        self._pending_ocr_mode = "translate"
         if is_grab_result:
             self._finalize_post_task_visibility(kind="grab_result", original_text=query_text, translated_text=result)
         else:
             self.translation_completed.emit(result)
+            if (
+                pending_mode == "translate_only"
+                and self.result_window is not None
+                and self.should_show_result_after_capture()
+                and result.strip()
+            ):
+                self.result_window.setVisible(True)
+                self.raise_detached_windows()
             self._active_task_context = None
             self._task_hid_main_window = False
         self.clear_capture_loading()
@@ -2335,6 +2360,7 @@ class AppController(QObject):
         self._pending_history_query = ""
         self._pending_ocr_run_id = ""
         self._pending_ocr_grab_result = False
+        self._pending_ocr_mode = "translate"
         self._active_task_context = None
         self._task_hid_main_window = False
         if not is_live:
@@ -2499,7 +2525,14 @@ class AppController(QObject):
                 if self.result_window is not None and translated_text:
                     self.result_window.set_text(translated_text)
 
-            default_show = kind not in {"lens", "grab_result", "copy_image", "save_image"}
+            default_show = kind not in {
+                "lens",
+                "grab_ocr",
+                "grab_result",
+                "copy_image",
+                "save_image",
+            }
+            default_show_query = default_show and kind != "translate_only"
             default_show_result = default_show and kind != "ocr_only"
             if self._resolve_visibility_flag(
                 "restore_main_after",
@@ -2511,14 +2544,24 @@ class AppController(QObject):
 
             if self.query_window is not None and self._resolve_visibility_flag(
                 "show_query_after",
-                default_show and bool(self.settings.get("show_query_window_after_capture", True)),
+                True
+                if kind == "ocr_only"
+                else (
+                    default_show_query
+                    and bool(self.settings.get("show_query_window_after_capture", True))
+                ),
                 task_context=ctx,
             ):
                 self.query_window.setVisible(bool(original_text.strip()))
 
             if self.result_window is not None and self._resolve_visibility_flag(
                 "show_result_after",
-                default_show_result and bool(self.settings.get("show_result_window_after_capture", True)),
+                True
+                if kind == "translate_only"
+                else (
+                    default_show_result
+                    and bool(self.settings.get("show_result_window_after_capture", True))
+                ),
                 task_context=ctx,
             ):
                 self.result_window.setVisible(bool(translated_text.strip()) or default_show_result)
@@ -3370,8 +3413,46 @@ class AppController(QObject):
             self.save_snip_image_dialog(pil_image)
             self._finalize_post_task_visibility(kind="save_image", original_text="", translated_text="")
         else:
-            translate_flag = action != "ocr_only"
-            grab_flag = action == "grab_result"
+            if action == "grab_ocr":
+                self._pending_ocr_mode = "grab_ocr"
+                translate_flag = False
+                grab_flag = True
+            elif action == "grab_result":
+                self._pending_ocr_mode = "grab_result"
+                translate_flag = True
+                grab_flag = True
+            elif action == "ocr_only":
+                self._pending_ocr_mode = "ocr_only"
+                translate_flag = False
+                grab_flag = False
+                if not (ctx and ctx.get("override_visibility")):
+                    ctx = {
+                        **(ctx or {}),
+                        "override_visibility": True,
+                        "show_query_after": "yes",
+                        "show_result_after": "no",
+                    }
+                    self._active_task_context = ctx
+                if self.result_window is not None and self.result_window.isVisible():
+                    self.result_window.hide()
+            elif action == "translate_only":
+                self._pending_ocr_mode = "translate_only"
+                translate_flag = True
+                grab_flag = False
+                if not (ctx and ctx.get("override_visibility")):
+                    ctx = {
+                        **(ctx or {}),
+                        "override_visibility": True,
+                        "show_query_after": "no",
+                        "show_result_after": "yes",
+                    }
+                    self._active_task_context = ctx
+                if self.query_window is not None and self.query_window.isVisible():
+                    self.query_window.hide()
+            else:
+                self._pending_ocr_mode = "translate"
+                translate_flag = True
+                grab_flag = False
             started = self.run_ocr(
                 pil_image,
                 run_id=run_id,

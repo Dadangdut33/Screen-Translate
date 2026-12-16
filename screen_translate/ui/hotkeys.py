@@ -318,11 +318,30 @@ HOTKEY_ACTION_CLI: dict[str, str] = {
     action_id: cli for action_id, _label, cli in HOTKEY_ACTIONS
 }
 
-AFTER_CAPTURE_ACTIONS: tuple[tuple[str, str], ...] = (
+SNIP_MODE_ACTIONS: tuple[tuple[str, str], ...] = (
+    ("lens", "Overlay"),
+    ("grab_ocr", "Grab OCR"),
+    ("grab_result", "Grab Translated"),
     ("translate", "OCR and Translate"),
-    ("lens", "Translate Overlay (Lens)"),
-    ("grab_result", "Grab Result (OCR → Translate → Copy)"),
-    ("ocr_only", "OCR Only (Copy Text)"),
+    ("ocr_only", "OCR Only"),
+    ("translate_only", "Translate Only"),
+)
+_SNIP_MODE_ACTION_SET: frozenset[str] = frozenset(aid for aid, _label in SNIP_MODE_ACTIONS)
+
+
+def normalize_snip_quick_menu_mode(value: object) -> str:
+    """Return a valid Quick Menu mode id, defaulting to ``'lens'``."""
+    mode = str(value or "").strip()
+    return mode if mode in _SNIP_MODE_ACTION_SET else "lens"
+
+
+AFTER_CAPTURE_ACTIONS: tuple[tuple[str, str], ...] = (
+    ("lens", "Overlay"),
+    ("grab_ocr", "Grab OCR (OCR → Copy)"),
+    ("grab_result", "Grab Translated (OCR → Translate → Copy)"),
+    ("translate", "OCR and Translate"),
+    ("ocr_only", "OCR Only (Show OCR Window)"),
+    ("translate_only", "Translate Only (Show Translate Window)"),
     ("copy_image", "Copy Image to Clipboard"),
     ("save_image", "Save Image…"),
 )
@@ -334,6 +353,8 @@ _BUILTIN_SNIP_ACTIONS: tuple[tuple[str, str], ...] = (
 )
 
 SNIP_MENU_CONTROLS: tuple[tuple[str, str], ...] = (
+    ("mode_picker", "Mode Switch (Overlay / Grab / Windows)"),
+    ("run_mode", "Run Selected Mode"),
     ("source_lang_picker", "Language From (Dropdown)"),
     ("swap_languages", "Switch Languages (From ↔ To)"),
     ("target_lang_picker", "Language To (Dropdown)"),
@@ -375,7 +396,11 @@ DEFAULT_ACTION_ICONS: dict[str, str] = {
     "toggle_main": "mdi6.application-outline",
     "translate": "mdi6.translate",
     "lens": "mdi6.google-lens",
+    "grab_ocr": "mdi6.clipboard-text-search-outline",
     "ocr_only": "mdi6.text-recognition",
+    "translate_only": "mdi6.message-text-outline",
+    "mode_picker": "mdi6.google-lens",
+    "run_mode": "mdi6.play-outline",
     "copy_image": "mdi6.content-copy",
     "save_image": "mdi6.content-save-outline",
     "reselect": "mdi6.selection-drag",
@@ -872,14 +897,34 @@ def normalize_snip_menu_item(entry: dict[str, Any]) -> dict[str, Any] | None:
     if text_color != "auto":
         item["text_color"] = text_color
     raw_ts = entry.get("task_settings")
-    if item_id == action == "ocr_only" and not (isinstance(raw_ts, dict) and raw_ts.get("override_visibility")):
-        default_item = next(item for item in DEFAULTS["snip_menu_items"] if item["id"] == action)
-        raw_ts = {**(raw_ts if isinstance(raw_ts, dict) else {}), **default_item["task_settings"]}
     if isinstance(raw_ts, dict) and (action in _AFTER_CAPTURE_SET or is_custom_action_id(action)):
         compact_ts = _compact_task_settings(raw_ts, "snip")
         if compact_ts:
             item["task_settings"] = compact_ts
     return item
+
+
+_LEGACY_STOCK_ROW1: tuple[tuple[str, str, str], ...] = (
+    ("translate", "translate", "OCR and Translate"),
+    ("lens", "lens", "Overlay (Lens)"),
+    ("grab_result", "grab_result", "Grab Result"),
+    ("ocr_only", "ocr_only", "OCR Only"),
+)
+
+
+def _migrate_legacy_stock_row1(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Upgrade untouched stock Row 1 quick-menu items to Mode Selector + Run while preserving Row 2+."""
+    row1 = [it for it in items if it.get("row", 1) == 1]
+    if tuple((str(it.get("id", "")), str(it.get("action", "")), str(it.get("label", ""))) for it in row1) != _LEGACY_STOCK_ROW1:
+        return items
+    if any(
+        it.get("button_color") or it.get("icon_color") or it.get("text_color")
+        for it in row1
+    ):
+        return items
+    new_row1 = [it for it in default_snip_menu_items() if normalize_snip_menu_row(it.get("row", 1)) == 1]
+    other_rows = [it for it in items if it.get("row", 1) != 1]
+    return [*new_row1, *other_rows]
 
 
 def load_snip_menu_items(settings: SettingsManager) -> list[dict[str, Any]]:
@@ -893,7 +938,7 @@ def load_snip_menu_items(settings: SettingsManager) -> list[dict[str, Any]]:
         if isinstance(entry, dict)
         and (item := normalize_snip_menu_item(entry)) is not None
     ]
-    return items or default_snip_menu_items()
+    return _migrate_legacy_stock_row1(items) or default_snip_menu_items()
 
 
 def save_snip_menu_items(

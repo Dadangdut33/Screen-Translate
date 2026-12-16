@@ -317,7 +317,7 @@ def test_hotkey_duplicate_and_task_workflow_dialog(app, monkeypatch, tmp_path):
         assert editor.table.columnCount() == 7
         assert editor.table.scrollDelagate.hScrollBar._isForceHidden is False
         assert editor.table.scrollDelagate.hScrollBar.maximum() > 0
-        assert "Grab Result" in editor.table.item(1, 2).text()
+        assert "Grab Translated" in editor.table.item(1, 2).text()
         assert hotkeys.find_binding_by_ipc_name(settings, "silent-grab") is not None
     finally:
         editor.deleteLater()

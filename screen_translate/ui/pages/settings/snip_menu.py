@@ -31,6 +31,8 @@ from qfluentwidgets import (
     PushButton,
     TableWidget,
     ToolButton,
+    TransparentTogglePushButton,
+    TransparentToggleToolButton,
     TransparentToolButton,
     isDarkTheme,
     qconfig,
@@ -43,6 +45,7 @@ from screen_translate.ui.hotkeys import (
     SNIP_FG_COLOR_PRESETS,
     SNIP_MENU_CONTROL_IDS,
     SNIP_MENU_MAX_ROWS,
+    SNIP_MODE_ACTIONS,
     color_choice_label,
     default_icon_for_action,
     default_snip_menu_items,
@@ -471,7 +474,91 @@ class _SnipMenuPreviewBar(QFrame):
                     bg_hex, fg_hex, txt_hex = resolve_snip_item_colors(
                         it, is_dark=dark, is_primary=False, accent_hex=accent
                     )
-                    if action in {"source_lang_picker", "target_lang_picker"}:
+                    if action == "mode_picker":
+                        switch = QFrame(self)
+                        switch.setObjectName("SnipModeSwitchPreview")
+                        switch.setFixedHeight(30)
+                        sl = QHBoxLayout(switch)
+                        sl.setContentsMargins(2, 2, 2, 2)
+                        sl.setSpacing(2)
+                        switch_bg = (
+                            bg_hex
+                            if has_custom_colors and bg_hex
+                            else ("rgba(255, 255, 255, 10)" if dark else "rgba(0, 0, 0, 10)")
+                        )
+                        switch_qss = (
+                            f"QFrame#SnipModeSwitchPreview {{ background-color: {switch_bg}; "
+                            f"border: 1px solid {sep_color}; border-radius: 7px; }} "
+                            f"QFrame#SnipModeSwitchPreview TransparentTogglePushButton {{ padding: 0 7px; font-size: 12px; }}"
+                        )
+                        switch.setStyleSheet(switch_qss)
+                        for idx_m, (mode_id, mode_label) in enumerate(SNIP_MODE_ACTIONS):
+                            is_active_m = idx_m == 0
+                            ico_name_m = default_icon_for_action(mode_id)
+                            if has_custom_colors and icon_color != "auto":
+                                ico_m = load_colored_qta_icon(ico_name_m, fg_hex)
+                            elif is_active_m:
+                                ico_m = load_primary_qta_icon(ico_name_m)
+                            else:
+                                ico_m = load_qta_icon(ico_name_m)
+                            if show_text:
+                                mb: QWidget = TransparentTogglePushButton(mode_label, switch)
+                                mb.setFixedHeight(26)
+                                mb.setIconSize(QSize(14, 14))
+                            else:
+                                mb = TransparentToggleToolButton(switch)
+                                mb.setFixedSize(26, 26)
+                                mb.setIconSize(QSize(14, 14))
+                            mb.setIcon(ico_m)  # type: ignore[attr-defined]
+                            mb.setChecked(is_active_m)  # type: ignore[attr-defined]
+                            mb.setToolTip(mode_label)
+                            mb.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                            mb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                            sl.addWidget(mb)
+                        switch.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                        rl.addWidget(switch)
+                    elif action == "run_mode":
+                        is_run_primary = btn_color in {"auto", "primary"}
+                        bg_r, fg_r, txt_r = resolve_snip_item_colors(
+                            it, is_dark=dark, is_primary=is_run_primary, accent_hex=accent
+                        )
+                        if has_custom_colors and icon_color != "auto":
+                            run_ico = load_colored_qta_icon(icon_name, fg_r)
+                        elif is_run_primary:
+                            run_ico = load_primary_qta_icon(icon_name)
+                        else:
+                            run_ico = load_colored_qta_icon(icon_name, fg_r) if has_custom_colors else load_qta_icon(icon_name)
+                        if show_text:
+                            run_lbl = (
+                                "Overlay"
+                                if label.strip().lower() in {"", "run"}
+                                else label
+                            )
+                            run_btn: PushButton | ToolButton = (
+                                PrimaryPushButton(run_lbl, self)
+                                if is_run_primary
+                                else PushButton(run_lbl, self)
+                            )
+                            run_btn.setIcon(run_ico)
+                            run_btn.setFixedHeight(30)
+                            run_btn.setIconSize(QSize(14, 14))
+                        else:
+                            run_btn = ToolButton(run_ico, self)
+                            run_btn.setFixedSize(30, 30)
+                            run_btn.setIconSize(QSize(14, 14))
+                        if any(c != "auto" for c in (btn_color, text_color)):
+                            bg_rule = f"background-color: {bg_r}; " if bg_r else ""
+                            run_qss = (
+                                f"PushButton, PrimaryPushButton, ToolButton {{ "
+                                f"{bg_rule}color: {txt_r}; "
+                                f"border: 1px solid {sep_color}; border-radius: 6px; padding: 2px 9px; font-size: 11px; }}"
+                            )
+                            setCustomStyleSheet(run_btn, run_qss, run_qss)
+                        run_btn.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                        run_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                        run_btn.setToolTip(label)
+                        rl.addWidget(run_btn)
+                    elif action in {"source_lang_picker", "target_lang_picker"}:
                         is_src = action == "source_lang_picker"
                         cb = ComboBox(self)
                         cb.setFixedHeight(26)
@@ -949,7 +1036,7 @@ class SnipMenuEditorWidget(QWidget):
         btn_colors.setProperty("buttonColor", str(entry.get("button_color", "auto") or "auto"))
         btn_colors.setProperty("iconColor", str(entry.get("icon_color", "auto") or "auto"))
         btn_colors.setProperty("textColor", str(entry.get("text_color", "auto") or "auto"))
-        self._refresh_color_button(btn_colors, is_primary=(item_idx == 0))
+        self._refresh_color_button(btn_colors, is_primary=(action == "run_mode" or item_idx == 0))
         btn_colors.clicked.connect(
             lambda _c=False, b=btn_colors, lbl=ed_label, act_c=cb_act, ib=icon_btn: self._edit_item_colors(
                 b, lbl, act_c, ib
@@ -1019,21 +1106,29 @@ class SnipMenuEditorWidget(QWidget):
                 if mapped is not None:
                     item_idx = mapped
                 break
+        action_val = str(cb_act.currentData() or "translate")
         pseudo = {
             "label": ed_label.text().strip() or str(cb_act.currentText()),
-            "action": str(cb_act.currentData() or "translate"),
+            "action": action_val,
             "icon": icon_btn.icon_name(),
             "button_color": str(btn_colors.property("buttonColor") or "auto"),
             "icon_color": str(btn_colors.property("iconColor") or "auto"),
             "text_color": str(btn_colors.property("textColor") or "auto"),
         }
-        dlg = SnipItemStyleDialog(pseudo, is_primary=(item_idx == 0), parent=self)
+        dlg = SnipItemStyleDialog(
+            pseudo,
+            is_primary=(action_val == "run_mode" or item_idx == 0),
+            parent=self,
+        )
         if dlg.exec() == int(QDialog.DialogCode.Accepted):
             b_col, i_col, t_col = dlg.result_colors()
             btn_colors.setProperty("buttonColor", b_col)
             btn_colors.setProperty("iconColor", i_col)
             btn_colors.setProperty("textColor", t_col)
-            self._refresh_color_button(btn_colors, is_primary=(item_idx == 0))
+            self._refresh_color_button(
+                btn_colors,
+                is_primary=(action_val == "run_mode" or item_idx == 0),
+            )
             self._commit_if_auto()
 
     def _on_row_combo_changed(self, cb_row: ComboBox) -> None:

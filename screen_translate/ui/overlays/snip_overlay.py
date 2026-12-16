@@ -7,7 +7,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from PyQt6.QtCore import QPoint, QRect, QSize, Qt
-from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPen, QPixmap
+from PyQt6.QtGui import QColor, QIcon, QKeyEvent, QMouseEvent, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 from qfluentwidgets import (
     Action,
@@ -16,6 +16,8 @@ from qfluentwidgets import (
     PushButton,
     RoundMenu,
     ToolButton,
+    TransparentTogglePushButton,
+    TransparentToggleToolButton,
     TransparentToolButton,
     isDarkTheme,
     setCustomStyleSheet,
@@ -28,12 +30,15 @@ from screen_translate.core.sound import play_action_sound
 from screen_translate.ui.hotkeys import (
     SNIP_MENU_CONTROL_IDS,
     SNIP_MENU_MAX_ROWS,
+    SNIP_MODE_ACTIONS,
+    default_icon_for_action,
     load_snip_menu_items,
     normalize_snip_menu_row,
+    normalize_snip_quick_menu_mode,
     resolve_snip_item_colors,
 )
 from screen_translate.ui.screen_capture import capture_rect_image, pixmap_to_pil, save_cropped_image
-from screen_translate.ui.widgets.icons import load_colored_qta_icon, load_qta_icon
+from screen_translate.ui.widgets.icons import load_colored_qta_icon, load_primary_qta_icon, load_qta_icon
 from screen_translate.ui.widgets.language_flags import language_flag_icon
 from screen_translate.ui.widgets.suggestion_combo import SuggestionComboBox
 
@@ -87,6 +92,16 @@ class _SnipActionBar(QFrame):
         self._remembered_languages: dict[str, str] = {}
         self._ocr_picker_label: str = "OCR Engine"
         self._ocr_picker_show_text: bool = False
+        self._selected_mode: str = normalize_snip_quick_menu_mode(
+            self.controller.settings.get("snip_quick_menu_mode", "lens")
+        )
+        self._mode_picker_custom_icon_hex: str | None = None
+        self._run_mode_label: str = "Run"
+        self._run_mode_show_text: bool = True
+        self._run_mode_task_overrides: dict[str, Any] | None = None
+        self.mode_switch: QFrame | None = None
+        self.mode_buttons: dict[str, QWidget] = {}
+        self.btn_run_mode: QWidget | None = None
         self.cb_ocr_engine: ComboBox | None = None
         self.cb_source_lang: SuggestionComboBox | None = None
         self.cb_target_lang: SuggestionComboBox | None = None
@@ -95,7 +110,9 @@ class _SnipActionBar(QFrame):
         self.btn_translate: QWidget | None = None
         self.btn_lens: QWidget | None = None
         self.btn_ocr: QWidget | None = None
+        self.btn_grab_ocr: QWidget | None = None
         self.btn_grab_result: QWidget | None = None
+        self.btn_translate_only: QWidget | None = None
         self.btn_copy_img: QWidget | None = None
         self.btn_save_img: QWidget | None = None
         self.btn_reselect: QWidget | None = None
@@ -111,6 +128,15 @@ class _SnipActionBar(QFrame):
                     border: 1px solid rgba(255, 255, 255, 48);
                     border-radius: 8px;
                 }
+                QFrame#SnipModeSwitch {
+                    background-color: rgba(255, 255, 255, 10);
+                    border: 1px solid rgba(62, 64, 72, 180);
+                    border-radius: 7px;
+                }
+                QFrame#SnipModeSwitch TransparentTogglePushButton {
+                    padding: 0 7px;
+                    font-size: 12px;
+                }
                 QFrame#SnipActionBarHSep {
                     background-color: rgba(255, 255, 255, 28);
                     border: none;
@@ -124,6 +150,15 @@ class _SnipActionBar(QFrame):
                     background-color: rgba(248, 248, 250, 242);
                     border: 1px solid rgba(0, 0, 0, 36);
                     border-radius: 8px;
+                }
+                QFrame#SnipModeSwitch {
+                    background-color: rgba(0, 0, 0, 10);
+                    border: 1px solid rgba(218, 222, 228, 200);
+                    border-radius: 7px;
+                }
+                QFrame#SnipModeSwitch TransparentTogglePushButton {
+                    padding: 0 7px;
+                    font-size: 12px;
                 }
                 QFrame#SnipActionBarHSep {
                     background-color: rgba(0, 0, 0, 24);
@@ -267,6 +302,101 @@ class _SnipActionBar(QFrame):
             accent_hex=accent_hex,
         )
         icon = load_colored_qta_icon(str(entry.get("icon", "")), icon_hex)
+
+        if action == "mode_picker":
+            switch = QFrame(row_parent)
+            switch.setObjectName("SnipModeSwitch")
+            switch.setFixedHeight(30)
+            sl = QHBoxLayout(switch)
+            sl.setContentsMargins(2, 2, 2, 2)
+            sl.setSpacing(2)
+
+            self._selected_mode = normalize_snip_quick_menu_mode(
+                settings.get("snip_quick_menu_mode", "lens")
+            )
+            custom_icon_col = str(entry.get("icon_color", "auto") or "auto")
+            self._mode_picker_custom_icon_hex = (
+                icon_hex if custom_icon_col != "auto" else None
+            )
+            self.mode_buttons.clear()
+
+            for mode_id, mode_label in SNIP_MODE_ACTIONS:
+                checked = mode_id == self._selected_mode
+                if show_text:
+                    mbtn: QWidget = TransparentTogglePushButton(mode_label, switch)
+                    mbtn.setFixedHeight(26)
+                    mbtn.setIconSize(QSize(15, 15))
+                else:
+                    mbtn = TransparentToggleToolButton(switch)
+                    mbtn.setFixedSize(26, 26)
+                    mbtn.setIconSize(QSize(15, 15))
+                mbtn.setObjectName(f"snip_mode_{mode_id}")
+                mbtn.setToolTip(mode_label)
+                mbtn.setChecked(checked)  # type: ignore[attr-defined]
+                mbtn.setIcon(self._icon_for_mode_button(mode_id, checked=checked))  # type: ignore[attr-defined]
+                mbtn.clicked.connect(  # type: ignore[attr-defined]
+                    lambda _c=False, mid=mode_id: self.set_selected_mode(mid)
+                )
+                sl.addWidget(mbtn)
+                self.mode_buttons[mode_id] = mbtn
+
+            if bg_hex is not None or text_hex is not None:
+                self._apply_button_color_qss(
+                    switch,
+                    bg_hex,
+                    text_hex,
+                    dark=dark,
+                    widget_classes="QFrame#SnipModeSwitch",
+                )
+            self.mode_switch = switch
+            row_layout.addWidget(switch)
+            return switch
+
+        if action == "run_mode":
+            self._run_mode_label = label or "Run"
+            self._run_mode_show_text = show_text
+            self._run_mode_task_overrides = (
+                dict(entry["task_settings"])
+                if isinstance(entry.get("task_settings"), dict)
+                else None
+            )
+            is_primary_run = str(entry.get("button_color", "auto") or "auto") in {"auto", "primary"}
+            bg_hex, icon_hex, text_hex = resolve_snip_item_colors(
+                entry,
+                is_dark=dark,
+                is_primary=is_primary_run,
+                accent_hex=accent_hex,
+            )
+            ico_name = str(entry.get("icon", "") or default_icon_for_action("run_mode"))
+            if is_primary_run and str(entry.get("icon_color", "auto") or "auto") == "auto":
+                run_icon = load_primary_qta_icon(ico_name)
+            else:
+                run_icon = load_colored_qta_icon(ico_name, icon_hex)
+            if show_text:
+                btn_run: QWidget = (
+                    PrimaryPushButton(self._effective_run_mode_text(), row_parent)
+                    if is_primary_run
+                    else PushButton(self._effective_run_mode_text(), row_parent)
+                )
+                btn_run.setIcon(run_icon)  # type: ignore[attr-defined]
+                btn_run.setFixedHeight(30)
+                btn_run.setIconSize(QSize(15, 15))
+            else:
+                btn_run = ToolButton(run_icon, row_parent)
+                btn_run.setFixedSize(30, 30)
+                btn_run.setIconSize(QSize(15, 15))
+            btn_run.setObjectName("snip_action_run_mode")
+            has_custom = any(
+                str(entry.get(k, "auto") or "auto") != "auto"
+                for k in ("button_color", "text_color")
+            )
+            if has_custom:
+                self._apply_button_color_qss(btn_run, bg_hex, text_hex, dark=dark)
+            btn_run.clicked.connect(self._run_selected_mode)  # type: ignore[attr-defined]
+            self.btn_run_mode = btn_run
+            self._sync_run_mode_button()
+            row_layout.addWidget(btn_run)
+            return btn_run
 
         if action in {"source_lang_picker", "target_lang_picker"}:
             if not lang_choices:
@@ -459,6 +589,50 @@ class _SnipActionBar(QFrame):
         pos = self.btn_ocr_picker.mapToGlobal(QPoint(0, self.btn_ocr_picker.height()))
         menu.exec(pos)
 
+    def _icon_for_mode_button(self, mode_id: str, *, checked: bool) -> QIcon:
+        ico_name = default_icon_for_action(mode_id)
+        if self._mode_picker_custom_icon_hex:
+            return load_colored_qta_icon(ico_name, self._mode_picker_custom_icon_hex)
+        return load_primary_qta_icon(ico_name) if checked else load_qta_icon(ico_name)
+
+    def _current_mode_label(self) -> str:
+        return dict(SNIP_MODE_ACTIONS).get(self._selected_mode, "Overlay")
+
+    def selected_mode(self) -> str:
+        """Return the currently active Quick Menu mode action id."""
+        return self._selected_mode
+
+    def set_selected_mode(self, mode_id: str) -> None:
+        """Select a Quick Menu mode button and persist ``snip_quick_menu_mode``."""
+        mode = normalize_snip_quick_menu_mode(mode_id)
+        self._selected_mode = mode
+        self.controller.settings.set("snip_quick_menu_mode", mode)
+        for mid, mbtn in self.mode_buttons.items():
+            checked = mid == mode
+            mbtn.blockSignals(True)
+            mbtn.setChecked(checked)  # type: ignore[attr-defined]
+            mbtn.setIcon(self._icon_for_mode_button(mid, checked=checked))  # type: ignore[attr-defined]
+            mbtn.blockSignals(False)
+        self._sync_run_mode_button()
+
+    def _effective_run_mode_text(self) -> str:
+        raw = self._run_mode_label.strip()
+        return self._current_mode_label() if raw.lower() in {"", "run"} else raw
+
+    def _sync_run_mode_button(self) -> None:
+        if self.btn_run_mode is None:
+            return
+        mode_lbl = self._current_mode_label()
+        prefix = self._run_mode_label.strip() or "Run"
+        self.btn_run_mode.setToolTip(f"{prefix}: {mode_lbl}")
+        if self._run_mode_show_text and hasattr(self.btn_run_mode, "setText"):
+            self.btn_run_mode.setText(self._effective_run_mode_text())  # type: ignore[attr-defined]
+            self.btn_run_mode.adjustSize()
+            self.adjustSize()
+
+    def _run_selected_mode(self) -> None:
+        self._emit_action(self._selected_mode, self._run_mode_task_overrides)
+
     def _swap_languages(self) -> None:
         if self.cb_source_lang is None or self.cb_target_lang is None:
             return
@@ -511,6 +685,15 @@ class _SnipActionBar(QFrame):
         self._remembered_languages.clear()
         if self.cb_ocr_engine is not None:
             self.cb_ocr_engine.deleteLater()
+        self.mode_switch = None
+        self.mode_buttons.clear()
+        self._mode_picker_custom_icon_hex = None
+        self.btn_run_mode = None
+        self._run_mode_show_text = True
+        self._selected_mode = normalize_snip_quick_menu_mode(
+            self.controller.settings.get("snip_quick_menu_mode", "lens")
+        )
+        self._run_mode_task_overrides = None
         self.cb_ocr_engine = None
         self.cb_source_lang = None
         self.cb_target_lang = None
@@ -519,7 +702,9 @@ class _SnipActionBar(QFrame):
         self.btn_translate = None
         self.btn_lens = None
         self.btn_ocr = None
+        self.btn_grab_ocr = None
         self.btn_grab_result = None
+        self.btn_translate_only = None
         self.btn_copy_img = None
         self.btn_save_img = None
         self.btn_reselect = None
@@ -530,7 +715,8 @@ class _SnipActionBar(QFrame):
         items = [item for item in load_snip_menu_items(self.controller.settings) if item.get("enabled", True)]
         lang_choices_cache: list[tuple[list[tuple[str, str]], list[tuple[str, str]]]] = []
 
-        for idx, entry in enumerate(items):
+        first_action_seen = False
+        for entry in items:
             action = str(entry.get("action", "translate"))
             item_row = normalize_snip_menu_row(entry.get("row", 1))
             row_parent = self._row_widgets[item_row]
@@ -553,7 +739,8 @@ class _SnipActionBar(QFrame):
             label = str(entry.get("label", action))
             show_text = bool(entry.get("show_text", True))
             task_overrides = entry.get("task_settings") if isinstance(entry.get("task_settings"), dict) else None
-            is_primary = idx == 0 and str(entry.get("button_color", "auto")) in {"auto", "primary"}
+            is_primary = (not first_action_seen) and str(entry.get("button_color", "auto")) in {"auto", "primary"}
+            first_action_seen = True
             bg_hex, icon_hex, text_hex = resolve_snip_item_colors(
                 entry,
                 is_dark=dark,
@@ -564,13 +751,13 @@ class _SnipActionBar(QFrame):
 
             if show_text:
                 btn: QWidget = (
-                    PrimaryPushButton(label, row_parent) if idx == 0 else PushButton(label, row_parent)
+                    PrimaryPushButton(label, row_parent) if is_primary else PushButton(label, row_parent)
                 )
                 btn.setIcon(icon)  # type: ignore[attr-defined]
             else:
                 btn = ToolButton(icon, row_parent)
                 btn.setToolTip(label)
-            if idx != 0 or not show_text:
+            if not is_primary or not show_text:
                 btn.setToolTip(label)
             self._apply_button_color_qss(btn, bg_hex, text_hex, dark=dark)
             btn.setObjectName(f"snip_action_{action}")
@@ -587,19 +774,21 @@ class _SnipActionBar(QFrame):
             if row_num in self._row_seps:
                 self._row_seps[row_num].setVisible(has_items and seen_non_empty)
             if has_items:
-                if seen_non_empty:
-                    r_layout.addStretch(1)
+                r_layout.addStretch(1)
                 seen_non_empty = True
             self._row_widgets[row_num].setVisible(has_items)
 
         self.btn_translate = self._action_buttons.get("translate")
         self.btn_lens = self._action_buttons.get("lens")
         self.btn_ocr = self._action_buttons.get("ocr_only")
+        self.btn_grab_ocr = self._action_buttons.get("grab_ocr")
         self.btn_grab_result = self._action_buttons.get("grab_result")
+        self.btn_translate_only = self._action_buttons.get("translate_only")
         self.btn_copy_img = self._action_buttons.get("copy_image")
         self.btn_save_img = self._action_buttons.get("save_image")
         self.btn_reselect = self._action_buttons.get("reselect")
         self.btn_cancel = self._action_buttons.get("cancel")
+        self._sync_run_mode_button()
         self.adjustSize()
 
 
@@ -706,9 +895,16 @@ class SnipOverlay(QWidget):
     # ------------------------------------------------------------------
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # type: ignore[override]
-        """Cancel snip on Escape."""
+        """Cancel snip on Escape or run selected mode on Enter/Return."""
         if event.key() == Qt.Key.Key_Escape:
             self._cancel_all()
+        elif (
+            event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+            and self.action_bar.isVisible()
+            and self.action_bar.btn_run_mode is not None
+        ):
+            self.action_bar._run_selected_mode()
+            event.accept()
         else:
             super().keyPressEvent(event)
 
