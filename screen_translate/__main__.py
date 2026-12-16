@@ -383,6 +383,7 @@ def _apply_theme(app: QApplication, settings: SettingsManager) -> None:
     try:
         if use_fusion_base_style:
             app.setStyle("Fusion")
+            install_literal_ampersand_style(app)
         app.setProperty("useFusionBaseStyle", use_fusion_base_style)
         setTheme(theme, save=False, lazy=True)
         logger.info(

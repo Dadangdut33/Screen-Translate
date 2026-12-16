@@ -4,7 +4,16 @@ from __future__ import annotations
 
 from PyQt6.QtCore import QRect, Qt
 from PyQt6.QtGui import QFontMetrics, QPainter, QPalette, QPixmap
-from PyQt6.QtWidgets import QCommonStyle, QGroupBox, QMenu, QStyle, QStyleOptionMenuItem
+from PyQt6.QtWidgets import (
+    QCommonStyle,
+    QGroupBox,
+    QMenu,
+    QStyle,
+    QStyleOption,
+    QStyleOptionMenuItem,
+    QStyleOptionSlider,
+    QStyleOptionViewItem,
+)
 from qfluentwidgets import CheckBox, ComboBox, PrimaryPushButton, PushButton
 
 from screen_translate.ui.literal_ampersand import (
@@ -114,3 +123,70 @@ def test_proxy_style_strips_mnemonic_flags_and_escapes_qmenu_items(app) -> None:
     act = menu.addAction("Capture & Translate")
     assert act is not None and act.text() == "Capture & Translate"
     assert not menu.grab().isNull()
+
+
+def test_proxy_style_ignores_mismatched_style_option_types(app) -> None:
+    install_literal_ampersand_style(app)
+    style = app.style()
+    assert isinstance(style, LiteralAmpersandProxyStyle)
+
+    # Simulate SIP reusing a QStyleOptionViewItem wrapper around a stack QStyleOptionSlider
+    bad_opt = QStyleOptionViewItem()
+    bad_opt.type = int(QStyleOption.OptionType.SO_Slider.value)
+    bad_opt.text = "Should not be inspected"
+
+    sz = style.sizeFromContents(QStyle.ContentsType.CT_ScrollBar, bad_opt, bad_opt.rect.size(), None)
+    assert sz.isValid() or (sz.width() >= 0 and sz.height() >= 0)
+
+    sz_btn = style.sizeFromContents(QStyle.ContentsType.CT_PushButton, bad_opt, bad_opt.rect.size(), None)
+    assert sz_btn.width() >= 0 and sz_btn.height() >= 0
+
+    bad_complex = QStyleOptionSlider()
+    bad_complex.rect = QRect(0, 0, 120, 40)
+    rect = style.subControlRect(QStyle.ComplexControl.CC_GroupBox, bad_complex, QStyle.SubControl.SC_GroupBoxLabel, None)
+    assert rect is not None
+
+    pm = QPixmap(80, 24)
+    painter = QPainter(pm)
+    try:
+        style.drawControl(QStyle.ControlElement.CE_MenuItem, bad_opt, painter, None)
+    finally:
+        painter.end()
+
+
+def test_literal_ampersand_style_renders_settings_and_ocr_images_without_crash(app, monkeypatch, tmp_path) -> None:
+    from screen_translate.config import settings as settings_module
+    from screen_translate.config.settings import SettingsManager
+    from screen_translate.ui.controller import AppController
+    from screen_translate.ui.ocr_controller import OCRController
+    from screen_translate.ui.pages.ocr_images_page import OCRImagesPage
+    from screen_translate.ui.pages.settings_page import SettingsPage
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
+    install_literal_ampersand_style(app)
+
+    ctrl = AppController(SettingsManager())
+    page = SettingsPage(ctrl)
+    imgs = OCRImagesPage()
+    try:
+        page.resize(900, 620)
+        page.show()
+        for tab in ("General", "Capture", "OCR", "OCR Key Override"):
+            page.open_page(tab)
+            app.processEvents()
+            assert not page.grab().isNull()
+
+        imgs.resize(900, 620)
+        imgs.show()
+        imgs.refresh_gallery()
+        app.processEvents()
+        assert not imgs.grab().isNull()
+    finally:
+        imgs.close()
+        imgs.deleteLater()
+        page.close()
+        page.deleteLater()
+        ctrl.ocr._closed = True
+        ctrl.deleteLater()
+        app.processEvents()

@@ -13,8 +13,13 @@ from PyQt6.QtWidgets import (
     QStyle,
     QStyleHintReturn,
     QStyleOption,
+    QStyleOptionButton,
+    QStyleOptionComboBox,
     QStyleOptionComplex,
+    QStyleOptionGroupBox,
     QStyleOptionMenuItem,
+    QStyleOptionTab,
+    QStyleOptionToolButton,
     QWidget,
 )
 from qfluentwidgets import ComboBox, PushButton
@@ -24,6 +29,56 @@ _MNEMONIC_FLAG_MASK = ~(
     int(Qt.TextFlag.TextShowMnemonic) | int(Qt.TextFlag.TextHideMnemonic)
 )
 _PATCHED_ATTR = "_literal_ampersand_patched"
+_TEXT_CONTENT_OPT_TYPES: dict[QStyle.ContentsType, tuple[type[QStyleOption], int]] = {
+    QStyle.ContentsType.CT_PushButton: (
+        QStyleOptionButton,
+        QStyleOption.OptionType.SO_Button.value,
+    ),
+    QStyle.ContentsType.CT_CheckBox: (
+        QStyleOptionButton,
+        QStyleOption.OptionType.SO_Button.value,
+    ),
+    QStyle.ContentsType.CT_RadioButton: (
+        QStyleOptionButton,
+        QStyleOption.OptionType.SO_Button.value,
+    ),
+    QStyle.ContentsType.CT_ToolButton: (
+        QStyleOptionToolButton,
+        QStyleOption.OptionType.SO_ToolButton.value,
+    ),
+    QStyle.ContentsType.CT_ComboBox: (
+        QStyleOptionComboBox,
+        QStyleOption.OptionType.SO_ComboBox.value,
+    ),
+    QStyle.ContentsType.CT_MenuItem: (
+        QStyleOptionMenuItem,
+        QStyleOption.OptionType.SO_MenuItem.value,
+    ),
+    QStyle.ContentsType.CT_MenuBarItem: (
+        QStyleOptionMenuItem,
+        QStyleOption.OptionType.SO_MenuItem.value,
+    ),
+    QStyle.ContentsType.CT_GroupBox: (
+        QStyleOptionGroupBox,
+        QStyleOption.OptionType.SO_GroupBox.value,
+    ),
+    QStyle.ContentsType.CT_TabBarTab: (
+        QStyleOptionTab,
+        QStyleOption.OptionType.SO_Tab.value,
+    ),
+}
+
+
+def _safe_option_text(
+    opt: QStyleOption | None,
+    expected_cls: type[QStyleOption],
+    expected_so_type: int,
+) -> str:
+    """Return ``opt.text`` only when *opt*'s C++ ``type`` matches *expected_cls*."""
+    if opt is None or not isinstance(opt, expected_cls) or opt.type != expected_so_type:
+        return ""
+    text = getattr(opt, "text", "")
+    return text if isinstance(text, str) else ""
 
 
 def _mnemonic_width_delta(fm: QFontMetrics, text: str) -> int:
@@ -76,17 +131,14 @@ class LiteralAmpersandProxyStyle(QProxyStyle):
         widget: QWidget | None = None,
     ) -> QSize:
         result = super().sizeFromContents(ct, opt, size, widget)
-        text = getattr(opt, "text", "") if opt is not None else ""
-        if isinstance(text, str) and "&" in text:
-            fm = (
-                opt.fontMetrics
-                if opt is not None
-                else (widget.fontMetrics() if widget is not None else None)
-            )
-            if fm is not None:
-                delta = _mnemonic_width_delta(fm, text)
-                if delta > 0:
-                    return QSize(result.width() + delta, result.height())
+        expected = _TEXT_CONTENT_OPT_TYPES.get(ct)
+        if expected is None or opt is None:
+            return result
+        text = _safe_option_text(opt, expected[0], expected[1])
+        if "&" in text:
+            delta = _mnemonic_width_delta(opt.fontMetrics, text)
+            if delta > 0:
+                return QSize(result.width() + delta, result.height())
         return result
 
     def subControlRect(
@@ -102,8 +154,12 @@ class LiteralAmpersandProxyStyle(QProxyStyle):
             and sc == QStyle.SubControl.SC_GroupBoxLabel
             and opt is not None
         ):
-            text = getattr(opt, "text", "")
-            if isinstance(text, str) and "&" in text:
+            text = _safe_option_text(
+                opt,
+                QStyleOptionGroupBox,
+                QStyleOption.OptionType.SO_GroupBox.value,
+            )
+            if "&" in text:
                 delta = _mnemonic_width_delta(opt.fontMetrics, text)
                 if delta > 0:
                     return rect.adjusted(0, 0, delta, 0)
@@ -119,6 +175,7 @@ class LiteralAmpersandProxyStyle(QProxyStyle):
         if (
             element == QStyle.ControlElement.CE_MenuItem
             and isinstance(option, QStyleOptionMenuItem)
+            and option.type == QStyleOption.OptionType.SO_MenuItem.value
             and "&" in option.text
         ):
             opt_copy = QStyleOptionMenuItem(option)
