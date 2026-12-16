@@ -1,5 +1,17 @@
 # Changelog
-Latest V3.5.1
+Latest V3.6.0
+
+[V3.6.0 Anki, Capture Presets & Custom Toolbars]
+- Added Anki flashcard collection with a simple study viewer, floating card window, and offline opening of .apkg, CSV, and TSV decks
+- Added sentence mining for Anki cards with editable context, recent capture screenshots, pronunciation audio, and study progress tracking
+- Overhauled capture presets with a settings page, hotkeys, and automatic switching based on the active window
+- Added a customizable capture window toolbar with reordering, colors, and live previews, plus edge resizing, position lock, and much smaller minimum sizes
+- Redesigned the Snip Quick Menu with a compact mode switcher and copy/save image shortcuts
+- Created a SQLite database to store presets, hotkeys, toolbars, Anki data, profiles, and history
+- Added optional loading indicators (standard or compact) and made the capture window and snipping noticeably more responsive
+- Added an optional administrator mode on Windows for reliable global shortcuts, including elevated startup at sign-in
+- Added Ctrl+click multi-word dictionary selection on overlays and floating text windows
+- Fixed ampersands not displaying in labels, removed first-run lag for hold-click dictionary, and the Snip Quick Menu now remembers languages during the session
 
 [V3.5.1 OCR Model Language Fixes]
 - Modernize splash screen ui and improved the download UI for OCR setup
