@@ -37,6 +37,7 @@ HOTKEY_ACTIONS: tuple[tuple[str, str, str], ...] = (
     ("capture_live_capture", "Capture Window: Toggle Live (Capture Mode)", "capture-live-capture"),
     ("capture_live_lens", "Capture Window: Toggle Live (Lens Mode)", "capture-live-lens"),
     ("capture_live_mode_toggle", "Capture Window: Switch Live Mode (Capture / Lens)", "capture-live-mode"),
+    ("capture_preset_switch", "Capture Window: Switch Preset…", "capture-preset-switch"),
     ("capture_preset_cycle", "Capture Window: Cycle Next Preset", "capture-preset-cycle"),
     ("capture_screen", "Capture entire screen", "capture-screen"),
     ("capture_monitor", "Capture active monitor", "capture-monitor"),
@@ -61,6 +62,7 @@ HOTKEY_ACTION_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "capture_live_capture",
             "capture_live_lens",
             "capture_live_mode_toggle",
+            "capture_preset_switch",
             "capture_preset_cycle",
         ),
     ),
@@ -173,7 +175,7 @@ def action_label(action_id: str, settings: Any = None) -> str:
         if settings is not None:
             for preset in load_capture_presets(settings):
                 if preset.id == ident:
-                    return f"Restore capture preset: {preset.name}"
+                    return f"Capture Window: Change Preset — {preset.name}"
         return "Unavailable capture preset"
     if is_custom_action_id(action_id):
         custom = find_custom_action(settings, action_id)
@@ -232,7 +234,16 @@ def populate_grouped_hotkey_action_combo(
         if hasattr(combo, "items") and combo.items:
             combo.items[-1].isEnabled = False
         for preset in presets:
-            combo.addItem(preset.name, userData=f"{CAPTURE_PRESET_ACTION}{preset.id}")
+            act_id = f"{CAPTURE_PRESET_ACTION}{preset.id}"
+            label = f"Change Preset: {preset.name}"
+            if with_icons:
+                combo.addItem(
+                    label,
+                    icon=load_qta_icon("mdi6.bookmark-outline"),
+                    userData=act_id,
+                )
+            else:
+                combo.addItem(label, userData=act_id)
 
     idx = combo.findData(selected_action)
     if idx < 0 and selected_action.startswith(CAPTURE_PRESET_ACTION):
@@ -353,6 +364,8 @@ DEFAULT_ACTION_ICONS: dict[str, str] = {
     "capture_live_capture": "mdi6.camera-outline",
     "capture_live_lens": "mdi6.google-lens",
     "capture_live_mode_toggle": "mdi6.swap-horizontal",
+    "capture_preset_switch": "mdi6.bookmark-multiple-outline",
+    "capture_preset_cycle": "mdi6.skip-next-circle-outline",
     "capture_screen": "mdi6.monitor-screenshot",
     "capture_monitor": "mdi6.monitor",
     "capture_region": "mdi6.selection-drag",
@@ -587,8 +600,21 @@ def _compact_task_settings(raw: dict[str, Any], action: str) -> dict[str, Any]:
     return normalized
 
 
+def compact_task_settings(raw: dict[str, Any], action: str) -> dict[str, Any]:
+    """Return compact workflow overrides containing only non-default values."""
+    return _compact_task_settings(raw, action)
+
+
+def normalize_item_color_choice(raw: object, *, is_background: bool) -> str:
+    """Normalize a button/icon/text color preset or #RRGGBB hex string."""
+    presets = _BUTTON_PRESET_MAP if is_background else _FG_PRESET_MAP
+    return normalize_color_choice(raw, allowed_presets=presets)
+
+
 def default_icon_for_action(action: str) -> str:
     """Return the default icon name for a task or snip menu action."""
+    if action.startswith(CAPTURE_PRESET_ACTION):
+        return "mdi6.bookmark-outline"
     return DEFAULT_ACTION_ICONS.get(action, "mdi6.application-outline")
 
 

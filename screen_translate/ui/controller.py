@@ -2833,6 +2833,12 @@ class AppController(QObject):
             preset = next((p for p in load_capture_presets(self.settings) if p.id == ident), None)
             return bool(preset and self.capture_window is not None and self.capture_window.apply_capture_preset(preset))
 
+        if action == "capture_preset_switch":
+            if self.capture_window is not None and hasattr(self.capture_window, "show_presets_menu"):
+                self.capture_window.show_presets_menu(at_cursor=True)
+                return True
+            return False
+
         if action == "capture_preset_cycle":
             if self.capture_window is not None and hasattr(self.capture_window, "cycle_next_preset"):
                 return bool(self.capture_window.cycle_next_preset())

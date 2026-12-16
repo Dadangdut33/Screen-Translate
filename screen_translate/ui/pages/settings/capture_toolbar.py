@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from PyQt6.QtCore import QEvent, QObject, QRect, QSize, Qt
 from PyQt6.QtGui import QMouseEvent, QPainter, QPaintEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QHeaderView,
@@ -26,9 +28,15 @@ from qfluentwidgets import (
     PushButton,
     SubtitleLabel,
     TableWidget,
+    TogglePushButton,
+    ToggleToolButton,
     ToolButton,
+    TransparentTogglePushButton,
+    TransparentToolButton,
     isDarkTheme,
     qconfig,
+    setCustomStyleSheet,
+    themeColor,
 )
 
 from screen_translate.config.capture_presets import CAPTURE_PRESET_ACTION, load_capture_presets
@@ -36,24 +44,39 @@ from screen_translate.config.capture_toolbar import (
     CAPTURE_TOOLBAR_BUILTIN_SPECS,
     CAPTURE_TOOLBAR_EXTRA_SPECS,
     CAPTURE_TOOLBAR_MAX_ROWS,
+    action_supports_colors,
+    action_supports_expand,
     action_supports_icon,
     action_supports_label,
     action_supports_text,
+    action_supports_workflow,
     default_capture_toolbar_items,
     default_icon_for_toolbar_action,
     default_label_for_toolbar_action,
+    default_show_text_for_toolbar_action,
     load_capture_toolbar_items,
     normalize_capture_toolbar_item,
     normalize_capture_toolbar_row,
     save_capture_toolbar_items,
 )
-from screen_translate.ui.hotkeys import load_custom_actions
-from screen_translate.ui.widgets import IconPickerToolButton, load_qta_icon
+from screen_translate.ui.hotkeys import color_choice_label, load_custom_actions, resolve_snip_item_colors
+from screen_translate.ui.widgets import IconPickerToolButton, load_colored_qta_icon, load_qta_icon
+from screen_translate.ui.widgets.icons import load_primary_qta_icon
+from screen_translate.ui.widgets.language_flags import language_flag_icon
 
 from .common import confirm_action, confirm_reset_defaults
+from .custom_task_dialog import CustomActionsManagerDialog
+from .hotkey_task_dialog import CaptureToolbarItemDialog
+from .snip_menu import SnipItemStyleDialog, _make_color_swatch_icon
 
 
-def populate_capture_toolbar_action_combo(combo: ComboBox, settings: Any, selected_action: str) -> None:
+def populate_capture_toolbar_action_combo(
+    combo: ComboBox,
+    settings: Any,
+    selected_action: str,
+    *,
+    with_icons: bool = False,
+) -> None:
     """Populate a ComboBox with grouped Capture Window controls, actions, presets, and custom tasks."""
     combo.clear()
 
@@ -64,7 +87,14 @@ def populate_capture_toolbar_action_combo(combo: ComboBox, settings: Any, select
         if hasattr(combo, "items") and combo.items:
             combo.items[-1].isEnabled = False
         for act_id, label in entries:
-            combo.addItem(label, userData=act_id)
+            if with_icons:
+                combo.addItem(
+                    label,
+                    icon=load_qta_icon(default_icon_for_toolbar_action(act_id)),
+                    userData=act_id,
+                )
+            else:
+                combo.addItem(label, userData=act_id)
 
     _add_group(
         "Built-in Controls",
@@ -177,7 +207,12 @@ class _CaptureToolbarDragHandle(QLabel):
 
 
 class _CaptureToolbarPreviewBar(QFrame):
-    """Live visual preview of the Capture Window floating toolbar rows."""
+    """Live visual preview of the Capture Window floating toolbar rows using real Fluent widgets."""
+
+    _TOGGLE_ACTIONS = frozenset({"live", "lens_toggle", "dict_mode", "click_through", "lock", "ocr_only"})
+    _TRANSPARENT_ICON_ACTIONS = frozenset(
+        {"drag", "lens_clear", "presets", "open_main", "copy", "close", "lang_swap", "ocr_picker", "engine_picker"}
+    )
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -186,8 +221,12 @@ class _CaptureToolbarPreviewBar(QFrame):
         self._outer = QVBoxLayout(self)
         self._outer.setContentsMargins(10, 8, 10, 8)
         self._outer.setSpacing(6)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         qconfig.themeChanged.connect(self._on_theme_changed)
         self.destroyed.connect(self._disconnect_theme)
+
+    def minimumSizeHint(self) -> QSize:  # type: ignore[override]
+        return QSize(0, super().minimumSizeHint().height())
 
     def _disconnect_theme(self, *_args: object) -> None:
         try:
@@ -215,17 +254,49 @@ class _CaptureToolbarPreviewBar(QFrame):
                 w.hide()
                 w.deleteLater()
 
+    @staticmethod
+    def _apply_preview_widget_colors(
+        widget: QWidget,
+        item: dict[str, Any],
+        *,
+        is_dark: bool,
+        accent_hex: str,
+        sep_color: str,
+        selector: str = "PushButton, TogglePushButton, ToolButton, ToggleToolButton, TransparentToolButton",
+        checked_default: bool = False,
+    ) -> tuple[bool, str]:
+        btn_color = str(item.get("button_color", "auto") or "auto")
+        icon_color = str(item.get("icon_color", "auto") or "auto")
+        text_color = str(item.get("text_color", "auto") or "auto")
+        has_custom = any(c != "auto" for c in (btn_color, icon_color, text_color))
+        bg_hex, icon_hex, txt_hex = resolve_snip_item_colors(
+            item,
+            is_dark=is_dark,
+            is_primary=checked_default,
+            accent_hex=accent_hex,
+        )
+        if has_custom:
+            bg_rule = f"background-color: {bg_hex}; " if bg_hex else ""
+            fg_rule = f"color: {txt_hex}; " if txt_hex else ""
+            qss = (
+                f"{selector} {{ "
+                f"{bg_rule}{fg_rule}"
+                f"border: 1px solid {sep_color}; border-radius: 6px; padding: 2px 8px; font-size: 11px; }}"
+            )
+            setCustomStyleSheet(widget, qss, qss)
+        return has_custom, icon_hex
+
     def update_preview(self, items: list[dict[str, Any]]) -> None:
-        """Render *items* grouped by row into the live preview strip."""
+        """Render *items* grouped by row into the live preview strip using real components."""
         self._last_items = [dict(it) for it in items]
         self._clear_preview()
 
         dark = isDarkTheme()
+        accent = themeColor().name()
         bar_bg = "rgba(24, 24, 28, 244)" if dark else "rgba(251, 251, 252, 246)"
         bar_border = "rgba(72, 74, 82, 220)" if dark else "rgba(204, 208, 216, 220)"
         sep_color = "rgba(72, 74, 82, 180)" if dark else "rgba(208, 212, 220, 210)"
-        pill_bg = "rgba(255, 255, 255, 14)" if dark else "rgba(0, 0, 0, 10)"
-        pill_fg = "#f0f0f2" if dark else "#1c1c1e"
+        switch_bg = "rgba(255, 255, 255, 10)" if dark else "rgba(0, 0, 0, 10)"
         muted_fg = "#a1a1aa" if dark else "#63636e"
 
         self.setStyleSheet(f"""
@@ -233,6 +304,10 @@ class _CaptureToolbarPreviewBar(QFrame):
                 background-color: {bar_bg};
                 border: 1px solid {bar_border};
                 border-radius: 9px;
+            }}
+            QFrame#CaptureToolbarLivePreview QFrame#CaptureModeSwitchPreview {{
+                background-color: {switch_bg};
+                border-radius: 7px;
             }}
         """)
 
@@ -262,13 +337,18 @@ class _CaptureToolbarPreviewBar(QFrame):
             rl = QHBoxLayout()
             rl.setContentsMargins(0, 0, 0, 0)
             rl.setSpacing(4)
+            has_flex = False
+
             for it in rows[row_num]:
                 action = str(it.get("action", ""))
                 icon_name = str(it.get("icon", "") or default_icon_for_toolbar_action(action))
                 label = str(it.get("label", "") or default_label_for_toolbar_action(action))
                 show_text = bool(it.get("show_text", False))
+                expand = bool(it.get("expand", False))
+                stretch = 1 if expand else 0
 
                 if action == "spacer":
+                    has_flex = True
                     rl.addStretch(1)
                     continue
                 if action == "separator":
@@ -277,46 +357,157 @@ class _CaptureToolbarPreviewBar(QFrame):
                     vsep.setStyleSheet(f"background-color: {sep_color}; border: none;")
                     rl.addWidget(vsep)
                     continue
-                if action == "mode_switch":
-                    if show_text:
-                        pill = QLabel("Lens  |  Capture", self)
-                        pill.setFixedHeight(24)
-                        pill.setStyleSheet(
-                            f"background-color: {pill_bg}; color: {pill_fg}; "
-                            f"border: 1px solid {sep_color}; border-radius: 6px; padding: 0 8px; font-size: 11px;"
-                        )
-                        rl.addWidget(pill)
-                    else:
-                        for ico in ("mdi6.google-lens", "mdi6.camera-outline"):
-                            b = ToolButton(load_qta_icon(ico), self)
-                            b.setFixedSize(24, 24)
-                            b.setIconSize(QSize(13, 13))
-                            b.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-                            rl.addWidget(b)
-                    continue
-                if action == "languages":
-                    lang_pill = QLabel("Source  v   <->   Target  v", self)
-                    lang_pill.setFixedHeight(24)
-                    lang_pill.setStyleSheet(
-                        f"background-color: {pill_bg}; color: {pill_fg}; "
-                        f"border: 1px solid {sep_color}; border-radius: 6px; padding: 0 8px; font-size: 11px;"
+
+                if expand:
+                    has_flex = True
+
+                if action in {"lang_source", "lang_target", "languages"}:
+                    is_src = action == "lang_source"
+                    cb = ComboBox(self)
+                    cb.setFixedHeight(26)
+                    cb.setIconSize(QSize(14, 14))
+                    cb.addItem(
+                        "[JA] Japanese" if is_src else "[EN] English",
+                        icon=language_flag_icon("ja" if is_src else "en"),
                     )
-                    rl.addWidget(lang_pill)
+                    cb.setCurrentIndex(0)
+                    if expand:
+                        cb.setMinimumWidth(90)
+                        cb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                    else:
+                        cb.setMinimumWidth(100)
+                        cb.setMaximumWidth(175)
+                        cb.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+                    cb.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                    cb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                    has_custom, _fg = self._apply_preview_widget_colors(
+                        cb,
+                        it,
+                        is_dark=dark,
+                        accent_hex=accent,
+                        sep_color=sep_color,
+                        selector="ComboBox",
+                    )
+                    if show_text and label:
+                        wrap = QWidget(self)
+                        wl = QHBoxLayout(wrap)
+                        wl.setContentsMargins(0, 0, 0, 0)
+                        wl.setSpacing(4)
+                        lbl_w = QLabel(label, wrap)
+                        _b, _i, txt_hex = resolve_snip_item_colors(
+                            it, is_dark=dark, is_primary=False, accent_hex=accent
+                        )
+                        lbl_w.setStyleSheet(
+                            f"color: {txt_hex if has_custom and txt_hex else muted_fg}; font-size: 11px; font-weight: 600;"
+                        )
+                        wl.addWidget(lbl_w)
+                        wl.addWidget(cb, stretch)
+                        wrap.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                        rl.addWidget(wrap, stretch)
+                    else:
+                        cb.setToolTip(label)
+                        rl.addWidget(cb, stretch)
                     continue
 
+                if action == "mode_switch":
+                    if show_text:
+                        switch = QFrame(self)
+                        switch.setObjectName("CaptureModeSwitchPreview")
+                        switch.setFixedHeight(30)
+                        sl = QHBoxLayout(switch)
+                        sl.setContentsMargins(2, 2, 2, 2)
+                        sl.setSpacing(2)
+                        btn_lens = TransparentTogglePushButton("Lens", switch)
+                        btn_lens.setIcon(load_primary_qta_icon("mdi6.google-lens"))
+                        btn_lens.setChecked(True)
+                        btn_lens.setFixedHeight(26)
+                        btn_lens.setIconSize(QSize(16, 16))
+                        btn_cap = TransparentTogglePushButton("Capture", switch)
+                        btn_cap.setIcon(load_qta_icon("mdi6.camera-outline"))
+                        btn_cap.setChecked(False)
+                        btn_cap.setFixedHeight(26)
+                        btn_cap.setIconSize(QSize(16, 16))
+                        sl.addWidget(btn_lens, 1 if expand else 0)
+                        sl.addWidget(btn_cap, 1 if expand else 0)
+                        switch.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                        self._apply_preview_widget_colors(
+                            switch,
+                            it,
+                            is_dark=dark,
+                            accent_hex=accent,
+                            sep_color=sep_color,
+                            selector="QFrame#CaptureModeSwitchPreview",
+                        )
+                        rl.addWidget(switch, stretch)
+                    else:
+                        for ico_name, checked in (("mdi6.google-lens", True), ("mdi6.camera-outline", False)):
+                            tb = ToggleToolButton(self)
+                            tb.setChecked(checked)
+                            tb.setIcon(load_primary_qta_icon(ico_name) if checked else load_qta_icon(ico_name))
+                            tb.setFixedSize(26, 26)
+                            tb.setIconSize(QSize(14, 14))
+                            tb.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                            tb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                            rl.addWidget(tb)
+                    continue
+
+                is_toggle = action in self._TOGGLE_ACTIONS
+                checked_default = action == "lens_toggle"
+                _bg_hex, fg_hex, _txt = resolve_snip_item_colors(
+                    it, is_dark=dark, is_primary=checked_default, accent_hex=accent
+                )
+                has_custom = any(
+                    str(it.get(k, "auto") or "auto") != "auto"
+                    for k in ("button_color", "icon_color", "text_color")
+                )
+                if has_custom:
+                    ico = load_colored_qta_icon(icon_name, fg_hex)
+                elif checked_default:
+                    ico = load_primary_qta_icon(icon_name)
+                else:
+                    ico = load_qta_icon(icon_name)
+
                 if show_text:
-                    btn: PushButton | ToolButton = PushButton(label, self)
-                    btn.setIcon(load_qta_icon(icon_name))
+                    if is_toggle:
+                        btn: QWidget = TogglePushButton(label, self)
+                        btn.setChecked(checked_default)  # type: ignore[attr-defined]
+                    else:
+                        btn = PushButton(label, self)
+                    btn.setIcon(ico)  # type: ignore[attr-defined]
                     btn.setFixedHeight(28)
                     btn.setIconSize(QSize(14, 14))
                 else:
-                    btn = ToolButton(load_qta_icon(icon_name), self)
-                    btn.setFixedSize(26, 26)
+                    if is_toggle:
+                        btn = ToggleToolButton(self)
+                        btn.setChecked(checked_default)  # type: ignore[attr-defined]
+                        btn.setIcon(ico)  # type: ignore[attr-defined]
+                    elif action in self._TRANSPARENT_ICON_ACTIONS:
+                        btn = TransparentToolButton(ico, self)
+                    else:
+                        btn = ToolButton(ico, self)
+                    if expand:
+                        btn.setFixedHeight(26)
+                        btn.setMinimumWidth(26)
+                        btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                    else:
+                        btn.setFixedSize(26, 26)
                     btn.setIconSize(QSize(14, 14))
+
+                self._apply_preview_widget_colors(
+                    btn,
+                    it,
+                    is_dark=dark,
+                    accent_hex=accent,
+                    sep_color=sep_color,
+                    checked_default=checked_default,
+                )
                 btn.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
                 btn.setToolTip(label)
-                rl.addWidget(btn)
-            rl.addStretch(1)
+                rl.addWidget(btn, stretch)
+
+            if not has_flex:
+                rl.addStretch(1)
             self._outer.addLayout(rl)
 
 
@@ -345,6 +536,28 @@ class CaptureToolbarEditorWidget(QWidget):
         sig = getattr(self.controller, "capture_presets_changed", None)
         if sig is not None:
             sig.connect(self.reload_from_settings)
+        qconfig.themeChanged.connect(self._on_editor_theme_changed)
+        self.destroyed.connect(self._disconnect_signals)
+
+    def _disconnect_signals(self, *_args: object) -> None:
+        sig = getattr(self.controller, "capture_presets_changed", None)
+        if sig is not None:
+            try:
+                sig.disconnect(self.reload_from_settings)
+            except (TypeError, RuntimeError):
+                pass
+        try:
+            qconfig.themeChanged.disconnect(self._on_editor_theme_changed)
+        except (TypeError, RuntimeError):
+            pass
+
+    def _on_editor_theme_changed(self, *_args: object) -> None:
+        for row in range(self.table.rowCount()):
+            if row not in self._table_row_to_item_idx:
+                continue
+            btn_colors = self.table.cellWidget(row, 8)
+            if isinstance(btn_colors, PushButton):
+                self._refresh_color_button(btn_colors)
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -352,7 +565,7 @@ class CaptureToolbarEditorWidget(QWidget):
         layout.setSpacing(10)
 
         hint = BodyLabel(
-            "Customize Capture Window toolbar buttons: drag the handle to reorder, toggle visibility, assign rows (1-7), rename labels/tooltips, pick icons, or add extra actions and Capture Presets.",
+            "Customize Capture Window toolbar items: drag the handle to reorder, toggle visibility, assign rows (1-7), toggle Expand, customize colors, or attach workflow overrides.",
             self,
         )
         hint.setWordWrap(True)
@@ -363,12 +576,24 @@ class CaptureToolbarEditorWidget(QWidget):
         toolbar.setSpacing(6)
 
         self.btn_add = PushButton("Add", self)
+        self.btn_add.setObjectName("capture_toolbar_add_button")
         self.btn_add.setIcon(load_qta_icon("mdi6.plus"))
         self.btn_add.clicked.connect(self._add_item)
 
         self.btn_remove = PushButton("Remove", self)
+        self.btn_remove.setObjectName("capture_toolbar_remove_button")
         self.btn_remove.setIcon(load_qta_icon("mdi6.delete-outline"))
         self.btn_remove.clicked.connect(self._remove_selected)
+
+        self.btn_edit_item = PushButton("Edit", self)
+        self.btn_edit_item.setObjectName("capture_toolbar_edit_button")
+        self.btn_edit_item.setIcon(load_qta_icon("mdi6.cog-outline"))
+        self.btn_edit_item.clicked.connect(self._edit_selected_item)
+
+        self.btn_duplicate = PushButton("Duplicate", self)
+        self.btn_duplicate.setObjectName("capture_toolbar_duplicate_button")
+        self.btn_duplicate.setIcon(load_qta_icon("mdi6.content-copy"))
+        self.btn_duplicate.clicked.connect(self._duplicate_selected)
 
         self.btn_up = ToolButton(load_qta_icon("mdi6.chevron-up"), self)
         self.btn_up.setToolTip("Move up")
@@ -378,13 +603,29 @@ class CaptureToolbarEditorWidget(QWidget):
         self.btn_down.setToolTip("Move down")
         self.btn_down.clicked.connect(lambda: self._move_selected(1))
 
+        self.btn_custom_actions = PushButton("Custom Tasks", self)
+        self.btn_custom_actions.setObjectName("capture_toolbar_custom_actions_button")
+        self.btn_custom_actions.setIcon(load_qta_icon("mdi6.star-plus-outline"))
+        self.btn_custom_actions.setToolTip(
+            "Create or edit reusable custom tasks for Hotkeys, Quick Menu, and Capture Toolbar"
+        )
+        self.btn_custom_actions.clicked.connect(self._open_custom_actions_manager)
+
         self.btn_reset = PushButton("Reset", self)
         self.btn_reset.setIcon(load_qta_icon("mdi6.refresh"))
         self.btn_reset.clicked.connect(self._reset_defaults)
 
-        for btn in (self.btn_add, self.btn_remove, self.btn_up, self.btn_down):
+        for btn in (
+            self.btn_add,
+            self.btn_remove,
+            self.btn_edit_item,
+            self.btn_duplicate,
+            self.btn_up,
+            self.btn_down,
+        ):
             toolbar.addWidget(btn)
         toolbar.addStretch(1)
+        toolbar.addWidget(self.btn_custom_actions)
         toolbar.addWidget(self.btn_reset)
         layout.addLayout(toolbar)
 
@@ -395,9 +636,9 @@ class CaptureToolbarEditorWidget(QWidget):
         self.table.setObjectName("capture_toolbar_editor_table")
         self.table.setBorderVisible(True)
         self.table.setBorderRadius(8)
-        self.table.setColumnCount(8)
+        self.table.setColumnCount(11)
         self.table.setHorizontalHeaderLabels(
-            ["", "On", "Icon", "Label / Tooltip", "Control / Action", "Row", "Text", ""]
+            ["", "On", "Icon", "Label / Tooltip", "Control / Action", "Row", "Text", "Expand", "Colors", "Workflow", ""]
         )
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(TableWidget.SelectionBehavior.SelectRows)
@@ -416,11 +657,15 @@ class CaptureToolbarEditorWidget(QWidget):
         header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(7, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.setColumnWidth(3, 170)
-        self.table.setColumnWidth(4, 220)
+        header.setSectionResizeMode(8, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(9, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(10, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setColumnWidth(3, 165)
+        self.table.setColumnWidth(4, 210)
         self.table.setMinimumHeight(340)
         self.table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.table.itemSelectionChanged.connect(self._sync_toolbar_buttons)
+        self.table.cellDoubleClicked.connect(self._on_table_cell_double_clicked)
         self.table.viewport().installEventFilter(self)
         layout.addWidget(self.table, 1)
 
@@ -444,9 +689,9 @@ class CaptureToolbarEditorWidget(QWidget):
         viewport_w = self.table.viewport().width()
         if viewport_w <= 0:
             return
-        fixed_cols = sum(self.table.columnWidth(c) for c in (0, 1, 2, 5, 6, 7))
-        min_label = 170
-        min_action = 220
+        fixed_cols = sum(self.table.columnWidth(c) for c in (0, 1, 2, 5, 6, 7, 8, 9, 10))
+        min_label = 165
+        min_action = 210
         remaining = viewport_w - fixed_cols
         if remaining <= min_label + min_action:
             self.table.setColumnWidth(3, min_label)
@@ -457,6 +702,11 @@ class CaptureToolbarEditorWidget(QWidget):
             action_extra = extra - label_extra
             self.table.setColumnWidth(3, min_label + label_extra)
             self.table.setColumnWidth(4, min_action + action_extra)
+
+    def _on_table_cell_double_clicked(self, table_row: int, _col: int) -> None:
+        item_idx = self._item_index_for_table_row(table_row)
+        if item_idx is not None:
+            self.edit_item_at(item_idx)
 
     def _item_index_for_table_row(self, table_row: int) -> int | None:
         return self._table_row_to_item_idx.get(table_row)
@@ -563,6 +813,8 @@ class CaptureToolbarEditorWidget(QWidget):
         item_idx = self._current_item_index()
         has_sel = item_idx is not None and 0 <= item_idx < len(self._items)
         self.btn_remove.setEnabled(has_sel and len(self._items) > 1)
+        self.btn_edit_item.setEnabled(has_sel)
+        self.btn_duplicate.setEnabled(has_sel)
         self.btn_up.setEnabled(has_sel and item_idx is not None and item_idx > 0)
         self.btn_down.setEnabled(has_sel and item_idx is not None and item_idx < len(self._items) - 1)
 
@@ -575,6 +827,7 @@ class CaptureToolbarEditorWidget(QWidget):
         self.table.setCellWidget(row, 0, handle)
 
         chk_wrap = QWidget(self.table)
+        chk_wrap.setProperty("itemId", str(entry.get("id", "") or ""))
         chk_l = QHBoxLayout(chk_wrap)
         chk_l.setContentsMargins(8, 0, 8, 0)
         chk_on = CheckBox(chk_wrap)
@@ -598,17 +851,29 @@ class CaptureToolbarEditorWidget(QWidget):
         icon_l.addWidget(icon_btn)
         self.table.setCellWidget(row, 2, icon_wrap)
 
-        ed_label = LineEdit(self.table)
-        ed_label.setMinimumWidth(110)
+        label_wrap = QWidget(self.table)
+        label_l = QHBoxLayout(label_wrap)
+        label_l.setContentsMargins(4, 2, 4, 2)
+        label_l.setSpacing(4)
+        ed_label = LineEdit(label_wrap)
+        ed_label.setMinimumWidth(100)
         ed_label.setText(str(entry.get("label", "")))
         ed_label.setCursorPosition(0)
         ed_label.setEnabled(action_supports_label(action))
         ed_label.editingFinished.connect(self._commit_if_auto)
-        self.table.setCellWidget(row, 3, ed_label)
+        btn_edit_inline = ToolButton(load_qta_icon("mdi6.pencil-outline"), label_wrap)
+        btn_edit_inline.setToolTip("Edit toolbar item, expand, colors, and workflow…")
+        btn_edit_inline.setFixedSize(28, 28)
+        btn_edit_inline.clicked.connect(
+            lambda _c=False, w=label_wrap: self._edit_item_by_widget(w)
+        )
+        label_l.addWidget(ed_label, 1)
+        label_l.addWidget(btn_edit_inline)
+        self.table.setCellWidget(row, 3, label_wrap)
 
         cb_act = ComboBox(self.table)
-        cb_act.setMinimumWidth(170)
-        populate_capture_toolbar_action_combo(cb_act, self.s, action)
+        cb_act.setMinimumWidth(160)
+        populate_capture_toolbar_action_combo(cb_act, self.s, action, with_icons=False)
         self.table.setCellWidget(row, 4, cb_act)
 
         cb_row = ComboBox(self.table)
@@ -622,15 +887,50 @@ class CaptureToolbarEditorWidget(QWidget):
         txt_l = QHBoxLayout(txt_wrap)
         txt_l.setContentsMargins(8, 0, 8, 0)
         chk_txt = CheckBox("Show", txt_wrap)
-        chk_txt.setChecked(bool(entry.get("show_text", action_supports_text(action))))
+        chk_txt.setChecked(bool(entry.get("show_text", default_show_text_for_toolbar_action(action))))
         chk_txt.setEnabled(action_supports_text(action))
         chk_txt.toggled.connect(lambda _v: self._commit_if_auto())
         txt_l.addWidget(chk_txt)
         self.table.setCellWidget(row, 6, txt_wrap)
 
+        exp_wrap = QWidget(self.table)
+        exp_l = QHBoxLayout(exp_wrap)
+        exp_l.setContentsMargins(8, 0, 8, 0)
+        chk_exp = CheckBox("Expand", exp_wrap)
+        chk_exp.setChecked(bool(entry.get("expand", False)) and action_supports_expand(action))
+        chk_exp.setEnabled(action_supports_expand(action))
+        chk_exp.setToolTip("Expand item to fill spare horizontal space in its row")
+        chk_exp.toggled.connect(lambda _v: self._commit_if_auto())
+        exp_l.addWidget(chk_exp)
+        self.table.setCellWidget(row, 7, exp_wrap)
+
+        btn_colors = PushButton(self.table)
+        btn_colors.setProperty("buttonColor", str(entry.get("button_color", "auto") or "auto"))
+        btn_colors.setProperty("iconColor", str(entry.get("icon_color", "auto") or "auto"))
+        btn_colors.setProperty("textColor", str(entry.get("text_color", "auto") or "auto"))
+        btn_colors.setEnabled(action_supports_colors(action))
+        self._refresh_color_button(btn_colors)
+        btn_colors.clicked.connect(
+            lambda _c=False, b=btn_colors, lbl=ed_label, act_c=cb_act, ib=icon_btn: self._edit_item_colors(
+                b, lbl, act_c, ib
+            )
+        )
+        self.table.setCellWidget(row, 8, btn_colors)
+
+        btn_wf = PushButton(
+            "Custom*" if entry.get("task_settings") else "Overrides…",
+            self.table,
+        )
+        btn_wf.setEnabled(action_supports_workflow(action))
+        btn_wf.setProperty("taskSettings", copy.deepcopy(entry.get("task_settings", {})))
+        btn_wf.clicked.connect(
+            lambda _c=False, b=btn_wf: self._edit_item_by_workflow_widget(b)
+        )
+        self.table.setCellWidget(row, 9, btn_wf)
+
         cb_act.currentIndexChanged.connect(
-            lambda _i, ib=icon_btn, lbl=ed_label, c=cb_act, t_chk=chk_txt: self._on_action_changed(
-                ib, lbl, c, t_chk
+            lambda _i, ib=icon_btn, lbl=ed_label, c=cb_act, t_chk=chk_txt, e_chk=chk_exp, c_btn=btn_colors, w_btn=btn_wf: self._on_action_changed(
+                ib, lbl, c, t_chk, e_chk, c_btn, w_btn
             )
         )
 
@@ -638,8 +938,57 @@ class CaptureToolbarEditorWidget(QWidget):
         remove_btn.setToolTip("Remove toolbar item")
         remove_btn.setEnabled(len(self._items) > 1)
         remove_btn.clicked.connect(lambda _checked=False, b=remove_btn: self._remove_row_by_widget(b))
-        self.table.setCellWidget(row, 7, remove_btn)
+        self.table.setCellWidget(row, 10, remove_btn)
         return row
+
+    def _refresh_color_button(self, btn: PushButton) -> None:
+        btn_color = str(btn.property("buttonColor") or "auto")
+        icon_color = str(btn.property("iconColor") or "auto")
+        text_color = str(btn.property("textColor") or "auto")
+        bg_hex, fg_hex, _txt = resolve_snip_item_colors(
+            {
+                "button_color": btn_color,
+                "icon_color": icon_color,
+                "text_color": text_color,
+            },
+            is_dark=isDarkTheme(),
+            is_primary=False,
+            accent_hex=themeColor().name(),
+        )
+        btn.setIcon(_make_color_swatch_icon(bg_hex, fg_hex))
+        if btn_color != "auto":
+            btn.setText(color_choice_label(btn_color, is_background=True))
+        elif icon_color != "auto" or text_color != "auto":
+            btn.setText("Custom")
+        else:
+            btn.setText("Auto")
+        btn.setToolTip(
+            f"Button: {btn_color} | Icon: {icon_color} | Text: {text_color} (click to customize)"
+        )
+
+    def _edit_item_colors(
+        self,
+        btn_colors: PushButton,
+        ed_label: LineEdit,
+        cb_act: ComboBox,
+        icon_btn: IconPickerToolButton,
+    ) -> None:
+        pseudo = {
+            "label": ed_label.text().strip() or str(cb_act.currentText()),
+            "action": str(cb_act.currentData() or "capture_translate"),
+            "icon": icon_btn.icon_name(),
+            "button_color": str(btn_colors.property("buttonColor") or "auto"),
+            "icon_color": str(btn_colors.property("iconColor") or "auto"),
+            "text_color": str(btn_colors.property("textColor") or "auto"),
+        }
+        dlg = SnipItemStyleDialog(pseudo, is_primary=False, parent=self)
+        if dlg.exec() == int(QDialog.DialogCode.Accepted):
+            b_col, i_col, t_col = dlg.result_colors()
+            btn_colors.setProperty("buttonColor", b_col)
+            btn_colors.setProperty("iconColor", i_col)
+            btn_colors.setProperty("textColor", t_col)
+            self._refresh_color_button(btn_colors)
+            self._commit_if_auto()
 
     def _on_action_changed(
         self,
@@ -647,6 +996,9 @@ class CaptureToolbarEditorWidget(QWidget):
         ed_label: LineEdit,
         cb_act: ComboBox,
         chk_txt: CheckBox,
+        chk_exp: CheckBox,
+        btn_colors: PushButton,
+        btn_wf: PushButton,
     ) -> None:
         action = str(cb_act.currentData() or "capture_translate")
         def_ico = default_icon_for_toolbar_action(action)
@@ -657,9 +1009,83 @@ class CaptureToolbarEditorWidget(QWidget):
         ed_label.setEnabled(action_supports_label(action))
         supports_text = action_supports_text(action)
         chk_txt.blockSignals(True)
-        chk_txt.setChecked(supports_text)
+        chk_txt.setChecked(default_show_text_for_toolbar_action(action))
         chk_txt.setEnabled(supports_text)
         chk_txt.blockSignals(False)
+        supports_exp = action_supports_expand(action)
+        chk_exp.blockSignals(True)
+        if not supports_exp:
+            chk_exp.setChecked(False)
+        chk_exp.setEnabled(supports_exp)
+        chk_exp.blockSignals(False)
+        btn_colors.setEnabled(action_supports_colors(action))
+        btn_wf.setEnabled(action_supports_workflow(action))
+        self._commit_if_auto()
+
+    def _edit_selected_item(self) -> None:
+        item_idx = self._current_item_index()
+        if item_idx is None and self._items:
+            item_idx = 0
+        if item_idx is not None:
+            self.edit_item_at(item_idx)
+
+    def _edit_item_by_widget(self, label_wrap: QWidget) -> None:
+        for table_row in range(self.table.rowCount()):
+            if self.table.cellWidget(table_row, 3) is label_wrap:
+                item_idx = self._item_index_for_table_row(table_row)
+                if item_idx is not None:
+                    self.edit_item_at(item_idx)
+                break
+
+    def _edit_item_by_workflow_widget(self, btn_wf: QWidget) -> None:
+        for table_row in range(self.table.rowCount()):
+            if self.table.cellWidget(table_row, 9) is btn_wf:
+                item_idx = self._item_index_for_table_row(table_row)
+                if item_idx is not None:
+                    self.edit_item_at(item_idx)
+                break
+
+    def edit_item_at(self, row: int) -> None:
+        """Open the unified item/expand/colors/workflow editor for item index *row*."""
+        self._items = self.collect_items()
+        if not (0 <= row < len(self._items)):
+            return
+        dlg = CaptureToolbarItemDialog(self.controller, self._items[row], is_new=False, parent=self)
+        if dlg.exec() == int(QDialog.DialogCode.Accepted):
+            updated = dlg.result_item()
+            self._items[row] = updated
+            new_idx = self._sort_items_by_row(track_item=updated)
+            self._populate_table(select_row=new_idx)
+            self._commit_if_auto()
+
+    def _duplicate_selected(self) -> None:
+        item_idx = self._current_item_index()
+        if item_idx is None:
+            return
+        self._items = self.collect_items()
+        if not (0 <= item_idx < len(self._items)):
+            return
+        label = str(self._items[item_idx].get("label") or self._items[item_idx].get("action") or "this item")
+        if not confirm_action(
+            self,
+            "Duplicate Toolbar Item?",
+            f"Create a copy of '{label}' in the Capture Window toolbar?",
+            yes_text="Duplicate",
+        ):
+            return
+        clone = copy.deepcopy(self._items[item_idx])
+        clone["id"] = f"cap_dup_{len(self._items)}_{clone.get('action', 'item')}"
+        if action_supports_label(str(clone.get("action", ""))):
+            clone["label"] = f"{clone['label']} (Copy)"
+        self._items.insert(item_idx + 1, clone)
+        self._populate_table(select_row=item_idx + 1)
+        self._commit_if_auto()
+
+    def _open_custom_actions_manager(self) -> None:
+        dlg = CustomActionsManagerDialog(self.controller, self)
+        dlg.exec()
+        self._items = self.collect_items()
+        self._populate_table(select_row=self._current_item_index() or 0)
         self._commit_if_auto()
 
     def _on_row_combo_changed(self, cb_row: ComboBox) -> None:
@@ -685,31 +1111,46 @@ class CaptureToolbarEditorWidget(QWidget):
                 continue
             chk_wrap = self.table.cellWidget(row, 1)
             icon_wrap = self.table.cellWidget(row, 2)
-            ed_label = self.table.cellWidget(row, 3)
+            label_wrap = self.table.cellWidget(row, 3)
             cb_act = self.table.cellWidget(row, 4)
             cb_row = self.table.cellWidget(row, 5)
             txt_wrap = self.table.cellWidget(row, 6)
+            exp_wrap = self.table.cellWidget(row, 7)
+            btn_colors = self.table.cellWidget(row, 8)
+            btn_wf = self.table.cellWidget(row, 9)
             icon_btn = icon_wrap.findChild(IconPickerToolButton) if icon_wrap else None
+            ed_label = label_wrap.findChild(LineEdit) if label_wrap else None
             if not (
                 chk_wrap
                 and icon_btn is not None
-                and isinstance(ed_label, LineEdit)
+                and ed_label is not None
                 and isinstance(cb_act, ComboBox)
                 and isinstance(cb_row, ComboBox)
                 and txt_wrap
+                and exp_wrap
+                and isinstance(btn_colors, PushButton)
+                and isinstance(btn_wf, PushButton)
             ):
                 continue
             chk_on = chk_wrap.findChild(CheckBox)
             chk_txt = txt_wrap.findChild(CheckBox)
+            chk_exp = exp_wrap.findChild(CheckBox)
             action = str(cb_act.currentData() or "capture_translate")
+            ts = btn_wf.property("taskSettings")
+            stored_id = str(chk_wrap.property("itemId") or "").strip() or f"cap_{row}_{action}"
             raw = {
-                "id": f"cap_{row}_{action}",
+                "id": stored_id,
                 "enabled": chk_on.isChecked() if chk_on is not None else True,
                 "icon": icon_btn.icon_name(),
                 "label": ed_label.text().strip(),
                 "action": action,
                 "row": normalize_capture_toolbar_row(cb_row.currentData()),
                 "show_text": chk_txt.isChecked() if chk_txt is not None else False,
+                "expand": chk_exp.isChecked() if chk_exp is not None else False,
+                "button_color": str(btn_colors.property("buttonColor") or "auto"),
+                "icon_color": str(btn_colors.property("iconColor") or "auto"),
+                "text_color": str(btn_colors.property("textColor") or "auto"),
+                "task_settings": ts if isinstance(ts, dict) else {},
             }
             norm = normalize_capture_toolbar_item(raw, settings=self.s)
             if norm is not None:
@@ -737,22 +1178,26 @@ class CaptureToolbarEditorWidget(QWidget):
     def _add_item(self) -> None:
         self._items = self.collect_items()
         existing_actions = {str(it.get("action", "")) for it in self._items}
-        chosen_action = "capture_translate"
-        for spec in (*CAPTURE_TOOLBAR_BUILTIN_SPECS, *CAPTURE_TOOLBAR_EXTRA_SPECS):
+        suggested_action = "capture_translate"
+        for spec in (*CAPTURE_TOOLBAR_EXTRA_SPECS, *CAPTURE_TOOLBAR_BUILTIN_SPECS):
             if spec[0] not in existing_actions:
-                chosen_action = spec[0]
+                suggested_action = spec[0]
                 break
-        new_entry = normalize_capture_toolbar_item(
-            {
-                "id": f"cap_add_{len(self._items)}_{chosen_action}",
-                "action": chosen_action,
-                "enabled": True,
-                "row": 1,
-            },
-            settings=self.s,
-        )
-        if new_entry is None:
+        template = {
+            "id": f"cap_add_{len(self._items)}_{suggested_action}",
+            "action": suggested_action,
+            "label": default_label_for_toolbar_action(suggested_action, self.s),
+            "icon": default_icon_for_toolbar_action(suggested_action),
+            "row": 1,
+            "show_text": default_show_text_for_toolbar_action(suggested_action),
+            "expand": False,
+            "enabled": True,
+        }
+        dlg = CaptureToolbarItemDialog(self.controller, template, is_new=True, parent=self)
+        if dlg.exec() != int(QDialog.DialogCode.Accepted):
             return
+        new_entry = dlg.result_item()
+        new_entry["id"] = f"cap_add_{len(self._items)}_{new_entry.get('action', 'item')}"
         self._items.append(new_entry)
         new_idx = self._sort_items_by_row(track_item=new_entry)
         self._populate_table(select_row=new_idx)
@@ -760,7 +1205,7 @@ class CaptureToolbarEditorWidget(QWidget):
 
     def _remove_row_by_widget(self, button: QWidget) -> None:
         for table_row in range(self.table.rowCount()):
-            if self.table.cellWidget(table_row, 7) is button:
+            if self.table.cellWidget(table_row, 10) is button:
                 item_idx = self._item_index_for_table_row(table_row)
                 if item_idx is not None:
                     self._remove_at_index(item_idx)

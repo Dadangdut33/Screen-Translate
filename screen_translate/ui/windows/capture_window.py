@@ -47,6 +47,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QMenu,
     QSizeGrip,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
     QWidgetAction,
@@ -57,6 +58,7 @@ from qfluentwidgets import (
     PushButton,
     RoundMenu,
     Slider,
+    TogglePushButton,
     ToggleToolButton,
     ToolButton,
     TransparentTogglePushButton,
@@ -69,15 +71,18 @@ from qfluentwidgets import (
 
 from screen_translate.config.capture_presets import (
     CapturePreset,
+    delete_capture_preset_cascade,
     load_capture_presets,
     new_preset_id,
     save_capture_presets,
 )
 from screen_translate.config.capture_toolbar import (
     CAPTURE_TOOLBAR_MAX_ROWS,
+    action_supports_colors,
     load_capture_toolbar_items,
 )
 from screen_translate.core.ocr_images import new_ocr_run_id
+from screen_translate.ui.hotkeys import resolve_snip_item_colors
 from screen_translate.ui.screen_capture import (
     capture_rect_image,
     compute_frame_signature,
@@ -262,6 +267,8 @@ class CaptureWindow(QWidget):
         self._lang_request_id = 0
         self._active_preset_id: str | None = None
         self._dynamic_toolbar_widgets: list[QWidget] = []
+        self._toolbar_text_clones: dict[str, QWidget] = {}
+        self._toolbar_has_flex: bool = False
         self._visible_toolbar_builtins: set[str] = set()
         self._toolbar_builtin_cfg: dict[str, dict[str, Any]] = {}
         StyleSheet.FLOATING_WINDOW.apply(self)
@@ -522,15 +529,9 @@ class CaptureWindow(QWidget):
         self._btn_close.setToolTip("Hide Capture Window")
         self._btn_close.clicked.connect(self.hide)
 
-        # Language group container so all 3 language controls move together cleanly
-        self._lang_group = QWidget(self._controls_bar)
-        lang_group_layout = QHBoxLayout(self._lang_group)
-        lang_group_layout.setContentsMargins(0, 0, 0, 0)
-        lang_group_layout.setSpacing(5)
-
-        self.cb_source = SuggestionComboBox(self._lang_group)
+        self.cb_source = SuggestionComboBox(self._controls_bar)
         self.cb_source.setMinimumWidth(90)
-        self.cb_source.setMaximumWidth(155)
+        self.cb_source.setMaximumWidth(168)
         self.cb_source.setFixedHeight(26)
         self.cb_source.setMaxVisibleItems(10)
         self.cb_source.setPlaceholderText("Source")
@@ -538,25 +539,21 @@ class CaptureWindow(QWidget):
         self.cb_source.currentIndexChanged.connect(self._on_source_lang_changed)
         self.cb_source.committed.connect(self._on_source_lang_changed)
 
-        self._btn_swap = TransparentToolButton(self._lang_group)
+        self._btn_swap = TransparentToolButton(self._controls_bar)
         self._btn_swap.setFixedSize(26, 26)
         self._btn_swap.setIconSize(QSize(14, 14))
         self._btn_swap.setToolTip("Swap source and target languages")
         self._btn_swap.clicked.connect(self._swap_languages)
 
-        self.cb_target = SuggestionComboBox(self._lang_group)
+        self.cb_target = SuggestionComboBox(self._controls_bar)
         self.cb_target.setMinimumWidth(90)
-        self.cb_target.setMaximumWidth(155)
+        self.cb_target.setMaximumWidth(168)
         self.cb_target.setFixedHeight(26)
         self.cb_target.setMaxVisibleItems(10)
         self.cb_target.setPlaceholderText("Target")
         self.cb_target.setToolTip("Target language (type to search)")
         self.cb_target.currentIndexChanged.connect(self._on_target_lang_changed)
         self.cb_target.committed.connect(self._on_target_lang_changed)
-
-        lang_group_layout.addWidget(self.cb_source, 1)
-        lang_group_layout.addWidget(self._btn_swap)
-        lang_group_layout.addWidget(self.cb_target, 1)
 
         # Compact icon-button dropdown pickers for OCR & Translation engines (keeps bar narrow)
         self._btn_ocr_picker = TransparentToolButton(self._controls_bar)
@@ -1326,6 +1323,67 @@ class CaptureWindow(QWidget):
             return bool(cfg.get("show_text", default))
         return default
 
+    def _toolbar_expand(self, action: str, default: bool = False) -> bool:
+        cfg = self._toolbar_builtin_cfg.get(action)
+        if cfg is not None:
+            return bool(cfg.get("expand", default))
+        return default
+
+    def _toolbar_task_settings(self, action: str) -> dict[str, Any] | None:
+        cfg = self._toolbar_builtin_cfg.get(action)
+        if cfg is not None:
+            ts = cfg.get("task_settings")
+            if isinstance(ts, dict) and ts:
+                return ts
+        return None
+
+    @staticmethod
+    def _has_custom_toolbar_colors(cfg: dict[str, Any] | None) -> bool:
+        if not isinstance(cfg, dict):
+            return False
+        return any(
+            str(cfg.get(k, "auto") or "auto") != "auto"
+            for k in ("button_color", "icon_color", "text_color")
+        )
+
+    def _apply_toolbar_widget_style(
+        self,
+        widget: QWidget,
+        cfg: dict[str, Any] | None,
+        icon_name: str,
+        *,
+        is_checked: bool = False,
+        selector: str = "PushButton, TogglePushButton, ToolButton, ToggleToolButton, TransparentToolButton",
+        preserve_qss_when_auto: bool = False,
+    ) -> None:
+        if cfg is None or not action_supports_colors(str(cfg.get("action", ""))):
+            if not preserve_qss_when_auto:
+                setCustomStyleSheet(widget, "", "")
+            return
+        if not self._has_custom_toolbar_colors(cfg):
+            if not preserve_qss_when_auto:
+                setCustomStyleSheet(widget, "", "")
+            return
+        dark = isDarkTheme()
+        accent = themeColor().name()
+        bg_hex, icon_hex, text_hex = resolve_snip_item_colors(
+            cfg,
+            is_dark=dark,
+            is_primary=is_checked,
+            accent_hex=accent,
+        )
+        if icon_name and hasattr(widget, "setIcon"):
+            widget.setIcon(load_colored_qta_icon(icon_name, icon_hex))  # type: ignore[attr-defined]
+        sep_color = "rgba(72, 74, 82, 180)" if dark else "rgba(208, 212, 220, 210)"
+        bg_rule = f"background-color: {bg_hex}; " if bg_hex else ""
+        fg_rule = f"color: {text_hex}; " if text_hex else ""
+        qss = (
+            f"{selector} {{ "
+            f"{bg_rule}{fg_rule}"
+            f"border: 1px solid {sep_color}; border-radius: 6px; padding: 2px 8px; }}"
+        )
+        setCustomStyleSheet(widget, qss, qss)
+
     def _clear_controls_outer(self) -> None:
         dynamic_set = set(self._dynamic_toolbar_widgets)
         while self._controls_outer.count():
@@ -1343,6 +1401,8 @@ class CaptureWindow(QWidget):
                         w.hide()
                         if w in dynamic_set:
                             w.deleteLater()
+                        elif w in {self.cb_source, self.cb_target}:
+                            w.setParent(self._controls_bar)
                 sub_layout.deleteLater()
                 continue
             w = item.widget()
@@ -1351,22 +1411,76 @@ class CaptureWindow(QWidget):
                 if w in dynamic_set:
                     w.deleteLater()
         self._dynamic_toolbar_widgets.clear()
+        self._toolbar_text_clones.clear()
 
-    def _trigger_custom_toolbar_action(self, action: str) -> None:
+    def _trigger_custom_toolbar_action(
+        self,
+        action: str,
+        task_settings: dict[str, Any] | None = None,
+    ) -> None:
+        tctx = task_settings if isinstance(task_settings, dict) and task_settings else None
         if action == "capture_translate":
-            self.trigger_capture(lens=False, after_action="translate")
+            self.trigger_capture(lens=False, after_action="translate", task_context=tctx)
         elif action == "capture_lens":
-            self.trigger_capture(lens=True, after_action="lens")
+            self.trigger_capture(lens=True, after_action="lens", task_context=tctx)
         elif action == "capture_ocr_only":
-            self.trigger_capture(lens=False, after_action="ocr_only")
+            self.trigger_capture(lens=False, after_action="ocr_only", task_context=tctx)
         elif action == "snip":
-            self.controller.start_snip_capture()
+            self.controller.start_snip_capture(task_context=tctx)
+        elif action == "switch_preset":
+            self.show_presets_menu(at_cursor=False)
         elif action == "cycle_preset":
             self.cycle_next_preset()
         elif action == "open_settings":
             self._open_manage_presets()
         else:
-            self.controller.execute_task_binding({"action": action, "enabled": True})
+            self.controller.execute_task_binding(
+                {"action": action, "enabled": True, "task_settings": tctx or {}}
+            )
+
+    def _make_builtin_text_clone(
+        self,
+        action: str,
+        canonical_btn: PushButton | ToolButton | ToggleToolButton | TransparentToolButton,
+        item: dict[str, Any],
+        *,
+        is_toggle: bool = False,
+        default_icon: str = "mdi6.play-outline",
+        default_label: str = "",
+    ) -> QWidget:
+        label = str(item.get("label", "") or default_label or action).strip()
+        icon_name = str(item.get("icon", "") or default_icon).strip()
+        checked = bool(canonical_btn.isChecked()) if is_toggle else False
+        if is_toggle:
+            clone: PushButton | TogglePushButton = TogglePushButton(label, self._controls_bar)
+            clone.setChecked(checked)
+            clone.setIcon(load_primary_qta_icon(icon_name) if checked else load_qta_icon(icon_name))
+            clone.toggled.connect(canonical_btn.setChecked)
+
+            def _sync_from_canonical(val: bool, c: TogglePushButton = clone, ico: str = icon_name, cfg: dict[str, Any] = item) -> None:
+                c.blockSignals(True)
+                c.setChecked(val)
+                if self._has_custom_toolbar_colors(cfg):
+                    self._apply_toolbar_widget_style(c, cfg, ico, is_checked=val)
+                else:
+                    c.setIcon(load_primary_qta_icon(ico) if val else load_qta_icon(ico))
+                c.blockSignals(False)
+
+            canonical_btn.toggled.connect(_sync_from_canonical)
+        else:
+            clone = PushButton(label, self._controls_bar)
+            clone.setIcon(load_qta_icon(icon_name))
+            clone.clicked.connect(canonical_btn.click)
+
+        clone.setFixedHeight(28)
+        clone.setIconSize(QSize(14, 14))
+        clone.setToolTip(canonical_btn.toolTip() or label)
+        clone.setEnabled(canonical_btn.isEnabled())
+        clone.setProperty("toolbarItem", item)
+        self._apply_toolbar_widget_style(clone, item, icon_name, is_checked=checked)
+        self._dynamic_toolbar_widgets.append(clone)
+        self._toolbar_text_clones[action] = clone
+        return clone
 
     def reload_toolbar_layout(self) -> None:
         """Rebuild the Capture Window toolbar rows cleanly from persisted toolbar settings."""
@@ -1375,6 +1489,7 @@ class CaptureWindow(QWidget):
         self._clear_controls_outer()
         self._visible_toolbar_builtins.clear()
         self._toolbar_builtin_cfg.clear()
+        self._toolbar_has_flex = False
 
         items = load_capture_toolbar_items(self.controller.settings)
         rows: dict[int, list[dict[str, Any]]] = {r: [] for r in range(1, CAPTURE_TOOLBAR_MAX_ROWS + 1)}
@@ -1399,12 +1514,15 @@ class CaptureWindow(QWidget):
             row_layout = QHBoxLayout()
             row_layout.setContentsMargins(0, 0, 0, 0)
             row_layout.setSpacing(5)
+            row_has_flex = False
 
             for item in rows[row_num]:
                 action = str(item.get("action", "")).strip()
                 if not action:
                     continue
                 if action == "spacer":
+                    row_has_flex = True
+                    self._toolbar_has_flex = True
                     row_layout.addStretch(1)
                     continue
                 if action == "separator":
@@ -1418,37 +1536,70 @@ class CaptureWindow(QWidget):
                 if action in placed_builtins:
                     continue
 
+                expand = bool(item.get("expand", False))
+                stretch = 1 if expand else 0
+                if expand:
+                    row_has_flex = True
+                    self._toolbar_has_flex = True
+
+                show_text = bool(item.get("show_text", False))
+
                 if action == "drag":
                     placed_builtins.add(action)
                     self._visible_toolbar_builtins.add(action)
                     self._toolbar_builtin_cfg[action] = item
                     self._btn_drag.setToolTip(self._toolbar_label("drag", "Drag to move the capture window"))
-                    row_layout.addWidget(self._btn_drag)
+                    if show_text:
+                        clone = self._make_builtin_text_clone(
+                            action,
+                            self._btn_drag,
+                            item,
+                            default_icon="mdi6.drag",
+                            default_label="Drag",
+                        )
+                        clone.setCursor(Qt.CursorShape.OpenHandCursor)
+                        clone.mousePressEvent = self._drag_press  # type: ignore[method-assign]
+                        clone.mouseMoveEvent = self._drag_move  # type: ignore[method-assign]
+                        clone.mouseReleaseEvent = self._drag_release  # type: ignore[method-assign]
+                        row_layout.addWidget(clone, stretch)
+                    else:
+                        row_layout.addWidget(self._btn_drag, stretch)
                 elif action == "mode_switch":
                     placed_builtins.add(action)
                     self._visible_toolbar_builtins.add(action)
                     self._toolbar_builtin_cfg[action] = item
-                    row_layout.addWidget(self._mode_switch)
-                    row_layout.addWidget(self._btn_mode_lens_icon)
-                    row_layout.addWidget(self._btn_mode_capture_icon)
+                    row_layout.addWidget(self._mode_switch, stretch)
+                    row_layout.addWidget(self._btn_mode_lens_icon, stretch)
+                    row_layout.addWidget(self._btn_mode_capture_icon, stretch)
                 elif action == "capture_trigger":
                     placed_builtins.add(action)
                     self._visible_toolbar_builtins.add(action)
                     self._toolbar_builtin_cfg[action] = item
-                    row_layout.addWidget(self._btn_capture_trigger)
-                    row_layout.addWidget(self._btn_capture_trigger_icon)
+                    row_layout.addWidget(self._btn_capture_trigger, stretch)
+                    row_layout.addWidget(self._btn_capture_trigger_icon, stretch)
                 elif action == "set_region":
                     placed_builtins.add(action)
                     self._visible_toolbar_builtins.add(action)
                     self._toolbar_builtin_cfg[action] = item
                     self._btn_set_region.setText(self._toolbar_label("set_region", "Region"))
-                    row_layout.addWidget(self._btn_set_region)
-                    row_layout.addWidget(self._btn_set_region_icon)
+                    row_layout.addWidget(self._btn_set_region, stretch)
+                    row_layout.addWidget(self._btn_set_region_icon, stretch)
                 elif action == "lens_toggle":
                     placed_builtins.add(action)
                     self._visible_toolbar_builtins.add(action)
                     self._toolbar_builtin_cfg[action] = item
-                    row_layout.addWidget(self._btn_lens_toggle)
+                    if show_text:
+                        clone = self._make_builtin_text_clone(
+                            action,
+                            self._btn_lens_toggle,
+                            item,
+                            is_toggle=True,
+                            default_icon="mdi6.toggle-switch-outline",
+                            default_label="Switch View",
+                        )
+                        row_layout.addWidget(clone, stretch)
+                    else:
+                        row_layout.addWidget(self._btn_lens_toggle, stretch)
                 elif action == "lens_clear":
                     placed_builtins.add(action)
                     self._visible_toolbar_builtins.add(action)
@@ -1458,17 +1609,48 @@ class CaptureWindow(QWidget):
                             "lens_clear", "Clear Lens overlay and return to transparent capture box (Esc)"
                         )
                     )
-                    row_layout.addWidget(self._btn_lens_clear)
+                    if show_text:
+                        clone = self._make_builtin_text_clone(
+                            action,
+                            self._btn_lens_clear,
+                            item,
+                            default_icon="mdi6.eraser",
+                            default_label="Clear Lens",
+                        )
+                        row_layout.addWidget(clone, stretch)
+                    else:
+                        row_layout.addWidget(self._btn_lens_clear, stretch)
                 elif action == "live":
                     placed_builtins.add(action)
                     self._visible_toolbar_builtins.add(action)
                     self._toolbar_builtin_cfg[action] = item
-                    row_layout.addWidget(self._btn_live)
+                    if show_text:
+                        clone = self._make_builtin_text_clone(
+                            action,
+                            self._btn_live,
+                            item,
+                            is_toggle=True,
+                            default_icon="mdi6.radar",
+                            default_label="Live",
+                        )
+                        row_layout.addWidget(clone, stretch)
+                    else:
+                        row_layout.addWidget(self._btn_live, stretch)
                 elif action == "presets":
                     placed_builtins.add(action)
                     self._visible_toolbar_builtins.add(action)
                     self._toolbar_builtin_cfg[action] = item
-                    row_layout.addWidget(self._btn_presets)
+                    if show_text:
+                        clone = self._make_builtin_text_clone(
+                            action,
+                            self._btn_presets,
+                            item,
+                            default_icon="mdi6.bookmark-multiple-outline",
+                            default_label="Presets",
+                        )
+                        row_layout.addWidget(clone, stretch)
+                    else:
+                        row_layout.addWidget(self._btn_presets, stretch)
                 elif action == "dict_mode":
                     placed_builtins.add(action)
                     self._visible_toolbar_builtins.add(action)
@@ -1478,75 +1660,215 @@ class CaptureWindow(QWidget):
                             "dict_mode", "Dictionary hover mode (click words in Lens overlay for definitions)"
                         )
                     )
-                    row_layout.addWidget(self._btn_dict_mode)
+                    if show_text:
+                        clone = self._make_builtin_text_clone(
+                            action,
+                            self._btn_dict_mode,
+                            item,
+                            is_toggle=True,
+                            default_icon="mdi6.book-open-variant",
+                            default_label="Dictionary",
+                        )
+                        row_layout.addWidget(clone, stretch)
+                    else:
+                        row_layout.addWidget(self._btn_dict_mode, stretch)
                 elif action == "click_through":
                     placed_builtins.add(action)
                     self._visible_toolbar_builtins.add(action)
                     self._toolbar_builtin_cfg[action] = item
-                    row_layout.addWidget(self._btn_click_through)
+                    if show_text:
+                        clone = self._make_builtin_text_clone(
+                            action,
+                            self._btn_click_through,
+                            item,
+                            is_toggle=True,
+                            default_icon="mdi6.cursor-default-click-outline",
+                            default_label="Click-Through",
+                        )
+                        row_layout.addWidget(clone, stretch)
+                    else:
+                        row_layout.addWidget(self._btn_click_through, stretch)
                 elif action == "lock":
                     placed_builtins.add(action)
                     self._visible_toolbar_builtins.add(action)
                     self._toolbar_builtin_cfg[action] = item
-                    row_layout.addWidget(self._btn_lock)
+                    if show_text:
+                        clone = self._make_builtin_text_clone(
+                            action,
+                            self._btn_lock,
+                            item,
+                            is_toggle=True,
+                            default_icon="mdi6.lock-open-variant-outline",
+                            default_label="Lock",
+                        )
+                        row_layout.addWidget(clone, stretch)
+                    else:
+                        row_layout.addWidget(self._btn_lock, stretch)
                 elif action == "open_main":
                     placed_builtins.add(action)
                     self._visible_toolbar_builtins.add(action)
                     self._toolbar_builtin_cfg[action] = item
                     self._btn_open_main.setToolTip(self._toolbar_label("open_main", "Open Main Window"))
-                    row_layout.addWidget(self._btn_open_main)
+                    if show_text:
+                        clone = self._make_builtin_text_clone(
+                            action,
+                            self._btn_open_main,
+                            item,
+                            default_icon="mdi6.open-in-new",
+                            default_label="Main Window",
+                        )
+                        row_layout.addWidget(clone, stretch)
+                    else:
+                        row_layout.addWidget(self._btn_open_main, stretch)
                 elif action == "copy":
                     placed_builtins.add(action)
                     self._visible_toolbar_builtins.add(action)
                     self._toolbar_builtin_cfg[action] = item
                     self._btn_lens_copy.setToolTip(self._toolbar_label("copy", "Copy translated text"))
-                    row_layout.addWidget(self._btn_lens_copy)
+                    if show_text:
+                        clone = self._make_builtin_text_clone(
+                            action,
+                            self._btn_lens_copy,
+                            item,
+                            default_icon="mdi6.content-copy",
+                            default_label="Copy",
+                        )
+                        row_layout.addWidget(clone, stretch)
+                    else:
+                        row_layout.addWidget(self._btn_lens_copy, stretch)
                 elif action == "close":
                     placed_builtins.add(action)
                     self._visible_toolbar_builtins.add(action)
                     self._toolbar_builtin_cfg[action] = item
                     self._btn_close.setToolTip(self._toolbar_label("close", "Hide Capture Window"))
-                    row_layout.addWidget(self._btn_close)
-                elif action == "languages":
+                    if show_text:
+                        clone = self._make_builtin_text_clone(
+                            action,
+                            self._btn_close,
+                            item,
+                            default_icon="mdi6.close",
+                            default_label="Hide",
+                        )
+                        row_layout.addWidget(clone, stretch)
+                    else:
+                        row_layout.addWidget(self._btn_close, stretch)
+                elif action in {"lang_source", "lang_target"}:
                     placed_builtins.add(action)
                     self._visible_toolbar_builtins.add(action)
                     self._toolbar_builtin_cfg[action] = item
-                    row_layout.addWidget(self._lang_group, 1)
+                    cb = self.cb_source if action == "lang_source" else self.cb_target
+                    if expand:
+                        cb.setMaximumWidth(16777215)
+                        cb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                    else:
+                        cb.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+                    if show_text:
+                        lbl_text = self._toolbar_label(
+                            action, "Source" if action == "lang_source" else "Target"
+                        )
+                        wrap = QWidget(self._controls_bar)
+                        wl = QHBoxLayout(wrap)
+                        wl.setContentsMargins(0, 0, 0, 0)
+                        wl.setSpacing(4)
+                        lbl_w = QLabel(lbl_text, wrap)
+                        lbl_fg = "#d4d4d8" if isDarkTheme() else "#3f3f46"
+                        lbl_w.setStyleSheet(f"color: {lbl_fg}; font-size: 11px; font-weight: 600;")
+                        wl.addWidget(lbl_w)
+                        wl.addWidget(cb, stretch)
+                        self._dynamic_toolbar_widgets.append(wrap)
+                        self._toolbar_text_clones[action] = wrap
+                        row_layout.addWidget(wrap, stretch)
+                    else:
+                        row_layout.addWidget(cb, stretch)
+                elif action == "lang_swap":
+                    placed_builtins.add(action)
+                    self._visible_toolbar_builtins.add(action)
+                    self._toolbar_builtin_cfg[action] = item
+                    self._btn_swap.setToolTip(self._toolbar_label("lang_swap", "Swap source and target languages"))
+                    if show_text:
+                        clone = self._make_builtin_text_clone(
+                            action,
+                            self._btn_swap,
+                            item,
+                            default_icon="mdi6.swap-horizontal",
+                            default_label="Swap",
+                        )
+                        row_layout.addWidget(clone, stretch)
+                    else:
+                        row_layout.addWidget(self._btn_swap, stretch)
                 elif action == "ocr_picker":
                     placed_builtins.add(action)
                     self._visible_toolbar_builtins.add(action)
                     self._toolbar_builtin_cfg[action] = item
-                    row_layout.addWidget(self._btn_ocr_picker)
+                    if show_text:
+                        clone = self._make_builtin_text_clone(
+                            action,
+                            self._btn_ocr_picker,
+                            item,
+                            default_icon="mdi6.text-recognition",
+                            default_label="OCR",
+                        )
+                        row_layout.addWidget(clone, stretch)
+                    else:
+                        row_layout.addWidget(self._btn_ocr_picker, stretch)
                 elif action == "engine_picker":
                     placed_builtins.add(action)
                     self._visible_toolbar_builtins.add(action)
                     self._toolbar_builtin_cfg[action] = item
-                    row_layout.addWidget(self._btn_engine_picker)
+                    if show_text:
+                        clone = self._make_builtin_text_clone(
+                            action,
+                            self._btn_engine_picker,
+                            item,
+                            default_icon="mdi6.translate",
+                            default_label="Engine",
+                        )
+                        row_layout.addWidget(clone, stretch)
+                    else:
+                        row_layout.addWidget(self._btn_engine_picker, stretch)
                 elif action == "ocr_only":
                     placed_builtins.add(action)
                     self._visible_toolbar_builtins.add(action)
                     self._toolbar_builtin_cfg[action] = item
-                    row_layout.addWidget(self.chk_no_translation)
+                    if show_text:
+                        clone = self._make_builtin_text_clone(
+                            action,
+                            self.chk_no_translation,
+                            item,
+                            is_toggle=True,
+                            default_icon="mdi6.translate-off",
+                            default_label="OCR Only",
+                        )
+                        row_layout.addWidget(clone, stretch)
+                    else:
+                        row_layout.addWidget(self.chk_no_translation, stretch)
                 else:
                     label = str(item.get("label", "") or action).strip()
                     icon_name = str(item.get("icon", "") or "mdi6.play-outline").strip()
-                    show_text = bool(item.get("show_text", False))
+                    ts_ov = item.get("task_settings") if isinstance(item.get("task_settings"), dict) else None
                     if show_text:
                         extra_btn: PushButton | ToolButton = PushButton(label, self._controls_bar)
                         extra_btn.setFixedHeight(28)
                     else:
                         extra_btn = ToolButton(self._controls_bar)
-                        extra_btn.setFixedSize(28, 28)
+                        if expand:
+                            extra_btn.setFixedHeight(28)
+                            extra_btn.setMinimumWidth(28)
+                        else:
+                            extra_btn.setFixedSize(28, 28)
                         extra_btn.setIconSize(QSize(15, 15))
                     extra_btn.setIcon(load_qta_icon(icon_name))
                     extra_btn.setToolTip(label)
                     extra_btn.setProperty("toolbarItem", item)
+                    self._apply_toolbar_widget_style(extra_btn, item, icon_name)
                     extra_btn.clicked.connect(
-                        lambda _c=False, act_id=action: self._trigger_custom_toolbar_action(act_id)
+                        lambda _c=False, act_id=action, ov=ts_ov: self._trigger_custom_toolbar_action(act_id, ov)
                     )
                     self._dynamic_toolbar_widgets.append(extra_btn)
-                    row_layout.addWidget(extra_btn)
+                    row_layout.addWidget(extra_btn, stretch)
 
+            if not row_has_flex:
+                row_layout.addStretch(1)
             self._controls_outer.addLayout(row_layout)
 
         self._refresh_button_icons()
@@ -1579,7 +1901,7 @@ class CaptureWindow(QWidget):
         self._btn_lens_toggle.blockSignals(False)
 
     def _refresh_button_icons(self) -> None:
-        """Keep primary and standard toolbar icons high-contrast for the active theme."""
+        """Keep primary and standard toolbar icons and custom colors high-contrast for the active theme."""
         self._sync_live_buttons()
         self._btn_drag.setIcon(load_qta_icon(self._toolbar_icon_name("drag", "mdi6.drag")))
         reg_ico = load_qta_icon(self._toolbar_icon_name("set_region", "mdi6.selection-drag"))
@@ -1596,18 +1918,78 @@ class CaptureWindow(QWidget):
         self._btn_open_main.setIcon(load_qta_icon(self._toolbar_icon_name("open_main", "mdi6.open-in-new")))
         self._btn_lens_copy.setIcon(load_qta_icon(self._toolbar_icon_name("copy", "mdi6.content-copy")))
         self._btn_close.setIcon(load_qta_icon(self._toolbar_icon_name("close", "mdi6.close")))
-        self._btn_swap.setIcon(load_qta_icon("mdi6.swap-horizontal"))
+        self._btn_swap.setIcon(load_qta_icon(self._toolbar_icon_name("lang_swap", "mdi6.swap-horizontal")))
         live_icon_name = self._toolbar_icon_name("live", "mdi6.radar")
-        self._btn_live.setIcon(
-            load_primary_qta_icon(live_icon_name)
-            if self._live_monitoring
-            else load_qta_icon(live_icon_name)
+        if not self._live_monitoring:
+            self._btn_live.setIcon(
+                load_primary_qta_icon(live_icon_name)
+                if self._live_armed
+                else load_qta_icon(live_icon_name)
+            )
+        self._refresh_presets_button()
+
+        builtin_targets: list[tuple[str, QWidget, str, bool]] = [
+            ("drag", self._btn_drag, self._toolbar_icon_name("drag", "mdi6.drag"), False),
+            ("set_region", self._btn_set_region, self._toolbar_icon_name("set_region", "mdi6.selection-drag"), False),
+            ("set_region", self._btn_set_region_icon, self._toolbar_icon_name("set_region", "mdi6.selection-drag"), False),
+            ("lens_toggle", self._btn_lens_toggle, self._toolbar_icon_name("lens_toggle", "mdi6.toggle-switch-outline"), self._lens_showing_translated),
+            ("lens_clear", self._btn_lens_clear, self._toolbar_icon_name("lens_clear", "mdi6.eraser"), False),
+            ("presets", self._btn_presets, self._toolbar_icon_name("presets", "mdi6.bookmark-multiple-outline"), False),
+            ("dict_mode", self._btn_dict_mode, self._toolbar_icon_name("dict_mode", "mdi6.book-open-page-variant-outline"), self._btn_dict_mode.isChecked()),
+            ("click_through", self._btn_click_through, self._toolbar_icon_name("click_through", "mdi6.cursor-default-click-outline"), self.is_click_through()),
+            ("lock", self._btn_lock, self._toolbar_icon_name("lock", "mdi6.lock-open-variant-outline"), self.is_locked()),
+            ("open_main", self._btn_open_main, self._toolbar_icon_name("open_main", "mdi6.open-in-new"), False),
+            ("copy", self._btn_lens_copy, self._toolbar_icon_name("copy", "mdi6.content-copy"), False),
+            ("close", self._btn_close, self._toolbar_icon_name("close", "mdi6.close"), False),
+            ("lang_swap", self._btn_swap, self._toolbar_icon_name("lang_swap", "mdi6.swap-horizontal"), False),
+            ("ocr_picker", self._btn_ocr_picker, self._toolbar_icon_name("ocr_picker", "mdi6.text-recognition"), False),
+            ("engine_picker", self._btn_engine_picker, self._toolbar_icon_name("engine_picker", "mdi6.translate"), False),
+            ("ocr_only", self.chk_no_translation, self._toolbar_icon_name("ocr_only", "mdi6.translate-off"), self.chk_no_translation.isChecked()),
+        ]
+        for action, target_w, ico_name, checked_flag in builtin_targets:
+            self._apply_toolbar_widget_style(
+                target_w,
+                self._toolbar_builtin_cfg.get(action),
+                ico_name,
+                is_checked=checked_flag,
+            )
+        if not self._live_monitoring:
+            self._apply_toolbar_widget_style(
+                self._btn_live,
+                self._toolbar_builtin_cfg.get("live"),
+                live_icon_name,
+                is_checked=self._live_armed,
+                preserve_qss_when_auto=True,
+            )
+        self._apply_toolbar_widget_style(
+            self.cb_source,
+            self._toolbar_builtin_cfg.get("lang_source"),
+            "",
+            selector="ComboBox, EditableComboBox",
+        )
+        self._apply_toolbar_widget_style(
+            self.cb_target,
+            self._toolbar_builtin_cfg.get("lang_target"),
+            "",
+            selector="ComboBox, EditableComboBox",
+        )
+        self._apply_toolbar_widget_style(
+            self._mode_switch,
+            self._toolbar_builtin_cfg.get("mode_switch"),
+            "",
+            selector="QFrame#CaptureModeSwitch",
         )
         for widget in self._dynamic_toolbar_widgets:
             meta = widget.property("toolbarItem")
-            if isinstance(meta, dict) and isinstance(widget, (PushButton, ToolButton)):
-                widget.setIcon(load_qta_icon(str(meta.get("icon", "mdi6.play-outline"))))
-        self._refresh_presets_button()
+            if isinstance(meta, dict):
+                ico_name = str(meta.get("icon", "mdi6.play-outline"))
+                if isinstance(widget, (PushButton, ToolButton, TogglePushButton)):
+                    checked_flag = widget.isChecked() if isinstance(widget, TogglePushButton) else False
+                    if self._has_custom_toolbar_colors(meta):
+                        self._apply_toolbar_widget_style(widget, meta, ico_name, is_checked=checked_flag)
+                    else:
+                        widget.setIcon(load_primary_qta_icon(ico_name) if checked_flag else load_qta_icon(ico_name))
+                        setCustomStyleSheet(widget, "", "")
 
     def _refresh_presets_button(self) -> None:
         """Update toolbar preset icon and tooltip based on active preset state."""
@@ -1634,20 +2016,43 @@ class CaptureWindow(QWidget):
         """Swap between full text+icon buttons and centered icon ToolButtons based on width."""
         compact = self.width() < 520
         vis = self._visible_toolbar_builtins
+        clones = self._toolbar_text_clones
 
-        self._btn_drag.setVisible("drag" in vis)
-        self._btn_live.setVisible("live" in vis)
-        self._btn_presets.setVisible("presets" in vis)
-        self._btn_dict_mode.setVisible("dict_mode" in vis)
-        self._btn_click_through.setVisible("click_through" in vis)
-        self._btn_lock.setVisible("lock" in vis)
-        self._btn_open_main.setVisible("open_main" in vis)
-        self._btn_lens_copy.setVisible("copy" in vis)
-        self._btn_close.setVisible("close" in vis)
-        self._lang_group.setVisible("languages" in vis)
-        self._btn_ocr_picker.setVisible("ocr_picker" in vis)
-        self._btn_engine_picker.setVisible("engine_picker" in vis)
-        self.chk_no_translation.setVisible("ocr_only" in vis)
+        def _sync_std(action: str, widget: QWidget, *, extra_visible: bool = True) -> None:
+            on = extra_visible and (action in vis)
+            if action in clones:
+                widget.hide()
+                clones[action].setVisible(on)
+            else:
+                widget.setVisible(on)
+                if not isinstance(widget, SuggestionComboBox):
+                    if self._toolbar_expand(action, False):
+                        widget.setMinimumWidth(28)
+                        widget.setMaximumWidth(16777215)
+                    else:
+                        sz = 26 if widget is self._btn_swap else 28
+                        widget.setFixedSize(sz, sz)
+
+        _sync_std("drag", self._btn_drag)
+        _sync_std("live", self._btn_live)
+        _sync_std("presets", self._btn_presets)
+        _sync_std("dict_mode", self._btn_dict_mode)
+        _sync_std("click_through", self._btn_click_through)
+        _sync_std("lock", self._btn_lock)
+        _sync_std("open_main", self._btn_open_main)
+        _sync_std("copy", self._btn_lens_copy)
+        _sync_std("close", self._btn_close)
+        _sync_std("lang_swap", self._btn_swap)
+        _sync_std("ocr_picker", self._btn_ocr_picker)
+        _sync_std("engine_picker", self._btn_engine_picker)
+        _sync_std("ocr_only", self.chk_no_translation)
+
+        if "lang_source" in clones:
+            clones["lang_source"].setVisible("lang_source" in vis)
+        self.cb_source.setVisible("lang_source" in vis)
+        if "lang_target" in clones:
+            clones["lang_target"].setVisible("lang_target" in vis)
+        self.cb_target.setVisible("lang_target" in vis)
 
         show_mode_switch = "mode_switch" in vis
         use_full_switch = show_mode_switch and not compact and self._toolbar_show_text("mode_switch", True)
@@ -1687,21 +2092,25 @@ class CaptureWindow(QWidget):
 
         self._refresh_lens_toggle_button()
 
-        for cb in (self.cb_source, self.cb_target):
+        for action, cb in (("lang_source", self.cb_source), ("lang_target", self.cb_target)):
             cb.set_compact_mode(compact)
-            if compact:
+            if self._toolbar_expand(action, False):
+                cb.setMinimumWidth(80 if compact else 90)
+                cb.setMaximumWidth(16777215)
+            elif compact:
                 cb.setMinimumWidth(80)
                 cb.setMaximumWidth(106)
             else:
                 cb.setMinimumWidth(90)
-                cb.setMaximumWidth(155)
+                cb.setMaximumWidth(168)
 
     def _position_controls_bar(self) -> None:
         """Position the external floating controls bar above (or below) CaptureWindow."""
         if self._is_wayland:
             return
         self._controls_bar.adjustSize()
-        bar_w = max(self._controls_bar.sizeHint().width(), min(self.width(), 520))
+        hint_w = self._controls_bar.sizeHint().width()
+        bar_w = max(hint_w, min(self.width(), 520)) if self._toolbar_has_flex else hint_w
         bar_h = self._controls_bar.sizeHint().height()
         self._controls_bar.resize(bar_w, bar_h)
 
@@ -1735,10 +2144,25 @@ class CaptureWindow(QWidget):
             self._btn_drag.setCursor(
                 Qt.CursorShape.ForbiddenCursor if locked else Qt.CursorShape.OpenHandCursor
             )
+            if "drag" in self._toolbar_text_clones:
+                clone_drag = self._toolbar_text_clones["drag"]
+                clone_drag.setEnabled(not locked)
+                clone_drag.setCursor(
+                    Qt.CursorShape.ForbiddenCursor if locked else Qt.CursorShape.OpenHandCursor
+                )
         has_lens = self.has_lens_result()
         vis = self._visible_toolbar_builtins
-        self._btn_lens_toggle.setVisible(has_lens and "lens_toggle" in vis)
-        self._btn_lens_clear.setVisible(has_lens and "lens_clear" in vis)
+        clones = self._toolbar_text_clones
+        if "lens_toggle" in clones:
+            self._btn_lens_toggle.hide()
+            clones["lens_toggle"].setVisible(has_lens and "lens_toggle" in vis)
+        else:
+            self._btn_lens_toggle.setVisible(has_lens and "lens_toggle" in vis)
+        if "lens_clear" in clones:
+            self._btn_lens_clear.hide()
+            clones["lens_clear"].setVisible(has_lens and "lens_clear" in vis)
+        else:
+            self._btn_lens_clear.setVisible(has_lens and "lens_clear" in vis)
         self._update_compact_buttons()
         if isDarkTheme():
             bar_bg = "rgba(20, 20, 22, 244)"
@@ -2319,6 +2743,10 @@ class CaptureWindow(QWidget):
         ]
 
     def _show_presets_menu(self) -> None:
+        self.show_presets_menu(at_cursor=False)
+
+    def show_presets_menu(self, *, at_cursor: bool = False) -> None:
+        """Open the Capture Presets RoundMenu either under the toolbar button or at cursor."""
         menu = RoundMenu(parent=self._controls_bar)
         menu.setMaxVisibleItems(12)
         presets = load_capture_presets(self.controller.settings)
@@ -2361,7 +2789,11 @@ class CaptureWindow(QWidget):
 
         self._menu_open = True
         menu.closedSignal.connect(self._on_picker_menu_closed)
-        menu.exec(self._btn_presets.mapToGlobal(QPoint(0, self._btn_presets.height())))
+        anchor = self._toolbar_text_clones.get("presets", self._btn_presets)
+        if not at_cursor and anchor.isVisible():
+            menu.exec(anchor.mapToGlobal(QPoint(0, anchor.height())))
+        else:
+            menu.exec(QCursor.pos())
 
     def _populate_presets_menu(self, menu: QMenu) -> None:
         presets = load_capture_presets(self.controller.settings)
@@ -2532,12 +2964,19 @@ class CaptureWindow(QWidget):
         self.rename_capture_preset(preset)
 
     def delete_capture_preset(self, preset: CapturePreset, *, parent: QWidget | None = None) -> bool:
-        """Delete an existing Capture Preset after Fluent confirmation."""
+        """Delete an existing Capture Preset and cascade-clean linked bindings/items."""
         if confirm_delete_preset(self._dialog_host(parent), preset.name):
             settings = self.controller.settings
-            save_capture_presets(settings, [p for p in load_capture_presets(settings) if p.id != preset.id])
+            summary = delete_capture_preset_cascade(settings, preset.id)
             if self._active_preset_id == preset.id:
                 self._active_preset_id = None
+            mgr = getattr(self.controller, "hotkey_manager", None)
+            if summary.get("hotkeys") and mgr is not None and hasattr(mgr, "reload_from_settings"):
+                mgr.reload_from_settings()
+            if summary.get("toolbar_items"):
+                sig_tb = getattr(self.controller, "capture_toolbar_changed", None)
+                if sig_tb is not None:
+                    sig_tb.emit()
             self.notify_presets_changed()
             return True
         return False
@@ -2545,7 +2984,7 @@ class CaptureWindow(QWidget):
     def _delete_capture_preset(self, preset: CapturePreset) -> None:
         self.delete_capture_preset(preset)
 
-    def cycle_next_preset(self) -> bool:
+    def cycle_next_preset(self, *, trigger_capture: bool | None = None) -> bool:
         """Advance cyclically to the next saved Capture Preset and apply it."""
         presets = load_capture_presets(self.controller.settings)
         if not presets:
@@ -2557,7 +2996,7 @@ class CaptureWindow(QWidget):
                 if p.id == cur_id:
                     next_idx = (idx + 1) % len(presets)
                     break
-        return self.apply_capture_preset(presets[next_idx])
+        return self.apply_capture_preset(presets[next_idx], trigger_capture=trigger_capture)
 
     def apply_capture_preset(
         self,
@@ -3255,6 +3694,14 @@ class CaptureWindow(QWidget):
             self._btn_capture_trigger.adjustSize()
             self._btn_capture_trigger_icon.setIcon(action_ico)
             self._btn_capture_trigger_icon.setToolTip(action_tip)
+            if not self._live_monitoring:
+                trig_cfg = self._toolbar_builtin_cfg.get("capture_trigger")
+                ico_str = self._toolbar_icon_name(
+                    "capture_trigger",
+                    "mdi6.google-lens" if is_lens else "mdi6.camera-outline",
+                )
+                self._apply_toolbar_widget_style(self._btn_capture_trigger, trig_cfg, ico_str)
+                self._apply_toolbar_widget_style(self._btn_capture_trigger_icon, trig_cfg, ico_str)
 
         is_live_checked = self._live_armed or self._live_monitoring
         if self._live_monitoring:
@@ -3284,13 +3731,14 @@ class CaptureWindow(QWidget):
         return self._live_armed
 
     def _on_capture_trigger_clicked(self) -> None:
+        tctx = self._toolbar_task_settings("capture_trigger")
         if self._live_monitoring:
             self.set_live_monitoring(False)
         elif self._live_armed:
             self.set_live_monitoring(True)
-            self.trigger_capture()
+            self.trigger_capture(task_context=tctx)
         else:
-            self.trigger_capture()
+            self.trigger_capture(task_context=tctx)
 
     def _on_live_button_toggled(self, checked: bool) -> None:
         if checked:

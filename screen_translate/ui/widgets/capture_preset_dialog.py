@@ -287,7 +287,10 @@ def confirm_delete_preset(parent: QWidget | None, preset_name: str) -> bool:
     root.setSpacing(12)
 
     root.addWidget(StrongBodyLabel("Delete capture preset?", dlg))
-    body = BodyLabel(f'Delete "{preset_name}"? Hotkey bindings using it will stop working.', dlg)
+    body = BodyLabel(
+        f'Delete "{preset_name}"? Linked hotkeys, toolbar shortcuts, and preset steps will also be removed.',
+        dlg,
+    )
     body.setWordWrap(True)
     root.addWidget(body)
 

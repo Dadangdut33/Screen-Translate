@@ -36,6 +36,31 @@ from qfluentwidgets import (
     themeColor,
 )
 
+from screen_translate.config.capture_toolbar import (
+    CAPTURE_TOOLBAR_MAX_ROWS,
+    default_icon_for_toolbar_action,
+    default_label_for_toolbar_action,
+    normalize_capture_toolbar_item,
+    normalize_capture_toolbar_row,
+)
+from screen_translate.config.capture_toolbar import (
+    action_supports_colors as toolbar_action_supports_colors,
+)
+from screen_translate.config.capture_toolbar import (
+    action_supports_expand as toolbar_action_supports_expand,
+)
+from screen_translate.config.capture_toolbar import (
+    action_supports_icon as toolbar_action_supports_icon,
+)
+from screen_translate.config.capture_toolbar import (
+    action_supports_label as toolbar_action_supports_label,
+)
+from screen_translate.config.capture_toolbar import (
+    action_supports_text as toolbar_action_supports_text,
+)
+from screen_translate.config.capture_toolbar import (
+    action_supports_workflow as toolbar_action_supports_workflow,
+)
 from screen_translate.core.ocr.catalog import OCR_ENGINES
 from screen_translate.core.sound import (
     BUILTIN_SOUND_MAP,
@@ -85,7 +110,7 @@ def _make_tri_combo(value: str, parent: QWidget | None = None) -> ComboBox:
 
 
 class HotkeyTaskDialog(QDialog):
-    """Task workflow editor for a hotkey or quick-menu item."""
+    """Task workflow editor for a hotkey, quick-menu item, or Capture Toolbar item."""
 
     def __init__(
         self,
@@ -93,26 +118,37 @@ class HotkeyTaskDialog(QDialog):
         binding: dict[str, Any],
         *,
         for_menu_item: bool = False,
+        for_capture_toolbar: bool = False,
         is_new: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.controller = controller
         self._for_menu_item = for_menu_item
+        self._for_capture_toolbar = for_capture_toolbar
+        self._is_item_mode = for_menu_item or for_capture_toolbar
         self._is_new = is_new
         self._is_primary_menu_item = bool(binding.get("_is_primary", False))
         self._binding = copy.deepcopy(binding)
-        action = str(self._binding.get("action", "grab_result" if for_menu_item else "snip"))
+        default_act = "capture_translate" if for_capture_toolbar else ("grab_result" if for_menu_item else "snip")
+        action = str(self._binding.get("action", default_act))
         self._task_settings = (
-            normalize_task_settings(self._binding.get("task_settings"), "snip")
-            if for_menu_item
+            normalize_task_settings(
+                self._binding.get("task_settings"),
+                "capture" if for_capture_toolbar else "snip",
+            )
+            if self._is_item_mode
             else binding_task_settings(self._binding)
         )
 
         title_target = str(
             self._binding.get("description") or self._binding.get("label") or action
         )
-        if for_menu_item:
+        if for_capture_toolbar:
+            self.setWindowTitle(
+                "Add Capture Toolbar Item" if is_new else f"Capture Toolbar Item — {title_target}"
+            )
+        elif for_menu_item:
             self.setWindowTitle(
                 "Add Quick Menu Item" if is_new else f"Quick Menu Item — {title_target}"
             )
@@ -120,7 +156,7 @@ class HotkeyTaskDialog(QDialog):
             self.setWindowTitle(
                 "Add Hotkey Task" if is_new else f"Task settings for {title_target}"
             )
-        self.resize(740, 540)
+        self.resize(740, 560)
         StyleSheet.AUXILIARY_WINDOW.apply(self)
 
         self._cb_action: ComboBox | None = None
@@ -129,6 +165,7 @@ class HotkeyTaskDialog(QDialog):
         self._ed_desc: LineEdit | None = None
         self._ed_menu_label: LineEdit | None = None
         self._chk_show_text: CheckBox | None = None
+        self._chk_expand: CheckBox | None = None
         self._ed_shortcut: LineEdit | None = None
         self._ed_ipc: LineEdit | None = None
         self._btn_copy_ipc: PushButton | None = None
@@ -162,7 +199,7 @@ class HotkeyTaskDialog(QDialog):
         self._stack = QStackedWidget(self)
 
         self._build_task_page()
-        if self._for_menu_item:
+        if self._is_item_mode:
             self._build_colors_page()
         self._build_visibility_page()
         self._build_language_page()
@@ -201,7 +238,7 @@ class HotkeyTaskDialog(QDialog):
         vl.addWidget(SubtitleLabel("Task & After-Capture Workflow", page))
 
         action = str(self._binding.get("action", "snip"))
-        if not self._for_menu_item:
+        if not self._is_item_mode:
             form = QFormLayout()
             form.setSpacing(10)
 
@@ -265,44 +302,94 @@ class HotkeyTaskDialog(QDialog):
             form.addRow("Delay (ms):", self._sp_delay)
             vl.addLayout(form)
         else:
-            menu_action = str(self._binding.get("action", "grab_result"))
-            form = QFormLayout()
-            form.setSpacing(10)
+            if self._for_capture_toolbar:
+                from .capture_toolbar import populate_capture_toolbar_action_combo
 
-            self._cb_menu_action = ComboBox(page)
-            populate_grouped_snip_action_combo(
-                self._cb_menu_action, self.controller.settings, menu_action, with_icons=True
-            )
-            self._cb_menu_action.currentIndexChanged.connect(self._on_menu_action_changed)
+                menu_action = str(self._binding.get("action", "capture_translate"))
+                form = QFormLayout()
+                form.setSpacing(10)
 
-            self._ed_menu_label = LineEdit(page)
-            self._ed_menu_label.setPlaceholderText("Button label (defaults to action name)")
-            self._ed_menu_label.setText(str(self._binding.get("label", "")))
-            self._ed_menu_label.textChanged.connect(self._refresh_color_preview)
+                self._cb_menu_action = ComboBox(page)
+                populate_capture_toolbar_action_combo(
+                    self._cb_menu_action,
+                    self.controller.settings,
+                    menu_action,
+                    with_icons=True,
+                )
+                self._cb_menu_action.currentIndexChanged.connect(self._on_menu_action_changed)
 
-            default_ico = default_icon_for_action(menu_action)
-            self._btn_icon = IconPickerButton(
-                str(self._binding.get("icon", "") or default_ico),
-                default_icon=default_ico,
-                parent=page,
-            )
-            self._btn_icon.icon_changed.connect(self._on_icon_picked)
+                self._ed_menu_label = LineEdit(page)
+                self._ed_menu_label.setPlaceholderText("Button label / tooltip (defaults to action name)")
+                self._ed_menu_label.setText(str(self._binding.get("label", "")))
+                self._ed_menu_label.textChanged.connect(self._refresh_color_preview)
 
-            self._chk_show_text = CheckBox("Show text label next to icon", page)
-            self._chk_show_text.setChecked(bool(self._binding.get("show_text", True)))
+                default_ico = default_icon_for_toolbar_action(menu_action)
+                self._btn_icon = IconPickerButton(
+                    str(self._binding.get("icon", "") or default_ico),
+                    default_icon=default_ico,
+                    parent=page,
+                )
+                self._btn_icon.icon_changed.connect(self._on_icon_picked)
 
-            self._cb_menu_row = ComboBox(page)
-            for r_num in range(1, SNIP_MENU_MAX_ROWS + 1):
-                self._cb_menu_row.addItem(f"Row {r_num}", userData=r_num)
-            row_val = normalize_snip_menu_row(self._binding.get("row", 1))
-            self._cb_menu_row.setCurrentIndex(max(0, self._cb_menu_row.findData(row_val)))
+                self._chk_show_text = CheckBox("Show text label next to icon", page)
+                self._chk_show_text.setChecked(bool(self._binding.get("show_text", True)))
+                self._chk_show_text.toggled.connect(self._refresh_color_preview)
 
-            form.addRow("Action:", self._cb_menu_action)
-            form.addRow("Label:", self._ed_menu_label)
-            form.addRow("Icon:", self._btn_icon)
-            form.addRow("Row:", self._cb_menu_row)
-            form.addRow("", self._chk_show_text)
-            vl.addLayout(form)
+                self._chk_expand = CheckBox("Expand to fill spare horizontal space", page)
+                self._chk_expand.setChecked(bool(self._binding.get("expand", False)))
+
+                self._cb_menu_row = ComboBox(page)
+                for r_num in range(1, CAPTURE_TOOLBAR_MAX_ROWS + 1):
+                    self._cb_menu_row.addItem(f"Row {r_num}", userData=r_num)
+                row_val = normalize_capture_toolbar_row(self._binding.get("row", 1))
+                self._cb_menu_row.setCurrentIndex(max(0, self._cb_menu_row.findData(row_val)))
+
+                form.addRow("Control / Action:", self._cb_menu_action)
+                form.addRow("Label / Tooltip:", self._ed_menu_label)
+                form.addRow("Icon:", self._btn_icon)
+                form.addRow("Row:", self._cb_menu_row)
+                form.addRow("", self._chk_show_text)
+                form.addRow("", self._chk_expand)
+                vl.addLayout(form)
+            else:
+                menu_action = str(self._binding.get("action", "grab_result"))
+                form = QFormLayout()
+                form.setSpacing(10)
+
+                self._cb_menu_action = ComboBox(page)
+                populate_grouped_snip_action_combo(
+                    self._cb_menu_action, self.controller.settings, menu_action, with_icons=True
+                )
+                self._cb_menu_action.currentIndexChanged.connect(self._on_menu_action_changed)
+
+                self._ed_menu_label = LineEdit(page)
+                self._ed_menu_label.setPlaceholderText("Button label (defaults to action name)")
+                self._ed_menu_label.setText(str(self._binding.get("label", "")))
+                self._ed_menu_label.textChanged.connect(self._refresh_color_preview)
+
+                default_ico = default_icon_for_action(menu_action)
+                self._btn_icon = IconPickerButton(
+                    str(self._binding.get("icon", "") or default_ico),
+                    default_icon=default_ico,
+                    parent=page,
+                )
+                self._btn_icon.icon_changed.connect(self._on_icon_picked)
+
+                self._chk_show_text = CheckBox("Show text label next to icon", page)
+                self._chk_show_text.setChecked(bool(self._binding.get("show_text", True)))
+
+                self._cb_menu_row = ComboBox(page)
+                for r_num in range(1, SNIP_MENU_MAX_ROWS + 1):
+                    self._cb_menu_row.addItem(f"Row {r_num}", userData=r_num)
+                row_val = normalize_snip_menu_row(self._binding.get("row", 1))
+                self._cb_menu_row.setCurrentIndex(max(0, self._cb_menu_row.findData(row_val)))
+
+                form.addRow("Action:", self._cb_menu_action)
+                form.addRow("Label:", self._ed_menu_label)
+                form.addRow("Icon:", self._btn_icon)
+                form.addRow("Row:", self._cb_menu_row)
+                form.addRow("", self._chk_show_text)
+                vl.addLayout(form)
 
         self._chk_override_after = CheckBox("Override after-capture tasks", page)
         self._chk_override_after.setChecked(
@@ -316,7 +403,7 @@ class HotkeyTaskDialog(QDialog):
         after_form.setContentsMargins(16, 4, 0, 4)
         after_form.setSpacing(8)
 
-        if not self._for_menu_item:
+        if not self._is_item_mode:
             self._chk_quick_menu = CheckBox(
                 "Show quick task menu after capture", self._after_box
             )
@@ -365,7 +452,7 @@ class HotkeyTaskDialog(QDialog):
 
         vl.addWidget(self._after_box)
         vl.addStretch(1)
-        self._add_page("Item" if self._for_menu_item else "Task", "mdi6.cog-outline", page)
+        self._add_page("Item" if self._is_item_mode else "Task", "mdi6.cog-outline", page)
 
     def _build_colors_page(self) -> None:
         page = QWidget(self)
@@ -473,15 +560,24 @@ class HotkeyTaskDialog(QDialog):
             if self._cb_menu_action is not None
             else str(self._binding.get("action", "translate"))
         )
+        default_fallback = (
+            default_label_for_toolbar_action(action, self.controller.settings)
+            if self._for_capture_toolbar
+            else dict(SNIP_MENU_ACTIONS).get(action, action)
+        )
         label = (
             self._ed_menu_label.text().strip()
             if self._ed_menu_label is not None
             else str(self._binding.get("label", ""))
-        ) or dict(SNIP_MENU_ACTIONS).get(action, action)
+        ) or default_fallback
         icon_name = (
             self._btn_icon.icon_name()
             if self._btn_icon is not None
-            else default_icon_for_action(action)
+            else (
+                default_icon_for_toolbar_action(action)
+                if self._for_capture_toolbar
+                else default_icon_for_action(action)
+            )
         )
         is_primary = self._is_primary_menu_item and self._button_color in {"auto", "primary"}
         bg_hex, icon_hex, text_hex = resolve_snip_item_colors(
@@ -513,12 +609,18 @@ class HotkeyTaskDialog(QDialog):
     def _on_menu_action_changed(self) -> None:
         if self._cb_menu_action is None:
             return
-        action = str(self._cb_menu_action.currentData() or "translate")
+        action = str(self._cb_menu_action.currentData() or ("capture_translate" if self._for_capture_toolbar else "translate"))
         if self._btn_icon is not None:
-            default_ico = default_icon_for_action(action)
+            default_ico = (
+                default_icon_for_toolbar_action(action)
+                if self._for_capture_toolbar
+                else default_icon_for_action(action)
+            )
             self._btn_icon.set_default_icon(default_ico)
             if not self._custom_icon_chosen:
                 self._btn_icon.set_icon_name(default_ico)
+        if self._for_capture_toolbar and self._ed_menu_label is not None and self._is_new:
+            self._ed_menu_label.setText(default_label_for_toolbar_action(action, self.controller.settings))
         self._sync_override_states()
         self._refresh_color_preview()
 
@@ -861,13 +963,32 @@ class HotkeyTaskDialog(QDialog):
 
     def _sync_override_states(self) -> None:
         menu_action = (
-            str(self._cb_menu_action.currentData() or "translate")
+            str(self._cb_menu_action.currentData() or ("capture_translate" if self._for_capture_toolbar else "translate"))
             if self._cb_menu_action is not None
             else ""
         )
-        supports_workflow = not (
-            self._for_menu_item and menu_action in ({"reselect", "cancel"} | SNIP_MENU_CONTROL_IDS)
-        )
+        if self._for_capture_toolbar:
+            if self._ed_menu_label is not None:
+                self._ed_menu_label.setEnabled(toolbar_action_supports_label(menu_action))
+            if self._btn_icon is not None:
+                self._btn_icon.setEnabled(toolbar_action_supports_icon(menu_action))
+            if self._chk_show_text is not None:
+                self._chk_show_text.setEnabled(toolbar_action_supports_text(menu_action))
+                if not toolbar_action_supports_text(menu_action):
+                    self._chk_show_text.setChecked(False)
+            if self._chk_expand is not None:
+                self._chk_expand.setEnabled(toolbar_action_supports_expand(menu_action))
+                if not toolbar_action_supports_expand(menu_action):
+                    self._chk_expand.setChecked(False)
+            supports_colors = toolbar_action_supports_colors(menu_action)
+            for combo in (self._cb_btn_color, self._cb_icon_color, self._cb_text_color):
+                if combo is not None:
+                    combo.setEnabled(supports_colors)
+            supports_workflow = toolbar_action_supports_workflow(menu_action)
+        else:
+            supports_workflow = not (
+                self._for_menu_item and menu_action in ({"reselect", "cancel"} | SNIP_MENU_CONTROL_IDS)
+            )
         self._chk_override_after.setEnabled(supports_workflow)
         after_on = supports_workflow and self._chk_override_after.isChecked()
         self._after_box.setEnabled(after_on)
@@ -894,7 +1015,7 @@ class HotkeyTaskDialog(QDialog):
             return
         action = (
             "snip"
-            if self._for_menu_item or self._cb_action is None
+            if self._is_item_mode or self._cb_action is None
             else str(self._cb_action.currentData() or "snip")
         )
         defaults = default_task_settings(action)
@@ -929,14 +1050,16 @@ class HotkeyTaskDialog(QDialog):
         self._cb_trans_engine.setCurrentIndex(0)
         self._cb_source.setCurrentIndex(0)
         self._cb_target.setCurrentIndex(0)
-        if not self._for_menu_item and self._ed_desc is not None and self._btn_icon is not None:
+        if not self._is_item_mode and self._ed_desc is not None and self._btn_icon is not None:
             self._ed_desc.clear()
             if self._ed_ipc is not None:
                 self._ed_ipc.clear()
             self._btn_icon.set_icon_name(default_icon_for_action(action))
-        elif self._for_menu_item:
+        elif self._is_item_mode:
             if self._cb_menu_row is not None:
                 self._cb_menu_row.setCurrentIndex(0)
+            if self._chk_expand is not None:
+                self._chk_expand.setChecked(False)
             self._button_color = "auto"
             self._icon_color = "auto"
             self._text_color = "auto"
@@ -948,8 +1071,8 @@ class HotkeyTaskDialog(QDialog):
 
     def result_task_settings(self) -> dict[str, Any]:
         action = (
-            "snip"
-            if self._for_menu_item or self._cb_action is None
+            ("capture" if self._for_capture_toolbar else "snip")
+            if self._is_item_mode or self._cb_action is None
             else str(self._cb_action.currentData() or "snip")
         )
         return normalize_task_settings(
@@ -1055,6 +1178,81 @@ class HotkeyTaskDialog(QDialog):
             "task_settings": self.result_task_settings(),
         }
         return normalize_snip_menu_item(raw) or raw
+
+    def result_capture_toolbar_item(self) -> dict[str, Any]:
+        action = (
+            str(self._cb_menu_action.currentData() or "capture_translate")
+            if self._cb_menu_action is not None
+            else str(self._binding.get("action", "capture_translate"))
+        )
+        raw = {
+            "id": str(self._binding.get("id", "") or f"cap_{action}"),
+            "label": (
+                self._ed_menu_label.text().strip()
+                if self._ed_menu_label is not None
+                else str(self._binding.get("label", ""))
+            ),
+            "action": action,
+            "icon": (
+                self._btn_icon.icon_name()
+                if self._btn_icon is not None
+                else default_icon_for_toolbar_action(action)
+            ),
+            "show_text": (
+                self._chk_show_text.isChecked()
+                if self._chk_show_text is not None
+                else bool(self._binding.get("show_text", True))
+            ),
+            "expand": (
+                self._chk_expand.isChecked()
+                if self._chk_expand is not None
+                else bool(self._binding.get("expand", False))
+            ),
+            "row": (
+                normalize_capture_toolbar_row(self._cb_menu_row.currentData())
+                if self._cb_menu_row is not None
+                else normalize_capture_toolbar_row(self._binding.get("row", 1))
+            ),
+            "enabled": bool(self._binding.get("enabled", True)),
+            "button_color": self._button_color,
+            "icon_color": self._icon_color,
+            "text_color": self._text_color,
+            "task_settings": self.result_task_settings(),
+        }
+        return normalize_capture_toolbar_item(raw, settings=self.controller.settings) or raw
+
+
+class CaptureToolbarItemDialog(HotkeyTaskDialog):
+    """Unified Add / Edit dialog for Capture Window toolbar items."""
+
+    def __init__(
+        self,
+        controller: Any,
+        item: dict[str, Any] | None = None,
+        *,
+        is_new: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        template = item or {
+            "id": "cap_custom_translate",
+            "label": "Capture & Translate",
+            "action": "capture_translate",
+            "icon": default_icon_for_toolbar_action("capture_translate"),
+            "row": 1,
+            "show_text": True,
+            "expand": False,
+            "enabled": True,
+        }
+        super().__init__(
+            controller,
+            template,
+            for_capture_toolbar=True,
+            is_new=is_new,
+            parent=parent,
+        )
+
+    def result_item(self) -> dict[str, Any]:
+        return self.result_capture_toolbar_item()
 
 
 class SnipMenuEditorDialog(QDialog):

@@ -42,6 +42,7 @@ STEP_GROUPS: tuple[tuple[str, tuple[tuple[str, str, str], ...]], ...] = (
             ("hide_window", "Hide Window", "mdi6.eye-off-outline"),
             ("show_window", "Show Window", "mdi6.eye-outline"),
             ("toggle_window", "Toggle Window", "mdi6.swap-horizontal"),
+            ("change_capture_preset", "Change Capture Preset", "mdi6.bookmark-outline"),
         ),
     ),
     (
@@ -170,6 +171,8 @@ def default_step(step_type: str) -> dict[str, Any]:
     """Return a clean default step dictionary for *step_type*."""
     if step_type in {"hide_window", "show_window", "toggle_window"}:
         return {"type": step_type, "target": "main" if step_type != "toggle_window" else "capture"}
+    if step_type == "change_capture_preset":
+        return {"type": "change_capture_preset", "preset_id": "__cycle__", "preset_name": "Cycle Next Preset"}
     if step_type == "delay":
         return {"type": "delay", "ms": 300}
     if step_type == "capture":
@@ -211,6 +214,11 @@ def normalize_step(raw: dict[str, Any]) -> dict[str, Any] | None:
         target = str(raw.get("target", step["target"])).strip()
         valid_targets = {t for t, _ in WINDOW_TARGETS}
         step["target"] = target if target in valid_targets else step["target"]
+    elif step_type == "change_capture_preset":
+        preset_id = str(raw.get("preset_id", "__cycle__") or "__cycle__").strip()
+        step["preset_id"] = preset_id or "__cycle__"
+        preset_name = str(raw.get("preset_name", "") or "").strip()
+        step["preset_name"] = preset_name or ("Cycle Next Preset" if step["preset_id"] == "__cycle__" else step["preset_id"])
     elif step_type == "delay":
         try:
             step["ms"] = max(0, min(30000, int(raw.get("ms", 300))))
@@ -257,6 +265,12 @@ def step_summary(step: dict[str, Any]) -> str:
 
     if st in {"hide_window", "show_window", "toggle_window"}:
         return f"{label}: {win_labels.get(str(step.get('target', 'main')), 'Main Window')}"
+    if st == "change_capture_preset":
+        pid = str(step.get("preset_id", "__cycle__") or "__cycle__").strip()
+        if pid == "__cycle__":
+            return f"{label}: Cycle Next Preset"
+        pname = str(step.get("preset_name", "") or "").strip() or pid
+        return f"{label}: {pname}"
     if st == "delay":
         return f"{label}: {int(step.get('ms', 0))} ms"
     if st == "capture":
@@ -452,6 +466,11 @@ class CustomTaskRunner(QObject):
                 self._run_next()
                 return
 
+            if step_type == "change_capture_preset":
+                self._exec_change_capture_preset(str(step.get("preset_id", "__cycle__")))
+                self._run_next()
+                return
+
             if step_type == "capture":
                 self._exec_capture_step(str(step.get("source", "capture_window")))
                 self._run_next()
@@ -552,6 +571,24 @@ class CustomTaskRunner(QObject):
                         win.refresh_appearance()
                     win.show()
                     win.raise_()
+
+    def _exec_change_capture_preset(self, preset_id: str) -> None:
+        from screen_translate.config.capture_presets import load_capture_presets
+
+        cap_win = getattr(self.controller, "capture_window", None)
+        if cap_win is None:
+            return
+        target_id = str(preset_id or "__cycle__").strip()
+        if target_id == "__cycle__":
+            if hasattr(cap_win, "cycle_next_preset"):
+                cap_win.cycle_next_preset(trigger_capture=False)
+            return
+        settings = getattr(self.controller, "settings", None)
+        if settings is None:
+            return
+        preset = next((p for p in load_capture_presets(settings) if p.id == target_id), None)
+        if preset is not None and hasattr(cap_win, "apply_capture_preset"):
+            cap_win.apply_capture_preset(preset, trigger_capture=False, preserve_focus=True)
 
     def _exec_capture_step(self, source: str) -> None:
         from screen_translate.ui.screen_capture import capture_rect_image, virtual_desktop_geometry

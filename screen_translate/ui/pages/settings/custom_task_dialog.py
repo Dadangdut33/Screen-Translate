@@ -386,6 +386,36 @@ class CustomActionEditorDialog(QDialog):
             form.addRow("Target window:", cb)
             self._inspector_vl.addLayout(form)
 
+        elif st == "change_capture_preset":
+            from screen_translate.config.capture_presets import load_capture_presets
+
+            cb = ComboBox(self._inspector_card)
+            cb.addItem("Cycle Next Preset", userData="__cycle__")
+            for preset in load_capture_presets(self.controller.settings):
+                cb.addItem(preset.name, userData=preset.id)
+            cur_pid = str(step.get("preset_id", "__cycle__") or "__cycle__")
+            idx = cb.findData(cur_pid)
+            if idx < 0 and cur_pid != "__cycle__":
+                missing_name = str(step.get("preset_name", "") or cur_pid)
+                cb.addItem(f"{missing_name} (Missing)", userData=cur_pid)
+                idx = cb.count() - 1
+            cb.setCurrentIndex(max(0, idx))
+
+            def _on_preset_step_changed(_i: int) -> None:
+                pid = str(cb.currentData() or "__cycle__")
+                step["preset_id"] = pid
+                _set("preset_name", cb.currentText())
+
+            cb.currentIndexChanged.connect(_on_preset_step_changed)
+            form.addRow("Capture preset:", cb)
+            self._inspector_vl.addLayout(form)
+            self._inspector_vl.addWidget(
+                CaptionLabel(
+                    "Applies the chosen Capture Preset (region, languages, OCR, and mode) before the next step.",
+                    self._inspector_card,
+                )
+            )
+
         elif st == "delay":
             sp = SpinBox(self._inspector_card)
             sp.setRange(0, 30000)

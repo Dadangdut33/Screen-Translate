@@ -482,3 +482,234 @@ def test_preset_name_dialog_validates_and_returns_options(app):
         dlg.close()
         dlg.deleteLater()
         app.processEvents()
+
+
+def test_split_languages_migration_real_previews_and_toolbar_editor_parity(app, monkeypatch, tmp_path):
+    from PyQt6.QtWidgets import QFrame
+    from qfluentwidgets import RoundMenu, TogglePushButton, TransparentTogglePushButton
+
+    from screen_translate.ui.pages.settings.hotkey_task_dialog import CaptureToolbarItemDialog
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh_all", lambda _self: None)
+    monkeypatch.setattr(OCRController, "is_ready", lambda *_args: True)
+    monkeypatch.setattr(OCRController, "warmup_active_engine", lambda _self: None)
+
+    settings = SettingsManager()
+    # Persist a legacy bundled "languages" entry to test transparent migration
+    settings.set(
+        "capture_window_toolbar_items",
+        [
+            {"id": "t0", "action": "mode_switch", "row": 1, "enabled": True, "show_text": True},
+            {"id": "t1", "action": "languages", "row": 2, "enabled": True},
+        ],
+    )
+    migrated = load_capture_toolbar_items(settings)
+    actions = [it["action"] for it in migrated]
+    assert actions == ["mode_switch", "lang_source", "lang_swap", "lang_target"]
+    assert all(it["expand"] is False for it in migrated)
+
+    # Restore factory defaults and verify Row 2 split + right-aligned presets/click_through/lock + default expand=False
+    settings.set("capture_window_toolbar_items", [])
+    defaults = load_capture_toolbar_items(settings)
+    default_actions = [it["action"] for it in defaults]
+    assert {"lang_source", "lang_swap", "lang_target"}.issubset(set(default_actions))
+    assert "languages" not in default_actions
+    assert all(it["expand"] is False for it in defaults)
+    row2_actions = [it["action"] for it in defaults if it["row"] == 2]
+    assert row2_actions == [
+        "lang_source",
+        "lang_swap",
+        "lang_target",
+        "separator",
+        "ocr_picker",
+        "engine_picker",
+        "ocr_only",
+        "spacer",
+        "separator",
+        "presets",
+        "click_through",
+        "lock",
+    ]
+
+    controller = AppController(settings)
+    win = CaptureWindow(controller)
+    controller.capture_window = win
+    settings_page = SettingsPage(controller)
+    controller.settings_page = settings_page
+    try:
+        # Compact non-expanding language combos by default (Row 1 still has its spacer)
+        assert win.cb_source.maximumWidth() <= 168
+        assert win.cb_target.maximumWidth() <= 168
+        assert win.cb_source.parent() is win._controls_bar
+        assert win._toolbar_expand("lang_source", False) is False
+        assert win._toolbar_expand("lang_target", False) is False
+
+        settings_page.open_page("Capture Toolbar")
+        app.processEvents()
+        editor = settings_page.findChild(CaptureToolbarEditorWidget)
+        assert editor is not None
+        assert editor.table.columnCount() == 11
+
+        # Capture Toolbar live preview uses REAL ComboBox widgets and real CaptureModeSwitch
+        preview_combos = editor._preview_bar.findChildren(ComboBox)
+        assert len(preview_combos) == 2
+        assert editor._preview_bar.findChild(QFrame, "CaptureModeSwitchPreview") is not None
+        assert len(editor._preview_bar.findChildren(TransparentTogglePushButton)) == 2
+
+        # Quick Menu live preview renders REAL ComboBox widgets for language pickers too
+        settings_page.open_page("Quick Menu")
+        app.processEvents()
+        snip_editor = settings_page.findChild(SnipMenuEditorWidget)
+        assert snip_editor is not None
+        snip_preview_combos = snip_editor._preview_bar.findChildren(ComboBox)
+        assert len(snip_preview_combos) >= 2
+
+        # Add / Edit dialog supports expand, show_text, colors, and workflow overrides
+        dlg = CaptureToolbarItemDialog(
+            controller,
+            {
+                "id": "src_test",
+                "action": "lang_source",
+                "label": "From",
+                "row": 2,
+                "show_text": True,
+                "expand": True,
+                "button_color": "blue",
+                "icon_color": "light",
+                "text_color": "light",
+            },
+            is_new=False,
+        )
+        try:
+            dlg._chk_override_after.setChecked(False)
+            edited = dlg.result_item()
+            assert edited["expand"] is True
+            assert edited["show_text"] is True
+            assert edited["button_color"] == "blue"
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+
+        # Verify expand=True + show_text=True + switch_preset in CaptureWindow runtime
+        items = load_capture_toolbar_items(settings)
+        for it in items:
+            if it["action"] == "lang_source":
+                it["expand"] = True
+            elif it["action"] == "lock":
+                it["show_text"] = True
+                it["label"] = "Freeze"
+                it["button_color"] = "blue"
+        items.append({"id": "sw", "action": "switch_preset", "row": 1, "enabled": True, "show_text": True})
+        save_capture_toolbar_items(settings, items)
+        controller.capture_toolbar_changed.emit()
+        app.processEvents()
+
+        assert win._toolbar_has_flex is True
+        assert win.cb_source.maximumWidth() == 16777215
+        assert "lock" in win._toolbar_text_clones
+        assert isinstance(win._toolbar_text_clones["lock"], TogglePushButton)
+        assert win._toolbar_text_clones["lock"].text() == "Freeze"
+
+        menu_opened: list[bool] = []
+        monkeypatch.setattr(RoundMenu, "exec", lambda *_args, **_kwargs: menu_opened.append(True))
+        assert controller.execute_task_binding({"action": "capture_preset_switch"}) is True
+        assert menu_opened == [True]
+    finally:
+        settings_page.close()
+        settings_page.deleteLater()
+        win.hide()
+        win.deleteLater()
+        controller.deleteLater()
+        app.processEvents()
+
+
+def test_preset_cascade_delete_and_custom_task_preset_step(app, monkeypatch, tmp_path):
+    from PyQt6.QtWidgets import QDialog
+
+    from screen_translate.core.custom_tasks import normalize_step, step_summary
+    from screen_translate.ui import hotkeys
+    from screen_translate.ui.pages.settings import hotkeys as hotkeys_settings
+    from screen_translate.ui.pages.settings.custom_task_dialog import CustomActionEditorDialog
+    from screen_translate.ui.widgets import capture_preset_dialog
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh_all", lambda _self: None)
+    monkeypatch.setattr(OCRController, "is_ready", lambda *_args: True)
+    monkeypatch.setattr(OCRController, "warmup_active_engine", lambda _self: None)
+
+    settings = SettingsManager()
+    p1 = CapturePreset("p1", "Novel", (10, 20, 300, 100), "Floating Window", "Tesseract", "None", "ja", "en", "lens")
+    p2 = CapturePreset("p2", "Manga", (30, 40, 320, 140), "Floating Window", "Tesseract", "None", "ko", "en", "translate")
+    save_capture_presets(settings, [p1, p2])
+
+    action_p1 = f"{CAPTURE_PRESET_ACTION}{p1.id}"
+    hotkeys.save_hotkey_bindings(
+        settings,
+        [
+            {"action": "snip", "shortcut": "ctrl+alt+t", "enabled": True},
+            {"action": action_p1, "shortcut": "ctrl+alt+1", "enabled": True},
+        ],
+    )
+    toolbar_items = load_capture_toolbar_items(settings)
+    toolbar_items.append({"id": "tb_p1", "action": action_p1, "row": 1, "enabled": True, "show_text": True})
+    save_capture_toolbar_items(settings, toolbar_items)
+    hotkeys.save_custom_actions(
+        settings,
+        [
+            {
+                "id": "custom:switch-p1",
+                "name": "Switch to Novel",
+                "steps": [
+                    {"type": "change_capture_preset", "preset_id": p1.id, "preset_name": p1.name},
+                    {"type": "change_capture_preset", "preset_id": "__cycle__"},
+                ],
+            }
+        ],
+    )
+
+    step = normalize_step({"type": "change_capture_preset", "preset_id": p1.id, "preset_name": p1.name})
+    assert step is not None
+    assert "Novel" in step_summary(step)
+
+    controller = AppController(settings)
+    win = CaptureWindow(controller)
+    controller.capture_window = win
+    hk_editor = hotkeys_settings.HotkeyBindingsEditor(controller)
+    dlg = CustomActionEditorDialog(controller, hotkeys.load_custom_actions(settings)[0])
+    try:
+        # Custom Task step runner switches to p2 directly when executed
+        dlg._steps[0]["preset_id"] = p2.id
+        dlg._rebuild_inspector(0)
+        from screen_translate.core.custom_tasks import CustomTaskRunner
+
+        runner = CustomTaskRunner(
+            controller,
+            {"name": "Switch Test", "steps": [{"type": "change_capture_preset", "preset_id": p2.id}]},
+        )
+        runner.start()
+        app.processEvents()
+        assert win.active_preset_id() == "p2"
+
+        # Cascading delete removes p1, its hotkey, its toolbar button, and its custom task step
+        monkeypatch.setattr(capture_preset_dialog, "confirm_delete_preset", lambda *_args, **_kwargs: True)
+        monkeypatch.setattr(QDialog, "exec", lambda *_args, **_kwargs: int(QDialog.DialogCode.Accepted))
+        assert win.delete_capture_preset(p1) is True
+        app.processEvents()
+
+        assert [p.id for p in load_capture_presets(settings)] == ["p2"]
+        remaining_actions = [b["action"] for b in hotkeys.load_hotkey_bindings(settings)]
+        assert action_p1 not in remaining_actions
+        assert hk_editor.table.rowCount() == len(remaining_actions)
+        assert action_p1 not in [it["action"] for it in load_capture_toolbar_items(settings)]
+        custom_after = hotkeys.load_custom_actions(settings)[0]
+        assert len(custom_after["steps"]) == 1
+        assert custom_after["steps"][0]["preset_id"] == "__cycle__"
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        hk_editor.deleteLater()
+        win.hide()
+        win.deleteLater()
+        controller.deleteLater()
+        app.processEvents()

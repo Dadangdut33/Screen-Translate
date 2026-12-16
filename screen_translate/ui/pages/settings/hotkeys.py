@@ -434,6 +434,27 @@ class HotkeyBindingsEditor(QWidget):
         mgr = getattr(self.controller, "hotkey_manager", None)
         if mgr is not None and hasattr(mgr, "status_changed"):
             mgr.status_changed.connect(self._refresh_banner)
+        preset_sig = getattr(self.controller, "capture_presets_changed", None)
+        if preset_sig is not None:
+            preset_sig.connect(self._on_presets_changed)
+        self.destroyed.connect(self._disconnect_editor_signals)
+
+    def _disconnect_editor_signals(self, *_args: object) -> None:
+        mgr = getattr(self.controller, "hotkey_manager", None)
+        if mgr is not None and hasattr(mgr, "status_changed"):
+            try:
+                mgr.status_changed.disconnect(self._refresh_banner)
+            except (TypeError, RuntimeError):
+                pass
+        preset_sig = getattr(self.controller, "capture_presets_changed", None)
+        if preset_sig is not None:
+            try:
+                preset_sig.disconnect(self._on_presets_changed)
+            except (TypeError, RuntimeError):
+                pass
+
+    def _on_presets_changed(self) -> None:
+        self.reload_from_settings(select_row=max(0, self.table.currentRow()))
 
     def _reset_table_scroll(self) -> None:
         """Reset horizontal scroll to the left edge and force cell widgets to realign."""

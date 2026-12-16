@@ -31,6 +31,7 @@ from qfluentwidgets import (
     PushButton,
     TableWidget,
     ToolButton,
+    TransparentToolButton,
     isDarkTheme,
     qconfig,
     setCustomStyleSheet,
@@ -59,6 +60,7 @@ from screen_translate.ui.widgets import (
     load_qta_icon,
 )
 from screen_translate.ui.widgets.icons import load_primary_qta_icon
+from screen_translate.ui.widgets.language_flags import language_flag_icon
 
 from .common import confirm_action, confirm_reset_defaults
 from .custom_task_dialog import CustomActionsManagerDialog
@@ -376,8 +378,12 @@ class _SnipMenuPreviewBar(QFrame):
         self._outer = QVBoxLayout(self)
         self._outer.setContentsMargins(10, 7, 10, 7)
         self._outer.setSpacing(5)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         qconfig.themeChanged.connect(self._on_theme_changed)
         self.destroyed.connect(self._disconnect_theme)
+
+    def minimumSizeHint(self) -> QSize:  # type: ignore[override]
+        return QSize(0, super().minimumSizeHint().height())
 
     def _disconnect_theme(self, *_args: object) -> None:
         try:
@@ -415,7 +421,6 @@ class _SnipMenuPreviewBar(QFrame):
         bar_bg = "rgba(26, 26, 30, 240)" if dark else "rgba(250, 250, 252, 246)"
         bar_border = "rgba(255, 255, 255, 36)" if dark else "rgba(0, 0, 0, 28)"
         sep_color = "rgba(255, 255, 255, 28)" if dark else "rgba(0, 0, 0, 22)"
-        pill_bg = "rgba(255, 255, 255, 12)" if dark else "rgba(0, 0, 0, 8)"
         pill_fg = "#f0f0f2" if dark else "#1c1c1e"
         muted_fg = "#a1a1aa" if dark else "#63636e"
 
@@ -457,22 +462,100 @@ class _SnipMenuPreviewBar(QFrame):
                 label = str(it.get("label", "") or action)
                 icon_name = str(it.get("icon", "") or default_icon_for_action(action))
                 show_text = bool(it.get("show_text", True))
-                if action in SNIP_MENU_CONTROL_IDS:
-                    ctrl_text = label if show_text else action.removeprefix("ctrl_")
-                    pill = QLabel(f" {ctrl_text} v " if action != "ctrl_swap" else " <-> ", self)
-                    pill.setFixedHeight(24)
-                    pill.setStyleSheet(
-                        f"background-color: {pill_bg}; color: {pill_fg}; "
-                        f"border: 1px solid {sep_color}; border-radius: 6px; padding: 0 6px; font-size: 11px;"
-                    )
-                    rl.addWidget(pill)
-                    continue
-                is_primary = not first_action_seen
-                first_action_seen = True
                 btn_color = str(it.get("button_color", "auto") or "auto")
                 icon_color = str(it.get("icon_color", "auto") or "auto")
                 text_color = str(it.get("text_color", "auto") or "auto")
                 has_custom_colors = any(c != "auto" for c in (btn_color, icon_color, text_color))
+
+                if action in SNIP_MENU_CONTROL_IDS:
+                    bg_hex, fg_hex, txt_hex = resolve_snip_item_colors(
+                        it, is_dark=dark, is_primary=False, accent_hex=accent
+                    )
+                    if action in {"source_lang_picker", "target_lang_picker"}:
+                        is_src = action == "source_lang_picker"
+                        cb = ComboBox(self)
+                        cb.setFixedHeight(26)
+                        cb.setMinimumWidth(118)
+                        cb.setMaximumWidth(175)
+                        cb.setIconSize(QSize(14, 14))
+                        cb.addItem(
+                            "[JA] Japanese" if is_src else "[EN] English",
+                            icon=language_flag_icon("ja" if is_src else "en"),
+                        )
+                        cb.setCurrentIndex(0)
+                        cb.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                        cb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                        if has_custom_colors:
+                            bg_rule = f"background-color: {bg_hex}; " if bg_hex else ""
+                            cb_qss = (
+                                f"ComboBox {{ {bg_rule}color: {txt_hex or pill_fg}; "
+                                f"border: 1px solid {sep_color}; border-radius: 6px; padding: 2px 8px; font-size: 11px; }}"
+                            )
+                            setCustomStyleSheet(cb, cb_qss, cb_qss)
+                        if show_text and label:
+                            wrap = QWidget(self)
+                            wl = QHBoxLayout(wrap)
+                            wl.setContentsMargins(0, 0, 0, 0)
+                            wl.setSpacing(4)
+                            lbl_w = QLabel(label, wrap)
+                            lbl_w.setStyleSheet(f"color: {txt_hex or muted_fg}; font-size: 11px; font-weight: 600;")
+                            wl.addWidget(lbl_w)
+                            wl.addWidget(cb)
+                            wrap.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                            rl.addWidget(wrap)
+                        else:
+                            cb.setToolTip(label)
+                            rl.addWidget(cb)
+                    elif action == "swap_languages":
+                        ico = load_colored_qta_icon(icon_name, fg_hex) if has_custom_colors else load_qta_icon(icon_name)
+                        if show_text and label:
+                            swap_w: QWidget = PushButton(label, self)
+                            swap_w.setIcon(ico)  # type: ignore[attr-defined]
+                            swap_w.setFixedHeight(26)
+                            swap_w.setIconSize(QSize(14, 14))
+                        else:
+                            swap_w = TransparentToolButton(ico, self)
+                            swap_w.setFixedSize(26, 26)
+                            swap_w.setIconSize(QSize(14, 14))
+                        if has_custom_colors:
+                            bg_rule = f"background-color: {bg_hex}; " if bg_hex else ""
+                            btn_qss = (
+                                f"PushButton, ToolButton, TransparentToolButton {{ "
+                                f"{bg_rule}color: {txt_hex or pill_fg}; "
+                                f"border: 1px solid {sep_color}; border-radius: 6px; padding: 2px 8px; font-size: 11px; }}"
+                            )
+                            setCustomStyleSheet(swap_w, btn_qss, btn_qss)
+                        swap_w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                        swap_w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                        swap_w.setToolTip(label)
+                        rl.addWidget(swap_w)
+                    elif action == "ocr_engine_picker":
+                        ico = load_colored_qta_icon(icon_name, fg_hex) if has_custom_colors else load_qta_icon(icon_name)
+                        if show_text:
+                            ocr_w: QWidget = PushButton(f"{label}: Tesseract", self)
+                            ocr_w.setIcon(ico)  # type: ignore[attr-defined]
+                            ocr_w.setFixedHeight(26)
+                            ocr_w.setIconSize(QSize(14, 14))
+                        else:
+                            ocr_w = TransparentToolButton(ico, self)
+                            ocr_w.setFixedSize(26, 26)
+                            ocr_w.setIconSize(QSize(14, 14))
+                        if has_custom_colors:
+                            bg_rule = f"background-color: {bg_hex}; " if bg_hex else ""
+                            btn_qss = (
+                                f"PushButton, ToolButton, TransparentToolButton {{ "
+                                f"{bg_rule}color: {txt_hex or pill_fg}; "
+                                f"border: 1px solid {sep_color}; border-radius: 6px; padding: 2px 8px; font-size: 11px; }}"
+                            )
+                            setCustomStyleSheet(ocr_w, btn_qss, btn_qss)
+                        ocr_w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                        ocr_w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                        ocr_w.setToolTip(label)
+                        rl.addWidget(ocr_w)
+                    continue
+
+                is_primary = not first_action_seen
+                first_action_seen = True
                 bg_hex, fg_hex, txt_hex = resolve_snip_item_colors(
                     it, is_dark=dark, is_primary=is_primary, accent_hex=accent
                 )
