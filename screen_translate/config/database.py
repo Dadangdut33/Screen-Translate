@@ -18,7 +18,7 @@ from PyQt6.QtCore import QSettings
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _BASE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -169,6 +169,128 @@ _BASE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
+READER_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS reader_categories (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        position INTEGER NOT NULL DEFAULT 0,
+        color TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS reader_books (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        author TEXT NOT NULL DEFAULT '',
+        format TEXT NOT NULL,
+        file_path TEXT NOT NULL,
+        storage_mode TEXT NOT NULL DEFAULT 'link',
+        file_hash TEXT NOT NULL DEFAULT '',
+        cover_path TEXT NOT NULL DEFAULT '',
+        category_id TEXT REFERENCES reader_categories(id) ON DELETE SET NULL,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'planning',
+        is_favorite INTEGER NOT NULL DEFAULT 0,
+        source_lang TEXT NOT NULL DEFAULT 'auto',
+        target_langs_json TEXT NOT NULL DEFAULT '[]',
+        total_units INTEGER NOT NULL DEFAULT 0,
+        current_unit INTEGER NOT NULL DEFAULT 0,
+        scroll_ratio REAL NOT NULL DEFAULT 0.0,
+        has_selectable_text INTEGER NOT NULL DEFAULT 1,
+        ocr_pdf_path TEXT NOT NULL DEFAULT '',
+        translated_copy_path TEXT NOT NULL DEFAULT '',
+        translated_title TEXT NOT NULL DEFAULT '',
+        translated_author TEXT NOT NULL DEFAULT '',
+        translated_toc_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL DEFAULT '',
+        last_opened_at TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_reader_books_category
+        ON reader_books(category_id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS reader_translations (
+        book_id TEXT NOT NULL REFERENCES reader_books(id) ON DELETE CASCADE,
+        unit_index INTEGER NOT NULL,
+        target_lang TEXT NOT NULL,
+        engine TEXT NOT NULL DEFAULT '',
+        source_blocks_json TEXT NOT NULL DEFAULT '[]',
+        translated_blocks_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (book_id, unit_index, target_lang)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS reader_notes (
+        id TEXT PRIMARY KEY,
+        book_id TEXT NOT NULL REFERENCES reader_books(id) ON DELETE CASCADE,
+        title TEXT NOT NULL DEFAULT '',
+        content_md TEXT NOT NULL DEFAULT '',
+        unit_index INTEGER NOT NULL DEFAULT -1,
+        quote_text TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_reader_notes_book
+        ON reader_notes(book_id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS reader_highlights (
+        id TEXT PRIMARY KEY,
+        book_id TEXT NOT NULL REFERENCES reader_books(id) ON DELETE CASCADE,
+        unit_index INTEGER NOT NULL,
+        block_index INTEGER NOT NULL DEFAULT 0,
+        start_offset INTEGER NOT NULL DEFAULT 0,
+        end_offset INTEGER NOT NULL DEFAULT 0,
+        selected_text TEXT NOT NULL,
+        color TEXT NOT NULL DEFAULT 'yellow',
+        note_id TEXT REFERENCES reader_notes(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_reader_highlights_book_unit
+        ON reader_highlights(book_id, unit_index)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS reader_bookmarks (
+        id TEXT PRIMARY KEY,
+        book_id TEXT NOT NULL REFERENCES reader_books(id) ON DELETE CASCADE,
+        unit_index INTEGER NOT NULL,
+        scroll_ratio REAL NOT NULL DEFAULT 0.0,
+        label TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS reader_glossaries (
+        id TEXT PRIMARY KEY,
+        book_id TEXT NOT NULL REFERENCES reader_books(id) ON DELETE CASCADE,
+        source_term TEXT NOT NULL,
+        target_term TEXT NOT NULL,
+        case_sensitive INTEGER NOT NULL DEFAULT 0,
+        notes TEXT NOT NULL DEFAULT '',
+        UNIQUE (book_id, source_term)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS reader_sessions (
+        id TEXT PRIMARY KEY,
+        book_id TEXT NOT NULL REFERENCES reader_books(id) ON DELETE CASCADE,
+        started_at TEXT NOT NULL,
+        duration_seconds INTEGER NOT NULL DEFAULT 0,
+        units_read INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+)
+
+_BASE_SCHEMA_STATEMENTS = _BASE_SCHEMA_STATEMENTS + READER_SCHEMA_STATEMENTS
+
 
 def _migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
     """Add sentence-mining and study-tracking columns to legacy v1 ``anki_cards`` tables."""
@@ -201,9 +323,16 @@ def _migrate_v2_to_v3(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE anki_cards ADD COLUMN {col_name} {col_def}")
 
 
+def _migrate_v3_to_v4(conn: sqlite3.Connection) -> None:
+    """Create relational PDF/EPUB Reader tables for v3 databases."""
+    for stmt in READER_SCHEMA_STATEMENTS:
+        conn.execute(stmt)
+
+
 SCHEMA_MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (2, _migrate_v1_to_v2),
     (3, _migrate_v2_to_v3),
+    (4, _migrate_v3_to_v4),
 )
 
 

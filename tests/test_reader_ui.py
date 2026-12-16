@@ -1,0 +1,187 @@
+"""UI integration tests for ReaderPage Hub, Notes, Batch queue, and ReaderWindow."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import Mock
+
+import pymupdf
+import pytest
+from PyQt6.QtCore import QThreadPool
+from qfluentwidgets import Theme, qconfig, setTheme
+
+from screen_translate.config import settings as settings_module
+from screen_translate.config.settings import SettingsManager
+from screen_translate.core.reader import (
+    ReaderBook,
+    ReaderNote,
+    ReaderStore,
+    is_book_missing,
+)
+from screen_translate.ui.controller import AppController
+from screen_translate.ui.pages.main_window import MainWindow
+from screen_translate.ui.pages.reader_page import ReaderPage, _BookCardWidget
+
+
+def _make_sample_pdf(path: Path) -> Path:
+    doc = pymupdf.open()
+    for idx in range(2):
+        p = doc.new_page(width=595, height=842)
+        p.insert_text(
+            (72, 100),
+            f"Paragraph one on page {idx + 1}. It talks about swords.\n\nParagraph two continues cleanly.",
+            fontsize=12,
+        )
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+def _finish_qt_jobs(app) -> None:
+    pool = QThreadPool.globalInstance()
+    if pool is not None:
+        pool.waitForDone(3000)
+    app.processEvents()
+
+
+@pytest.mark.parametrize("theme", [Theme.LIGHT, Theme.DARK])
+def test_reader_hub_categories_missing_overlay_notes_and_settings(app, monkeypatch, tmp_path: Path, theme: Theme) -> None:
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.refresh_all", lambda _s: None)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.is_ready", lambda *_a: True)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.warmup_active_engine", lambda _s: None)
+    for method in ("_build_tray", "_connect_signals", "_restore_state"):
+        monkeypatch.setattr(MainWindow, method, lambda _s: None)
+
+    old_theme = qconfig.theme
+    setTheme(theme, save=False, lazy=False)
+    s = SettingsManager()
+    ctrl = AppController(s)
+    mw = MainWindow(ctrl)
+    try:
+        mw.open_reader()
+        app.processEvents()
+        page = mw._reader_content()
+        assert isinstance(page, ReaderPage)
+
+        # Create dynamic category & import linked PDF
+        cat = page.store.create_category("Fantasy Novels")
+        pdf_path = _make_sample_pdf(tmp_path / "linked_book.pdf")
+        books = page.import_paths([pdf_path], storage_mode="link")
+        assert len(books) == 1
+        book = books[0]
+        assert isinstance(book, ReaderBook)
+        page.store.upsert_book(ReaderBook(**{**book.__dict__, "category_id": cat.id}))
+        page.refresh_library()
+        app.processEvents()
+
+        cards = page.books_host.findChildren(_BookCardWidget)
+        assert len(cards) == 1
+        assert cards[0].missing is False
+
+        # Delete underlying file -> missing cover overlay activates
+        pdf_path.unlink()
+        assert is_book_missing(page.store.get_book(book.id)) is True  # type: ignore[arg-type]
+        page.refresh_library()
+        app.processEvents()
+        cards_after = page.books_host.findChildren(_BookCardWidget)
+        assert cards_after[0].missing is True
+        assert cards_after[0].cover.toolTip() != ""
+
+        # Notes hub displays & edits notes cleanly
+        page.store.save_note(ReaderNote.create(book.id, "Chapter Intro", "Key plot note.", unit_index=0))
+        page.show_notes_for_book(book.id)
+        app.processEvents()
+        assert page.hub_stack.currentIndex() == 1
+        assert page.hub_notes_list.count() == 1
+        assert "Key plot note." in page.hub_note_editor.toPlainText()
+
+        # Verify Reader settings persist via Tab 3
+        page.font_size_spin.setValue(18)
+        assert int(s.get("reader_font_size")) == 18
+        assert not page.grab().isNull()
+    finally:
+        mw._is_quitting = True
+        mw.close()
+        ctrl.shutdown()
+        app.processEvents()
+        setTheme(old_theme, save=False, lazy=False)
+
+
+def test_reader_window_split_sync_on_demand_translate_edit_notes_and_dict(app, monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.refresh_all", lambda _s: None)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.is_ready", lambda *_a: True)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.warmup_active_engine", lambda _s: None)
+
+    s = SettingsManager()
+    ctrl = AppController(s)
+    mock_backend = Mock()
+    mock_backend.name = "MockTranslator"
+    mock_backend.translate.side_effect = lambda txt, _s, _d: "\n".join(
+        ln if ln.startswith("[[[ST_BLK_") else (f"[TR] {ln}" if ln else "")
+        for ln in txt.splitlines()
+    )
+    ctrl._backends = {"MockTranslator": mock_backend}
+    ctrl._active_backend_name = "MockTranslator"
+
+    page = ReaderPage(ctrl)
+    pdf_path = _make_sample_pdf(tmp_path / "read_test.pdf")
+    book, = page.import_paths([pdf_path], storage_mode="copy")
+
+    win = page.open_book(book.id)
+    assert win is not None
+    try:
+        win.show()
+        app.processEvents()
+
+        # Side by Side initially shows untranslated prompt -> Translate This Page populates cache
+        win._apply_view_mode("side_by_side")
+        app.processEvents()
+        assert win.original_card.isVisible()
+        assert win.translated_card.isVisible()
+        assert win.translated_stack.currentWidget() is win.untranslated_panel
+
+        win.translate_page_btn.click()
+        _finish_qt_jobs(app)
+        assert win.translated_stack.currentWidget() is win.translated_pane
+        assert "[TR]" in win.translated_pane.toPlainText()
+
+        # Inline edit / store update persists
+        assert page.store.update_single_translated_block(book.id, 0, win._target_lang, 0, "Custom edited line")
+        win.reload_from_store()
+        assert "Custom edited line" in win.translated_pane.toPlainText()
+
+        # Dictionary toggle on/off respects toolbar switch
+        lookup_spy = Mock(return_value=True)
+        monkeypatch.setattr(ctrl, "lookup_dictionary_word", lookup_spy)
+        win.dict_btn.setChecked(False)
+        win._on_word_lookup(win.original_pane, "swords", win.mapToGlobal(win.rect().center()), is_orig=True)
+        lookup_spy.assert_not_called()
+
+        win.dict_btn.setChecked(True)
+        win._on_word_lookup(win.original_pane, "swords", win.mapToGlobal(win.rect().center()), is_orig=True)
+        assert lookup_spy.called
+        assert lookup_spy.call_args.args[0] == "swords"
+
+        # Notes & Highlights + Ctrl+F search + Lens Overlay mode work cleanly
+        win._add_note_with_quote("It talks about swords.")
+        assert len(page.store.list_notes(book.id)) >= 1
+        win.search_edit.setText("Paragraph two")
+        win._run_search()
+        _finish_qt_jobs(app)
+        assert "1 /" in win.search_count_lbl.text()
+
+        win._apply_view_mode("lens")
+        app.processEvents()
+        assert win.original_stack.currentWidget() is win.pdf_canvas_scroll
+
+        # Batch tab queueing & cancellation smoke test
+        page.batch_tab.queue_translation_for_book(book.id, target_lang="ja", engine="MockTranslator")
+        _finish_qt_jobs(app)
+        assert len(ReaderStore(s).list_translated_unit_indices(book.id, "ja")) == 2
+    finally:
+        page.shutdown()
+        page.close()
+        ctrl.shutdown()
+        app.processEvents()

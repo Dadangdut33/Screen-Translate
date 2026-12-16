@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import qtawesome as qta
 from PyQt6.QtCore import QRect, QSize
 from PyQt6.QtGui import QIcon, QIconEngine, QPainter, QPixmap
-from qfluentwidgets import isDarkTheme, themeColor
+from qfluentwidgets import isDarkTheme, qconfig, themeColor
 
 _IconColorMode = Literal["auto", "primary", "fixed"]
 _MAX_CACHE_ENTRIES = 512
@@ -167,3 +167,32 @@ def load_primary_qta_icon(icon_name: str, fallback: str = "mdi6.application-outl
             fallback=fallback,
         )
     )
+
+
+def bind_toggle_qta_icon(
+    button: Any,
+    icon_name: str,
+    *,
+    checked_icon_name: str | None = None,
+    fallback: str = "mdi6.application-outline",
+) -> None:
+    """Bind checked/unchecked icons on ToggleToolButton/TogglePushButton for high contrast."""
+    unchecked = load_qta_icon(icon_name, fallback=fallback)
+    checked = load_primary_qta_icon(checked_icon_name or icon_name, fallback=fallback)
+
+    def _sync(*_args: object) -> None:
+        try:
+            button.setIcon(checked if button.isChecked() else unchecked)
+        except RuntimeError:
+            pass
+
+    def _cleanup(*_args: object) -> None:
+        try:
+            qconfig.themeChanged.disconnect(_sync)
+        except (RuntimeError, TypeError):
+            pass
+
+    button.toggled.connect(_sync)
+    qconfig.themeChanged.connect(_sync)
+    button.destroyed.connect(_cleanup)
+    _sync()

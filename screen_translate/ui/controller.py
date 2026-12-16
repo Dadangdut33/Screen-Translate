@@ -2709,6 +2709,7 @@ class AppController(QObject):
         sentence: str = "",
         image: Any = None,
         image_path: str = "",
+        tags: str = "",
     ) -> bool:
         """Open the floating Dictionary popup for *word*."""
         cleaned = word.strip()
@@ -2723,6 +2724,7 @@ class AppController(QObject):
             sentence=sentence,
             image=image,
             image_path=image_path,
+            tags=tags,
         )
         return True
 

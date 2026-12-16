@@ -29,6 +29,9 @@ dependencies = [
     "semver>=3.2.1",
     "janome>=0.5.3",
     "budoux>=0.10.5",
+    "pymupdf>=1.25.5",
+    "ebooklib>=0.20",
+    "beautifulsoup4>=4.12.0",
 ]
 
 [project.scripts]

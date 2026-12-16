@@ -595,6 +595,7 @@ class DictionaryPopup(QWidget):
         self._context_sentence = ""
         self._context_image: Any = None
         self._context_image_path = ""
+        self._context_tags = ""
         self._entries: list[DictionaryEntry] = []
         self._translated_entries: list[DictionaryEntry] | None = None
         self._showing_translated = False
@@ -1006,6 +1007,7 @@ class DictionaryPopup(QWidget):
         sentence: str = "",
         image: Any = None,
         image_path: str = "",
+        tags: str = "",
         preserve_context: bool = False,
     ) -> None:
         """Show the popup near *anchor_pos* and look up *word* off the GUI thread."""
@@ -1025,6 +1027,7 @@ class DictionaryPopup(QWidget):
             self._context_sentence = str(sentence or "").strip()
             self._context_image = image
             self._context_image_path = str(image_path or "").strip()
+            self._context_tags = str(tags or "").strip()
         self._allow_language_change = bool(allow_language_change)
         def_lang = "english"
         if hasattr(self.controller, "settings"):
@@ -1095,6 +1098,7 @@ class DictionaryPopup(QWidget):
         self._context_sentence = ""
         self._context_image = None
         self._context_image_path = ""
+        self._context_tags = ""
         self._is_speaking = False
         self._allow_language_change = False
         self._entries = []
@@ -1708,6 +1712,8 @@ class DictionaryPopup(QWidget):
                 extra_kwargs["image"] = self._context_image
             if self._context_image_path:
                 extra_kwargs["image_path"] = self._context_image_path
+            if self._context_tags:
+                extra_kwargs["tags"] = self._context_tags
             if self._current_audio_url:
                 extra_kwargs["audio_url"] = self._current_audio_url
             extra_kwargs["audio_language"] = self._current_lang or "auto"

@@ -495,6 +495,29 @@ class TesseractOCRBackend(OCRBackend):
         except Exception as exc:
             raise OCRError(str(exc)) from exc
 
+    def extract_searchable_pdf_with_lang(
+        self,
+        image: Image.Image,
+        lang_code: str,
+        extra_config: str = "",
+        psm5_vertical: bool = True,
+    ) -> bytes:
+        """Render *image* to a single-page searchable PDF using Tesseract's PDF renderer."""
+        config = extra_config or self._config
+        if "--psm" not in config and psm5_vertical and "_vert" in lang_code:
+            config = (config + " --psm 5").strip()
+        try:
+            with self._tessdata_env(lang_code, config):
+                raw = self._pytesseract.image_to_pdf_or_hocr(
+                    image.convert("RGB"),
+                    lang=lang_code,
+                    config=config,
+                    extension="pdf",
+                )
+            return bytes(raw)
+        except Exception as exc:
+            raise OCRError(str(exc)) from exc
+
     def _extract_cv2_blocks(
         self,
         image: Image.Image,

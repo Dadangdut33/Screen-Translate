@@ -516,6 +516,17 @@ class MainWindow(FluentWindow):
         self._anki_page = self._embed_page_widget(
             anki_host, "anki", load_qta_icon("mdi6.cards-outline"), "Anki", NavigationItemPosition.SCROLL,
         )
+        self._reader_host = QVBoxLayout()
+        self._reader_host.setContentsMargins(0, 0, 0, 0)
+        reader_host = QWidget()
+        reader_host.setLayout(self._reader_host)
+        self._reader_page = self._embed_page_widget(
+            reader_host,
+            "reader",
+            load_qta_icon("mdi6.book-open-page-variant-outline"),
+            "Reader",
+            NavigationItemPosition.SCROLL,
+        )
         self.stackedWidget.currentChanged.connect(self._refresh_review_pages)
 
         self.switchTo(self._workspace_page)
@@ -916,10 +927,26 @@ class MainWindow(FluentWindow):
         self._anki_host.addWidget(page)
         return page
 
+    def open_reader(self) -> None:
+        self._show_stack_page(self._reader_page, "reader")
+        self._reader_content().refresh_library()
+
+    def _reader_content(self) -> Any:
+        from screen_translate.ui.pages.reader_page import ReaderPage
+
+        item = self._reader_host.itemAt(0)
+        if item is not None and isinstance(page := item.widget(), ReaderPage):
+            return page
+        page = ReaderPage(self.controller)
+        self._reader_host.addWidget(page)
+        return page
+
     def _refresh_review_pages(self, index: int) -> None:
         page = self.stackedWidget.widget(index)
         if page is self._anki_page:
             self._anki_content().refresh_collection()
+        elif page is self._reader_page:
+            self._reader_content().refresh_library()
 
     def _build_tray(self) -> None:
         """Build the system tray icon."""
@@ -1938,6 +1965,7 @@ class MainWindow(FluentWindow):
         image_path: str = "",
         audio_url: str = "",
         audio_language: str = "auto",
+        tags: str = "",
     ) -> bool:
         del as_card, languages
         if not (source.strip() or target.strip()):
@@ -1948,6 +1976,7 @@ class MainWindow(FluentWindow):
         draft = Flashcard.create(
             source,
             target,
+            tags=tags,
             sentence=sentence,
             image_path=image_path,
         )
@@ -2222,6 +2251,7 @@ class MainWindow(FluentWindow):
             window.close()
         if (item := self._anki_host.itemAt(0)) is not None and isinstance(anki_page := item.widget(), AnkiPage):
             anki_page.close()
+        self._shutdown_reader_page()
 
     @pyqtSlot(QSystemTrayIcon.ActivationReason)
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
@@ -2238,12 +2268,23 @@ class MainWindow(FluentWindow):
             self._deepl_quota_refresh_timer.stop()
             if (item := self._anki_host.itemAt(0)) is not None and isinstance(anki_page := item.widget(), AnkiPage):
                 anki_page.close()
+            self._shutdown_reader_page()
             self._persist_window_size()
             event.accept()
             return
         event.ignore()
         self._persist_window_size()
         self._hide_to_tray()
+
+    def _shutdown_reader_page(self) -> None:
+        reader_host = getattr(self, "_reader_host", None)
+        if reader_host is None or reader_host.count() == 0:
+            return
+        if (item := reader_host.itemAt(0)) is not None and (widget := item.widget()) is not None:
+            shutdown_fn = getattr(widget, "shutdown", None)
+            if callable(shutdown_fn):
+                shutdown_fn()
+            widget.close()
 
     def resizeEvent(self, event: QResizeEvent | None) -> None:
         """Persist window size changes while the user resizes the main window."""

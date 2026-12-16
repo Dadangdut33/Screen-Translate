@@ -410,9 +410,25 @@ def test_sqlite_v1_to_v2_migration_and_wal_pragma_reads(monkeypatch, tmp_path):
             conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()[0]
         )
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(anki_cards)").fetchall()}
+        reader_tables = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'reader_%'"
+            ).fetchall()
+        }
         jm = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
-    assert uv == db_mod.SCHEMA_VERSION == 3
-    assert meta_ver == "3"
+    assert uv == db_mod.SCHEMA_VERSION == 4
+    assert meta_ver == "4"
+    assert {
+        "reader_categories",
+        "reader_books",
+        "reader_translations",
+        "reader_notes",
+        "reader_highlights",
+        "reader_bookmarks",
+        "reader_glossaries",
+        "reader_sessions",
+    } <= reader_tables
     assert {
         "sentence",
         "image_path",

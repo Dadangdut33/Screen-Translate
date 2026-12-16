@@ -61,6 +61,20 @@ Preserve Python 3.12 compatibility unless a task explicitly changes support.
 - Use type annotations and the existing Ruff configuration (120-character lines).
   Avoid unrelated formatting or cleanup when making focused changes.
 
+### Fluent UI icons and scroll backgrounds
+
+- Always use `load_primary_qta_icon(...)` (never `load_qta_icon(...)`) for icons on
+  `PrimaryPushButton` and `PrimaryToolButton`.
+- Always bind `ToggleToolButton` and `TogglePushButton` icons with
+  `bind_toggle_qta_icon(...)` so checked accent buttons use a dark icon in dark mode
+  and a light icon in light mode.
+- Always configure `SmoothScrollArea` with `enableTransparentBackground()`,
+  `QFrame.Shape.NoFrame`, and a transparent child container widget so pages match the
+  Fluent surface without opaque default Qt grey/black boxes.
+- Use closeable Fluent `InfoBar` banners for transient notifications rather than raw
+  static labels, and build settings views with `SettingsCardGroup`,
+  `WidgetSettingCard`, and `make_switch_setting_card`.
+
 ## Verification and handoff
 
 Conserve quota and run checks proportionally to the risk of the change:

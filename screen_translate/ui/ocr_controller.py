@@ -1906,11 +1906,12 @@ class OCRController(QObject):
         *,
         ocr_engine: str | None = None,
         lens: bool = False,
+        cancel: threading.Event | None = None,
     ) -> tuple[str, list[OCRTextBlock]]:
         """Run OCR synchronously (intended to be called from a background QRunnable)."""
         engine = ocr_engine or str(self.settings.get("ocr_backend", "Tesseract"))
         base, _ = parse_ocr_model_entry(engine)
-        cancel = threading.Event()
+        cancel_ev = cancel if cancel is not None else threading.Event()
         started = time.perf_counter()
         mode_label = "sync-lens" if lens else "sync-standard"
         if base == UNLIMITED_OCR_ENGINE:
@@ -1926,7 +1927,7 @@ class OCRController(QObject):
                 image.height,
                 run_id or "-",
             )
-            text, blocks = UnlimitedOCRBackend(u_cfg).recognize_with_blocks(image, cancel)
+            text, blocks = UnlimitedOCRBackend(u_cfg).recognize_with_blocks(image, cancel_ev)
             logger.info(
                 "OCR completed: engine=%s model=%s mode=%s chars=%d blocks=%d elapsed=%.0fms run_id=%s",
                 engine,
@@ -1953,7 +1954,7 @@ class OCRController(QObject):
                 run_id or "-",
             )
             if lens:
-                pairs = VisionTranslator(vision_cfg).translate_blocks(image, selected, target, cancel)
+                pairs = VisionTranslator(vision_cfg).translate_blocks(image, selected, target, cancel_ev)
                 blocks = [blk for blk, _tr in pairs]
                 text = "\n".join(tr for _blk, tr in pairs if tr.strip()).strip()
                 logger.info(
@@ -1968,7 +1969,7 @@ class OCRController(QObject):
                     run_id or "-",
                 )
                 return text, blocks
-            text = VisionTranslator(vision_cfg).translate(image, selected, target, cancel)
+            text = VisionTranslator(vision_cfg).translate(image, selected, target, cancel_ev)
             cleaned_text = str(text or "").strip()
             logger.info(
                 "Vision LLM image translation completed: model=%s languages=%s->%s mode=%s chars=%d elapsed=%.0fms run_id=%s",
@@ -2001,7 +2002,7 @@ class OCRController(QObject):
             if lens:
                 block_grouping = str(self.settings.get("lens_block_grouping", "paragraph") or "paragraph")
                 blocks = self._neural(neural_cfg).recognize_blocks(
-                    image, neural_language, cancel, block_grouping=block_grouping
+                    image, neural_language, cancel_ev, block_grouping=block_grouping
                 )
                 text = "\n".join(b.text for b in blocks if b.text.strip()).strip()
                 logger.info(
@@ -2016,7 +2017,7 @@ class OCRController(QObject):
                     run_id or "-",
                 )
                 return text, list(blocks)
-            text = self._neural(neural_cfg).recognize(image, neural_language, cancel)
+            text = self._neural(neural_cfg).recognize(image, neural_language, cancel_ev)
             cleaned_text = str(text or "").strip()
             logger.info(
                 "OCR completed: engine=%s model=%s language=%s mode=%s chars=%d elapsed=%.0fms run_id=%s",
@@ -2079,6 +2080,42 @@ class OCRController(QObject):
             run_id or "-",
         )
         return cleaned_text, []
+
+    def recognize_blocks_sync(
+        self,
+        image: Image,
+        selected: str,
+        *,
+        ocr_engine: str | None = None,
+        overrides: dict[str, str] | None = None,
+        cancel: threading.Event | None = None,
+    ) -> list[OCRTextBlock]:
+        """Run block-level OCR synchronously from a worker thread."""
+        _text, blocks = self.run_sync_ocr(
+            image,
+            selected,
+            overrides or {},
+            None,
+            ocr_engine=ocr_engine,
+            lens=True,
+            cancel=cancel,
+        )
+        return list(blocks)
+
+    def tesseract_searchable_pdf_page(
+        self,
+        image: Image,
+        selected: str,
+        *,
+        overrides: dict[str, str] | None = None,
+    ) -> bytes | None:
+        """Return native Tesseract searchable-PDF bytes for *image*, or ``None`` if unavailable."""
+        backend = TesseractOCRBackend(**self._tesseract_options())
+        language = resolve_tesseract_language_code(selected, backend.detect_languages(), overrides or {})
+        if language is None:
+            return None
+        psm5 = bool(self.settings.get("tesseract_psm5_vertical", True))
+        return backend.extract_searchable_pdf_with_lang(image, language, psm5_vertical=psm5)
 
     def shutdown(self) -> None:
         self._closed = True

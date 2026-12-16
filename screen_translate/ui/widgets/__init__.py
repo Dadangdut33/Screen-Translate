@@ -9,7 +9,7 @@ from .changelog_dialog import (
 )
 from .dictionary_text_edit import DictionaryTextEdit
 from .icon_picker import IconPickerButton, IconPickerDialog, IconPickerToolButton
-from .icons import load_colored_qta_icon, load_qta_icon
+from .icons import bind_toggle_qta_icon, load_colored_qta_icon, load_primary_qta_icon, load_qta_icon
 from .info_banner_card import InfoBannerCard
 from .language_flags import language_flag_icon
 from .ocr_model_selector import AddOCRModelDialog, OCRModelInfoCard, OCRModelSelectorWidget
@@ -49,9 +49,11 @@ __all__ = [
     "UpdateAvailableDialog",
     "UpgradeProgressCard",
     "WidgetSettingCard",
+    "bind_toggle_qta_icon",
     "language_flag_icon",
     "load_changelog_text",
     "load_colored_qta_icon",
+    "load_primary_qta_icon",
     "load_qta_icon",
     "make_row_widget",
     "make_switch_setting_card",

@@ -1,0 +1,2890 @@
+"""Dedicated fluent Reader Window with Kodoo-style continuous scrolling, Split Sync, Lens overlay, Notes, and Dictionary."""
+
+from __future__ import annotations
+
+import re
+import time
+from bisect import bisect_left
+from collections import OrderedDict
+from collections.abc import Callable, Sequence
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+from PyQt6.QtCore import (
+    QEvent,
+    QObject,
+    QPoint,
+    QRect,
+    QRunnable,
+    Qt,
+    QThreadPool,
+    QTimer,
+    QUrl,
+    pyqtSignal,
+    pyqtSlot,
+)
+from PyQt6.QtGui import (
+    QCloseEvent,
+    QColor,
+    QContextMenuEvent,
+    QImage,
+    QKeySequence,
+    QPainter,
+    QPaintEvent,
+    QPixmap,
+    QResizeEvent,
+    QShortcut,
+    QTextCharFormat,
+    QTextCursor,
+    QTextDocument,
+    QTextFrameFormat,
+    QTextImageFormat,
+    QWheelEvent,
+)
+from PyQt6.QtWidgets import (
+    QAbstractScrollArea,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QListWidgetItem,
+    QSplitter,
+    QStackedWidget,
+    QTextBrowser,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+from qfluentwidgets import (
+    BodyLabel,
+    CaptionLabel,
+    ComboBox,
+    CompactSpinBox,
+    FlowLayout,
+    InfoBar,
+    InfoBarPosition,
+    LineEdit,
+    ListWidget,
+    PrimaryPushButton,
+    PushButton,
+    SegmentedWidget,
+    SimpleCardWidget,
+    StrongBodyLabel,
+    SubtitleLabel,
+    TextEdit,
+    ToggleToolButton,
+    ToolButton,
+    isDarkTheme,
+    qconfig,
+    themeColor,
+)
+
+from screen_translate.core.ocr.base import OCRTextBlock
+from screen_translate.core.reader import (
+    HIGHLIGHT_COLORS,
+    BookSearchMatch,
+    DocumentReader,
+    ReaderBlock,
+    ReaderBookmark,
+    ReaderHighlight,
+    ReaderNote,
+    ReaderSession,
+    ReaderStore,
+    TOCEntry,
+    TranslatedUnit,
+    export_notes_document,
+    translate_unit_blocks,
+    utc_now_iso,
+)
+from screen_translate.ui.pages.reader_dialogs import (
+    GlossaryDialog,
+    ParagraphEditDialog,
+    RefineTranslationDialog,
+)
+from screen_translate.ui.theme.style_sheet import StyleSheet
+from screen_translate.ui.theme.utils import load_icon
+from screen_translate.ui.widgets import (
+    bind_toggle_qta_icon,
+    load_colored_qta_icon,
+    load_primary_qta_icon,
+    load_qta_icon,
+)
+from screen_translate.ui.widgets.dictionary_text_edit import DictionaryTextEdit
+from screen_translate.ui.windows.lens_overlay import (
+    LensStyle,
+    TranslatedBlock,
+    render_lens_pixmap,
+    sample_region_colors,
+)
+
+_HIGHLIGHT_RGBA: dict[str, QColor] = {
+    "yellow": QColor(250, 204, 21, 95),
+    "green": QColor(74, 222, 128, 88),
+    "blue": QColor(56, 189, 248, 88),
+    "pink": QColor(244, 114, 182, 88),
+}
+
+
+class _ReaderTaskSignals(QObject):
+    finished = pyqtSignal(object, str)
+
+
+class _ReaderTask(QRunnable):
+    def __init__(self, work: Callable[[], Any]) -> None:
+        super().__init__()
+        self.work = work
+        self.signals = _ReaderTaskSignals()
+        self.setAutoDelete(False)
+
+    @pyqtSlot()
+    def run(self) -> None:
+        try:
+            res = self.work()
+        except Exception as exc:
+            self.signals.finished.emit(None, str(exc) or type(exc).__name__)
+        else:
+            self.signals.finished.emit(res, "")
+
+
+class _VirtualPdfView(QAbstractScrollArea):
+    """High-performance virtualized continuous multi-page PDF viewer with async rasterization & LRU cache."""
+
+    current_page_changed = pyqtSignal(int)
+    zoom_requested = pyqtSignal(int)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._page_sizes: list[tuple[float, float]] = []
+        self._page_rects: list[tuple[int, int, int, int]] = []  # (y_top, x_off, w, h)
+        self._page_bottoms: list[int] = []
+        self._total_height = 0
+        self._zoom = 1.0
+        self._lens_mode = False
+        self._current_page = 0
+        self._last_vp_width = 0
+        self._updating_scroll = False
+        self._disposed = False
+        self._generation = 0
+
+        self._render_worker_fn: Callable[[int, int, bool], tuple[QImage, Any, list[TranslatedBlock]] | None] | None = None
+        self._cache: OrderedDict[tuple[int, bool, int], QPixmap] = OrderedDict()
+        self._in_flight: set[tuple[int, bool, int]] = set()
+        self._active_tasks: set[_ReaderTask] = set()
+
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.viewport().setStyleSheet("background: transparent;")
+        if vsb := self.verticalScrollBar():
+            vsb.valueChanged.connect(self._on_scroll_value_changed)
+
+    def dispose(self) -> None:
+        self._disposed = True
+        self._generation += 1
+        self._cache.clear()
+        self._in_flight.clear()
+
+    def set_document(
+        self,
+        page_sizes: list[tuple[float, float]],
+        render_worker_fn: Callable[[int, int, bool], tuple[QImage, Any, list[TranslatedBlock]] | None],
+        *,
+        lens_mode: bool = False,
+        zoom: float = 1.0,
+        jump_to: int | None = None,
+    ) -> None:
+        self._generation += 1
+        self._page_sizes = page_sizes
+        self._render_worker_fn = render_worker_fn
+        self._lens_mode = lens_mode
+        self._zoom = max(0.10, min(2.5, float(zoom)))
+        self._cache.clear()
+        self._in_flight.clear()
+        self._recompute_layout(preserve_page=False)
+        if jump_to is not None:
+            self.scroll_to_page(jump_to)
+        else:
+            self.viewport().update()
+
+    def set_lens_mode(self, lens_mode: bool) -> None:
+        if self._lens_mode == lens_mode:
+            return
+        self._lens_mode = lens_mode
+        self._generation += 1
+        self._in_flight.clear()
+        self.viewport().update()
+
+    def set_zoom(self, zoom: float) -> None:
+        clamped = max(0.10, min(2.5, float(zoom)))
+        if abs(clamped - self._zoom) < 0.01:
+            return
+        cur = self._current_page
+        self._zoom = clamped
+        self._generation += 1
+        self._cache.clear()
+        self._in_flight.clear()
+        self._recompute_layout(preserve_page=False)
+        self.scroll_to_page(cur)
+
+    def invalidate_all(self) -> None:
+        self._generation += 1
+        self._cache.clear()
+        self._in_flight.clear()
+        self.viewport().update()
+
+    def invalidate_page(self, page_index: int) -> None:
+        self._generation += 1
+        for k in [key for key in self._cache if key[0] == page_index]:
+            self._cache.pop(k, None)
+        self._in_flight = {key for key in self._in_flight if key[0] != page_index}
+        self.viewport().update()
+
+    def scroll_to_page(self, page_index: int) -> None:
+        if not self._page_rects:
+            return
+        clamped = max(0, min(len(self._page_rects) - 1, int(page_index)))
+        self._current_page = clamped
+        y_top = self._page_rects[clamped][0]
+        if vsb := self.verticalScrollBar():
+            self._updating_scroll = True
+            try:
+                vsb.setValue(max(0, y_top - 10))
+            finally:
+                self._updating_scroll = False
+        self.viewport().update()
+
+    def _recompute_layout(self, *, preserve_page: bool = True) -> None:
+        vp = self.viewport()
+        vp_w = max(320, vp.width() if vp is not None else 700)
+        vp_h = max(200, vp.height() if vp is not None else 600)
+        self._last_vp_width = vp_w
+
+        saved_page = self._current_page
+        base_fit_w = max(280, vp_w - 40)
+        target_w = max(80, round(base_fit_w * self._zoom))
+        spacing = max(6, round(16 * min(1.0, self._zoom)))
+        y = 14
+        rects: list[tuple[int, int, int, int]] = []
+        bottoms: list[int] = []
+        max_w = target_w
+        for pw, ph in self._page_sizes:
+            ratio = (ph / pw) if pw > 0 else 1.414
+            slot_h = max(60, round(target_w * ratio))
+            x_off = max(12, (vp_w - target_w) // 2)
+            rects.append((y, x_off, target_w, slot_h))
+            bottom = y + slot_h
+            bottoms.append(bottom)
+            y = bottom + spacing
+            max_w = max(max_w, target_w + 24)
+
+        self._page_rects = rects
+        self._page_bottoms = bottoms
+        self._total_height = y + 12
+
+        if vsb := self.verticalScrollBar():
+            self._updating_scroll = True
+            try:
+                vsb.setRange(0, max(0, self._total_height - vp_h))
+                vsb.setPageStep(vp_h)
+                vsb.setSingleStep(52)
+                if preserve_page and rects and 0 <= saved_page < len(rects):
+                    vsb.setValue(max(0, rects[saved_page][0] - 10))
+            finally:
+                self._updating_scroll = False
+        if hsb := self.horizontalScrollBar():
+            hsb.setRange(0, max(0, max_w - vp_w))
+            hsb.setPageStep(vp_w)
+            hsb.setSingleStep(36)
+
+    def resizeEvent(self, e: QResizeEvent | None) -> None:
+        super().resizeEvent(e)
+        vp = self.viewport()
+        if vp is not None and abs(vp.width() - self._last_vp_width) > 4:
+            self._cache.clear()
+            self._in_flight.clear()
+            self._generation += 1
+            self._recompute_layout(preserve_page=True)
+        elif vp is not None:
+            if vsb := self.verticalScrollBar():
+                vsb.setRange(0, max(0, self._total_height - vp.height()))
+                vsb.setPageStep(vp.height())
+
+    def wheelEvent(self, e: QWheelEvent | None) -> None:  # type: ignore[override]
+        if e is None:
+            return
+        dy = e.angleDelta().y() or e.pixelDelta().y()
+        if e.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            if dy != 0:
+                self.zoom_requested.emit(1 if dy > 0 else -1)
+            e.accept()
+            return
+        if vsb := self.verticalScrollBar():
+            if dy != 0:
+                step = round((-dy / 120.0) * max(48, vsb.singleStep() * 2))
+                vsb.setValue(vsb.value() + step)
+                e.accept()
+                return
+        super().wheelEvent(e)
+
+    def _on_scroll_value_changed(self, _value: int = 0) -> None:
+        self.viewport().update()
+        if self._updating_scroll or not self._page_bottoms:
+            return
+        vsb = self.verticalScrollBar()
+        vp = self.viewport()
+        if vsb is None or vp is None:
+            return
+        probe_y = vsb.value() + min(120, max(28, vp.height() // 4))
+        idx = min(len(self._page_rects) - 1, max(0, bisect_left(self._page_bottoms, probe_y)))
+        if idx != self._current_page:
+            self._current_page = idx
+            self.current_page_changed.emit(idx)
+
+    def _schedule_page_render(self, page_idx: int, width_px: int) -> None:
+        if self._disposed or self._render_worker_fn is None:
+            return
+        lens_flag = self._lens_mode
+        cache_key = (page_idx, lens_flag, width_px)
+        if cache_key in self._cache or cache_key in self._in_flight:
+            return
+        self._in_flight.add(cache_key)
+        gen = self._generation
+        worker_fn = self._render_worker_fn
+
+        task = _ReaderTask(lambda: worker_fn(page_idx, width_px, lens_flag))
+
+        def done(res: object, err: str) -> None:
+            self._active_tasks.discard(task)
+            self._in_flight.discard(cache_key)
+            if self._disposed or gen != self._generation or err or not isinstance(res, tuple) or len(res) != 3:
+                return
+            qimg, pil_img, lens_blocks = res
+            if not isinstance(qimg, QImage) or qimg.isNull():
+                return
+            if lens_flag and lens_blocks and pil_img is not None:
+                pm = render_lens_pixmap(
+                    pil_img,
+                    lens_blocks,
+                    style=LensStyle(render_quality="standard"),
+                )
+            else:
+                pm = QPixmap.fromImage(qimg)
+            if pm.isNull():
+                return
+            if pm.width() != width_px:
+                pm = pm.scaledToWidth(width_px, Qt.TransformationMode.SmoothTransformation)
+            self._cache[cache_key] = pm
+            while len(self._cache) > 12:
+                self._cache.popitem(last=False)
+            self.viewport().update()
+
+        task.signals.finished.connect(done)
+        self._active_tasks.add(task)
+        pool = QThreadPool.globalInstance()
+        if pool is not None:
+            pool.start(task)
+        else:
+            task.run()
+
+    def paintEvent(self, event: QPaintEvent | None) -> None:  # type: ignore[override]
+        vp = self.viewport()
+        if vp is None:
+            return
+        painter = QPainter(vp)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        if not self._page_rects:
+            painter.end()
+            return
+
+        vsb = self.verticalScrollBar()
+        hsb = self.horizontalScrollBar()
+        scroll_y = vsb.value() if vsb is not None else 0
+        scroll_x = hsb.value() if hsb is not None else 0
+        vp_h = vp.height()
+
+        first_idx = max(0, bisect_left(self._page_bottoms, scroll_y - 20))
+        dark = isDarkTheme()
+        card_bg = QColor("#23252a" if dark else "#f4f4f6")
+        border_col = QColor(255, 255, 255, 28) if dark else QColor(0, 0, 0, 32)
+        text_col = QColor("#a1a1aa" if dark else "#52525b")
+
+        visible_indices: list[int] = []
+        for idx in range(first_idx, len(self._page_rects)):
+            y_top, x_off, w, h = self._page_rects[idx]
+            if y_top > scroll_y + vp_h + 20:
+                break
+            visible_indices.append(idx)
+            draw_rect = QRect(x_off - scroll_x, y_top - scroll_y, w, h)
+            cache_key = (idx, self._lens_mode, w)
+            if pm := self._cache.get(cache_key):
+                self._cache.move_to_end(cache_key)
+                painter.drawPixmap(draw_rect.topLeft(), pm)
+            else:
+                painter.fillRect(draw_rect, card_bg)
+                painter.setPen(text_col)
+                painter.drawText(draw_rect, Qt.AlignmentFlag.AlignCenter, f"Page {idx + 1}\nRendering…")
+                self._schedule_page_render(idx, w)
+            painter.setPen(border_col)
+            painter.drawRect(draw_rect)
+
+        if visible_indices:
+            nxt = visible_indices[-1] + 1
+            if nxt < len(self._page_rects):
+                self._schedule_page_render(nxt, self._page_rects[nxt][2])
+            prv = visible_indices[0] - 1
+            if prv >= 0:
+                self._schedule_page_render(prv, self._page_rects[prv][2])
+
+        painter.end()
+
+
+class _ReaderTextPane(DictionaryTextEdit):
+    """Read-only dictionary-enabled continuous text pane with centered max width, highlights, and edit hooks."""
+
+    highlight_requested = pyqtSignal(str, int, int, int, int, str)  # color, unit_idx, block_idx, start, end, text
+    quote_note_requested = pyqtSignal(str, int)
+    edit_paragraph_requested = pyqtSignal(int, int)  # unit_idx, block_idx
+    retranslate_paragraph_requested = pyqtSignal(int, int, str)  # unit_idx, block_idx, engine
+    near_top = pyqtSignal()
+    near_bottom = pyqtSignal()
+    zoom_requested = pyqtSignal(int)
+
+    def __init__(
+        self,
+        *,
+        is_translated_pane: bool = False,
+        engine_names_fn: Callable[[], list[str]] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._is_translated_pane = is_translated_pane
+        self._engine_names_fn = engine_names_fn
+        self._max_col_width = 780
+        self._loaded_units: list[int] = []
+        self._unit_spans: list[tuple[int, int, int]] = []  # (unit_idx, doc_start, doc_end)
+        self._block_spans: list[tuple[int, int, int, int]] = []  # (unit_idx, block_idx, start, end)
+        self._block_texts: dict[tuple[int, int], str] = {}
+        self._custom_highlights: list[QTextEdit.ExtraSelection] = []
+
+        self.setReadOnly(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setViewportMargins(0, 0, 0, 0)
+        if sb := self.verticalScrollBar():
+            sb.valueChanged.connect(self._check_scroll_edges)
+
+    def set_max_column_width(self, width: int) -> None:
+        self._max_col_width = max(140, int(width))
+        self._update_centered_margins()
+
+    def _update_centered_margins(self) -> None:
+        doc = self.document()
+        if doc is None:
+            return
+        avail = max(320, self.viewport().width())
+        side = float(max(20, (avail - self._max_col_width) // 2))
+        root = doc.rootFrame()
+        fmt: QTextFrameFormat = root.frameFormat()
+        if (
+            abs(fmt.leftMargin() - side) > 0.5
+            or abs(fmt.rightMargin() - side) > 0.5
+            or abs(fmt.topMargin() - 14.0) > 0.5
+            or abs(fmt.bottomMargin() - 40.0) > 0.5
+        ):
+            fmt.setLeftMargin(side)
+            fmt.setRightMargin(side)
+            fmt.setTopMargin(14.0)
+            fmt.setBottomMargin(40.0)
+            root.setFrameFormat(fmt)
+
+    def resizeEvent(self, e: QResizeEvent | None) -> None:
+        super().resizeEvent(e)
+        self._update_centered_margins()
+
+    def wheelEvent(self, e: QWheelEvent | None) -> None:  # type: ignore[override]
+        self._cancel_hold()
+        if e is None:
+            return
+        dy = e.angleDelta().y() or e.pixelDelta().y()
+        if e.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            if dy != 0:
+                self.zoom_requested.emit(1 if dy > 0 else -1)
+            e.accept()
+            return
+        sb = self.verticalScrollBar()
+        if dy < 0 and (sb is None or sb.maximum() == 0 or sb.value() >= sb.maximum() - 4):
+            self.near_bottom.emit()
+        elif dy > 0 and (sb is None or sb.value() <= 4):
+            self.near_top.emit()
+        super().wheelEvent(e)
+
+    def _check_scroll_edges(self, value: int) -> None:
+        sb = self.verticalScrollBar()
+        if sb is None or sb.maximum() <= 0:
+            return
+        if value >= sb.maximum() - 180:
+            self.near_bottom.emit()
+        elif value <= 120:
+            self.near_top.emit()
+
+    def set_blocks(
+        self,
+        unit_index: int,
+        blocks: list[tuple[int, str, str]],
+        *,
+        highlights: Sequence[ReaderHighlight] = (),
+        images: Sequence[tuple[str, bytes]] = (),
+        font_family: str = "",
+        font_size: int = 15,
+        line_height: float = 1.65,
+        max_col_width: int = 780,
+    ) -> None:
+        """Reset the continuous stream cleanly starting at *unit_index*."""
+        self._loaded_units.clear()
+        self._unit_spans.clear()
+        self._block_spans.clear()
+        self._block_texts.clear()
+        self._custom_highlights.clear()
+        self._max_col_width = max(140, int(max_col_width))
+
+        self.blockSignals(True)
+        self.clear()
+        if font_family:
+            f = self.font()
+            f.setFamily(font_family)
+            self.setFont(f)
+        f = self.font()
+        f.setPointSize(max(4, int(font_size)))
+        self.setFont(f)
+        self.blockSignals(False)
+        self._update_centered_margins()
+
+        self.append_unit(
+            unit_index,
+            blocks,
+            highlights=highlights,
+            images=images,
+            separator_label="",
+            font_size=font_size,
+            line_height=line_height,
+        )
+
+    def _insert_unit_content(
+        self,
+        cursor: QTextCursor,
+        unit_index: int,
+        blocks: list[tuple[int, str, str]],
+        *,
+        images: Sequence[tuple[str, bytes]],
+        font_size: int,
+        line_height: float,
+    ) -> tuple[int, int, list[tuple[int, int, int, int]]]:
+        doc = self.document()
+        unit_start = cursor.position()
+        inserted_blocks: list[tuple[int, int, int, int]] = []
+        has_any = False
+
+        if images and doc is not None:
+            target_w = max(80, min(self._max_col_width, self.viewport().width() - 60))
+            for img_key, img_bytes in images:
+                qimg = QImage.fromData(img_bytes)
+                if qimg.isNull():
+                    continue
+                if qimg.width() > target_w:
+                    qimg = qimg.scaledToWidth(target_w, Qt.TransformationMode.SmoothTransformation)
+                doc.addResource(QTextDocument.ResourceType.ImageResource, QUrl(img_key), qimg)
+                if has_any:
+                    cursor.insertBlock()
+                bf_img = cursor.blockFormat()
+                bf_img.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                bf_img.setTopMargin(6.0)
+                bf_img.setBottomMargin(10.0)
+                cursor.setBlockFormat(bf_img)
+                img_fmt = QTextImageFormat()
+                img_fmt.setName(img_key)
+                img_fmt.setWidth(float(qimg.width()))
+                img_fmt.setHeight(float(qimg.height()))
+                cursor.insertImage(img_fmt)
+                has_any = True
+
+        for block_index, text, tag in blocks:
+            if has_any:
+                cursor.insertBlock()
+            bf = cursor.blockFormat()
+            bf.setAlignment(Qt.AlignmentFlag.AlignLeft)
+            bf.setTopMargin(0.0)
+            bf.setLineHeight(max(100.0, float(line_height) * 100.0), 1)
+            bf.setBottomMargin(10.0)
+            cursor.setBlockFormat(bf)
+
+            cf = QTextCharFormat()
+            if tag.startswith("h"):
+                cf.setFontWeight(700)
+                cf.setFontPointSize(max(5.0, float(font_size) + (4.0 if tag == "h1" else 2.0)))
+            else:
+                cf.setFontWeight(400)
+                cf.setFontPointSize(max(4.0, float(font_size)))
+            start_pos = cursor.position()
+            cursor.insertText(text, cf)
+            end_pos = cursor.position()
+            inserted_blocks.append((unit_index, block_index, start_pos, end_pos))
+            self._block_texts[(unit_index, block_index)] = text
+            has_any = True
+
+        unit_end = cursor.position()
+        return unit_start, unit_end, inserted_blocks
+
+    def _add_unit_highlights(self, unit_start: int, highlights: Sequence[ReaderHighlight]) -> None:
+        doc = self.document()
+        if doc is None or not highlights:
+            return
+        for hl in highlights:
+            abs_start = unit_start + hl.start_offset
+            abs_end = unit_start + hl.end_offset
+            if hl.start_offset >= 0 and abs_end > abs_start and abs_end <= doc.characterCount():
+                sel = QTextEdit.ExtraSelection()
+                sel.cursor = QTextCursor(doc)
+                sel.cursor.setPosition(abs_start)
+                sel.cursor.setPosition(abs_end, QTextCursor.MoveMode.KeepAnchor)
+                sel.format.setBackground(_HIGHLIGHT_RGBA.get(hl.color, _HIGHLIGHT_RGBA["yellow"]))
+                self._custom_highlights.append(sel)
+
+    def append_unit(
+        self,
+        unit_index: int,
+        blocks: list[tuple[int, str, str]],
+        *,
+        highlights: Sequence[ReaderHighlight] = (),
+        images: Sequence[tuple[str, bytes]] = (),
+        separator_label: str = "",
+        font_size: int = 15,
+        line_height: float = 1.65,
+    ) -> None:
+        """Append *unit_index* cleanly into the continuous stream without resetting scroll."""
+        if unit_index in self._loaded_units:
+            return
+        sb = self.verticalScrollBar()
+        prev_scroll = sb.value() if sb is not None and self._loaded_units else 0
+
+        doc = self.document()
+        if doc is None:
+            return
+        cursor = QTextCursor(doc)
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.beginEditBlock()
+
+        if self._loaded_units:
+            cursor.insertBlock()
+            if separator_label:
+                sep_bf = cursor.blockFormat()
+                sep_bf.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                sep_bf.setTopMargin(14.0)
+                sep_bf.setBottomMargin(14.0)
+                cursor.setBlockFormat(sep_bf)
+                sep_cf = QTextCharFormat()
+                sep_cf.setFontPointSize(max(9.0, float(font_size) - 3.0))
+                sep_cf.setForeground(QColor("#888888"))
+                cursor.insertText(f"———  {separator_label}  ———", sep_cf)
+                cursor.insertBlock()
+
+        unit_start, unit_end, new_spans = self._insert_unit_content(
+            cursor,
+            unit_index,
+            blocks,
+            images=images,
+            font_size=font_size,
+            line_height=line_height,
+        )
+        cursor.endEditBlock()
+        self._update_centered_margins()
+
+        self._loaded_units.append(unit_index)
+        self._unit_spans.append((unit_index, unit_start, unit_end))
+        self._block_spans.extend(new_spans)
+        self._add_unit_highlights(unit_start, highlights)
+
+        self.setExtraSelections([])
+        if sb is not None and len(self._loaded_units) > 1:
+            sb.setValue(prev_scroll)
+
+    def prepend_unit(
+        self,
+        unit_index: int,
+        blocks: list[tuple[int, str, str]],
+        *,
+        highlights: Sequence[ReaderHighlight] = (),
+        images: Sequence[tuple[str, bytes]] = (),
+        separator_label: str = "",
+        font_size: int = 15,
+        line_height: float = 1.65,
+    ) -> None:
+        """Prepend an earlier *unit_index* smoothly above existing units without jumping the view."""
+        if unit_index in self._loaded_units:
+            return
+        doc = self.document()
+        if doc is None:
+            return
+        sb = self.verticalScrollBar()
+        prev_scroll = sb.value() if sb is not None else 0
+        old_chars = doc.characterCount()
+        old_height = doc.size().height()
+
+        cursor = QTextCursor(doc)
+        cursor.setPosition(0)
+        cursor.beginEditBlock()
+        unit_start, unit_end, new_spans = self._insert_unit_content(
+            cursor,
+            unit_index,
+            blocks,
+            images=images,
+            font_size=font_size,
+            line_height=line_height,
+        )
+        if self._loaded_units:
+            cursor.insertBlock()
+            if separator_label:
+                sep_bf = cursor.blockFormat()
+                sep_bf.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                sep_bf.setTopMargin(14.0)
+                sep_bf.setBottomMargin(14.0)
+                cursor.setBlockFormat(sep_bf)
+                sep_cf = QTextCharFormat()
+                sep_cf.setFontPointSize(max(9.0, float(font_size) - 3.0))
+                sep_cf.setForeground(QColor("#888888"))
+                cursor.insertText(f"———  {separator_label}  ———", sep_cf)
+                cursor.insertBlock()
+        cursor.endEditBlock()
+        self._update_centered_margins()
+
+        delta_chars = doc.characterCount() - old_chars
+        self._loaded_units.insert(0, unit_index)
+        self._unit_spans = [
+            (unit_index, unit_start, unit_end),
+            *((u, s + delta_chars, e + delta_chars) for u, s, e in self._unit_spans),
+        ]
+        self._block_spans = [
+            *new_spans,
+            *((u, b, s + delta_chars, e + delta_chars) for u, b, s, e in self._block_spans),
+        ]
+        self._add_unit_highlights(unit_start, highlights)
+        self.setExtraSelections([])
+
+        if sb is not None:
+            added_h = max(0, round(doc.size().height() - old_height))
+            sb.setValue(prev_scroll + added_h)
+
+    def setExtraSelections(self, selections: list[QTextEdit.ExtraSelection]) -> None:  # type: ignore[override]
+        merged = [*self._custom_highlights, *selections]
+        super().setExtraSelections(merged)
+
+    def unit_and_block_at_pos(self, pos: int) -> tuple[int, int]:
+        for unit_idx, blk_idx, start, end in self._block_spans:
+            if start <= pos <= end:
+                return (unit_idx, blk_idx)
+        for unit_idx, u_start, u_end in self._unit_spans:
+            if u_start <= pos <= u_end:
+                return (unit_idx, 0)
+        if self._block_spans:
+            return (self._block_spans[-1][0], self._block_spans[-1][1])
+        return (self._loaded_units[0] if self._loaded_units else 0, 0)
+
+    def unit_local_offsets(self, unit_index: int, doc_start: int, doc_end: int) -> tuple[int, int]:
+        for u_idx, u_start, _u_end in self._unit_spans:
+            if u_idx == unit_index:
+                return (max(0, doc_start - u_start), max(0, doc_end - u_start))
+        return (doc_start, doc_end)
+
+    def sentence_for_word(self, pos: int) -> str:
+        key = self.unit_and_block_at_pos(pos)
+        return self._block_texts.get(key, "")
+
+    def top_anchor(self) -> tuple[int, int, float]:
+        """Return ``(unit_index, block_index, fraction)`` at the top reading line of the viewport."""
+        doc = self.document()
+        if doc is None or not self._unit_spans:
+            return (self._loaded_units[0] if self._loaded_units else 0, 0, 0.0)
+        max_pos = max(0, doc.characterCount() - 1)
+        active_unit = self._unit_spans[0][0]
+        for unit_idx, u_start, _u_end in self._unit_spans:
+            cur = QTextCursor(doc)
+            cur.setPosition(min(u_start, max_pos))
+            if self.cursorRect(cur).top() <= 56:
+                active_unit = unit_idx
+            else:
+                break
+
+        active_block = 0
+        frac = 0.0
+        for unit_idx, blk_idx, start, end in self._block_spans:
+            if unit_idx != active_unit:
+                continue
+            cur = QTextCursor(doc)
+            cur.setPosition(min(start, max_pos))
+            r_top = self.cursorRect(cur).top()
+            if r_top <= 56:
+                active_block = blk_idx
+                cur_end = QTextCursor(doc)
+                cur_end.setPosition(min(end, max_pos))
+                h = max(1, self.cursorRect(cur_end).bottom() - r_top)
+                frac = max(0.0, min(1.0, (24 - r_top) / h))
+            else:
+                break
+        return (active_unit, active_block, frac)
+
+    def scroll_to_anchor(self, unit_index: int, block_index: int, frac: float = 0.0) -> bool:
+        target_span = next(
+            (s for s in self._block_spans if s[0] == unit_index and s[1] == block_index),
+            None,
+        )
+        if target_span is None:
+            target_span = next((s for s in self._block_spans if s[0] == unit_index), None)
+        if target_span is None:
+            return False
+        _uid, _bid, start, end = target_span
+        pos = min(end, start + round((end - start) * max(0.0, min(1.0, frac))))
+        doc = self.document()
+        if doc is None:
+            return False
+        cursor = QTextCursor(doc)
+        cursor.setPosition(pos)
+        rect = self.cursorRect(cursor)
+        if sb := self.verticalScrollBar():
+            sb.setValue(sb.value() + rect.top() - 12)
+        return True
+
+    def unit_scroll_fraction(self, unit_index: int) -> float:
+        """Return the ``0.0 .. 1.0`` reading fraction scrolled inside *unit_index*."""
+        doc = self.document()
+        span = next((s for s in self._unit_spans if s[0] == unit_index), None)
+        if doc is None or span is None:
+            return 0.0
+        _u, u_start, u_end = span
+        max_pos = max(0, doc.characterCount() - 1)
+        cur_s = QTextCursor(doc)
+        cur_s.setPosition(min(u_start, max_pos))
+        cur_e = QTextCursor(doc)
+        cur_e.setPosition(min(u_end, max_pos))
+        top_y = self.cursorRect(cur_s).top()
+        bot_y = self.cursorRect(cur_e).bottom()
+        span_h = max(1, bot_y - top_y)
+        vp = self.viewport()
+        vp_h = max(80, (vp.height() - 24) if vp is not None else 400)
+        scrollable = span_h - vp_h
+        if scrollable <= 0:
+            return 0.0
+        scrolled = max(0, 14 - top_y)
+        return max(0.0, min(1.0, scrolled / scrollable))
+
+    def scroll_to_unit_fraction(self, unit_index: int, fraction: float) -> bool:
+        """Scroll so *unit_index* starts at intra-chapter *fraction* (``0.0 .. 1.0``)."""
+        doc = self.document()
+        span = next((s for s in self._unit_spans if s[0] == unit_index), None)
+        if doc is None or span is None:
+            return False
+        _u, u_start, u_end = span
+        max_pos = max(0, doc.characterCount() - 1)
+        cur_s = QTextCursor(doc)
+        cur_s.setPosition(min(u_start, max_pos))
+        cur_e = QTextCursor(doc)
+        cur_e.setPosition(min(u_end, max_pos))
+        top_y = self.cursorRect(cur_s).top()
+        bot_y = self.cursorRect(cur_e).bottom()
+        span_h = max(1, bot_y - top_y)
+        vp = self.viewport()
+        vp_h = max(80, (vp.height() - 24) if vp is not None else 400)
+        scrollable = max(0, span_h - vp_h)
+        target_top = 14 - round(max(0.0, min(1.0, float(fraction))) * scrollable)
+        if sb := self.verticalScrollBar():
+            sb.setValue(max(0, sb.value() + top_y - target_top))
+        return True
+
+    def contextMenuEvent(self, event: QContextMenuEvent | None) -> None:
+        if event is None:
+            return
+        menu = self.createStandardContextMenu()
+        assert menu is not None
+
+        cur = self.textCursor()
+        click_cursor = self.cursorForPosition(event.pos())
+        unit_idx, block_idx = self.unit_and_block_at_pos(click_cursor.position())
+
+        if cur.hasSelection():
+            selected = cur.selectedText().replace("\u2029", "\n").strip()
+            if selected:
+                menu.addSeparator()
+                hl_menu = menu.addMenu("Highlight")
+                if hl_menu is not None:
+                    start_u, _ = self.unit_and_block_at_pos(cur.selectionStart())
+                    rel_start, rel_end = self.unit_local_offsets(start_u, cur.selectionStart(), cur.selectionEnd())
+                    for color in HIGHLIGHT_COLORS:
+                        act = hl_menu.addAction(color.title())
+                        if act is not None:
+                            act.triggered.connect(
+                                lambda _c=False, col=color, ui=start_u, bi=block_idx, so=rel_start, eo=rel_end, st=selected: (
+                                    self.highlight_requested.emit(col, ui, bi, so, eo, st)
+                                )
+                            )
+                quote_act = menu.addAction("Add Note with Quote")
+                if quote_act is not None:
+                    quote_act.triggered.connect(lambda: self.quote_note_requested.emit(selected, unit_idx))
+
+        if self._is_translated_pane and (unit_idx, block_idx) in self._block_texts:
+            menu.addSeparator()
+            edit_act = menu.addAction("Edit Paragraph Translation…")
+            if edit_act is not None:
+                edit_act.triggered.connect(
+                    lambda _c=False, ui=unit_idx, bi=block_idx: self.edit_paragraph_requested.emit(ui, bi)
+                )
+            if self._engine_names_fn is not None:
+                engines = [e for e in self._engine_names_fn() if e and e != "None"]
+                if engines:
+                    ret_menu = menu.addMenu("Re-translate Paragraph With")
+                    if ret_menu is not None:
+                        for eng in engines:
+                            act = ret_menu.addAction(eng)
+                            if act is not None:
+                                act.triggered.connect(
+                                    lambda _c=False, ui=unit_idx, bi=block_idx, en=eng: (
+                                        self.retranslate_paragraph_requested.emit(ui, bi, en)
+                                    )
+                                )
+
+        menu.exec(event.globalPos())
+
+
+class ReaderWindow(QWidget):
+    """Dedicated fluent PDF/EPUB reading window with Continuous Scroll, Split Sync, Lens Overlay, Notes, and Dictionary."""
+
+    progress_saved = pyqtSignal(str)
+    book_data_changed = pyqtSignal(str)
+    queue_whole_book_requested = pyqtSignal(str, str)
+
+    def __init__(
+        self,
+        book_id: str,
+        controller: Any,
+        store: ReaderStore,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent, Qt.WindowType.Window)
+        self.book_id = book_id
+        self.controller = controller
+        self.store = store
+        self._book = store.get_book(book_id)
+        if self._book is None:
+            raise ValueError(f"Book not found: {book_id}")
+
+        self._doc: DocumentReader | None = DocumentReader(self._book)
+        self._is_epub = self._book.format == "epub"
+        self._epub_page_offsets, self._epub_total_pages = (
+            self._doc.epub_virtual_page_map() if self._is_epub else ([], 0)
+        )
+        self._current_unit = max(0, min(self._book.current_unit, max(0, self._doc.unit_count() - 1)))
+        self._current_unit_ratio = max(0.0, min(1.0, float(self._book.scroll_ratio or 0.0)))
+        self._pending_initial_ratio = self._current_unit_ratio
+        self._current_vpage = (
+            self._epub_virtual_page_for(self._current_unit, self._current_unit_ratio)
+            if self._is_epub
+            else self._current_unit
+        )
+        self._source_blocks: list[ReaderBlock] = []
+        self._translated_unit: TranslatedUnit | None = None
+        self._view_mode = str(self.controller.settings.get("reader_default_view_mode", "original") or "original")
+        if self._view_mode not in {"original", "translated", "side_by_side", "lens"}:
+            self._view_mode = "original"
+        self._pdf_show_page_image = self._book.format == "pdf"
+        self._syncing_scroll = False
+        self._font_size = int(self.controller.settings.get("reader_font_size", 15))
+        self._zoom = 1.0
+        self._max_col_width = int(self.controller.settings.get("reader_max_width", 780))
+        self._paper_theme = str(self.controller.settings.get("reader_paper_theme", "auto") or "auto")
+        self._target_lang = (
+            self._book.target_langs[0]
+            if self._book.target_langs
+            else str(self.controller.settings.get("targetLang", "en") or "en")
+        )
+        self._toc_entries: list[TOCEntry] = []
+        self._tasks: set[_ReaderTask] = set()
+        self._notes: list[ReaderNote] = []
+        self._active_note_id: str = ""
+        self._search_matches: list[BookSearchMatch] = []
+        self._search_cursor: int = -1
+        self._search_token: int = 0
+        self._session_started = time.monotonic()
+        self._units_visited: set[int] = {self._current_unit}
+        self._loading_prev_unit = False
+        self._loading_next_unit = False
+
+        self._note_save_timer = QTimer(self)
+        self._note_save_timer.setSingleShot(True)
+        self._note_save_timer.setInterval(450)
+        self._note_save_timer.timeout.connect(self._flush_active_note)
+
+        self._progress_save_timer = QTimer(self)
+        self._progress_save_timer.setSingleShot(True)
+        self._progress_save_timer.setInterval(500)
+        self._progress_save_timer.timeout.connect(self._persist_current_progress)
+
+        self.setWindowTitle(f"{self._book.display_title} — Screen Translate Reader")
+        if not (icon := load_icon()).isNull():
+            self.setWindowIcon(icon)
+        self.resize(1160, 780)
+        self.setMinimumSize(540, 440)
+        StyleSheet.AUXILIARY_WINDOW.apply(self)
+
+        self.toc_panel: SimpleCardWidget
+        self.notes_panel: SimpleCardWidget
+        self._build_ui()
+        qconfig.themeChanged.connect(self._apply_reader_styles)
+        self.destroyed.connect(self._disconnect_theme)
+        self._load_toc_and_sidebar()
+        self._load_notes()
+        self._apply_reader_styles()
+        self._apply_view_mode(self._view_mode)
+        if self._pending_initial_ratio > 0.0:
+            QTimer.singleShot(40, self._apply_initial_scroll_ratio)
+
+    def _epub_chapter_pages(self, unit_idx: int) -> int:
+        if not self._epub_page_offsets or unit_idx < 0 or unit_idx >= len(self._epub_page_offsets):
+            return 1
+        start = self._epub_page_offsets[unit_idx]
+        end = (
+            self._epub_page_offsets[unit_idx + 1]
+            if unit_idx + 1 < len(self._epub_page_offsets)
+            else self._epub_total_pages
+        )
+        return max(1, end - start)
+
+    def _epub_unit_page_range(self, unit_idx: int) -> tuple[int, int]:
+        if not self._epub_page_offsets or unit_idx < 0 or unit_idx >= len(self._epub_page_offsets):
+            return (unit_idx + 1, unit_idx + 1)
+        p_start = self._epub_page_offsets[unit_idx] + 1
+        p_end = max(p_start, p_start + self._epub_chapter_pages(unit_idx) - 1)
+        return (p_start, p_end)
+
+    def _epub_virtual_page_for(self, unit_idx: int, ratio: float) -> int:
+        if not self._epub_page_offsets or self._epub_total_pages <= 0:
+            return max(0, unit_idx)
+        clamped_u = max(0, min(len(self._epub_page_offsets) - 1, unit_idx))
+        base = self._epub_page_offsets[clamped_u]
+        ch_pages = self._epub_chapter_pages(clamped_u)
+        offset = min(ch_pages - 1, round(max(0.0, min(1.0, ratio)) * max(0, ch_pages - 1)))
+        return max(0, min(self._epub_total_pages - 1, base + offset))
+
+    def _epub_unit_and_ratio_for_page(self, vpage: int) -> tuple[int, float]:
+        if not self._epub_page_offsets or self._epub_total_pages <= 0:
+            return (max(0, vpage), 0.0)
+        clamped_vp = max(0, min(self._epub_total_pages - 1, int(vpage)))
+        unit_idx = max(0, bisect_left(self._epub_page_offsets, clamped_vp + 1) - 1)
+        base = self._epub_page_offsets[unit_idx]
+        ch_pages = self._epub_chapter_pages(unit_idx)
+        if ch_pages <= 1:
+            return (unit_idx, 0.0)
+        ratio = max(0.0, min(1.0, (clamped_vp - base) / (ch_pages - 1)))
+        return (unit_idx, ratio)
+
+    def _apply_initial_scroll_ratio(self) -> None:
+        ratio = self._pending_initial_ratio
+        self._pending_initial_ratio = 0.0
+        if ratio <= 0.0 or not self._is_epub:
+            return
+        self._apply_unit_ratio(self._current_unit, ratio)
+
+    def _apply_unit_ratio(self, unit_idx: int, ratio: float) -> None:
+        self._current_unit_ratio = max(0.0, min(1.0, float(ratio)))
+        self._syncing_scroll = True
+        try:
+            self.original_pane.scroll_to_unit_fraction(unit_idx, self._current_unit_ratio)
+            if self.translated_stack.currentWidget() is self.translated_pane:
+                self.translated_pane.scroll_to_unit_fraction(unit_idx, self._current_unit_ratio)
+        finally:
+            self._syncing_scroll = False
+
+    def _build_ui(self) -> None:
+        assert self._book is not None and self._doc is not None
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(10, 8, 10, 8)
+        outer.setSpacing(6)
+
+        # Responsive auto-wrapping toolbar (automatically wraps groups onto a 2nd row when narrow)
+        self.toolbar_host = QWidget(self)
+        self.toolbar_host.setStyleSheet("background: transparent;")
+        self.toolbar_flow = FlowLayout(self.toolbar_host, needAni=False, isTight=True)
+        self.toolbar_flow.setContentsMargins(0, 0, 0, 0)
+        self.toolbar_flow.setHorizontalSpacing(10)
+        self.toolbar_flow.setVerticalSpacing(6)
+
+        def _make_tb_group() -> tuple[QWidget, QHBoxLayout]:
+            grp = QWidget(self.toolbar_host)
+            grp.setStyleSheet("background: transparent;")
+            lay = QHBoxLayout(grp)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.setSpacing(6)
+            return grp, lay
+
+        nav_grp, nav_lay = _make_tb_group()
+        self.toc_btn = ToggleToolButton(load_qta_icon("mdi6.format-list-bulleted"), nav_grp)
+        self.toc_btn.setToolTip("Toggle Contents / Bookmarks / Highlights")
+        self.toc_btn.setChecked(True)
+        bind_toggle_qta_icon(self.toc_btn, "mdi6.format-list-bulleted")
+        self.toc_btn.toggled.connect(lambda c: self.toc_panel.setVisible(c))
+        nav_lay.addWidget(self.toc_btn)
+
+        self.prev_btn = ToolButton(load_qta_icon("mdi6.chevron-left"), nav_grp)
+        self.prev_btn.setToolTip("Previous page")
+        self.prev_btn.clicked.connect(lambda _c=False: self._step_page(-1))
+        nav_lay.addWidget(self.prev_btn)
+
+        total_pages = (
+            max(1, self._epub_total_pages) if self._is_epub else max(1, self._doc.unit_count())
+        )
+        initial_page = (self._current_vpage + 1) if self._is_epub else (self._current_unit + 1)
+        self.unit_spin = CompactSpinBox(nav_grp)
+        self.unit_spin.setRange(1, total_pages)
+        self.unit_spin.setValue(min(total_pages, initial_page))
+        self.unit_spin.setMinimumWidth(82)
+        self.unit_spin.setMaximumWidth(108)
+        self.unit_spin.valueChanged.connect(lambda val: self._jump_to_page_spinner(val - 1))
+        nav_lay.addWidget(self.unit_spin)
+
+        self.unit_total_lbl = CaptionLabel(f"/ {total_pages}", nav_grp)
+        nav_lay.addWidget(self.unit_total_lbl)
+
+        self.chapter_badge_lbl = CaptionLabel("", nav_grp)
+        if self._is_epub:
+            self.chapter_badge_lbl.setText(f"Ch {self._current_unit + 1}/{self._doc.unit_count()}")
+        else:
+            self.chapter_badge_lbl.hide()
+        nav_lay.addWidget(self.chapter_badge_lbl)
+
+        self.next_btn = ToolButton(load_qta_icon("mdi6.chevron-right"), nav_grp)
+        self.next_btn.setToolTip("Next page")
+        self.next_btn.clicked.connect(lambda _c=False: self._step_page(1))
+        nav_lay.addWidget(self.next_btn)
+        self.toolbar_flow.addWidget(nav_grp)
+
+        view_grp, view_lay = _make_tb_group()
+        self.view_mode_seg = SegmentedWidget(view_grp)
+        self.view_mode_seg.addItem("original", "Original", lambda: self._apply_view_mode("original"))
+        self.view_mode_seg.addItem("translated", "Translated", lambda: self._apply_view_mode("translated"))
+        self.view_mode_seg.addItem("side_by_side", "Side by Side", lambda: self._apply_view_mode("side_by_side"))
+        if self._book.format == "pdf":
+            self.view_mode_seg.addItem("lens", "Lens Overlay", lambda: self._apply_view_mode("lens"))
+        view_lay.addWidget(self.view_mode_seg)
+
+        self.sync_scroll_btn = ToggleToolButton(load_qta_icon("mdi6.sync"), view_grp)
+        self.sync_scroll_btn.setToolTip("Sync scrolling between Original and Translated")
+        self.sync_scroll_btn.setChecked(bool(self.controller.settings.get("reader_sync_scroll", True)))
+        bind_toggle_qta_icon(self.sync_scroll_btn, "mdi6.sync-off", checked_icon_name="mdi6.sync")
+        view_lay.addWidget(self.sync_scroll_btn)
+
+        self.retranslate_page_btn = PushButton(load_qta_icon("mdi6.refresh"), "Re-translate…", view_grp)
+        self.retranslate_page_btn.setToolTip("Refine engine, spacing/reflow, or glossary rules and re-translate this page/chapter")
+        self.retranslate_page_btn.clicked.connect(lambda _c=False: self._open_retranslate_dialog())
+        self.retranslate_page_btn.hide()
+        view_lay.addWidget(self.retranslate_page_btn)
+
+        if self._book.format == "pdf":
+            self.pdf_canvas_btn = PushButton("Page View", view_grp)
+            self.pdf_canvas_btn.setCheckable(True)
+            self.pdf_canvas_btn.setChecked(True)
+            self.pdf_canvas_btn.setToolTip("Toggle PDF pane between Rendered Pages and Reflowed Text")
+            self.pdf_canvas_btn.toggled.connect(self._toggle_pdf_canvas)
+            view_lay.addWidget(self.pdf_canvas_btn)
+        self.toolbar_flow.addWidget(view_grp)
+
+        type_grp, type_lay = _make_tb_group()
+        self.font_dec_btn = ToolButton(load_qta_icon("mdi6.format-font-size-decrease"), type_grp)
+        self.font_dec_btn.setToolTip("Decrease base font size")
+        self.font_dec_btn.clicked.connect(lambda _c=False: self._adjust_font_size(-1))
+        type_lay.addWidget(self.font_dec_btn)
+
+        self.font_inc_btn = ToolButton(load_qta_icon("mdi6.format-font-size-increase"), type_grp)
+        self.font_inc_btn.setToolTip("Increase base font size")
+        self.font_inc_btn.clicked.connect(lambda _c=False: self._adjust_font_size(1))
+        type_lay.addWidget(self.font_inc_btn)
+
+        self.zoom_out_btn = ToolButton(load_qta_icon("mdi6.magnify-minus-outline"), type_grp)
+        self.zoom_out_btn.setToolTip("Zoom out (Ctrl+- or Ctrl+Wheel)")
+        self.zoom_out_btn.clicked.connect(lambda _c=False: self._adjust_zoom(-1))
+        type_lay.addWidget(self.zoom_out_btn)
+
+        self.zoom_reset_btn = PushButton("100%", type_grp)
+        self.zoom_reset_btn.setFixedWidth(56)
+        self.zoom_reset_btn.setToolTip("Reset zoom to 100% (Ctrl+0)")
+        self.zoom_reset_btn.clicked.connect(lambda _c=False: self._set_zoom(1.0))
+        type_lay.addWidget(self.zoom_reset_btn)
+
+        self.zoom_in_btn = ToolButton(load_qta_icon("mdi6.magnify-plus-outline"), type_grp)
+        self.zoom_in_btn.setToolTip("Zoom in (Ctrl++ or Ctrl+Wheel)")
+        self.zoom_in_btn.clicked.connect(lambda _c=False: self._adjust_zoom(1))
+        type_lay.addWidget(self.zoom_in_btn)
+
+        self.paper_combo = ComboBox(type_grp)
+        for label, key in (("App Theme", "auto"), ("Light", "light"), ("Sepia", "sepia"), ("Dark", "dark")):
+            self.paper_combo.addItem(label, userData=key)
+        self.paper_combo.setCurrentIndex(max(0, self.paper_combo.findData(self._paper_theme)))
+        self.paper_combo.setMaximumWidth(115)
+        self.paper_combo.currentIndexChanged.connect(self._on_paper_changed)
+        type_lay.addWidget(self.paper_combo)
+        self.toolbar_flow.addWidget(type_grp)
+
+        tools_grp, tools_lay = _make_tb_group()
+        self.search_btn = ToggleToolButton(load_qta_icon("mdi6.magnify"), tools_grp)
+        self.search_btn.setToolTip("Search book (Ctrl+F)")
+        bind_toggle_qta_icon(self.search_btn, "mdi6.magnify")
+        self.search_btn.toggled.connect(self._toggle_search_bar)
+        tools_lay.addWidget(self.search_btn)
+
+        self.bookmark_btn = ToolButton(load_qta_icon("mdi6.bookmark-outline"), tools_grp)
+        self.bookmark_btn.setToolTip("Toggle bookmark on this page")
+        self.bookmark_btn.clicked.connect(lambda _c=False: self._toggle_bookmark())
+        tools_lay.addWidget(self.bookmark_btn)
+
+        self.glossary_btn = ToolButton(load_qta_icon("mdi6.book-alphabet"), tools_grp)
+        self.glossary_btn.setToolTip("Per-book Glossary")
+        self.glossary_btn.clicked.connect(lambda _c=False: self._open_glossary())
+        tools_lay.addWidget(self.glossary_btn)
+
+        self.notes_btn = ToggleToolButton(load_qta_icon("mdi6.note-text-outline"), tools_grp)
+        self.notes_btn.setToolTip("Toggle Book Markdown Notes")
+        bind_toggle_qta_icon(self.notes_btn, "mdi6.note-text-outline")
+        self.notes_btn.toggled.connect(lambda c: self.notes_panel.setVisible(c))
+        tools_lay.addWidget(self.notes_btn)
+
+        self.dict_btn = ToggleToolButton(load_qta_icon("mdi6.book-search-outline"), tools_grp)
+        self.dict_btn.setToolTip("Enable / Disable Dictionary Word Lookup")
+        self.dict_btn.setChecked(bool(self.controller.settings.get("reader_dict_enabled", True)))
+        bind_toggle_qta_icon(self.dict_btn, "mdi6.book-search-outline")
+        self.dict_btn.toggled.connect(self._on_dict_toggled)
+        tools_lay.addWidget(self.dict_btn)
+        self.toolbar_flow.addWidget(tools_grp)
+
+        outer.addWidget(self.toolbar_host)
+
+        # Collapsible Ctrl+F Search bar
+        self.search_bar = QWidget(self)
+        s_row = QHBoxLayout(self.search_bar)
+        s_row.setContentsMargins(0, 0, 0, 0)
+        s_row.setSpacing(6)
+        self.search_edit = LineEdit(self.search_bar)
+        self.search_edit.setPlaceholderText("Search inside original & cached translated text…")
+        self.search_edit.returnPressed.connect(self._run_search)
+        s_row.addWidget(self.search_edit, 1)
+        find_btn = PushButton("Find", self.search_bar)
+        find_btn.clicked.connect(self._run_search)
+        s_row.addWidget(find_btn)
+        self.search_count_lbl = CaptionLabel("", self.search_bar)
+        s_row.addWidget(self.search_count_lbl)
+        prev_match = ToolButton(load_qta_icon("mdi6.chevron-up"), self.search_bar)
+        prev_match.clicked.connect(lambda: self._step_search(-1))
+        s_row.addWidget(prev_match)
+        next_match = ToolButton(load_qta_icon("mdi6.chevron-down"), self.search_bar)
+        next_match.clicked.connect(lambda: self._step_search(1))
+        s_row.addWidget(next_match)
+        close_search = ToolButton(load_qta_icon("mdi6.close"), self.search_bar)
+        close_search.clicked.connect(lambda: self.search_btn.setChecked(False))
+        s_row.addWidget(close_search)
+        self.search_bar.hide()
+        outer.addWidget(self.search_bar)
+
+        self._search_shortcut = QShortcut(QKeySequence("Ctrl+F"), self)
+        self._search_shortcut.activated.connect(self._focus_search)
+        self._zoom_in_shortcut = QShortcut(QKeySequence("Ctrl+="), self)
+        self._zoom_in_shortcut.activated.connect(lambda: self._adjust_zoom(1))
+        self._zoom_out_shortcut = QShortcut(QKeySequence("Ctrl+-"), self)
+        self._zoom_out_shortcut.activated.connect(lambda: self._adjust_zoom(-1))
+        self._zoom_reset_shortcut = QShortcut(QKeySequence("Ctrl+0"), self)
+        self._zoom_reset_shortcut.activated.connect(lambda: self._set_zoom(1.0))
+
+        # Main workspace row: [TOC Panel] | [Distraction-Free Split Reading Surface] | [Notes Panel]
+        body = QHBoxLayout()
+        body.setSpacing(8)
+
+        # Left TOC / Bookmarks / Highlights drawer
+        self.toc_panel = SimpleCardWidget(self)
+        self.toc_panel.setFixedWidth(220)
+        toc_layout = QVBoxLayout(self.toc_panel)
+        toc_layout.setContentsMargins(10, 10, 10, 10)
+        toc_layout.setSpacing(6)
+        self.toc_tabs = SegmentedWidget(self.toc_panel)
+        self.toc_stack = QStackedWidget(self.toc_panel)
+        self.toc_tabs.addItem("toc", "TOC", lambda: self.toc_stack.setCurrentIndex(0))
+        self.toc_tabs.addItem("marks", "Marks", lambda: self.toc_stack.setCurrentIndex(1))
+        self.toc_tabs.setCurrentItem("toc")
+        toc_layout.addWidget(self.toc_tabs)
+
+        self.toc_list = ListWidget(self.toc_panel)
+        self.toc_list.setStyleSheet("background: transparent;")
+        self.toc_list.setWordWrap(True)
+        self.toc_list.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.toc_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.toc_list.setUniformItemSizes(False)
+        self.toc_list.itemClicked.connect(self._on_toc_clicked)
+        self.toc_stack.addWidget(self.toc_list)
+
+        self.marks_list = ListWidget(self.toc_panel)
+        self.marks_list.setStyleSheet("background: transparent;")
+        self.marks_list.setWordWrap(True)
+        self.marks_list.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.marks_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.marks_list.setUniformItemSizes(False)
+        self.marks_list.itemClicked.connect(self._on_mark_clicked)
+        self.toc_stack.addWidget(self.marks_list)
+        toc_layout.addWidget(self.toc_stack, 1)
+
+        secs, sessions = self.store.get_book_reading_stats(self.book_id)
+        self.stats_lbl = CaptionLabel(f"Read {max(0, secs // 60)} min · {sessions} session(s)", self.toc_panel)
+        toc_layout.addWidget(self.stats_lbl)
+        body.addWidget(self.toc_panel)
+
+        # Center reading splitter (no distracting "Original"/"Translated" headers)
+        self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(8)
+
+        # Original card
+        self.original_card = SimpleCardWidget(self.splitter)
+        orig_layout = QVBoxLayout(self.original_card)
+        orig_layout.setContentsMargins(8, 8, 8, 8)
+        orig_layout.setSpacing(6)
+
+        self.scanned_lens_banner = QWidget(self.original_card)
+        sl_row = QHBoxLayout(self.scanned_lens_banner)
+        sl_row.setContentsMargins(6, 4, 6, 4)
+        sl_row.setSpacing(8)
+        self.lens_banner_lbl = CaptionLabel(
+            "This page hasn't been translated for Lens Overlay yet.",
+            self.scanned_lens_banner,
+        )
+        sl_row.addWidget(self.lens_banner_lbl, 1)
+        self.lens_tr_btn = PrimaryPushButton(
+            load_primary_qta_icon("mdi6.translate"),
+            "Translate Page (Lens)",
+            self.scanned_lens_banner,
+        )
+        self.lens_tr_btn.clicked.connect(lambda _c=False: self._translate_current_page())
+        sl_row.addWidget(self.lens_tr_btn)
+        self.ocr_lens_btn = PrimaryPushButton(
+            load_primary_qta_icon("mdi6.text-recognition"),
+            "Run OCR & Translate Page",
+            self.scanned_lens_banner,
+        )
+        self.ocr_lens_btn.clicked.connect(self._ocr_and_translate_lens_page)
+        sl_row.addWidget(self.ocr_lens_btn)
+        self.scanned_lens_banner.hide()
+        orig_layout.addWidget(self.scanned_lens_banner)
+
+        self.original_stack = QStackedWidget(self.original_card)
+        self.original_pane = _ReaderTextPane(is_translated_pane=False, parent=self.original_stack)
+        self.original_pane.set_dictionary_hover_mode(self.dict_btn.isChecked())
+        self.original_pane.word_clicked.connect(lambda w, p: self._on_word_lookup(self.original_pane, w, p, is_orig=True))
+        self.original_pane.highlight_requested.connect(self._on_highlight_requested)
+        self.original_pane.quote_note_requested.connect(self._add_note_with_quote)
+        self.original_pane.near_top.connect(self._maybe_load_prev_unit)
+        self.original_pane.near_bottom.connect(self._maybe_load_next_unit)
+        self.original_pane.zoom_requested.connect(self._adjust_zoom)
+        self.original_stack.addWidget(self.original_pane)
+
+        # High-performance Virtualized Multi-Page PDF Viewer (Page View & Lens Overlay)
+        self.pdf_canvas_scroll = _VirtualPdfView(self.original_stack)
+        self.pdf_canvas_scroll.current_page_changed.connect(self._on_virtual_pdf_page_changed)
+        self.pdf_canvas_scroll.zoom_requested.connect(self._adjust_zoom)
+        self.original_stack.addWidget(self.pdf_canvas_scroll)
+
+        orig_layout.addWidget(self.original_stack, 1)
+        self.splitter.addWidget(self.original_card)
+
+        # Translated card (no distracting header)
+        self.translated_card = SimpleCardWidget(self.splitter)
+        tr_layout = QVBoxLayout(self.translated_card)
+        tr_layout.setContentsMargins(8, 8, 8, 8)
+        tr_layout.setSpacing(6)
+
+        self.translated_stack = QStackedWidget(self.translated_card)
+        # Stack 0: Untranslated prompt card
+        self.untranslated_panel = QWidget(self.translated_stack)
+        u_lay = QVBoxLayout(self.untranslated_panel)
+        u_lay.setContentsMargins(24, 32, 24, 32)
+        u_lay.setSpacing(10)
+        u_lay.addStretch(1)
+        self.prompt_title = SubtitleLabel("This page hasn't been translated yet", self.untranslated_panel)
+        self.prompt_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        u_lay.addWidget(self.prompt_title)
+        prompt_desc = BodyLabel(
+            "Translate just this page right now, or queue the entire book in Batch Processing.",
+            self.untranslated_panel,
+        )
+        prompt_desc.setWordWrap(True)
+        prompt_desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        u_lay.addWidget(prompt_desc)
+
+        opt_row = QHBoxLayout()
+        opt_row.addStretch(1)
+        self.prompt_target_combo = ComboBox(self.untranslated_panel)
+        for code in ("en", "ja", "zh-CN", "zh-TW", "ko", "fr", "de", "es", "id", "ru", "ar"):
+            self.prompt_target_combo.addItem(code, userData=code)
+        self.prompt_target_combo.setCurrentIndex(max(0, self.prompt_target_combo.findData(self._target_lang)))
+        self.prompt_target_combo.currentIndexChanged.connect(self._on_target_lang_changed)
+        opt_row.addWidget(self.prompt_target_combo)
+
+        self.prompt_engine_combo = ComboBox(self.untranslated_panel)
+        for name in self.controller.available_backend_names():
+            if name != "None":
+                self.prompt_engine_combo.addItem(name, userData=name)
+        pref_eng = self.controller.preferred_translation_backend_name()
+        idx_e = self.prompt_engine_combo.findText(pref_eng)
+        if idx_e >= 0:
+            self.prompt_engine_combo.setCurrentIndex(idx_e)
+        opt_row.addWidget(self.prompt_engine_combo)
+        opt_row.addStretch(1)
+        u_lay.addLayout(opt_row)
+
+        act_row = QHBoxLayout()
+        act_row.addStretch(1)
+        self.translate_page_btn = PrimaryPushButton(
+            load_primary_qta_icon("mdi6.translate"),
+            "Translate This Page",
+            self.untranslated_panel,
+        )
+        self.translate_page_btn.clicked.connect(lambda _c=False: self._translate_current_page())
+        act_row.addWidget(self.translate_page_btn)
+        self.translate_book_btn = PushButton(
+            load_qta_icon("mdi6.book-play-outline"),
+            "Translate Whole Book…",
+            self.untranslated_panel,
+        )
+        self.translate_book_btn.clicked.connect(self._request_whole_book_translation)
+        act_row.addWidget(self.translate_book_btn)
+        act_row.addStretch(1)
+        u_lay.addLayout(act_row)
+        u_lay.addStretch(1)
+        self.translated_stack.addWidget(self.untranslated_panel)
+
+        # Stack 1: Translated text pane
+        self.translated_pane = _ReaderTextPane(
+            is_translated_pane=True,
+            engine_names_fn=self.controller.available_backend_names,
+            parent=self.translated_stack,
+        )
+        self.translated_pane.set_dictionary_hover_mode(self.dict_btn.isChecked())
+        self.translated_pane.word_clicked.connect(
+            lambda w, p: self._on_word_lookup(self.translated_pane, w, p, is_orig=False)
+        )
+        self.translated_pane.highlight_requested.connect(self._on_highlight_requested)
+        self.translated_pane.quote_note_requested.connect(self._add_note_with_quote)
+        self.translated_pane.edit_paragraph_requested.connect(self._edit_translated_paragraph)
+        self.translated_pane.retranslate_paragraph_requested.connect(self._retranslate_single_paragraph)
+        self.translated_pane.near_top.connect(self._maybe_load_prev_unit)
+        self.translated_pane.near_bottom.connect(self._maybe_load_next_unit)
+        self.translated_pane.zoom_requested.connect(self._adjust_zoom)
+        self.translated_stack.addWidget(self.translated_pane)
+
+        tr_layout.addWidget(self.translated_stack, 1)
+        self.splitter.addWidget(self.translated_card)
+        self.splitter.setSizes([520, 520])
+        body.addWidget(self.splitter, 1)
+
+        # Synchronized scrollbars + continuous unit position tracking
+        if sb_orig := self.original_pane.verticalScrollBar():
+            sb_orig.valueChanged.connect(lambda _v: self._on_pane_scrolled(source_is_orig=True))
+        if sb_tr := self.translated_pane.verticalScrollBar():
+            sb_tr.valueChanged.connect(lambda _v: self._on_pane_scrolled(source_is_orig=False))
+
+        # Right docked Markdown Notes panel
+        self.notes_panel = SimpleCardWidget(self)
+        self.notes_panel.setFixedWidth(295)
+        n_lay = QVBoxLayout(self.notes_panel)
+        n_lay.setContentsMargins(10, 10, 10, 10)
+        n_lay.setSpacing(6)
+
+        n_hdr = QHBoxLayout()
+        n_hdr.addWidget(StrongBodyLabel("Book Notes", self.notes_panel))
+        n_hdr.addStretch(1)
+        quote_btn = ToolButton(load_qta_icon("mdi6.format-quote-close"), self.notes_panel)
+        quote_btn.setToolTip("Insert selected quote + Page/Chapter reference")
+        quote_btn.clicked.connect(self._insert_quote_at_cursor)
+        n_hdr.addWidget(quote_btn)
+        new_note_btn = ToolButton(load_qta_icon("mdi6.plus"), self.notes_panel)
+        new_note_btn.setToolTip("New Markdown note")
+        new_note_btn.clicked.connect(self._create_new_note)
+        n_hdr.addWidget(new_note_btn)
+        del_note_btn = ToolButton(load_qta_icon("mdi6.delete-outline"), self.notes_panel)
+        del_note_btn.setToolTip("Delete active note")
+        del_note_btn.clicked.connect(self._delete_active_note)
+        n_hdr.addWidget(del_note_btn)
+        export_note_btn = ToolButton(load_qta_icon("mdi6.export-variant"), self.notes_panel)
+        export_note_btn.setToolTip("Export book notes as Markdown…")
+        export_note_btn.clicked.connect(self._export_book_notes)
+        n_hdr.addWidget(export_note_btn)
+        n_lay.addLayout(n_hdr)
+
+        self.note_combo = ComboBox(self.notes_panel)
+        self.note_combo.currentIndexChanged.connect(self._on_note_selected)
+        n_lay.addWidget(self.note_combo)
+
+        self.note_title_edit = LineEdit(self.notes_panel)
+        self.note_title_edit.setPlaceholderText("Note title…")
+        self.note_title_edit.textChanged.connect(lambda: self._note_save_timer.start())
+        n_lay.addWidget(self.note_title_edit)
+
+        self.note_mode_seg = SegmentedWidget(self.notes_panel)
+        self.note_stack = QStackedWidget(self.notes_panel)
+        self.note_mode_seg.addItem("edit", "Markdown", lambda: self.note_stack.setCurrentIndex(0))
+        self.note_mode_seg.addItem("preview", "Preview", self._show_note_preview)
+        self.note_mode_seg.setCurrentItem("edit")
+        n_lay.addWidget(self.note_mode_seg)
+
+        self.note_editor = TextEdit(self.notes_panel)
+        self.note_editor.setAcceptRichText(False)
+        self.note_editor.setPlaceholderText("Write Markdown study notes for this book…")
+        self.note_editor.textChanged.connect(lambda: self._note_save_timer.start())
+        self.note_stack.addWidget(self.note_editor)
+
+        self.note_preview = QTextBrowser(self.notes_panel)
+        self.note_stack.addWidget(self.note_preview)
+        n_lay.addWidget(self.note_stack, 1)
+
+        self.notes_panel.hide()
+        body.addWidget(self.notes_panel)
+
+        outer.addLayout(body, 1)
+
+    def _disconnect_theme(self) -> None:
+        try:
+            qconfig.themeChanged.disconnect(self._apply_reader_styles)
+        except (RuntimeError, TypeError):
+            pass
+
+    def resizeEvent(self, a0: QResizeEvent | None) -> None:
+        super().resizeEvent(a0)
+        if hasattr(self, "toolbar_host"):
+            self.toolbar_host.updateGeometry()
+
+    def closeEvent(self, event: QCloseEvent | None) -> None:
+        self.pdf_canvas_scroll.dispose()
+        self._flush_active_note()
+        self._persist_current_progress()
+        if self._book is not None:
+            elapsed = max(0, int(time.monotonic() - self._session_started))
+            self.store.record_session(ReaderSession.create(self.book_id, elapsed, len(self._units_visited)))
+        if self._doc is not None:
+            self._doc.close()
+            self._doc = None
+        self._disconnect_theme()
+        super().closeEvent(event)
+
+    def _persist_current_progress(self) -> None:
+        if self._book is None:
+            return
+        if self._is_epub:
+            ratio = self._current_unit_ratio
+        elif self.original_stack.currentWidget() is self.pdf_canvas_scroll:
+            ratio = 0.0
+        else:
+            ratio = self.original_pane.unit_scroll_fraction(self._current_unit)
+        self.store.update_book_progress(self.book_id, self._current_unit, ratio, mark_opened=True)
+        self.progress_saved.emit(self.book_id)
+
+    def reload_from_store(self) -> None:
+        """Refresh book metadata & current page view after a background batch job finishes."""
+        latest = self.store.get_book(self.book_id)
+        if latest is None:
+            return
+        reopen = latest.effective_read_path != (self._book.effective_read_path if self._book else None)
+        self._book = latest
+        self.setWindowTitle(f"{self._book.display_title} — Screen Translate Reader")
+        if reopen:
+            if self._doc is not None:
+                self._doc.close()
+            self._doc = DocumentReader(self._book)
+            self._is_epub = self._book.format == "epub"
+            if self._is_epub:
+                self._epub_page_offsets, self._epub_total_pages = self._doc.epub_virtual_page_map()
+        if self._book.format == "pdf" and self._doc is not None:
+            self.pdf_canvas_scroll.set_document(
+                self._doc.all_pdf_page_sizes(),
+                self._pdf_page_worker,
+                lens_mode=self._view_mode == "lens",
+                zoom=self._zoom,
+                jump_to=self._current_unit,
+            )
+        self._load_toc_and_sidebar()
+        saved_ratio = self._current_unit_ratio
+        self._render_stream_from(self._current_unit)
+        if self._is_epub and saved_ratio > 0.0:
+            QTimer.singleShot(25, lambda u=self._current_unit, r=saved_ratio: self._apply_unit_ratio(u, r))
+
+    def on_external_translation_updated(self, *, target_lang: str = "", completed: bool = False) -> None:
+        """Live-update an open ReaderWindow as batch translation progresses or completes."""
+        if self._doc is None or self._book is None:
+            return
+        latest = self.store.get_book(self.book_id)
+        if latest is None:
+            return
+        self._book = latest
+        self.setWindowTitle(f"{self._book.display_title} — Screen Translate Reader")
+
+        lang_cleaned = target_lang.strip()
+        lang_switched = False
+        if lang_cleaned and lang_cleaned != self._target_lang and (completed or self._translated_unit is None):
+            self._target_lang = lang_cleaned
+            self.prompt_target_combo.blockSignals(True)
+            idx = self.prompt_target_combo.findData(lang_cleaned)
+            if idx >= 0:
+                self.prompt_target_combo.setCurrentIndex(idx)
+            self.prompt_target_combo.blockSignals(False)
+            lang_switched = True
+
+        self._load_toc_and_sidebar()
+        if self._book.format == "pdf":
+            if completed:
+                self.pdf_canvas_scroll.invalidate_all()
+            else:
+                self.pdf_canvas_scroll.invalidate_page(self._current_unit)
+
+        new_tr = self.store.load_translation(self.book_id, self._current_unit, self._target_lang)
+        needs_rerender = completed or lang_switched or (self._translated_unit is None and new_tr is not None)
+        if needs_rerender:
+            saved_u = self._current_unit
+            saved_ratio = self._current_unit_ratio
+            self._render_stream_from(saved_u)
+            if self._is_epub and saved_ratio > 0.0:
+                QTimer.singleShot(25, lambda u=saved_u, r=saved_ratio: self._apply_unit_ratio(u, r))
+
+        if completed:
+            InfoBar.success(
+                title="Translation ready",
+                content="Translated book & TOC loaded into the Reader.",
+                orient=Qt.Orientation.Horizontal,
+                isClosable=True,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=5000,
+                parent=self,
+            )
+
+    def _load_toc_and_sidebar(self) -> None:
+        assert self._doc is not None
+        toc_map = self.store.load_translated_toc(self.book_id, self._target_lang)
+        self._toc_entries = self._doc.toc()
+        self.toc_list.blockSignals(True)
+        self.toc_list.clear()
+        for entry in self._toc_entries:
+            indent = "  " * min(3, entry.level)
+            display_title = toc_map.get(entry.title, "").strip() or entry.title
+            it = QListWidgetItem(f"{indent}{display_title}")
+            if display_title != entry.title:
+                it.setToolTip(f"{display_title}\nOriginal: {entry.title}")
+            it.setData(Qt.ItemDataRole.UserRole, entry.unit_index)
+            self.toc_list.addItem(it)
+        self.toc_list.blockSignals(False)
+
+        self.marks_list.clear()
+        prefix = "Pg" if (self._book and self._book.format == "pdf") else "Ch"
+        for bm in self.store.list_bookmarks(self.book_id):
+            it = QListWidgetItem(f"Bookmark · {prefix} {bm.unit_index + 1} {bm.label}".strip())
+            it.setData(Qt.ItemDataRole.UserRole, ("bookmark", bm.unit_index))
+            self.marks_list.addItem(it)
+        for hl in self.store.list_highlights(self.book_id):
+            snippet = hl.selected_text[:36].replace("\n", " ")
+            it = QListWidgetItem(f"[{hl.color.upper()}] {prefix} {hl.unit_index + 1}: {snippet}")
+            it.setData(Qt.ItemDataRole.UserRole, ("highlight", hl.unit_index))
+            self.marks_list.addItem(it)
+        self._sync_active_toc_row()
+
+    def _on_toc_clicked(self, item: QListWidgetItem) -> None:
+        idx = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(idx, int):
+            self._jump_to_unit(idx)
+
+    def _on_mark_clicked(self, item: QListWidgetItem) -> None:
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(data, tuple) and len(data) == 2 and isinstance(data[1], int):
+            self._jump_to_unit(data[1])
+
+    def _go_unit(self, unit_index: int) -> None:
+        self._jump_to_unit(unit_index)
+
+    def _step_page(self, delta: int) -> None:
+        if not self._is_epub:
+            self._jump_to_unit(self._current_unit + delta)
+            return
+        self._jump_to_page_spinner(self._current_vpage + delta)
+
+    def _jump_to_page_spinner(self, spin_idx: int) -> None:
+        if not self._is_epub:
+            self._jump_to_unit(spin_idx)
+            return
+        if self._epub_total_pages <= 0:
+            self._jump_to_unit(spin_idx)
+            return
+        clamped_vp = max(0, min(self._epub_total_pages - 1, int(spin_idx)))
+        target_u, target_ratio = self._epub_unit_and_ratio_for_page(clamped_vp)
+        self._current_vpage = clamped_vp
+        self._current_unit_ratio = target_ratio
+        if target_u in self.original_pane._loaded_units and self.original_stack.currentWidget() is self.original_pane:
+            self._current_unit = target_u
+            self._units_visited.add(target_u)
+            self._apply_unit_ratio(target_u, target_ratio)
+            self._sync_unit_controls()
+            self._persist_current_progress()
+            return
+        self._current_unit = target_u
+        self._units_visited.add(target_u)
+        self._render_stream_from(target_u)
+        self._persist_current_progress()
+        if target_ratio > 0.0:
+            QTimer.singleShot(25, lambda u=target_u, r=target_ratio: self._apply_unit_ratio(u, r))
+
+    def _jump_to_unit(self, unit_index: int) -> None:
+        if self._doc is None:
+            return
+        total = max(1, self._doc.unit_count())
+        clamped = max(0, min(total - 1, int(unit_index)))
+        if clamped == self._current_unit and (
+            (not self._is_epub and self.original_pane._loaded_units)
+            or self.original_stack.currentWidget() is self.pdf_canvas_scroll
+        ):
+            return
+        self._current_unit = clamped
+        self._current_unit_ratio = 0.0
+        self._current_vpage = self._epub_virtual_page_for(clamped, 0.0) if self._is_epub else clamped
+        self._units_visited.add(clamped)
+        self._sync_unit_controls()
+        self._persist_current_progress()
+        if self.original_stack.currentWidget() is self.pdf_canvas_scroll:
+            self._source_blocks = self._extract_unit_blocks(clamped)
+            self._translated_unit = self.store.load_translation(self.book_id, clamped, self._target_lang)
+            self.pdf_canvas_scroll.scroll_to_page(clamped)
+            self._update_lens_banner()
+            return
+        self._render_stream_from(clamped)
+
+    def _sync_active_toc_row(self) -> None:
+        if not self._toc_entries or self.toc_list.count() != len(self._toc_entries):
+            return
+        active_row = -1
+        for i, entry in enumerate(self._toc_entries):
+            if entry.unit_index <= self._current_unit:
+                active_row = i
+            else:
+                break
+        if active_row >= 0 and self.toc_list.currentRow() != active_row:
+            self.toc_list.blockSignals(True)
+            self.toc_list.setCurrentRow(active_row)
+            if item := self.toc_list.item(active_row):
+                self.toc_list.scrollToItem(item)
+            self.toc_list.blockSignals(False)
+
+    def _sync_unit_controls(self) -> None:
+        if self._doc is None:
+            return
+        if self._is_epub:
+            total_pages = max(1, self._epub_total_pages)
+            val = max(1, min(total_pages, self._current_vpage + 1))
+            self.unit_spin.blockSignals(True)
+            self.unit_spin.setRange(1, total_pages)
+            self.unit_spin.setValue(val)
+            self.unit_spin.blockSignals(False)
+            self.unit_total_lbl.setText(f"/ {total_pages}")
+            self.chapter_badge_lbl.setText(f"Ch {self._current_unit + 1}/{self._doc.unit_count()}")
+            self.prev_btn.setEnabled(self._current_vpage > 0)
+            self.next_btn.setEnabled(self._current_vpage + 1 < total_pages)
+        else:
+            total = max(1, self._doc.unit_count())
+            self.unit_spin.blockSignals(True)
+            self.unit_spin.setRange(1, total)
+            self.unit_spin.setValue(self._current_unit + 1)
+            self.unit_spin.blockSignals(False)
+            self.unit_total_lbl.setText(f"/ {total}")
+            self.prev_btn.setEnabled(self._current_unit > 0)
+            self.next_btn.setEnabled(self._current_unit + 1 < total)
+        is_bookmarked = any(bm.unit_index == self._current_unit for bm in self.store.list_bookmarks(self.book_id))
+        self.bookmark_btn.setIcon(
+            load_colored_qta_icon("mdi6.bookmark", themeColor().name())
+            if is_bookmarked
+            else load_qta_icon("mdi6.bookmark-outline")
+        )
+        self._sync_active_toc_row()
+
+    def _extract_unit_blocks(self, unit_index: int) -> list[ReaderBlock]:
+        assert self._doc is not None
+        reflow_mode = str(self.controller.settings.get("reader_reflow_mode", "auto") or "auto")
+        strip_hf = bool(self.controller.settings.get("reader_strip_headers_footers", True))
+        cross_merge = bool(self.controller.settings.get("reader_cross_page_merge", False))
+        return self._doc.extract_unit_blocks(
+            unit_index,
+            reflow_mode=reflow_mode,
+            strip_headers_footers=strip_hf,
+            cross_page_merge=cross_merge,
+        )
+
+    def _render_stream_from(self, start_unit: int) -> None:
+        if self._doc is None or self._book is None:
+            return
+        self._sync_unit_controls()
+        self._source_blocks = self._extract_unit_blocks(start_unit)
+        self._translated_unit = self.store.load_translation(self.book_id, start_unit, self._target_lang)
+
+        highlights = self.store.list_highlights(self.book_id, start_unit)
+        images = self._doc.extract_epub_chapter_images(start_unit) if self._book.format == "epub" else []
+        font_family = str(self.controller.settings.get("reader_font_family", "") or "")
+        line_h = float(self.controller.settings.get("reader_line_height", 1.65))
+        base_width = int(self.controller.settings.get("reader_max_width", self._max_col_width))
+        self._max_col_width = base_width
+        eff_font_size = max(4, round(self._font_size * self._zoom))
+        eff_col_width = max(140, round(base_width * self._zoom))
+
+        use_virtual_pdf = self._book.format == "pdf" and (self._view_mode == "lens" or self._pdf_show_page_image)
+        if use_virtual_pdf:
+            self.original_stack.setCurrentWidget(self.pdf_canvas_scroll)
+            if not self.pdf_canvas_scroll._page_sizes:
+                self.pdf_canvas_scroll.set_document(
+                    self._doc.all_pdf_page_sizes(),
+                    self._pdf_page_worker,
+                    lens_mode=self._view_mode == "lens",
+                    zoom=self._zoom,
+                    jump_to=start_unit,
+                )
+            else:
+                self.pdf_canvas_scroll.set_lens_mode(self._view_mode == "lens")
+                self.pdf_canvas_scroll.scroll_to_page(start_unit)
+            self._update_lens_banner()
+            if self._translated_unit is not None and self._translated_unit.translated_blocks:
+                tag_by_idx = {b.index: b.tag for b in self._source_blocks}
+                tr_tuples = [
+                    (tb.index, tb.text, tag_by_idx.get(tb.index, "p"))
+                    for tb in self._translated_unit.translated_blocks
+                ]
+                self.translated_pane.set_blocks(
+                    start_unit,
+                    tr_tuples,
+                    images=images,
+                    font_family=font_family,
+                    font_size=eff_font_size,
+                    line_height=line_h,
+                    max_col_width=eff_col_width,
+                )
+                self.translated_stack.setCurrentWidget(self.translated_pane)
+                self.retranslate_page_btn.setVisible(self._view_mode in {"translated", "side_by_side"})
+            else:
+                if self._is_epub:
+                    p_s, p_e = self._epub_unit_page_range(start_unit)
+                    self.prompt_title.setText(
+                        f"Chapter {start_unit + 1} (Pages {p_s}-{p_e} / {self._epub_total_pages}) hasn't been translated yet"
+                    )
+                else:
+                    self.prompt_title.setText(f"This page ({start_unit + 1}) hasn't been translated yet")
+                self.translated_stack.setCurrentWidget(self.untranslated_panel)
+                self.retranslate_page_btn.hide()
+            return
+
+        orig_tuples = [(b.index, b.text, b.tag) for b in self._source_blocks]
+        self._syncing_scroll = True
+        try:
+            self.original_pane.set_blocks(
+                start_unit,
+                orig_tuples,
+                highlights=highlights,
+                images=images,
+                font_family=font_family,
+                font_size=eff_font_size,
+                line_height=line_h,
+                max_col_width=eff_col_width,
+            )
+
+            # Render translated stack OR untranslated prompt
+            if self._translated_unit is not None and self._translated_unit.translated_blocks:
+                tag_by_idx = {b.index: b.tag for b in self._source_blocks}
+                tr_tuples = [
+                    (tb.index, tb.text, tag_by_idx.get(tb.index, "p"))
+                    for tb in self._translated_unit.translated_blocks
+                ]
+                self.translated_pane.set_blocks(
+                    start_unit,
+                    tr_tuples,
+                    images=images,
+                    font_family=font_family,
+                    font_size=eff_font_size,
+                    line_height=line_h,
+                    max_col_width=eff_col_width,
+                )
+                self.translated_stack.setCurrentWidget(self.translated_pane)
+                self.retranslate_page_btn.setVisible(self._view_mode in {"translated", "side_by_side"})
+            else:
+                if self._is_epub:
+                    p_s, p_e = self._epub_unit_page_range(start_unit)
+                    self.prompt_title.setText(
+                        f"Chapter {start_unit + 1} (Pages {p_s}-{p_e} / {self._epub_total_pages}) hasn't been translated yet"
+                    )
+                else:
+                    self.prompt_title.setText(f"This page ({start_unit + 1}) hasn't been translated yet")
+                self.translated_stack.setCurrentWidget(self.untranslated_panel)
+                self.retranslate_page_btn.hide()
+        finally:
+            self._syncing_scroll = False
+
+        self.scanned_lens_banner.hide()
+        self.original_stack.setCurrentWidget(self.original_pane)
+        QTimer.singleShot(0, self._ensure_scrollable_fill)
+
+    def _ensure_scrollable_fill(self) -> None:
+        """Pre-append upcoming chapters/pages until the continuous stream fills the viewport."""
+        if self._doc is None or self._book is None or not self.original_pane._loaded_units:
+            return
+        if self.original_stack.currentWidget() is not self.original_pane:
+            return
+        sb = self.original_pane.verticalScrollBar()
+        if sb is None:
+            return
+        min_runway = max(240, self.original_pane.viewport().height())
+        appended = 0
+        while sb.maximum() < min_runway and appended < 6:
+            last_unit = self.original_pane._loaded_units[-1]
+            if last_unit + 1 >= self._doc.unit_count():
+                break
+            self._maybe_load_next_unit()
+            appended += 1
+
+    def _maybe_load_next_unit(self) -> None:
+        """Append the next page/chapter into the continuous reading stream (Kodoo style)."""
+        if self._loading_next_unit or self._doc is None or self._book is None or not self.original_pane._loaded_units:
+            return
+        if self.original_stack.currentWidget() is not self.original_pane:
+            return
+        next_unit = self.original_pane._loaded_units[-1] + 1
+        if next_unit >= self._doc.unit_count():
+            return
+
+        self._loading_next_unit = True
+        self._syncing_scroll = True
+        try:
+            font_size = max(4, round(self._font_size * self._zoom))
+            line_h = float(self.controller.settings.get("reader_line_height", 1.65))
+            blocks = self._extract_unit_blocks(next_unit)
+            images = self._doc.extract_epub_chapter_images(next_unit) if self._book.format == "epub" else []
+            sep = self._doc.unit_label(next_unit)
+            hls = self.store.list_highlights(self.book_id, next_unit)
+            self.original_pane.append_unit(
+                next_unit,
+                [(b.index, b.text, b.tag) for b in blocks],
+                highlights=hls,
+                images=images,
+                separator_label=sep,
+                font_size=font_size,
+                line_height=line_h,
+            )
+
+            if self.translated_stack.currentWidget() is self.translated_pane:
+                tr_unit = self.store.load_translation(self.book_id, next_unit, self._target_lang)
+                if tr_unit is not None and tr_unit.translated_blocks:
+                    tag_by_idx = {b.index: b.tag for b in blocks}
+                    tr_tuples = [(tb.index, tb.text, tag_by_idx.get(tb.index, "p")) for tb in tr_unit.translated_blocks]
+                elif images and not blocks:
+                    tr_tuples = []
+                else:
+                    tr_tuples = [(0, f"[{sep} is not translated yet — click 'Translate' or jump here to translate]", "p")]
+                self.translated_pane.append_unit(
+                    next_unit,
+                    tr_tuples,
+                    images=images,
+                    separator_label=sep,
+                    font_size=font_size,
+                    line_height=line_h,
+                )
+        finally:
+            self._syncing_scroll = False
+            self._loading_next_unit = False
+
+    def _maybe_load_prev_unit(self) -> None:
+        """Prepend the previous page/chapter smoothly when scrolling up to the top."""
+        if self._loading_prev_unit or self._doc is None or self._book is None or not self.original_pane._loaded_units:
+            return
+        if self.original_stack.currentWidget() is not self.original_pane:
+            return
+        prev_unit = self.original_pane._loaded_units[0] - 1
+        if prev_unit < 0:
+            return
+
+        self._loading_prev_unit = True
+        self._syncing_scroll = True
+        try:
+            font_size = max(4, round(self._font_size * self._zoom))
+            line_h = float(self.controller.settings.get("reader_line_height", 1.65))
+            blocks = self._extract_unit_blocks(prev_unit)
+            images = self._doc.extract_epub_chapter_images(prev_unit) if self._book.format == "epub" else []
+            sep = self._doc.unit_label(self.original_pane._loaded_units[0])
+            hls = self.store.list_highlights(self.book_id, prev_unit)
+            self.original_pane.prepend_unit(
+                prev_unit,
+                [(b.index, b.text, b.tag) for b in blocks],
+                highlights=hls,
+                images=images,
+                separator_label=sep,
+                font_size=font_size,
+                line_height=line_h,
+            )
+
+            if self.translated_stack.currentWidget() is self.translated_pane:
+                tr_unit = self.store.load_translation(self.book_id, prev_unit, self._target_lang)
+                if tr_unit is not None and tr_unit.translated_blocks:
+                    tag_by_idx = {b.index: b.tag for b in blocks}
+                    tr_tuples = [(tb.index, tb.text, tag_by_idx.get(tb.index, "p")) for tb in tr_unit.translated_blocks]
+                elif images and not blocks:
+                    tr_tuples = []
+                else:
+                    p_sep = self._doc.unit_label(prev_unit)
+                    tr_tuples = [
+                        (0, f"[{p_sep} is not translated yet — click 'Translate' or jump here to translate]", "p")
+                    ]
+                self.translated_pane.prepend_unit(
+                    prev_unit,
+                    tr_tuples,
+                    images=images,
+                    separator_label=sep,
+                    font_size=font_size,
+                    line_height=line_h,
+                )
+        finally:
+            self._syncing_scroll = False
+            self._loading_prev_unit = False
+
+    def _on_pane_scrolled(self, *, source_is_orig: bool) -> None:
+        if self._syncing_scroll:
+            return
+        src_pane = self.original_pane if source_is_orig else self.translated_pane
+        top_u, blk_idx, frac = src_pane.top_anchor()
+        ratio = src_pane.unit_scroll_fraction(top_u)
+        vpage = self._epub_virtual_page_for(top_u, ratio) if self._is_epub else top_u
+        if (
+            top_u != self._current_unit
+            or vpage != self._current_vpage
+            or abs(ratio - self._current_unit_ratio) >= 0.04
+        ):
+            self._current_unit = top_u
+            self._current_unit_ratio = ratio
+            self._current_vpage = vpage
+            self._units_visited.add(top_u)
+            self._sync_unit_controls()
+            self._progress_save_timer.start()
+
+        if self._view_mode != "side_by_side" or not self.sync_scroll_btn.isChecked():
+            return
+        dst_pane = self.translated_pane if source_is_orig else self.original_pane
+        if self.translated_stack.currentWidget() is not self.translated_pane:
+            return
+        self._syncing_scroll = True
+        try:
+            if not dst_pane.scroll_to_anchor(top_u, blk_idx, frac):
+                src_sb, dst_sb = src_pane.verticalScrollBar(), dst_pane.verticalScrollBar()
+                if src_sb and dst_sb and src_sb.maximum() > 0:
+                    dst_sb.setValue(round((src_sb.value() / src_sb.maximum()) * dst_sb.maximum()))
+        finally:
+            self._syncing_scroll = False
+
+    def _on_virtual_pdf_page_changed(self, page_idx: int) -> None:
+        if page_idx == self._current_unit:
+            return
+        self._current_unit = page_idx
+        self._units_visited.add(page_idx)
+        self._source_blocks = self._extract_unit_blocks(page_idx)
+        self._translated_unit = self.store.load_translation(self.book_id, page_idx, self._target_lang)
+        self._sync_unit_controls()
+        self._update_lens_banner()
+        self._progress_save_timer.start()
+        if (
+            self._view_mode == "side_by_side"
+            and self.sync_scroll_btn.isChecked()
+            and self.translated_stack.currentWidget() is self.translated_pane
+        ):
+            self._syncing_scroll = True
+            try:
+                self.translated_pane.scroll_to_anchor(page_idx, 0, 0.0)
+            finally:
+                self._syncing_scroll = False
+
+    def _update_lens_banner(self) -> None:
+        if self._book is None or self._book.format != "pdf" or self._view_mode != "lens":
+            self.scanned_lens_banner.hide()
+            return
+        has_boxes = any(b.bbox is not None for b in self._source_blocks)
+        if self._translated_unit is not None and has_boxes:
+            self.scanned_lens_banner.hide()
+            return
+        self.scanned_lens_banner.show()
+        if not has_boxes:
+            self.lens_banner_lbl.setText(
+                f"Page {self._current_unit + 1} is a scanned image with no selectable text blocks yet."
+            )
+            self.lens_tr_btn.hide()
+            self.ocr_lens_btn.show()
+        else:
+            self.lens_banner_lbl.setText(
+                f"Page {self._current_unit + 1} isn't translated yet. Translate it to render Lens Overlay."
+            )
+            self.lens_tr_btn.show()
+            self.ocr_lens_btn.hide()
+
+    def _pdf_page_worker(
+        self, page_idx: int, target_w: int, lens_mode: bool
+    ) -> tuple[QImage, Any, list[TranslatedBlock]] | None:
+        if self._doc is None or self._book is None:
+            return None
+        rendered = self._doc.render_pdf_page_rgb(page_idx, target_width=target_w)
+        if rendered is None:
+            return None
+        rgb_bytes, rw, rh, stride = rendered
+        qimg = QImage(rgb_bytes, rw, rh, stride, QImage.Format.Format_RGB888).copy()
+        if not lens_mode:
+            return (qimg, None, [])
+
+        tr_unit = self.store.load_translation(self.book_id, page_idx, self._target_lang)
+        blocks = self._extract_unit_blocks(page_idx)
+        has_boxes = any(b.bbox is not None for b in blocks)
+        if tr_unit is None or not tr_unit.translated_blocks or not has_boxes:
+            return (qimg, None, [])
+
+        page_size = self._doc.pdf_page_size(page_idx)
+        sx = (rw / page_size[0]) if page_size and page_size[0] > 0 else 1.0
+        sy = (rh / page_size[1]) if page_size and page_size[1] > 0 else 1.0
+        trans_by_idx = {tb.index: tb.text for tb in tr_unit.translated_blocks}
+
+        from PIL import Image
+
+        pil_img = Image.frombytes("RGB", (rw, rh), rgb_bytes, "raw", "RGB", stride)
+        lens_blocks: list[TranslatedBlock] = []
+        for b in blocks:
+            t_txt = trans_by_idx.get(b.index, "").strip()
+            if b.bbox is None or not t_txt:
+                continue
+            bx = round(b.bbox[0] * sx)
+            by = round(b.bbox[1] * sy)
+            bw = max(12, round((b.bbox[2] - b.bbox[0]) * sx))
+            bh = max(12, round((b.bbox[3] - b.bbox[1]) * sy))
+            ocr_blk = OCRTextBlock(x=bx, y=by, width=bw, height=bh, text=b.text)
+            bg_rgb, fg_rgb = sample_region_colors(pil_img, ocr_blk)
+            lens_blocks.append(
+                TranslatedBlock(block=ocr_blk, translated_text=t_txt, bg_rgb=bg_rgb, fg_rgb=fg_rgb)
+            )
+        return (qimg, pil_img, lens_blocks)
+
+    def _ocr_and_translate_lens_page(self) -> None:
+        if self._doc is None or self._book is None or self._book.format != "pdf":
+            return
+        unit_idx = self._current_unit
+        engine_name = self.prompt_engine_combo.currentText() or self.controller.preferred_translation_backend_name()
+        backend = self.controller._backends.get(engine_name)
+        if backend is None:
+            return
+        self.controller.ensure_backend_ready(backend.name)
+
+        ocr_engine = self.controller.active_ocr_backend_name()
+        overrides = self.controller.ocr_language_overrides(ocr_engine)
+        src_lang = self._book.source_lang or "auto"
+        dst_lang = self._target_lang
+        glossary = self.store.list_glossary(self.book_id)
+        dpi = int(self.controller.settings.get("reader_ocr_dpi", 200))
+
+        self.ocr_lens_btn.setEnabled(False)
+        self.ocr_lens_btn.setText("Running OCR & Translation…")
+
+        def work() -> TranslatedUnit | None:
+            if self._doc is None:
+                return None
+            pil_img = self._doc.render_pdf_page(unit_idx, dpi=dpi)
+            page_size = self._doc.pdf_page_size(unit_idx)
+            if pil_img is None or page_size is None:
+                return None
+            ocr_blocks = self.controller.ocr.recognize_blocks_sync(
+                pil_img, src_lang, ocr_engine=ocr_engine, overrides=overrides
+            )
+            sx = page_size[0] / max(1, pil_img.width)
+            sy = page_size[1] / max(1, pil_img.height)
+            r_blocks = [
+                ReaderBlock(
+                    index=i,
+                    text=ob.text,
+                    bbox=(ob.x * sx, ob.y * sy, (ob.x + ob.width) * sx, (ob.y + ob.height) * sy),
+                )
+                for i, ob in enumerate(ocr_blocks)
+                if ob.text.strip()
+            ]
+            items = translate_unit_blocks(
+                r_blocks,
+                translate_fn=lambda txt, s, d: str(backend.translate(txt, s, d) or ""),
+                source_lang=src_lang,
+                target_lang=dst_lang,
+                glossary=glossary,
+                engine_name=backend.name,
+            )
+            unit = TranslatedUnit(
+                book_id=self.book_id,
+                unit_index=unit_idx,
+                target_lang=dst_lang,
+                engine=backend.name,
+                source_blocks=tuple(r_blocks),
+                translated_blocks=tuple(items),
+                updated_at=utc_now_iso(),
+            )
+            self.store.save_translation(unit)
+            latest = self.store.get_book(self.book_id)
+            if latest is not None and dst_lang not in latest.target_langs:
+                self.store.upsert_book(replace(latest, target_langs=(*latest.target_langs, dst_lang)))
+            return unit
+
+        task = _ReaderTask(work)
+
+        def done(res: object, err: str) -> None:
+            self._tasks.discard(task)
+            self.ocr_lens_btn.setEnabled(True)
+            self.ocr_lens_btn.setText("Run OCR & Translate Page")
+            if not err and isinstance(res, TranslatedUnit) and res.source_blocks:
+                self._source_blocks = list(res.source_blocks)
+                self._translated_unit = res
+                self._book = self.store.get_book(self.book_id)
+                self.pdf_canvas_scroll.invalidate_page(unit_idx)
+                self._update_lens_banner()
+                self.book_data_changed.emit(self.book_id)
+
+        task.signals.finished.connect(done)
+        self._tasks.add(task)
+        pool = QThreadPool.globalInstance()
+        if pool is not None:
+            pool.start(task)
+        else:
+            task.run()
+
+    def _apply_view_mode(self, mode: str) -> None:
+        if mode == "lens" and self._book is not None and self._book.format != "pdf":
+            mode = "side_by_side"
+        self._view_mode = mode
+        self.view_mode_seg.blockSignals(True)
+        self.view_mode_seg.setCurrentItem(mode)
+        self.view_mode_seg.blockSignals(False)
+
+        if mode == "original":
+            self.original_card.show()
+            self.translated_card.hide()
+            self.sync_scroll_btn.setEnabled(False)
+        elif mode == "translated":
+            self.original_card.hide()
+            self.translated_card.show()
+            self.sync_scroll_btn.setEnabled(False)
+        elif mode == "lens":
+            self.original_card.show()
+            self.translated_card.hide()
+            self.sync_scroll_btn.setEnabled(False)
+        else:
+            self.original_card.show()
+            self.translated_card.show()
+            self.sync_scroll_btn.setEnabled(True)
+        self._render_stream_from(self._current_unit)
+
+    def _toggle_pdf_canvas(self, checked: bool) -> None:
+        self._pdf_show_page_image = checked
+        self._render_stream_from(self._current_unit)
+
+    def _adjust_font_size(self, delta: int) -> None:
+        self._font_size = max(10, min(28, self._font_size + delta))
+        self.controller.settings.set("reader_font_size", self._font_size)
+        if self.original_stack.currentWidget() is self.original_pane or self.translated_card.isVisible():
+            self._render_stream_from(self._current_unit)
+
+    def _adjust_zoom(self, delta: int) -> None:
+        step = 0.10 if delta > 0 else -0.10
+        self._set_zoom(self._zoom + step)
+
+    def _set_zoom(self, value: float) -> None:
+        clamped = round(max(0.10, min(2.5, float(value))), 2)
+        if abs(clamped - self._zoom) < 0.01:
+            return
+        self._zoom = clamped
+        self.zoom_reset_btn.setText(f"{round(self._zoom * 100)}%")
+        if self.original_stack.currentWidget() is self.pdf_canvas_scroll:
+            self.pdf_canvas_scroll.set_zoom(self._zoom)
+        if self.original_stack.currentWidget() is self.original_pane or self.translated_card.isVisible():
+            saved_ratio = self._current_unit_ratio
+            self._render_stream_from(self._current_unit)
+            if self._is_epub and saved_ratio > 0.0:
+                QTimer.singleShot(25, lambda u=self._current_unit, r=saved_ratio: self._apply_unit_ratio(u, r))
+
+    def _on_paper_changed(self) -> None:
+        self._paper_theme = str(self.paper_combo.currentData() or "auto")
+        self.controller.settings.set("reader_paper_theme", self._paper_theme)
+        self._apply_reader_styles()
+
+    def _apply_reader_styles(self) -> None:
+        mode = self._paper_theme
+        dark = isDarkTheme() if mode == "auto" else (mode == "dark")
+        if mode == "sepia":
+            bg, fg = "#f6eed9", "#3b2f1e"
+        elif dark:
+            bg, fg = "#1b1c1f", "#ececec"
+        else:
+            bg, fg = "#ffffff", "#18181b"
+        qss = f"background-color: {bg}; color: {fg}; border: none;"
+        self.original_pane.setStyleSheet(qss)
+        self.translated_pane.setStyleSheet(qss)
+        self._sync_unit_controls()
+
+    def _on_dict_toggled(self, enabled: bool) -> None:
+        self.original_pane.set_dictionary_hover_mode(enabled)
+        self.translated_pane.set_dictionary_hover_mode(enabled)
+        self.controller.settings.set("reader_dict_enabled", enabled)
+
+    def _on_word_lookup(self, pane: _ReaderTextPane, word: str, global_pos: QPoint, *, is_orig: bool) -> None:
+        if not self.dict_btn.isChecked() or not word.strip():
+            return
+        local_pos = pane.viewport().mapFromGlobal(global_pos)
+        doc_pos = pane.cursorForPosition(local_pos).position()
+        sentence = pane.sentence_for_word(doc_pos)
+        unit_idx, _blk = pane.unit_and_block_at_pos(doc_pos)
+        lang = (
+            (self._book.source_lang if self._book else "auto")
+            if is_orig
+            else (self._target_lang or "auto")
+        )
+        pdf_img = (
+            self._doc.render_pdf_page(unit_idx, dpi=110)
+            if (self._doc is not None and self._book is not None and self._book.format == "pdf")
+            else None
+        )
+        book_tag = ""
+        if self._book is not None and self._book.title.strip():
+            book_tag = re.sub(r"[^\w-]+", "_", self._book.title.strip()).strip("_")[:40]
+        if hasattr(self.controller, "lookup_dictionary_word"):
+            self.controller.lookup_dictionary_word(
+                word,
+                language=lang or "auto",
+                anchor_pos=global_pos,
+                sentence=sentence,
+                image=pdf_img,
+                tags=book_tag,
+            )
+
+    def _on_target_lang_changed(self) -> None:
+        self._target_lang = str(self.prompt_target_combo.currentData() or "en")
+        self._load_toc_and_sidebar()
+        self.pdf_canvas_scroll.invalidate_page(self._current_unit)
+        self._render_stream_from(self._current_unit)
+
+    def _open_retranslate_dialog(self) -> None:
+        if self._book is None or self._doc is None:
+            return
+        if self._is_epub:
+            p_s, p_e = self._epub_unit_page_range(self._current_unit)
+            pg_str = f"Page {p_s}" if p_s >= p_e else f"Pages {p_s}-{p_e}"
+            unit_lbl = f"Chapter {self._current_unit + 1} ({pg_str})"
+        else:
+            unit_lbl = f"Page {self._current_unit + 1}"
+        dlg = RefineTranslationDialog(
+            self._book,
+            unit_lbl,
+            controller=self.controller,
+            current_target_lang=self._target_lang,
+            parent=self,
+        )
+        if not dlg.exec():
+            return
+        opts = dlg.options()
+        chosen_dst = str(opts.get("target_lang") or self._target_lang or "en")
+        chosen_eng = str(opts.get("engine") or "")
+        if chosen_dst != self._target_lang:
+            self._target_lang = chosen_dst
+            self.prompt_target_combo.blockSignals(True)
+            if (idx_t := self.prompt_target_combo.findData(chosen_dst)) >= 0:
+                self.prompt_target_combo.setCurrentIndex(idx_t)
+            self.prompt_target_combo.blockSignals(False)
+        if chosen_eng:
+            if (idx_e := self.prompt_engine_combo.findText(chosen_eng)) >= 0:
+                self.prompt_engine_combo.setCurrentIndex(idx_e)
+        self._translate_current_page(options=opts)
+
+    def _translate_current_page(self, *, options: dict[str, object] | None = None) -> None:
+        if self._book is None or self._doc is None:
+            return
+        opts = options or {}
+        engine_name = (
+            str(opts.get("engine") or "").strip()
+            or self.prompt_engine_combo.currentText()
+            or self.controller.preferred_translation_backend_name()
+        )
+        backend = self.controller._backends.get(engine_name)
+        if backend is None:
+            InfoBar.warning(
+                title="No engine ready",
+                content="Select an active translation engine in Settings before translating.",
+                orient=Qt.Orientation.Horizontal,
+                isClosable=True,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=4500,
+                parent=self,
+            )
+            return
+        self.controller.ensure_backend_ready(backend.name)
+
+        src_lang = str(opts.get("source_lang") or self._book.source_lang or "auto")
+        dst_lang = str(opts.get("target_lang") or self._target_lang or "en")
+        reflow_mode = str(
+            opts.get("reflow_mode") or self.controller.settings.get("reader_reflow_mode", "auto") or "auto"
+        )
+        strip_hf = bool(
+            opts.get(
+                "strip_headers_footers",
+                self.controller.settings.get("reader_strip_headers_footers", True),
+            )
+        )
+        cross_merge = bool(
+            opts.get(
+                "cross_page_merge",
+                self.controller.settings.get("reader_cross_page_merge", False),
+            )
+        )
+        use_glossary = bool(opts.get("use_glossary", True))
+        preserve_edited = bool(opts.get("preserve_edited", False))
+        unit_idx = self._current_unit
+
+        blocks = self._doc.extract_unit_blocks(
+            unit_idx,
+            reflow_mode=reflow_mode,
+            strip_headers_footers=strip_hf,
+            cross_page_merge=cross_merge,
+        )
+        if not blocks:
+            InfoBar.warning(
+                title="Nothing to translate",
+                content="This page/chapter contains no extracted text (for scanned PDFs, use Lens Overlay OCR).",
+                orient=Qt.Orientation.Horizontal,
+                isClosable=True,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=4500,
+                parent=self,
+            )
+            return
+
+        glossary = self.store.list_glossary(self.book_id) if use_glossary else []
+        existing_edited: dict[int, tuple[str, str]] = {}
+        if preserve_edited:
+            prev_unit = self.store.load_translation(self.book_id, unit_idx, dst_lang)
+            if prev_unit is not None:
+                for tb in prev_unit.translated_blocks:
+                    if tb.edited and tb.text.strip():
+                        existing_edited[tb.index] = (tb.text, tb.engine)
+
+        self.translate_page_btn.setEnabled(False)
+        self.retranslate_page_btn.setEnabled(False)
+        self.retranslate_page_btn.setText("Re-translating…")
+        if self._is_epub:
+            p_s, p_e = self._epub_unit_page_range(unit_idx)
+            pg_msg = f"Pg {p_s}" if p_s >= p_e else f"Pg {p_s}-{p_e}"
+            self.translate_page_btn.setText(f"Translating Ch {unit_idx + 1} ({pg_msg})…")
+        else:
+            self.translate_page_btn.setText("Translating…")
+        self.lens_tr_btn.setEnabled(False)
+        self.lens_tr_btn.setText("Translating…")
+
+        def work() -> TranslatedUnit:
+            items = translate_unit_blocks(
+                blocks,
+                translate_fn=lambda txt, s, d: str(backend.translate(txt, s, d) or ""),
+                source_lang=src_lang,
+                target_lang=dst_lang,
+                glossary=glossary,
+                engine_name=backend.name,
+            )
+            if existing_edited:
+                merged_items = []
+                for it in items:
+                    if it.index in existing_edited:
+                        ed_text, ed_eng = existing_edited[it.index]
+                        merged_items.append(replace(it, text=ed_text, edited=True, engine=ed_eng or it.engine))
+                    else:
+                        merged_items.append(it)
+                items = merged_items
+            unit = TranslatedUnit(
+                book_id=self.book_id,
+                unit_index=unit_idx,
+                target_lang=dst_lang,
+                engine=backend.name,
+                source_blocks=tuple(blocks),
+                translated_blocks=tuple(items),
+                updated_at=utc_now_iso(),
+            )
+            self.store.save_translation(unit)
+            latest = self.store.get_book(self.book_id)
+            if latest is not None and dst_lang not in latest.target_langs:
+                self.store.upsert_book(replace(latest, target_langs=(*latest.target_langs, dst_lang)))
+            return unit
+
+        task = _ReaderTask(work)
+        is_refine = options is not None
+
+        def done(_res: object, err: str) -> None:
+            self._tasks.discard(task)
+            self.translate_page_btn.setEnabled(True)
+            self.translate_page_btn.setText("Translate This Page")
+            self.retranslate_page_btn.setEnabled(True)
+            self.retranslate_page_btn.setText("Re-translate…")
+            self.lens_tr_btn.setEnabled(True)
+            self.lens_tr_btn.setText("Translate Page (Lens)")
+            if err:
+                InfoBar.warning(
+                    title="Translation failed",
+                    content=err,
+                    orient=Qt.Orientation.Horizontal,
+                    isClosable=True,
+                    position=InfoBarPosition.TOP_RIGHT,
+                    duration=5000,
+                    parent=self,
+                )
+                return
+            self._book = self.store.get_book(self.book_id)
+            self.pdf_canvas_scroll.invalidate_page(unit_idx)
+            saved_ratio = self._current_unit_ratio
+            self._render_stream_from(self._current_unit)
+            if self._is_epub and saved_ratio > 0.0:
+                QTimer.singleShot(25, lambda u=self._current_unit, r=saved_ratio: self._apply_unit_ratio(u, r))
+            self.book_data_changed.emit(self.book_id)
+            if is_refine:
+                InfoBar.success(
+                    title="Re-translated",
+                    content="Updated translation with refined settings.",
+                    orient=Qt.Orientation.Horizontal,
+                    isClosable=True,
+                    position=InfoBarPosition.TOP_RIGHT,
+                    duration=3500,
+                    parent=self,
+                )
+
+        task.signals.finished.connect(done)
+        self._tasks.add(task)
+        pool = QThreadPool.globalInstance()
+        if pool is not None:
+            pool.start(task)
+        else:
+            task.run()
+
+    def _request_whole_book_translation(self) -> None:
+        self.queue_whole_book_requested.emit(self.book_id, self._target_lang)
+
+    def _edit_translated_paragraph(self, unit_index: int, block_index: int) -> None:
+        unit = self.store.load_translation(self.book_id, unit_index, self._target_lang)
+        if unit is None:
+            return
+        src_text = next((b.text for b in unit.source_blocks if b.index == block_index), "")
+        cur_text = next((tb.text for tb in unit.translated_blocks if tb.index == block_index), "")
+        dlg = ParagraphEditDialog(src_text, cur_text, self)
+        if not dlg.exec():
+            return
+        new_text = dlg.edited_text()
+        if new_text and self.store.update_single_translated_block(
+            self.book_id,
+            unit_index,
+            self._target_lang,
+            block_index,
+            new_text,
+            edited=True,
+        ):
+            self.pdf_canvas_scroll.invalidate_page(unit_index)
+            self._render_stream_from(self._current_unit)
+            self.book_data_changed.emit(self.book_id)
+
+    def _retranslate_single_paragraph(self, unit_index: int, block_index: int, engine_name: str) -> None:
+        backend = self.controller._backends.get(engine_name)
+        unit = self.store.load_translation(self.book_id, unit_index, self._target_lang)
+        src_block = next((b for b in unit.source_blocks if b.index == block_index), None) if unit else None
+        if backend is None or src_block is None or self._book is None:
+            return
+        glossary = self.store.list_glossary(self.book_id)
+        src_lang = self._book.source_lang or "auto"
+        dst_lang = self._target_lang
+
+        def work() -> str:
+            items = translate_unit_blocks(
+                [src_block],
+                translate_fn=lambda t, s, d: str(backend.translate(t, s, d) or ""),
+                source_lang=src_lang,
+                target_lang=dst_lang,
+                glossary=glossary,
+                engine_name=backend.name,
+            )
+            return items[0].text if items else ""
+
+        task = _ReaderTask(work)
+
+        def done(res: object, err: str) -> None:
+            self._tasks.discard(task)
+            if not err and isinstance(res, str) and res.strip():
+                self.store.update_single_translated_block(
+                    self.book_id,
+                    unit_index,
+                    dst_lang,
+                    block_index,
+                    res.strip(),
+                    engine=backend.name,
+                    edited=False,
+                )
+                self.pdf_canvas_scroll.invalidate_page(unit_index)
+                self._render_stream_from(self._current_unit)
+                self.book_data_changed.emit(self.book_id)
+
+        task.signals.finished.connect(done)
+        self._tasks.add(task)
+        pool = QThreadPool.globalInstance()
+        if pool is not None:
+            pool.start(task)
+        else:
+            task.run()
+
+    def _on_highlight_requested(
+        self, color: str, unit_idx: int, block_idx: int, start_off: int, end_off: int, selected: str
+    ) -> None:
+        hl = ReaderHighlight.create(
+            self.book_id,
+            unit_idx,
+            selected,
+            block_index=block_idx,
+            start_offset=start_off,
+            end_offset=end_off,
+            color=color,
+        )
+        self.store.add_highlight(hl)
+        self._load_toc_and_sidebar()
+        self._render_stream_from(self._current_unit)
+        self.book_data_changed.emit(self.book_id)
+
+    def _toggle_bookmark(self) -> None:
+        existing = [bm for bm in self.store.list_bookmarks(self.book_id) if bm.unit_index == self._current_unit]
+        if existing:
+            for bm in existing:
+                self.store.delete_bookmark(bm.id)
+        else:
+            self.store.add_bookmark(ReaderBookmark.create(self.book_id, self._current_unit))
+        self._load_toc_and_sidebar()
+        self._sync_unit_controls()
+        self.book_data_changed.emit(self.book_id)
+
+    def _open_glossary(self) -> None:
+        if self._book is None:
+            return
+        GlossaryDialog(self._book, self.store, self).exec()
+
+    # ------------------------------------------------------------------
+    # Search (Ctrl+F) — Background Worker
+    # ------------------------------------------------------------------
+
+    def _focus_search(self) -> None:
+        self.search_btn.setChecked(True)
+        self.search_edit.setFocus()
+        self.search_edit.selectAll()
+
+    def _toggle_search_bar(self, visible: bool) -> None:
+        self.search_bar.setVisible(visible)
+        if visible:
+            self.search_edit.setFocus()
+
+    def _run_search(self) -> None:
+        query = self.search_edit.text().strip()
+        if not query or self._book is None:
+            self._search_matches = []
+            self._search_cursor = -1
+            self.search_count_lbl.setText("")
+            return
+
+        self._search_token += 1
+        token = self._search_token
+        self.search_count_lbl.setText("Searching…")
+        book = self._book
+        dst_lang = self._target_lang
+
+        def work() -> list[BookSearchMatch]:
+            with DocumentReader(book) as bg_doc:
+                orig_hits = bg_doc.search_original(query, max_results=80)
+            trans_hits = self.store.search_book_translations(
+                book.id, query, target_lang=dst_lang, max_results=80
+            )
+            return sorted([*orig_hits, *trans_hits], key=lambda m: (m.unit_index, m.block_index))
+
+        task = _ReaderTask(work)
+
+        def done(res: object, err: str) -> None:
+            self._tasks.discard(task)
+            if token != self._search_token:
+                return
+            matches = res if (not err and isinstance(res, list)) else []
+            self._search_matches = matches
+            if not matches:
+                self._search_cursor = -1
+                self.search_count_lbl.setText("0 matches")
+                return
+            self._search_cursor = 0
+            self._jump_to_search_match()
+
+        task.signals.finished.connect(done)
+        self._tasks.add(task)
+        pool = QThreadPool.globalInstance()
+        if pool is not None:
+            pool.start(task)
+        else:
+            task.run()
+
+    def _step_search(self, delta: int) -> None:
+        if not self._search_matches:
+            return
+        self._search_cursor = (self._search_cursor + delta) % len(self._search_matches)
+        self._jump_to_search_match()
+
+    def _jump_to_search_match(self) -> None:
+        if not (0 <= self._search_cursor < len(self._search_matches)):
+            return
+        match = self._search_matches[self._search_cursor]
+        self.search_count_lbl.setText(f"{self._search_cursor + 1} / {len(self._search_matches)}")
+        self._jump_to_unit(match.unit_index)
+        target_pane = self.original_pane if match.pane == "original" else self.translated_pane
+        target_pane.scroll_to_anchor(match.unit_index, match.block_index, 0.0)
+
+    # ------------------------------------------------------------------
+    # Book Markdown Notes
+    # ------------------------------------------------------------------
+
+    def _load_notes(self, *, select_id: str = "") -> None:
+        self._notes = self.store.list_notes(self.book_id)
+        if not self._notes:
+            prefix = "Page" if (self._book and self._book.format == "pdf") else "Chapter"
+            created = self.store.save_note(
+                ReaderNote.create(self.book_id, f"{prefix} {self._current_unit + 1} Notes", "")
+            )
+            self._notes = [created]
+
+        self.note_combo.blockSignals(True)
+        self.note_combo.clear()
+        for note in self._notes:
+            label = note.title or (f"Unit {note.unit_index + 1}" if note.unit_index >= 0 else "General Note")
+            self.note_combo.addItem(label, userData=note.id)
+        target_id = select_id or self._active_note_id or self._notes[0].id
+        idx = self.note_combo.findData(target_id)
+        self.note_combo.setCurrentIndex(max(0, idx))
+        self.note_combo.blockSignals(False)
+        self._display_active_note()
+
+    def _display_active_note(self) -> None:
+        nid = str(self.note_combo.currentData() or "")
+        self._active_note_id = nid
+        note = next((n for n in self._notes if n.id == nid), None)
+        if note is None:
+            return
+        self.note_title_edit.blockSignals(True)
+        self.note_editor.blockSignals(True)
+        self.note_title_edit.setText(note.title)
+        self.note_editor.setPlainText(note.content_md)
+        self.note_title_edit.blockSignals(False)
+        self.note_editor.blockSignals(False)
+        if self.note_stack.currentIndex() == 1:
+            self._show_note_preview()
+
+    def _on_note_selected(self) -> None:
+        self._flush_active_note()
+        self._display_active_note()
+
+    def _flush_active_note(self) -> None:
+        if self._note_save_timer.isActive():
+            self._note_save_timer.stop()
+        note = next((n for n in self._notes if n.id == self._active_note_id), None)
+        if note is None:
+            return
+        new_title = self.note_title_edit.text().strip()
+        new_md = self.note_editor.toPlainText()
+        if new_title == note.title and new_md == note.content_md:
+            return
+        saved = self.store.save_note(
+            replace(note, title=new_title, content_md=new_md, updated_at=utc_now_iso())
+        )
+        self._notes = [saved if n.id == saved.id else n for n in self._notes]
+        idx = self.note_combo.findData(saved.id)
+        if idx >= 0:
+            self.note_combo.setItemText(idx, saved.title or "Book Note")
+        self.book_data_changed.emit(self.book_id)
+
+    def _insert_quote_at_cursor(self) -> None:
+        prefix = "Page" if (self._book and self._book.format == "pdf") else "Chapter"
+        ref = f"{prefix} {self._current_unit + 1}"
+        selected = ""
+        for pane in (self.original_pane, self.translated_pane):
+            if pane.textCursor().hasSelection():
+                selected = pane.textCursor().selectedText().replace("\u2029", "\n").strip()
+                if selected:
+                    break
+        snippet = f"> {selected}\n> — *{ref}*\n\n" if selected else f"### {ref}\n\n"
+        self.note_editor.insertPlainText(snippet)
+        self.note_editor.setFocus()
+
+    def _create_new_note(self) -> None:
+        self._flush_active_note()
+        prefix = "Page" if (self._book and self._book.format == "pdf") else "Chapter"
+        note = self.store.save_note(
+            ReaderNote.create(
+                self.book_id,
+                f"{prefix} {self._current_unit + 1} Note",
+                "",
+                unit_index=self._current_unit,
+            )
+        )
+        self._load_notes(select_id=note.id)
+        self.book_data_changed.emit(self.book_id)
+
+    def _delete_active_note(self) -> None:
+        if not self._active_note_id:
+            return
+        self.store.delete_note(self._active_note_id)
+        self._active_note_id = ""
+        self._load_notes()
+        self.book_data_changed.emit(self.book_id)
+
+    def _add_note_with_quote(self, quote: str, unit_idx: int | None = None) -> None:
+        self._flush_active_note()
+        resolved_unit = self._current_unit if unit_idx is None else int(unit_idx)
+        prefix = "Page" if (self._book and self._book.format == "pdf") else "Chapter"
+        note = self.store.save_note(
+            ReaderNote.create(
+                self.book_id,
+                f"{prefix} {resolved_unit + 1} Quote",
+                f"> {quote}\n\n",
+                unit_index=resolved_unit,
+                quote_text=quote,
+            )
+        )
+        self._load_notes(select_id=note.id)
+        self.notes_btn.setChecked(True)
+        self.note_editor.setFocus()
+        self.book_data_changed.emit(self.book_id)
+
+    def _show_note_preview(self) -> None:
+        self._flush_active_note()
+        self.note_preview.setMarkdown(self.note_editor.toPlainText())
+        self.note_stack.setCurrentIndex(1)
+
+    def _export_book_notes(self) -> None:
+        self._flush_active_note()
+        if self._book is None:
+            return
+        safe_name = "".join(c if c.isalnum() or c in {"-", "_"} else "_" for c in self._book.title).strip("_") or "notes"
+        filename, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Book Notes",
+            f"{safe_name}_notes.md",
+            "Markdown (*.md);;Plain text (*.txt);;JSON (*.json)",
+        )
+        if not filename:
+            return
+        path = Path(filename)
+        fmt = path.suffix.lstrip(".").lower() or "md"
+        export_notes_document(
+            path,
+            books={self._book.id: self._book},
+            notes=self.store.list_notes(self.book_id),
+            highlights=self.store.list_highlights(self.book_id),
+            fmt=fmt,
+        )
+
+    def eventFilter(self, watched: object, event: QEvent | None) -> bool:
+        return super().eventFilter(watched, event)  # type: ignore[arg-type]
