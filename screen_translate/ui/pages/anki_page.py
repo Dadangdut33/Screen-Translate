@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from html import escape
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, QUrl, pyqtSignal
-from PyQt6.QtGui import QCloseEvent, QDesktopServices, QPixmap, QShowEvent
+from PyQt6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, QUrl, pyqtSignal
+from PyQt6.QtGui import QCloseEvent, QDesktopServices, QIcon, QPixmap, QShowEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -19,6 +19,8 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QListView,
+    QListWidgetItem,
     QStackedWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -32,6 +34,7 @@ from qfluentwidgets import (
     ComboBox,
     DropDownPushButton,
     LineEdit,
+    ListWidget,
     MessageBox,
     MessageBoxBase,
     PrimaryPushButton,
@@ -46,7 +49,7 @@ from qfluentwidgets import (
     TitleLabel,
 )
 
-from screen_translate.config.settings import SettingsManager
+from screen_translate.config.settings import SettingsManager, resolve_saved_images_directory
 from screen_translate.core.anki import (
     ANKI_ADDON_URL,
     DEFAULT_DECK,
@@ -67,7 +70,9 @@ from screen_translate.core.anki import (
     update_collection_card,
     write_text_cards,
 )
+from screen_translate.core.ocr_images import load_ocr_image_manifest
 from screen_translate.ui.theme.style_sheet import StyleSheet
+from screen_translate.ui.theme.utils import load_icon
 from screen_translate.ui.widgets.flashcard_viewer import FlashcardViewer
 from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
 from screen_translate.ui.windows.anki_card_window import AnkiCardWindow
@@ -94,6 +99,293 @@ class _DeckNameDialog(MessageBoxBase):
         self.yesButton.setEnabled(bool(self.name.text().strip()))
 
 
+def _pil_or_path_pixmap(image_obj: Any = None, image_path: str = "") -> QPixmap | None:
+    """Convert an in-memory PIL image or local image file into a ``QPixmap``."""
+    if image_obj is not None:
+        try:
+            buf = BytesIO()
+            image_obj.convert("RGB").save(buf, format="PNG")
+            pm = QPixmap()
+            if pm.loadFromData(buf.getvalue(), "PNG") and not pm.isNull():
+                return pm
+        except Exception:
+            return None
+    if image_path and Path(image_path).is_file():
+        pm = QPixmap(image_path)
+        return pm if not pm.isNull() else None
+    return None
+
+
+class _CaptureGalleryDialog(QDialog):
+    """Fluent thumbnail picker showing paginated & searchable in-session and saved OCR captures."""
+
+    _PAGE_SIZES: tuple[int, ...] = (12, 24, 48)
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        recent_captures: Sequence[tuple[str, Any]] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Choose Screenshot from Captures")
+        if not (icon := load_icon()).isNull():
+            self.setWindowIcon(icon)
+        if parent is not None and bool(parent.windowFlags() & Qt.WindowType.WindowStaysOnTopHint):
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        self.resize(650, 500)
+        self.setMinimumSize(520, 400)
+        StyleSheet.AUXILIARY_WINDOW.apply(self)
+
+        self._browsed_path: str = ""
+        self._sources: list[Any] = []
+        self._thumb_cache: dict[str, QIcon] = {}
+        self._all_entries: list[dict[str, Any]] = []
+        self._filtered_entries: list[dict[str, Any]] = []
+        self._page = 0
+        self._page_size = self._PAGE_SIZES[0]
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(18, 16, 18, 16)
+        outer.setSpacing(10)
+
+        outer.addWidget(SubtitleLabel("Recent App Captures", self))
+        outer.addWidget(
+            CaptionLabel(
+                "Pick a recent screenshot captured by Screen Translate, or browse any image file.",
+                self,
+            )
+        )
+
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(8)
+        self.search_edit = LineEdit(self)
+        self.search_edit.setAccessibleName("Search captures")
+        self.search_edit.setPlaceholderText("Search captures by label, source, date, or filename…")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.textChanged.connect(self._on_search_changed)
+        filter_row.addWidget(self.search_edit, 1)
+
+        self.page_size_combo = ComboBox(self)
+        self.page_size_combo.setAccessibleName("Captures per page")
+        for size in self._PAGE_SIZES:
+            self.page_size_combo.addItem(f"{size} / page", userData=size)
+        self.page_size_combo.setCurrentIndex(0)
+        self.page_size_combo.currentIndexChanged.connect(self._on_page_size_changed)
+        filter_row.addWidget(self.page_size_combo)
+        outer.addLayout(filter_row)
+
+        self.gallery = ListWidget(self)
+        self.gallery.setAccessibleName("Recent captures gallery")
+        self.gallery.setViewMode(QListView.ViewMode.IconMode)
+        self.gallery.setResizeMode(QListView.ResizeMode.Adjust)
+        self.gallery.setMovement(QListView.Movement.Static)
+        self.gallery.setWrapping(True)
+        self.gallery.setWordWrap(True)
+        self.gallery.setIconSize(QSize(156, 92))
+        self.gallery.setGridSize(QSize(184, 134))
+        self.gallery.setSpacing(8)
+        self.gallery.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.gallery.itemSelectionChanged.connect(self._sync_buttons)
+        self.gallery.itemDoubleClicked.connect(lambda _item: self.accept())
+
+        self._empty_label = BodyLabel(
+            "No recent app captures found yet.\nCapture a screen area first or choose an image file.",
+            self,
+        )
+        self._empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_label.setWordWrap(True)
+
+        self._content_stack = QStackedWidget(self)
+        self._content_stack.addWidget(self.gallery)
+        self._content_stack.addWidget(self._empty_label)
+        outer.addWidget(self._content_stack, 1)
+
+        pager_row = QHBoxLayout()
+        pager_row.setSpacing(8)
+        self.summary_label = CaptionLabel("", self)
+        pager_row.addWidget(self.summary_label)
+        pager_row.addStretch(1)
+        self.prev_page_btn = PushButton("Previous", self)
+        self.prev_page_btn.clicked.connect(lambda: self._go_page(-1))
+        pager_row.addWidget(self.prev_page_btn)
+        self.page_label = CaptionLabel("Page 1 / 1", self)
+        pager_row.addWidget(self.page_label)
+        self.next_page_btn = PushButton("Next", self)
+        self.next_page_btn.clicked.connect(lambda: self._go_page(1))
+        pager_row.addWidget(self.next_page_btn)
+        outer.addLayout(pager_row)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.browse_btn = PushButton(load_qta_icon("mdi6.folder-open-outline"), "Browse file…", self)
+        self.browse_btn.clicked.connect(self._browse_file)
+        btn_row.addWidget(self.browse_btn)
+        btn_row.addStretch(1)
+        self.cancel_btn = PushButton("Cancel", self)
+        self.cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(self.cancel_btn)
+        self.use_btn = PrimaryPushButton("Use Capture", self)
+        self.use_btn.clicked.connect(self.accept)
+        btn_row.addWidget(self.use_btn)
+        outer.addLayout(btn_row)
+
+        self._collect_entries(recent_captures)
+        self._apply_filter_and_render(reset_page=True)
+
+    def _collect_entries(self, recent_captures: Sequence[tuple[str, Any]] | None) -> None:
+        self._all_entries = []
+        for idx, (label, img_obj) in enumerate(recent_captures or ()):
+            if img_obj is None:
+                continue
+            title = str(label or ("Latest capture" if idx == 0 else f"Capture {idx + 1}"))
+            self._all_entries.append(
+                {
+                    "key": f"session:{idx}:{id(img_obj)}",
+                    "title": title,
+                    "tooltip": title,
+                    "search_key": f"{title} session live".casefold(),
+                    "image_obj": img_obj,
+                    "image_path": "",
+                }
+            )
+
+        seen_paths: set[str] = set()
+        for rec in reversed(load_ocr_image_manifest()):
+            raw_path = str(rec.path or "").strip()
+            if not raw_path:
+                continue
+            p = Path(raw_path)
+            if not p.is_file():
+                continue
+            resolved = str(p.resolve())
+            if resolved in seen_paths:
+                continue
+            seen_paths.add(resolved)
+            tag_label = rec.tag.replace("_", " ").strip().title() or "Saved OCR"
+            time_part = rec.created_at.split("T")[-1][:8] if "T" in rec.created_at else p.name
+            title = f"{tag_label} ({time_part})"
+            search_key = f"{title} {rec.tag} {rec.source} {rec.created_at} {p.name}".casefold()
+            self._all_entries.append(
+                {
+                    "key": f"file:{resolved}",
+                    "title": title,
+                    "tooltip": raw_path,
+                    "search_key": search_key,
+                    "image_obj": None,
+                    "image_path": raw_path,
+                }
+            )
+
+    def _thumbnail_icon_for(self, entry: dict[str, Any]) -> QIcon:
+        key = str(entry["key"])
+        if key in self._thumb_cache:
+            return self._thumb_cache[key]
+        pm = _pil_or_path_pixmap(entry["image_obj"], entry["image_path"])
+        if pm is None:
+            icon = load_qta_icon("mdi6.image-broken-variant")
+        else:
+            thumb = pm.scaled(156, 92, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            icon = QIcon(thumb)
+        self._thumb_cache[key] = icon
+        return icon
+
+    def _on_search_changed(self, _text: str) -> None:
+        self._apply_filter_and_render(reset_page=True)
+
+    def _on_page_size_changed(self) -> None:
+        raw_size = self.page_size_combo.currentData()
+        self._page_size = int(raw_size) if raw_size is not None else self._PAGE_SIZES[0]
+        self._apply_filter_and_render(reset_page=True)
+
+    def _go_page(self, delta: int) -> None:
+        self._page += delta
+        self._render_page()
+
+    def _apply_filter_and_render(self, *, reset_page: bool = False) -> None:
+        query = self.search_edit.text().strip().casefold()
+        if not query:
+            self._filtered_entries = list(self._all_entries)
+        else:
+            self._filtered_entries = [
+                e for e in self._all_entries if query in str(e["search_key"])
+            ]
+        if reset_page:
+            self._page = 0
+        self._render_page()
+
+    def _render_page(self) -> None:
+        total = len(self._filtered_entries)
+        page_count = max(1, (total + self._page_size - 1) // self._page_size)
+        self._page = max(0, min(self._page, page_count - 1))
+
+        self.gallery.clear()
+        self._sources = []
+
+        if total == 0:
+            self._empty_label.setText(
+                "No captures match your search."
+                if self._all_entries
+                else "No recent app captures found yet.\nCapture a screen area first or choose an image file."
+            )
+            self._content_stack.setCurrentWidget(self._empty_label)
+            self.summary_label.setText("0 captures")
+            self.page_label.setText("Page 1 / 1")
+            self.prev_page_btn.setEnabled(False)
+            self.next_page_btn.setEnabled(False)
+            self._sync_buttons()
+            return
+
+        start = self._page * self._page_size
+        end = min(total, start + self._page_size)
+        for entry in self._filtered_entries[start:end]:
+            source = entry["image_obj"] if entry["image_obj"] is not None else entry["image_path"]
+            item = QListWidgetItem(self._thumbnail_icon_for(entry), str(entry["title"]))
+            self._sources.append(source)
+            item.setData(Qt.ItemDataRole.UserRole, len(self._sources) - 1)
+            item.setToolTip(str(entry["tooltip"]))
+            item.setSizeHint(QSize(176, 126))
+            self.gallery.addItem(item)
+
+        self._content_stack.setCurrentWidget(self.gallery)
+        if self.gallery.count() > 0:
+            self.gallery.setCurrentRow(0)
+        self.summary_label.setText(f"Showing {start + 1}-{end} of {total}")
+        self.page_label.setText(f"Page {self._page + 1} / {page_count}")
+        self.prev_page_btn.setEnabled(self._page > 0)
+        self.next_page_btn.setEnabled(self._page + 1 < page_count)
+        self._sync_buttons()
+
+    def _sync_buttons(self) -> None:
+        if hasattr(self, "use_btn"):
+            self.use_btn.setEnabled(self.gallery.currentItem() is not None)
+
+    def _browse_file(self) -> None:
+        default_dir = resolve_saved_images_directory()
+        start_dir = str(default_dir) if default_dir.is_dir() else ""
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Choose Screenshot Image",
+            start_dir,
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp)",
+        )
+        if path:
+            self._browsed_path = path
+            self.accept()
+
+    def selected_source(self) -> Any:
+        """Return the chosen PIL image or image path, or ``None`` if canceled."""
+        if self._browsed_path:
+            return self._browsed_path
+        item = self.gallery.currentItem()
+        if item is None:
+            return None
+        raw_idx = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(raw_idx, int) and 0 <= raw_idx < len(self._sources):
+            return self._sources[raw_idx]
+        return None
+
+
 class _CardEditor(QDialog):
     def __init__(
         self,
@@ -102,10 +394,13 @@ class _CardEditor(QDialog):
         decks: list[str] | None = None,
         *,
         preview_image: Any = None,
+        recent_captures: Sequence[tuple[str, Any]] | None = None,
     ) -> None:
         super().__init__(parent)
         title = "Edit Card" if (card.front or card.back) else "Add Card"
         self.setWindowTitle(title)
+        if not (icon := load_icon()).isNull():
+            self.setWindowIcon(icon)
         if parent is not None and bool(parent.windowFlags() & Qt.WindowType.WindowStaysOnTopHint):
             self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         self.setMinimumSize(500, 480)
@@ -113,6 +408,7 @@ class _CardEditor(QDialog):
 
         self._preview_image: Any = preview_image
         self._image_path: str = card.image_path.strip()
+        self._recent_captures: list[tuple[str, Any]] = list(recent_captures or ())
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(20, 18, 20, 18)
@@ -167,7 +463,15 @@ class _CardEditor(QDialog):
         self.include_image.toggled.connect(self._sync_image_preview)
         img_controls.addWidget(self.include_image)
         img_controls.addStretch(1)
-        self.choose_image_btn = PushButton(load_qta_icon("mdi6.image-plus-outline"), "Choose image…", img_wrap)
+        self.pick_capture_btn = PushButton(
+            load_qta_icon("mdi6.image-multiple-outline"),
+            "From captures…",
+            img_wrap,
+        )
+        self.pick_capture_btn.setToolTip("Pick a screenshot from recent app captures")
+        self.pick_capture_btn.clicked.connect(self._choose_from_captures)
+        img_controls.addWidget(self.pick_capture_btn)
+        self.choose_image_btn = PushButton(load_qta_icon("mdi6.image-plus-outline"), "From file…", img_wrap)
         self.choose_image_btn.clicked.connect(self._choose_image_file)
         img_controls.addWidget(self.choose_image_btn)
         self.clear_image_btn = PushButton(load_qta_icon("mdi6.close"), "Remove", img_wrap)
@@ -217,19 +521,7 @@ class _CardEditor(QDialog):
         return None
 
     def _load_preview_pixmap(self) -> QPixmap | None:
-        if self._preview_image is not None:
-            try:
-                buf = BytesIO()
-                self._preview_image.convert("RGB").save(buf, format="PNG")
-                pm = QPixmap()
-                if pm.loadFromData(buf.getvalue(), "PNG") and not pm.isNull():
-                    return pm
-            except Exception:
-                return None
-        if self._image_path and Path(self._image_path).is_file():
-            pm = QPixmap(self._image_path)
-            return pm if not pm.isNull() else None
-        return None
+        return _pil_or_path_pixmap(self._preview_image, self._image_path)
 
     def _sync_image_preview(self) -> None:
         has_img = bool(
@@ -247,11 +539,29 @@ class _CardEditor(QDialog):
             self.image_preview.clear()
             self.image_preview.hide()
 
+    def _choose_from_captures(self) -> None:
+        dlg = _CaptureGalleryDialog(self, recent_captures=self._recent_captures)
+        if not dlg.exec():
+            return
+        src = dlg.selected_source()
+        if src is None:
+            return
+        if isinstance(src, str):
+            self._preview_image = None
+            self._image_path = src
+        else:
+            self._preview_image = src
+            self._image_path = ""
+        self.include_image.setChecked(True)
+        self._sync_image_preview()
+
     def _choose_image_file(self) -> None:
+        default_dir = resolve_saved_images_directory()
+        start_dir = str(default_dir) if default_dir.is_dir() else ""
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Choose Screenshot Image",
-            "",
+            start_dir,
             "Images (*.png *.jpg *.jpeg *.webp *.bmp)",
         )
         if not path:
@@ -274,8 +584,15 @@ def edit_flashcard(
     decks: list[str] | None = None,
     *,
     preview_image: Any = None,
+    recent_captures: Sequence[tuple[str, Any]] | None = None,
 ) -> Flashcard | None:
-    editor = _CardEditor(card, parent.window(), decks=decks, preview_image=preview_image)
+    editor = _CardEditor(
+        card,
+        parent.window(),
+        decks=decks,
+        preview_image=preview_image,
+        recent_captures=recent_captures,
+    )
     if not editor.exec():
         return None
     img_source = editor.resolved_image_source()
@@ -953,14 +1270,31 @@ class AnkiPage(QWidget):
         self.refresh_collection()
         self._set_status(f'Deleted deck "{deck}" ({removed} card(s) removed).')
 
+    def _recent_captures_for_editor(self) -> list[tuple[str, Any]] | None:
+        ctrl = getattr(self.window(), "controller", None)
+        captures = getattr(ctrl, "recent_captures", None)
+        return list(captures) if captures else None
+
     def _new_card(self) -> None:
         default_deck = self._selected_collection_deck() or DEFAULT_DECK
-        if card := edit_flashcard(self, Flashcard.create("", "", deck=default_deck), decks=self._local_decks):
+        if card := edit_flashcard(
+            self,
+            Flashcard.create("", "", deck=default_deck),
+            decks=self._local_decks,
+            recent_captures=self._recent_captures_for_editor(),
+        ):
             self._add_imported([card])
 
     def _edit_selected(self) -> None:
         selected = self._selected_cards()
-        if len(selected) != 1 or not (edited := edit_flashcard(self, selected[0], decks=self._local_decks)):
+        if len(selected) != 1 or not (
+            edited := edit_flashcard(
+                self,
+                selected[0],
+                decks=self._local_decks,
+                recent_captures=self._recent_captures_for_editor(),
+            )
+        ):
             return
         save_collection_cards(
             self.settings,

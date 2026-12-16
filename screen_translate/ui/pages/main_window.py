@@ -1387,14 +1387,7 @@ class MainWindow(FluentWindow):
         """Launch snip-and-translate mode across all monitors."""
         if not self.btn_snip.isEnabled():
             return
-        s = self.controller.settings
-        if s.get("hide_mw_on_cap", False):
-            self.hide()
-        if self.controller.query_window:
-            self.controller.query_window.setVisible(False)
-        if self.controller.result_window:
-            self.controller.result_window.setVisible(False)
-
+        self.controller._apply_pre_capture_visibility()
         self.controller.start_snip_capture()
 
     @pyqtSlot()
@@ -1402,14 +1395,7 @@ class MainWindow(FluentWindow):
         """Launch direct area-translate overlay (Google Lens mode) across all monitors."""
         if not self.btn_snip_lens.isEnabled():
             return
-        s = self.controller.settings
-        if s.get("hide_mw_on_cap", False):
-            self.hide()
-        if self.controller.query_window:
-            self.controller.query_window.setVisible(False)
-        if self.controller.result_window:
-            self.controller.result_window.setVisible(False)
-
+        self.controller._apply_pre_capture_visibility()
         self.controller.start_snip_capture(mode="lens")
 
     @pyqtSlot(int)
@@ -1653,6 +1639,7 @@ class MainWindow(FluentWindow):
                 language=lang,
                 anchor_pos=global_pos,
                 sentence=self.tb_query.toPlainText(),
+                image=getattr(self.controller, "last_captured_image", None),
             )
 
     @pyqtSlot(str, QPoint)
@@ -1667,6 +1654,7 @@ class MainWindow(FluentWindow):
                 language=lang,
                 anchor_pos=global_pos,
                 sentence=self.tb_result.toPlainText(),
+                image=getattr(self.controller, "last_captured_image", None),
             )
 
     @pyqtSlot()
@@ -1961,7 +1949,13 @@ class MainWindow(FluentWindow):
             sentence=sentence,
             image_path=image_path,
         )
-        card = edit_flashcard(parent, draft, decks=decks, preview_image=image)
+        card = edit_flashcard(
+            parent,
+            draft,
+            decks=decks,
+            preview_image=image,
+            recent_captures=getattr(self.controller, "recent_captures", None),
+        )
         if card is None:
             return False
         added = add_collection_cards(self.controller.settings, [card])

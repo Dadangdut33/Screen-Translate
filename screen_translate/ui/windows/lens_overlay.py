@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -41,7 +42,7 @@ from PyQt6.QtWidgets import (
 )
 from qfluentwidgets import PushButton, ToolButton, isDarkTheme, themeColor
 
-from screen_translate.core.dictionary import clean_lookup_word, split_text_tokens
+from screen_translate.core.dictionary import clean_lookup_word, join_selected_words, split_text_tokens
 from screen_translate.core.ocr.base import OCRTextBlock
 from screen_translate.ui.widgets.icons import load_qta_icon
 
@@ -611,7 +612,7 @@ def compute_lens_word_hits(
         metrics = QFontMetrics(font)
 
         # Lay out wrapped lines identically to drawText(AlignLeft/HCenter/Right | AlignVCenter)
-        tokens = split_text_tokens(text)
+        tokens = split_text_tokens(text, allow_load=False)
         lines: list[list[tuple[str, int]]] = []
         current_line: list[tuple[str, int]] = []
         cur_w = 0
@@ -1004,8 +1005,10 @@ class _LensImageLabel(QLabel):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._hovered = False
+        self._selected_rects: list[QRectF] = []
         self._word_underline: QRectF | None = None
         self._hold_rect: QRectF | None = None
+        self._hold_rects: list[QRectF] = []
         self._hold_progress: float = 0.0
 
     def set_hovered(self, hovered: bool) -> None:
@@ -1015,20 +1018,55 @@ class _LensImageLabel(QLabel):
                 self._word_underline = None
             self.update()
 
+    def set_selected_rects(self, rects: Sequence[QRectF]) -> None:
+        next_rects = list(rects)
+        if self._selected_rects != next_rects:
+            self._selected_rects = next_rects
+            self.update()
+
     def set_word_underline(self, rect: QRectF | None) -> None:
         if self._word_underline != rect:
             self._word_underline = rect
             self.update()
 
-    def set_hold_progress(self, rect: QRectF | None, progress: float) -> None:
+    def set_hold_progress(
+        self, rect: QRectF | Sequence[QRectF] | None, progress: float
+    ) -> None:
         clamped = max(0.0, min(1.0, float(progress)))
-        if self._hold_rect != rect or abs(self._hold_progress - clamped) > 1e-4:
-            self._hold_rect = rect
+        if rect is None:
+            rects: list[QRectF] = []
+            primary: QRectF | None = None
+        elif isinstance(rect, QRectF):
+            rects = [rect]
+            primary = rect
+        else:
+            rects = list(rect)
+            primary = rects[0] if rects else None
+        if (
+            self._hold_rect != primary
+            or self._hold_rects != rects
+            or abs(self._hold_progress - clamped) > 1e-4
+        ):
+            self._hold_rect = primary
+            self._hold_rects = rects
             self._hold_progress = clamped
             self.update()
 
     def paintEvent(self, event: object) -> None:
         super().paintEvent(event)  # type: ignore[arg-type]
+        if self._selected_rects:
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            accent = QColor(themeColor())
+            sel_fill = QColor(accent)
+            sel_fill.setAlpha(55)
+            sel_border = QColor(accent)
+            sel_border.setAlpha(215)
+            painter.setPen(QPen(sel_border, 1.5))
+            painter.setBrush(sel_fill)
+            for sel_rect in self._selected_rects:
+                painter.drawRoundedRect(sel_rect, 3.0, 3.0)
+            painter.end()
         if self._word_underline is not None:
             painter = QPainter(self)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -1041,38 +1079,46 @@ class _LensImageLabel(QLabel):
                 int(y),
             )
             painter.end()
-        if self._hold_rect is not None and self._hold_progress > 0.0:
-            painter = QPainter(self)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            accent = QColor(themeColor())
-            track_color = QColor(accent)
-            track_color.setAlpha(38)
-            fill_color = QColor(accent)
-            fill_color.setAlpha(115)
-            bar_color = QColor(accent)
-            bar_color.setAlpha(235)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(track_color)
-            painter.drawRoundedRect(self._hold_rect, 3.0, 3.0)
-            fill_w = self._hold_rect.width() * self._hold_progress
-            if fill_w > 0.0:
-                fill_rect = QRectF(
-                    self._hold_rect.left(),
-                    self._hold_rect.top(),
-                    fill_w,
-                    self._hold_rect.height(),
-                )
-                painter.setBrush(fill_color)
-                painter.drawRoundedRect(fill_rect, 3.0, 3.0)
-                bar_rect = QRectF(
-                    self._hold_rect.left(),
-                    self._hold_rect.bottom() - 2.0,
-                    fill_w,
-                    2.0,
-                )
-                painter.setBrush(bar_color)
-                painter.drawRect(bar_rect)
-            painter.end()
+        hold_rects = self._hold_rects or (
+            [self._hold_rect] if self._hold_rect is not None else []
+        )
+        if hold_rects and self._hold_progress > 0.0:
+            total_w = sum(r.width() for r in hold_rects)
+            if total_w > 0.0:
+                painter = QPainter(self)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                accent = QColor(themeColor())
+                track_color = QColor(accent)
+                track_color.setAlpha(38)
+                fill_color = QColor(accent)
+                fill_color.setAlpha(115)
+                bar_color = QColor(accent)
+                bar_color.setAlpha(235)
+                painter.setPen(Qt.PenStyle.NoPen)
+                remaining = total_w * self._hold_progress
+                for hrect in hold_rects:
+                    painter.setBrush(track_color)
+                    painter.drawRoundedRect(hrect, 3.0, 3.0)
+                    if remaining > 0.0:
+                        seg_w = min(hrect.width(), remaining)
+                        fill_rect = QRectF(
+                            hrect.left(),
+                            hrect.top(),
+                            seg_w,
+                            hrect.height(),
+                        )
+                        painter.setBrush(fill_color)
+                        painter.drawRoundedRect(fill_rect, 3.0, 3.0)
+                        bar_rect = QRectF(
+                            hrect.left(),
+                            hrect.bottom() - 2.0,
+                            seg_w,
+                            2.0,
+                        )
+                        painter.setBrush(bar_color)
+                        painter.drawRect(bar_rect)
+                        remaining -= seg_w
+                painter.end()
         if self._hovered and self.width() > 2 and self.height() > 2:
             painter = QPainter(self)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
@@ -1133,10 +1179,14 @@ class LensOverlayWindow(QWidget):
         )
         self._press_global_pos: QPoint | None = None
         self._press_word_hit: LensWordHit | None = None
+        self._press_ctrl: bool = False
+        self._press_hit_idx: int | None = None
+        self._selected_word_indices: set[int] = set()
         self._hold_duration_ms: int = 380
         self._hold_tick_ms: int = 16
         self._hold_word: str = ""
         self._hold_rect: QRectF | None = None
+        self._hold_rects: list[QRectF] = []
         self._hold_global_pos: QPoint | None = None
         self._hold_started_at: float = 0.0
         self._hold_progress: float = 0.0
@@ -1457,9 +1507,16 @@ class LensOverlayWindow(QWidget):
 
     def contextMenuEvent(self, event: QContextMenuEvent) -> None:  # type: ignore[override]
         menu = QMenu(self)
-        hit = self._hit_word_at(event.pos())
-        if hit is not None:
-            gpos = event.globalPos()
+        gpos = event.globalPos()
+        if self._selected_word_indices and (phrase := self._selected_words_phrase()):
+            display = phrase if len(phrase) <= 32 else f"{phrase[:29]}…"
+            menu.addAction(
+                f"Look up '{display}' in Dictionary",
+                lambda _c=False, w=phrase, p=gpos: self._lookup_word(w, p),
+            )
+            menu.addAction("Clear word selection", self._clear_word_selection)
+            menu.addSeparator()
+        elif (hit := self._hit_word_at(event.pos())) is not None:
             menu.addAction(
                 f"Look up '{hit.word}' in Dictionary",
                 lambda _c=False, w=hit.word, p=gpos: self._lookup_word(w, p),
@@ -1498,16 +1555,53 @@ class LensOverlayWindow(QWidget):
             self._cancel_hold()
             self._image_label.set_word_underline(None)
 
-    def _hit_word_at(self, local_pos: QPoint) -> LensWordHit | None:
+    def _active_word_hits(self) -> list[LensWordHit]:
+        return self._word_hits_original if self._show_original else self._word_hits_translated
+
+    def _hit_word_index_at(self, local_pos: QPoint) -> tuple[int, LensWordHit] | None:
         w = max(1, self._image_label.width())
         h = max(1, self._image_label.height())
         nx = local_pos.x() / w
         ny = local_pos.y() / h
-        hits = self._word_hits_original if self._show_original else self._word_hits_translated
-        for item in hits:
+        for idx, item in enumerate(self._active_word_hits()):
             if item.norm_rect.contains(nx, ny):
-                return item
+                return idx, item
         return None
+
+    def _hit_word_at(self, local_pos: QPoint) -> LensWordHit | None:
+        found = self._hit_word_index_at(local_pos)
+        return found[1] if found is not None else None
+
+    def _hit_pixel_rect(self, hit: LensWordHit) -> QRectF:
+        w = max(1, self._image_label.width())
+        h = max(1, self._image_label.height())
+        return QRectF(
+            hit.norm_rect.x() * w,
+            hit.norm_rect.y() * h,
+            hit.norm_rect.width() * w,
+            hit.norm_rect.height() * h,
+        )
+
+    def _selected_word_indices_sorted(self) -> list[int]:
+        hits = self._active_word_hits()
+        return sorted(i for i in self._selected_word_indices if 0 <= i < len(hits))
+
+    def _selected_words_phrase(self) -> str:
+        hits = self._active_word_hits()
+        return join_selected_words([hits[i].word for i in self._selected_word_indices_sorted()])
+
+    def _selected_word_rects(self) -> list[QRectF]:
+        hits = self._active_word_hits()
+        return [self._hit_pixel_rect(hits[i]) for i in self._selected_word_indices_sorted()]
+
+    def _sync_selected_rects(self) -> None:
+        if hasattr(self, "_image_label"):
+            self._image_label.set_selected_rects(self._selected_word_rects())
+
+    def _clear_word_selection(self) -> None:
+        if self._selected_word_indices:
+            self._selected_word_indices.clear()
+            self._sync_selected_rects()
 
     def _lookup_word(self, word: str, global_pos: QPoint) -> None:
         lang = (
@@ -1536,6 +1630,7 @@ class LensOverlayWindow(QWidget):
 
     def _on_toggle_original(self, checked: bool) -> None:
         self._cancel_hold()
+        self._clear_word_selection()
         self._show_original = checked
         self._btn_toggle.setText("Show translated" if checked else "Show original")
         self._refresh_canvas()
@@ -1574,27 +1669,47 @@ class LensOverlayWindow(QWidget):
             mw.show_and_raise()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # type: ignore[override]
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self._selected_word_indices:
+            if phrase := self._selected_words_phrase():
+                rects = self._selected_word_rects()
+                anchor_pt = rects[-1].center().toPoint() if rects else self._image_label.rect().center()
+                self._lookup_word(phrase, self._image_label.mapToGlobal(anchor_pt))
+                event.accept()
+                return
+        if event.key() == Qt.Key.Key_Escape and self._selected_word_indices:
+            self._clear_word_selection()
+            event.accept()
+            return
         if event.key() == Qt.Key.Key_Escape:
             self.close()
         else:
             super().keyPressEvent(event)
 
-    def _start_hold(self, word: str, rect: QRectF, global_pos: QPoint) -> None:
+    def _start_hold(
+        self,
+        word: str,
+        rect: QRectF,
+        global_pos: QPoint,
+        *,
+        rects: Sequence[QRectF] | None = None,
+    ) -> None:
         self._hold_word = word
         self._hold_rect = rect
+        self._hold_rects = list(rects) if rects else [rect]
         self._hold_global_pos = global_pos
         self._hold_started_at = time.monotonic()
         self._hold_progress = 0.0
         self._hold_triggered = False
         self._hold_timer.start()
         if hasattr(self, "_image_label"):
-            self._image_label.set_hold_progress(rect, 0.0)
+            self._image_label.set_hold_progress(self._hold_rects, 0.0)
 
     def _cancel_hold(self, *, keep_triggered: bool = False) -> None:
         if self._hold_timer.isActive():
             self._hold_timer.stop()
         self._hold_word = ""
         self._hold_rect = None
+        self._hold_rects = []
         self._hold_global_pos = None
         self._hold_started_at = 0.0
         self._hold_progress = 0.0
@@ -1622,29 +1737,44 @@ class LensOverlayWindow(QWidget):
             self._lookup_word(word, global_pos)
             return
         if hasattr(self, "_image_label"):
-            self._image_label.set_hold_progress(self._hold_rect, self._hold_progress)
+            self._image_label.set_hold_progress(
+                self._hold_rects or self._hold_rect, self._hold_progress
+            )
 
     def _drag_press(self, event: QMouseEvent | None) -> None:
         if event is not None and event.button() == Qt.MouseButton.LeftButton:
             self._cancel_hold()
             self._press_global_pos = event.globalPosition().toPoint()
-            dict_active = self._dictionary_hover_enabled() or bool(
-                event.modifiers() & Qt.KeyboardModifier.ControlModifier
+            ctrl_down = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            dict_active = self._dictionary_hover_enabled() or ctrl_down
+            found = (
+                self._hit_word_index_at(event.position().toPoint()) if dict_active else None
             )
-            hit = (
-                self._hit_word_at(event.position().toPoint()) if dict_active else None
-            )
+            self._press_ctrl = ctrl_down
+            self._press_hit_idx = found[0] if found is not None else None
+            hit = found[1] if found is not None else None
             self._press_word_hit = hit
-            if hit is not None:
-                w = max(1, self._image_label.width())
-                h = max(1, self._image_label.height())
-                px_rect = QRectF(
-                    hit.norm_rect.x() * w,
-                    hit.norm_rect.y() * h,
-                    hit.norm_rect.width() * w,
-                    hit.norm_rect.height() * h,
-                )
-                self._start_hold(hit.word, px_rect, self._press_global_pos)
+            if found is not None and hit is not None:
+                idx = found[0]
+                px_rect = self._hit_pixel_rect(hit)
+                if idx in self._selected_word_indices:
+                    hold_rects = self._selected_word_rects() or [px_rect]
+                    hold_word = self._selected_words_phrase() or hit.word
+                elif ctrl_down and self._selected_word_indices:
+                    hits = self._active_word_hits()
+                    combined = sorted(
+                        i for i in (*self._selected_word_indices, idx) if 0 <= i < len(hits)
+                    )
+                    hold_rects = [self._hit_pixel_rect(hits[i]) for i in combined] or [px_rect]
+                    hold_word = join_selected_words([hits[i].word for i in combined]) or hit.word
+                else:
+                    hold_rects = [px_rect]
+                    hold_word = hit.word
+                self._start_hold(hold_word, hold_rects[0], self._press_global_pos, rects=hold_rects)
+            if ctrl_down and hit is not None:
+                self._drag_pos = None
+                self._image_label.setCursor(Qt.CursorShape.PointingHandCursor)
+                return
             self._drag_pos = self._press_global_pos - self.frameGeometry().topLeft()
             self._image_label.setCursor(
                 Qt.CursorShape.PointingHandCursor
@@ -1660,6 +1790,7 @@ class LensOverlayWindow(QWidget):
             if self._press_global_pos is None or (gpos - self._press_global_pos).manhattanLength() > 4:
                 self._cancel_hold()
                 self._press_word_hit = None
+                self._press_hit_idx = None
                 self._image_label.set_word_underline(None)
                 self._image_label.setCursor(Qt.CursorShape.ClosedHandCursor)
                 self.move(gpos - self._drag_pos)
@@ -1670,15 +1801,7 @@ class LensOverlayWindow(QWidget):
         )
         hit = self._hit_word_at(event.position().toPoint()) if dict_active else None
         if hit is not None:
-            w = self._image_label.width()
-            h = self._image_label.height()
-            px_rect = QRectF(
-                hit.norm_rect.x() * w,
-                hit.norm_rect.y() * h,
-                hit.norm_rect.width() * w,
-                hit.norm_rect.height() * h,
-            )
-            self._image_label.set_word_underline(px_rect)
+            self._image_label.set_word_underline(self._hit_pixel_rect(hit))
             self._image_label.setCursor(Qt.CursorShape.PointingHandCursor)
         else:
             self._image_label.set_word_underline(None)
@@ -1686,10 +1809,31 @@ class LensOverlayWindow(QWidget):
 
     def _drag_release(self, event: QMouseEvent | None) -> None:
         triggered = self._hold_triggered
+        moved_dist = (
+            (event.globalPosition().toPoint() - self._press_global_pos).manhattanLength()
+            if event is not None and self._press_global_pos is not None
+            else 0
+        )
+        press_ctrl = self._press_ctrl
+        press_hit_idx = self._press_hit_idx
+        self._press_ctrl = False
+        self._press_hit_idx = None
         self._cancel_hold()
         self._drag_pos = None
         self._press_global_pos = None
         self._press_word_hit = None
+        if not triggered and moved_dist <= 4:
+            if press_ctrl and press_hit_idx is not None:
+                if press_hit_idx in self._selected_word_indices:
+                    self._selected_word_indices.discard(press_hit_idx)
+                else:
+                    self._selected_word_indices.add(press_hit_idx)
+                self._sync_selected_rects()
+                self._image_label.setCursor(Qt.CursorShape.PointingHandCursor)
+                self._leave_timer.start()
+                return
+            if not press_ctrl and self._selected_word_indices:
+                self._clear_word_selection()
         if triggered:
             self._image_label.setCursor(Qt.CursorShape.OpenHandCursor)
             self._leave_timer.start()

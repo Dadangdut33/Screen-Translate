@@ -40,6 +40,7 @@ from qfluentwidgets import (
 
 from screen_translate.core.anki import CardPreview, Flashcard, normalize_study_status
 from screen_translate.ui.pronunciation_player import get_pronunciation_player
+from screen_translate.ui.theme.utils import load_icon
 from screen_translate.ui.widgets.icons import load_colored_qta_icon, load_primary_qta_icon, load_qta_icon
 
 
@@ -61,6 +62,8 @@ class AnkiCardWindow(QWidget):
         )
         self.setObjectName("AnkiCardWindow")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        if not (icon := load_icon()).isNull():
+            self.setWindowIcon(icon)
         self.setMinimumSize(460, 360)
         self.resize(600, 500)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -162,7 +165,7 @@ class AnkiCardWindow(QWidget):
         # Study status filter strip (micro-reviews between loading screens)
         self.filter_bar = QWidget(self._shell)
         filter_layout = QHBoxLayout(self.filter_bar)
-        filter_layout.setContentsMargins(16, 6, 16, 2)
+        filter_layout.setContentsMargins(16, 6, 16, 4)
         filter_layout.setSpacing(6)
         self.filter_all = TogglePushButton("All", self.filter_bar)
         self.filter_to_study = TogglePushButton("To Study", self.filter_bar)
@@ -176,7 +179,10 @@ class AnkiCardWindow(QWidget):
         }
         for key, btn in self._filter_buttons.items():
             btn.setObjectName(f"AnkiFilter_{key}")
-            btn.setFixedHeight(24)
+            btn.setFixedHeight(30)
+            btn_font = btn.font()
+            btn_font.setPointSize(9)
+            btn.setFont(btn_font)
             btn.clicked.connect(lambda _c=False, k=key: self.set_status_filter(k))
             filter_layout.addWidget(btn)
         filter_layout.addStretch(1)

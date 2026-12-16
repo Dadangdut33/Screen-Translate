@@ -18,6 +18,7 @@ from PyQt6.QtGui import (
     QGuiApplication,
     QHideEvent,
     QIcon,
+    QKeyEvent,
     QMouseEvent,
     QMoveEvent,
     QPainter,
@@ -26,6 +27,8 @@ from PyQt6.QtGui import (
     QPixmap,
     QResizeEvent,
     QShowEvent,
+    QTextCharFormat,
+    QTextCursor,
 )
 from PyQt6.QtWidgets import (
     QApplication,
@@ -36,6 +39,7 @@ from PyQt6.QtWidgets import (
     QMenu,
     QSizeGrip,
     QSizePolicy,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
     QWidgetAction,
@@ -48,8 +52,10 @@ from qfluentwidgets import (
     TransparentToolButton,
     isDarkTheme,
     qconfig,
+    themeColor,
 )
 
+from screen_translate.core.dictionary import join_selected_words
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
 from screen_translate.ui.widgets.dictionary_text_edit import DictionaryTextEdit
@@ -93,13 +99,18 @@ def _win32_raise_topmost(widget: QWidget, *, activate: bool = False) -> None:
 
 
 class _FloatingDictionaryView(DictionaryTextEdit):
-    """Transparent read-only DictionaryTextEdit that also lets dragging move the parent window."""
+    """Transparent read-only DictionaryTextEdit with window dragging and Ctrl+click multi-word selection."""
 
     def __init__(self, owner: DetachedWindow) -> None:
         super().__init__(owner)
         self._owner = owner
         self._drag_origin: QPoint | None = None
         self._drag_offset: QPoint | None = None
+        self._selected_spans: list[tuple[int, int, str]] = []
+        self._press_ctrl_on_word = False
+        self._press_toggle_span: tuple[int, int, str] | None = None
+        self._press_local_pos: QPoint | None = None
+        self._dragged_window = False
         self.setReadOnly(True)
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
@@ -129,10 +140,144 @@ class _FloatingDictionaryView(DictionaryTextEdit):
         cursor.setPosition(max(0, start + length), cursor.MoveMode.KeepAnchor)
         self.setTextCursor(cursor)
 
+    def selected_words_phrase(self) -> str:
+        """Return currently Ctrl+clicked words joined cleanly for dictionary lookup."""
+        return join_selected_words([word for _s, _e, word in self._selected_spans])
+
+    def clear_word_selection(self) -> None:
+        """Clear Ctrl+clicked multi-word selection highlights."""
+        if self._selected_spans:
+            self._selected_spans.clear()
+            self._refresh_extra_selections()
+
+    def _span_anchor_global_pos(self) -> QPoint:
+        if self._selected_spans:
+            rects = self._span_line_rects(self._selected_spans[-1][0], self._selected_spans[-1][1])
+            if rects:
+                return self.viewport().mapToGlobal(rects[-1].center().toPoint())
+        return self.viewport().mapToGlobal(self.viewport().rect().center())
+
+    def _refresh_extra_selections(self) -> None:
+        doc = self.document()
+        if doc is None:
+            self.setExtraSelections([])
+            return
+        selections: list[QTextEdit.ExtraSelection] = []
+        accent = QColor(themeColor())
+        sel_bg = QColor(accent)
+        sel_bg.setAlpha(65)
+        for s_start, s_end, _word in self._selected_spans:
+            sel = QTextEdit.ExtraSelection()
+            cursor = QTextCursor(doc)
+            cursor.setPosition(s_start)
+            cursor.setPosition(s_end, QTextCursor.MoveMode.KeepAnchor)
+            fmt = QTextCharFormat()
+            fmt.setBackground(sel_bg)
+            fmt.setFontUnderline(True)
+            fmt.setUnderlineStyle(QTextCharFormat.UnderlineStyle.SingleUnderline)
+            fmt.setUnderlineColor(accent)
+            sel.cursor = cursor
+            sel.format = fmt
+            selections.append(sel)
+        if self._hover_span is not None:
+            h_start, h_end = self._hover_span
+            hover_sel = QTextEdit.ExtraSelection()
+            cursor = QTextCursor(doc)
+            cursor.setPosition(h_start)
+            cursor.setPosition(h_end, QTextCursor.MoveMode.KeepAnchor)
+            fmt = QTextCharFormat()
+            fmt.setFontUnderline(True)
+            fmt.setUnderlineStyle(QTextCharFormat.UnderlineStyle.SingleUnderline)
+            fmt.setUnderlineColor(accent)
+            hover_sel.cursor = cursor
+            hover_sel.format = fmt
+            selections.append(hover_sel)
+        self.setExtraSelections(selections)
+
+    def _on_text_changed(self) -> None:
+        self._selected_spans.clear()
+        super()._on_text_changed()
+        self._refresh_extra_selections()
+
+    def _apply_hover(self, start: int, end: int) -> None:
+        if self._hover_span == (start, end):
+            return
+        self._hover_span = (start, end)
+        self._refresh_extra_selections()
+        self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def _clear_hover(self) -> None:
+        if self._hover_span is not None:
+            self._hover_span = None
+            self._refresh_extra_selections()
+        self.viewport().setCursor(Qt.CursorShape.IBeamCursor)
+
     def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        self._press_ctrl_on_word = False
+        self._press_toggle_span = None
+        self._dragged_window = False
         if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position().toPoint()
+            self._press_local_pos = pos
+            had_ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            word_hit = self._word_at_viewport_pos(pos)
+            if had_ctrl and word_hit is not None:
+                word, w_start, w_end = word_hit
+                self._cancel_hold()
+                self._drag_origin = None
+                self._drag_offset = None
+                self._press_ctrl_on_word = True
+                self._press_toggle_span = (w_start, w_end, word)
+                existing_idx = next(
+                    (i for i, (s, e, _w) in enumerate(self._selected_spans) if s == w_start and e == w_end),
+                    -1,
+                )
+                if existing_idx >= 0 and self._selected_spans:
+                    target_spans = list(self._selected_spans)
+                else:
+                    target_spans = sorted(
+                        [*self._selected_spans, (w_start, w_end, word)],
+                        key=lambda item: (item[0], item[1]),
+                    )
+                combined_phrase = join_selected_words([w for _s, _e, w in target_spans]) or word
+                self._start_hold(
+                    word=combined_phrase,
+                    start=target_spans[0][0],
+                    end=target_spans[-1][1],
+                    local_pos=pos,
+                    global_pos=event.globalPosition().toPoint(),
+                    had_ctrl=True,
+                    preserved_selection=True,
+                )
+                self._hold_rects = [
+                    r for s, e, _w in target_spans for r in self._span_line_rects(s, e)
+                ]
+                self.viewport().update()
+                event.accept()
+                return
+
             self._drag_origin = event.globalPosition().toPoint()
             self._drag_offset = self._drag_origin - self._owner.frameGeometry().topLeft()
+            if not had_ctrl and word_hit is not None and self._selected_spans:
+                _word, w_start, w_end = word_hit
+                if any(s <= w_start and w_end <= e for s, e, _w in self._selected_spans):
+                    self._cancel_hold()
+                    combined_phrase = self.selected_words_phrase()
+                    self._start_hold(
+                        word=combined_phrase,
+                        start=self._selected_spans[0][0],
+                        end=self._selected_spans[-1][1],
+                        local_pos=pos,
+                        global_pos=event.globalPosition().toPoint(),
+                        had_ctrl=False,
+                        preserved_selection=True,
+                    )
+                    self._hold_rects = [
+                        r for s, e, _w in self._selected_spans for r in self._span_line_rects(s, e)
+                    ]
+                    self.viewport().update()
+                    event.accept()
+                    return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
@@ -142,6 +287,7 @@ class _FloatingDictionaryView(DictionaryTextEdit):
             and self._drag_origin is not None
             and (event.globalPosition().toPoint() - self._drag_origin).manhattanLength() > 4
         ):
+            self._dragged_window = True
             self._press_pos = None
             self._press_word = ""
             self._cancel_hold()
@@ -150,9 +296,55 @@ class _FloatingDictionaryView(DictionaryTextEdit):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        triggered = self._hold_triggered
+        dragged = self._dragged_window
+        moved_dist = (
+            (event.position().toPoint() - self._press_local_pos).manhattanLength()
+            if self._press_local_pos is not None
+            else 0
+        )
+        ctrl_word = self._press_ctrl_on_word
+        toggle_span = self._press_toggle_span
+        self._press_ctrl_on_word = False
+        self._press_toggle_span = None
+        self._press_local_pos = None
+        self._dragged_window = False
         self._drag_origin = None
         self._drag_offset = None
+        if event.button() == Qt.MouseButton.LeftButton and not triggered and not dragged and moved_dist <= 5:
+            if ctrl_word and toggle_span is not None:
+                self._cancel_hold()
+                existing_idx = next(
+                    (
+                        i
+                        for i, (s, e, _w) in enumerate(self._selected_spans)
+                        if s == toggle_span[0] and e == toggle_span[1]
+                    ),
+                    -1,
+                )
+                if existing_idx >= 0:
+                    self._selected_spans.pop(existing_idx)
+                else:
+                    self._selected_spans.append(toggle_span)
+                    self._selected_spans.sort(key=lambda item: (item[0], item[1]))
+                self._refresh_extra_selections()
+                event.accept()
+                return
+            if not ctrl_word and self._selected_spans:
+                self.clear_word_selection()
         super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # type: ignore[override]
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self._selected_spans:
+            if phrase := self.selected_words_phrase():
+                self.word_clicked.emit(phrase, self._span_anchor_global_pos())
+                event.accept()
+                return
+        if event.key() == Qt.Key.Key_Escape and self._selected_spans:
+            self.clear_word_selection()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class DetachedWindow(QWidget):
@@ -424,6 +616,7 @@ class DetachedWindow(QWidget):
                 language=lang,
                 anchor_pos=global_pos,
                 sentence=self._label.text(),
+                image=getattr(self.controller, "last_captured_image", None),
             )
 
     def _apply_settings(self) -> None:
@@ -888,6 +1081,16 @@ class DetachedWindow(QWidget):
     def _build_context_menu(self) -> QMenu:
         """Build the right-click popup menu for this floating window."""
         menu = QMenu(self)
+
+        if phrase := self._label.selected_words_phrase():
+            display = phrase if len(phrase) <= 32 else f"{phrase[:29]}…"
+            anchor = self._label._span_anchor_global_pos()
+            menu.addAction(
+                f"Look up '{display}' in Dictionary",
+                lambda _c=False, w=phrase, p=anchor: self._on_word_clicked(w, p),
+            )
+            menu.addAction("Clear word selection", self._label.clear_word_selection)
+            menu.addSeparator()
 
         if (act_copy := menu.addAction("Copy", self._copy_text)) is not None:
             act_copy.setEnabled(bool(self._text))

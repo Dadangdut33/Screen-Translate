@@ -506,6 +506,10 @@ class ArgosTranslateBackend(TranslationBackend):
         """Return backend name."""
         return self._name
 
+    def has_cached_languages(self) -> bool:
+        """Return True when installed Argos language metadata is already cached."""
+        return self._language_info is not None
+
     def available_languages(self) -> list[str]:
         """Return language codes from installed Argos packs."""
         try:

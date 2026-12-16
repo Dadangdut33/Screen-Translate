@@ -279,6 +279,10 @@ class TranslatorsBackend(TranslationBackend):
     def name(self) -> str:
         return self._name
 
+    def has_cached_languages(self) -> bool:
+        """Return True when language identifiers have already been loaded."""
+        return self._langs_loaded
+
     def available_languages(self) -> list[str]:
         if not self._langs_loaded:
             self._load_languages()

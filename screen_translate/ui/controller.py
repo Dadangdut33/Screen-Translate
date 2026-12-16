@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 import pyperclip
@@ -440,6 +441,8 @@ class AppController(QObject):
         self._pending_lens_rect: QRect | None = None
         self._pending_lens_blocks: list[OCRTextBlock] = []
         self._pending_lens_in_capture_window: bool = False
+        self._last_captured_image: Any = None
+        self._recent_captures: list[tuple[str, Any]] = []
         self._capture_window_was_visible_before_region: bool = False
         self._capture_region_selecting: bool = False
         self._capture_region_updated: bool = False
@@ -450,6 +453,10 @@ class AppController(QObject):
         self._capture_loading_source: str | None = None
         self._loading_overlay: LensLoadingOverlay | None = None
         self._snip_hidden_capture_window: bool = False
+        self._snip_hidden_main_window: bool = False
+        self._snip_hidden_query_window: bool = False
+        self._snip_hidden_result_window: bool = False
+        self._snip_launch_token: int = 0
         self.snip_language_preferences: dict[str, dict[str, str]] = {}
         self._snip_hidden_lens_overlays: list[LensOverlayWindow] = []
         self._libre_server_process: QProcess | None = None
@@ -1645,6 +1652,8 @@ class AppController(QObject):
         if not ocr_override and self.capture_unavailable_reason():
             return False  # Continuous capture must not queue stale images behind a slow model.
         self._active_task_context = dict(ctx) if ctx is not None else None
+        if pil_image is not None:
+            self.record_captured_image(pil_image, label="OCR capture")
         self._pending_ocr_translate = translate
         self._pending_ocr_grab_result = grab_result
         selected = self._task_source_lang(ctx)
@@ -1696,6 +1705,11 @@ class AppController(QObject):
         backend_name = self._task_translation_engine(ctx)
         effective_ocr = ocr_override or self.active_ocr_backend_name()
         effective_run_id = run_id or new_ocr_run_id()
+        if pil_image is not None:
+            self.record_captured_image(
+                pil_image,
+                label="Capture window" if in_capture_window else "Lens capture",
+            )
         self._pending_lens_image = pil_image
         self._pending_lens_rect = QRect(anchor_rect) if anchor_rect is not None else None
         self._pending_lens_blocks = []
@@ -2480,6 +2494,9 @@ class AppController(QObject):
 
     def _apply_pre_capture_visibility(self, task_context: dict[str, Any] | None = None) -> None:
         self._task_hid_main_window = False
+        self._snip_hidden_main_window = False
+        self._snip_hidden_query_window = False
+        self._snip_hidden_result_window = False
         hide_mw = self._resolve_visibility_flag(
             "hide_main_on_capture",
             bool(self.settings.get("hide_mw_on_cap", False)),
@@ -2487,6 +2504,7 @@ class AppController(QObject):
         )
         if hide_mw and self.main_window is not None and self.main_window.isVisible():
             self._task_hid_main_window = True
+            self._snip_hidden_main_window = True
             self.main_window.hide()
 
         hide_qw = self._resolve_visibility_flag(
@@ -2494,16 +2512,22 @@ class AppController(QObject):
             bool(self.settings.get("hide_ex_qw_on_cap", True)),
             task_context=task_context,
         )
-        if hide_qw and self.query_window is not None:
+        if hide_qw and self.query_window is not None and self.query_window.isVisible():
+            self._snip_hidden_query_window = True
             self.query_window.setVisible(False)
+            if (qw_bar := getattr(self.query_window, "_controls_bar", None)) is not None:
+                qw_bar.hide()
 
         hide_rw = self._resolve_visibility_flag(
             "hide_result_on_capture",
             bool(self.settings.get("hide_ex_resw_on_cap", True)),
             task_context=task_context,
         )
-        if hide_rw and self.result_window is not None:
+        if hide_rw and self.result_window is not None and self.result_window.isVisible():
+            self._snip_hidden_result_window = True
             self.result_window.setVisible(False)
+            if (rw_bar := getattr(self.result_window, "_controls_bar", None)) is not None:
+                rw_bar.hide()
 
     def _finalize_post_task_visibility(
         self,
@@ -2617,8 +2641,36 @@ class AppController(QObject):
             self.dictionary_popup = DictionaryPopup(self)
         return self.dictionary_popup
 
+    def record_captured_image(self, pil_image: Any, *, label: str = "Capture") -> None:
+        """Remember the latest captured image and keep a bounded session gallery list."""
+        if pil_image is None:
+            return
+        self._last_captured_image = pil_image
+        if self._recent_captures and self._recent_captures[0][1] is pil_image:
+            return
+        stamp = datetime.now().strftime("%H:%M:%S")
+        self._recent_captures.insert(0, (f"{label} ({stamp})", pil_image))
+        if len(self._recent_captures) > 8:
+            del self._recent_captures[8:]
+
+    @property
+    def last_captured_image(self) -> Any:
+        """Return the most recently captured PIL image from OCR or Lens flows."""
+        return self._last_captured_image
+
+    @property
+    def recent_captures(self) -> list[tuple[str, Any]]:
+        """Return recent ``(label, pil_image)`` captures from this session, newest first."""
+        return list(self._recent_captures)
+
+    def _prewarm_dictionary_popup(self) -> None:
+        try:
+            self._ensure_dictionary_popup().prewarm_surface()
+        except Exception:
+            logger.debug("Dictionary popup prewarm failed", exc_info=True)
+
     def warmup_dictionary(self) -> None:
-        """Preload dictionary tokenizers off-thread and warm the DictionaryPopup widget."""
+        """Warm the DictionaryPopup surface first, then preload dictionary tokenizers off-thread."""
         from screen_translate.core.dictionary import warmup_dictionary_tokenizers
 
         class _WarmupJob(QRunnable):
@@ -2628,8 +2680,8 @@ class AppController(QObject):
                 except Exception:
                     logger.debug("Dictionary tokenizer warmup failed", exc_info=True)
 
-        self._pool.start(_WarmupJob())
-        QTimer.singleShot(120, self._ensure_dictionary_popup)
+        QTimer.singleShot(80, self._prewarm_dictionary_popup)
+        QTimer.singleShot(300, lambda: self._pool.start(_WarmupJob()))
 
     def dictionary_hover_mode(self) -> bool:
         """Return whether hover-underline single-click dictionary mode is enabled."""
@@ -3248,8 +3300,8 @@ class AppController(QObject):
             self.execute_snip_action(direct_mode, pil_image, anchor_rect=rect, run_id=run_id, task_context=task_context)
         return True
 
-    def _hide_overlays_for_snip(self) -> bool:
-        """Hide Capture Window and active Lens overlays during snip capture when enabled."""
+    def _hide_overlays_for_snip(self, task_context: dict[str, Any] | None = None) -> bool:
+        """Hide Capture, Lens, and configured floating/main windows during snip capture."""
         self._snip_hidden_capture_window = False
         self._snip_hidden_lens_overlays.clear()
         hid_any = False
@@ -3276,10 +3328,43 @@ class AppController(QObject):
                     self._snip_hidden_lens_overlays.append(overlay)
                     hid_any = True
 
+        resolver = getattr(self, "_resolve_visibility_flag", None)
+        def _flag(key: str, default: bool) -> bool:
+            if callable(resolver):
+                return bool(resolver(key, default, task_context=task_context))
+            return bool(default)
+
+        main_win = getattr(self, "main_window", None)
+        if _flag("hide_main_on_capture", bool(self.settings.get("hide_mw_on_cap", False))):
+            if main_win is not None and main_win.isVisible():
+                self._task_hid_main_window = True
+                self._snip_hidden_main_window = True
+                main_win.hide()
+                hid_any = True
+
+        query_win = getattr(self, "query_window", None)
+        if _flag("hide_query_on_capture", bool(self.settings.get("hide_ex_qw_on_cap", True))):
+            if query_win is not None and query_win.isVisible():
+                self._snip_hidden_query_window = True
+                query_win.setVisible(False)
+                if (qw_bar := getattr(query_win, "_controls_bar", None)) is not None:
+                    qw_bar.hide()
+                hid_any = True
+
+        result_win = getattr(self, "result_window", None)
+        if _flag("hide_result_on_capture", bool(self.settings.get("hide_ex_resw_on_cap", True))):
+            if result_win is not None and result_win.isVisible():
+                self._snip_hidden_result_window = True
+                result_win.setVisible(False)
+                if (rw_bar := getattr(result_win, "_controls_bar", None)) is not None:
+                    rw_bar.hide()
+                hid_any = True
+
         return hid_any
 
     def on_snip_cancelled(self) -> None:
-        """Restore Capture Window and Lens overlays hidden when snip started."""
+        """Restore Capture, Lens, and floating/main windows hidden when snip started."""
+        self._snip_launch_token = getattr(self, "_snip_launch_token", 0) + 1
         if self._snip_hidden_capture_window and self.capture_window is not None:
             self.capture_window.show()
         self._snip_hidden_capture_window = False
@@ -3288,9 +3373,34 @@ class AppController(QObject):
                 overlay.show()
         self._snip_hidden_lens_overlays.clear()
 
+        query_win = getattr(self, "query_window", None)
+        result_win = getattr(self, "result_window", None)
+        main_win = getattr(self, "main_window", None)
+        restored_detached = False
+        if getattr(self, "_snip_hidden_query_window", False) and query_win is not None:
+            query_win.setVisible(True)
+            restored_detached = True
+        if getattr(self, "_snip_hidden_result_window", False) and result_win is not None:
+            result_win.setVisible(True)
+            restored_detached = True
+        if restored_detached and callable(raise_fn := getattr(self, "raise_detached_windows", None)):
+            raise_fn()
+        if getattr(self, "_snip_hidden_main_window", False) and main_win is not None:
+            main_win.show_and_raise()
+
+        self._snip_hidden_query_window = False
+        self._snip_hidden_result_window = False
+        self._snip_hidden_main_window = False
+        self._task_hid_main_window = False
+        self._active_task_context = None
+
     def on_snip_completed(self) -> None:
         """Finalize hidden overlay state after a snip capture completes."""
+        self._snip_launch_token = getattr(self, "_snip_launch_token", 0) + 1
         self._snip_hidden_capture_window = False
+        self._snip_hidden_query_window = False
+        self._snip_hidden_result_window = False
+        self._snip_hidden_main_window = False
         for overlay in list(self._snip_hidden_lens_overlays):
             if overlay in self._lens_overlays:
                 overlay.close()
@@ -3315,9 +3425,13 @@ class AppController(QObject):
             mode,
             native_backend or "qt-overlay",
         )
-        hid_any = self._hide_overlays_for_snip()
+        hid_any = self._hide_overlays_for_snip(task_context=task_context)
+        launch_token = getattr(self, "_snip_launch_token", 0) + 1
+        self._snip_launch_token = launch_token
 
         def _launch() -> bool:
+            if getattr(self, "_snip_launch_token", 0) != launch_token:
+                return False
             if native_backend is not None:
                 started = self._start_native_snip_capture(
                     native_backend, mode=mode, task_context=task_context
@@ -3738,6 +3852,7 @@ class AppController(QObject):
 
     def shutdown(self) -> None:
         """Release managed runtime processes owned by the controller."""
+        self._snip_launch_token = getattr(self, "_snip_launch_token", 0) + 1
         self._translation_warmup_key = None
         for backend in self._backends.values():
             close = getattr(backend, "close", None)

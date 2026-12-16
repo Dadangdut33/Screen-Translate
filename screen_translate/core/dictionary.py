@@ -15,6 +15,7 @@ import logging
 import re
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
@@ -350,15 +351,35 @@ def segment_word_at_index(text: str, index: int, *, allow_load: bool = True) -> 
     return cleaned, span_start, span_end
 
 
-def split_text_tokens(text: str) -> list[str]:
+_SPACELESS_SCRIPT_CHAR_RE = re.compile(
+    r"[\u3040-\u30ff\u31f0-\u31ff\u4e00-\u9fff\u3400-\u4dbf々\u0e00-\u0e7f]"
+)
+
+
+def split_text_tokens(text: str, *, allow_load: bool = True) -> list[str]:
     """Split text into displayable word tokens (Janome for Japanese, BudouX for Chinese/Thai)."""
     raw = str(text or "")
     if not raw:
         return []
-    tokens = _tokenize_line_cached(raw)
+    tokens = _tokenize_line_cached(raw) if (allow_load or _can_tokenize_without_loading(raw)) else ()
     if tokens:
         return [surface for surface, _s, _e, _l in tokens]
     return _TOKENIZE_RE.findall(raw)
+
+
+def join_selected_words(words: Sequence[str]) -> str:
+    """Join multi-selected words using ``""`` for spaceless scripts and ``" "`` otherwise."""
+    cleaned = [part for raw in words if (part := clean_lookup_word(raw))]
+    if not cleaned:
+        return ""
+    out: list[str] = [cleaned[0]]
+    for part in cleaned[1:]:
+        prev = out[-1]
+        if _SPACELESS_SCRIPT_CHAR_RE.match(prev[-1]) and _SPACELESS_SCRIPT_CHAR_RE.match(part[0]):
+            out.append(part)
+        else:
+            out.append(f" {part}")
+    return "".join(out)
 
 
 def normalize_dict_lang(lang: str) -> str:

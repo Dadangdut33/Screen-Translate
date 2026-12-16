@@ -346,3 +346,89 @@ def test_lens_stacked_lines_do_not_overlap(app) -> None:
     for i in range(len(rects) - 1):
         assert rects[i].bottom() < rects[i + 1].top()
     assert rects[-1].bottom() < 140
+
+
+def test_snip_cancel_restores_hidden_query_result_and_main_windows(app, tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from screen_translate.config import settings as settings_mod
+    from screen_translate.config.settings import SettingsManager
+    from screen_translate.ui.controller import AppController
+
+    monkeypatch.setattr(settings_mod, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.refresh_all", lambda _s: None)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.warmup_active_engine", lambda _s: None)
+    monkeypatch.setattr("screen_translate.ui.controller.preferred_interactive_snip_backend", lambda: None)
+
+    s = SettingsManager()
+    s.set("hide_mw_on_cap", True)
+    s.set("hide_ex_qw_on_cap", True)
+    s.set("hide_ex_resw_on_cap", True)
+    s.set("hide_capture_window_on_snip", False)
+
+    ctrl = AppController(s)
+    monkeypatch.setattr(ctrl, "capture_unavailable_reason", lambda *_a, **_kw: "")
+    monkeypatch.setattr(ctrl, "sync_screen_overlays", lambda: None)
+
+    class _DummyDetached:
+        def __init__(self, visible: bool) -> None:
+            self._visible = visible
+            self._controls_bar = None
+
+        def isVisible(self) -> bool:
+            return self._visible
+
+        def setVisible(self, visible: bool) -> None:
+            self._visible = bool(visible)
+
+        def isMinimized(self) -> bool:
+            return False
+
+        def raise_(self) -> None:
+            pass
+
+    class _DummyMain:
+        def __init__(self) -> None:
+            self._visible = True
+
+        def isVisible(self) -> bool:
+            return self._visible
+
+        def hide(self) -> None:
+            self._visible = False
+
+        def show_and_raise(self) -> None:
+            self._visible = True
+
+    qw = _DummyDetached(visible=True)
+    rw = _DummyDetached(visible=False)  # Manually hidden beforehand — must stay hidden on cancel
+    mw = _DummyMain()
+    ctrl.query_window = qw  # type: ignore[assignment]
+    ctrl.result_window = rw  # type: ignore[assignment]
+    ctrl.main_window = mw  # type: ignore[assignment]
+    fake_overlay = SimpleNamespace(start_snip=Mock(), cancel=Mock())
+    ctrl.snip_overlays = [fake_overlay]  # type: ignore[list-item]
+
+    try:
+        assert ctrl.start_snip_capture(mode="menu") is True
+        assert mw.isVisible() is False
+        assert qw.isVisible() is False
+        assert rw.isVisible() is False
+
+        # Cancel snip -> previously visible query_window & main_window return; rw stays hidden
+        ctrl.on_snip_cancelled()
+        assert mw.isVisible() is True
+        assert qw.isVisible() is True
+        assert rw.isVisible() is False
+
+        # When both detached windows are visible before snip, cancelling restores both
+        rw.setVisible(True)
+        assert ctrl.start_snip_capture(mode="menu") is True
+        assert qw.isVisible() is False
+        assert rw.isVisible() is False
+        ctrl.on_snip_cancelled()
+        assert qw.isVisible() is True
+        assert rw.isVisible() is True
+    finally:
+        ctrl.shutdown()

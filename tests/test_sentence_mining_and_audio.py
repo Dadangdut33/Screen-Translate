@@ -15,7 +15,7 @@ from qfluentwidgets import Theme, qconfig, setTheme
 from screen_translate.config import settings as settings_module
 from screen_translate.config.database import AppDatabase
 from screen_translate.config.settings import SettingsManager
-from screen_translate.core import pronunciation
+from screen_translate.core import ocr_images, pronunciation
 from screen_translate.core.anki import (
     DEFAULT_DECK,
     AnkiConnect,
@@ -29,7 +29,7 @@ from screen_translate.core.anki import (
 from screen_translate.core.dictionary import DictionaryEntry, DictionarySense
 from screen_translate.core.ocr.base import OCRTextBlock
 from screen_translate.ui.controller import AppController
-from screen_translate.ui.pages.anki_page import AnkiPage, _CardEditor, edit_flashcard
+from screen_translate.ui.pages.anki_page import AnkiPage, _CaptureGalleryDialog, _CardEditor, edit_flashcard
 from screen_translate.ui.pages.main_window import MainWindow
 from screen_translate.ui.windows.anki_card_window import AnkiCardWindow
 from screen_translate.ui.windows.dictionary_popup import DictionaryPopup
@@ -256,6 +256,9 @@ def test_anki_card_window_study_filters_easy_button_and_persistence(app, monkeyp
         assert card_win.filter_to_study.text() == "To Study (2)"
         assert card_win.filter_learning.text() == "Learning (1)"
         assert card_win.filter_known.text() == "Known (1)"
+        assert not card_win.windowIcon().isNull()
+        for fbtn in (card_win.filter_all, card_win.filter_to_study, card_win.filter_learning, card_win.filter_known):
+            assert fbtn.height() >= 28
 
         # First card shows front + sentence context; image & back stay hidden until flipped.
         assert card_win.front_label.text() == "剣"
@@ -346,3 +349,113 @@ def test_pronunciation_audio_download_caching_and_offline_fallback(monkeypatch, 
     assert sub_spy.called
     assert sub_spy.call_args.kwargs["env"]["ST_TTS_TEXT"] == "Hello $(calc.exe)"
     QThreadPool.globalInstance().waitForDone(1000)
+
+
+def test_capture_gallery_picker_and_auto_attached_app_captures(app, monkeypatch, tmp_path) -> None:
+    from screen_translate.ui.windows.floating_text_window import DetachedWindow
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.refresh_all", lambda _self: None)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.is_ready", lambda *_a: True)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.warmup_active_engine", lambda _s: None)
+    for method in ("_build_tray", "_connect_signals", "_restore_state"):
+        monkeypatch.setattr(MainWindow, method, lambda _self: None)
+
+    manifest_file = tmp_path / "ocr_images.json"
+    monkeypatch.setattr(ocr_images, "OCR_IMAGE_MANIFEST_PATH", manifest_file)
+    saved_capture_file = tmp_path / "saved_ocr.png"
+    _sample_image(180, 90).save(saved_capture_file, format="PNG")
+    ocr_images.append_ocr_image_record(
+        run_id="run-gallery-1",
+        tag="capture_raw",
+        path=saved_capture_file,
+        source="Capture Window",
+    )
+
+    s = SettingsManager()
+    ctrl = AppController(s)
+    mw = MainWindow(ctrl)
+    ctrl.main_window = mw
+    live_cap = _sample_image(260, 140)
+    ctrl.record_captured_image(live_cap, label="OCR capture")
+    assert ctrl.last_captured_image is live_cap
+
+    fw = DetachedWindow(ctrl, "q")
+    try:
+        # Dictionary clicks from MainWindow and Floating Window auto-attach last_captured_image
+        lookup_spy = Mock(return_value=True)
+        monkeypatch.setattr(ctrl, "lookup_dictionary_word", lookup_spy)
+        mw.tb_query.setPlainText("sword")
+        mw._on_query_word_clicked("sword", QPoint(50, 50))
+        assert lookup_spy.call_args.kwargs["image"] is live_cap
+
+        fw.set_text("shield")
+        fw._on_word_clicked("shield", QPoint(60, 60))
+        assert lookup_spy.call_args.kwargs["image"] is live_cap
+
+        # Gallery shows both session captures and saved manifest captures (with icon)
+        dlg = _CaptureGalleryDialog(mw, recent_captures=ctrl.recent_captures)
+        try:
+            assert not dlg.windowIcon().isNull()
+            assert dlg.gallery.count() == 2
+            # Row 0: in-session capture, Row 1: saved OCR manifest file
+            dlg.gallery.setCurrentRow(0)
+            assert dlg.selected_source() is live_cap
+            dlg.gallery.setCurrentRow(1)
+            assert dlg.selected_source() == str(saved_capture_file)
+        finally:
+            dlg.close()
+
+        # Gallery search & pagination lazily decode only current page's thumbnails
+        for idx in range(13):
+            extra_file = tmp_path / f"cap_{idx:02d}.png"
+            _sample_image(120, 60).save(extra_file, format="PNG")
+            ocr_images.append_ocr_image_record(
+                run_id=f"run-gal-{idx}",
+                tag="boss_battle" if idx == 4 else "capture_raw",
+                path=extra_file,
+                source="Capture Window",
+            )
+        paged_dlg = _CaptureGalleryDialog(mw, recent_captures=ctrl.recent_captures)
+        try:
+            assert paged_dlg.gallery.count() == 12
+            assert paged_dlg.summary_label.text() == "Showing 1-12 of 15"
+            assert paged_dlg.page_label.text() == "Page 1 / 2"
+            assert not paged_dlg.prev_page_btn.isEnabled()
+            assert paged_dlg.next_page_btn.isEnabled()
+            assert len(paged_dlg._thumb_cache) == 12
+
+            paged_dlg.next_page_btn.click()
+            app.processEvents()
+            assert paged_dlg.gallery.count() == 3
+            assert paged_dlg.summary_label.text() == "Showing 13-15 of 15"
+            assert paged_dlg.page_label.text() == "Page 2 / 2"
+            assert paged_dlg.prev_page_btn.isEnabled()
+            assert not paged_dlg.next_page_btn.isEnabled()
+
+            paged_dlg.search_edit.setText("boss")
+            app.processEvents()
+            assert paged_dlg.gallery.count() == 1
+            assert paged_dlg.summary_label.text() == "Showing 1-1 of 1"
+            assert paged_dlg.page_label.text() == "Page 1 / 1"
+        finally:
+            paged_dlg.close()
+
+        # CardEditor has app icon and "From captures..." populates screenshot preview cleanly
+        draft = Flashcard.create("剣", "sword")
+        editor = _CardEditor(draft, mw, decks=[DEFAULT_DECK], recent_captures=ctrl.recent_captures)
+        try:
+            assert not editor.windowIcon().isNull()
+            monkeypatch.setattr(_CaptureGalleryDialog, "exec", lambda _self: 1)
+            editor.pick_capture_btn.click()
+            assert editor.include_image.isChecked() is True
+            assert editor.resolved_image_source() is live_cap
+        finally:
+            editor.close()
+    finally:
+        fw.close()
+        ctrl.shutdown()
+        mw._is_quitting = True
+        mw.close()
+        mw.deleteLater()
+        app.processEvents()

@@ -7,6 +7,7 @@ import logging
 import os
 import sys
 import time
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -82,6 +83,7 @@ from screen_translate.config.capture_toolbar import (
     action_supports_colors,
     load_capture_toolbar_items,
 )
+from screen_translate.core.dictionary import join_selected_words
 from screen_translate.core.ocr_images import new_ocr_run_id
 from screen_translate.ui.hotkeys import resolve_snip_item_colors
 from screen_translate.ui.screen_capture import (
@@ -230,12 +232,16 @@ class CaptureWindow(QWidget):
         self._lens_showing_translated: bool = True
         self._lens_word_hits_translated: list[Any] = []
         self._lens_word_hits_original: list[Any] = []
+        self._lens_selected_indices: set[int] = set()
         self._lens_hover_word_rect: QRectF | None = None
         self._press_global_pos: QPoint | None = None
+        self._lens_press_ctrl: bool = False
+        self._lens_press_hit_idx: int | None = None
         self._lens_hold_duration_ms: int = 380
         self._lens_hold_tick_ms: int = 16
         self._lens_hold_word: str = ""
         self._lens_hold_rect: QRectF | None = None
+        self._lens_hold_rects: list[QRectF] = []
         self._lens_hold_global_pos: QPoint | None = None
         self._lens_hold_started_at: float = 0.0
         self._lens_hold_progress: float = 0.0
@@ -670,6 +676,7 @@ class CaptureWindow(QWidget):
             image.width, image.height, blocks, original=True, style=style
         )
         self._cancel_lens_hold()
+        self._lens_selected_indices.clear()
         self._lens_hover_word_rect = None
         self._lens_showing_translated = True
         self._update_controls_visibility()
@@ -698,6 +705,7 @@ class CaptureWindow(QWidget):
             original=False,
             style=style,
         )
+        self._lens_selected_indices.clear()
         self._lens_hover_word_rect = None
         self.update()
 
@@ -712,6 +720,9 @@ class CaptureWindow(QWidget):
         """Switch between translated Lens overlay and original captured screenshot."""
         if not self.has_lens_result():
             return
+        self._cancel_lens_hold()
+        self._lens_selected_indices.clear()
+        self._lens_hover_word_rect = None
         self._lens_showing_translated = not self._lens_showing_translated
         self._update_controls_visibility()
         self.update()
@@ -1291,6 +1302,7 @@ class CaptureWindow(QWidget):
         self._lens_showing_translated = True
         self._lens_word_hits_translated = []
         self._lens_word_hits_original = []
+        self._lens_selected_indices.clear()
         self._lens_hover_word_rect = None
         self._update_controls_visibility()
         self.update()
@@ -1355,22 +1367,57 @@ class CaptureWindow(QWidget):
             else "Lock position & size (prevent accidental moving or resizing)"
         )
 
-    def _hit_lens_word_at(self, local_pos: QPoint) -> Any:
+    def _active_lens_word_hits(self) -> list[Any]:
+        if not self.has_lens_result():
+            return []
+        return (
+            self._lens_word_hits_translated
+            if self._lens_showing_translated
+            else self._lens_word_hits_original
+        )
+
+    def _hit_lens_word_index_at(self, local_pos: QPoint) -> tuple[int, Any] | None:
         if not self.has_lens_result():
             return None
         w = max(1, self.width())
         h = max(1, self.height())
         nx = local_pos.x() / w
         ny = local_pos.y() / h
-        hits = (
-            self._lens_word_hits_translated
-            if self._lens_showing_translated
-            else self._lens_word_hits_original
-        )
-        for item in hits:
+        for idx, item in enumerate(self._active_lens_word_hits()):
             if item.norm_rect.contains(nx, ny):
-                return item
+                return idx, item
         return None
+
+    def _hit_lens_word_at(self, local_pos: QPoint) -> Any:
+        found = self._hit_lens_word_index_at(local_pos)
+        return found[1] if found is not None else None
+
+    def _lens_hit_pixel_rect(self, hit: Any) -> QRectF:
+        w = max(1, self.width())
+        h = max(1, self.height())
+        return QRectF(
+            hit.norm_rect.x() * w,
+            hit.norm_rect.y() * h,
+            hit.norm_rect.width() * w,
+            hit.norm_rect.height() * h,
+        )
+
+    def _selected_lens_indices_sorted(self) -> list[int]:
+        hits = self._active_lens_word_hits()
+        return sorted(i for i in self._lens_selected_indices if 0 <= i < len(hits))
+
+    def _selected_lens_words_phrase(self) -> str:
+        hits = self._active_lens_word_hits()
+        return join_selected_words([hits[i].word for i in self._selected_lens_indices_sorted()])
+
+    def _selected_lens_word_rects(self) -> list[QRectF]:
+        hits = self._active_lens_word_hits()
+        return [self._lens_hit_pixel_rect(hits[i]) for i in self._selected_lens_indices_sorted()]
+
+    def _clear_lens_word_selection(self) -> None:
+        if self._lens_selected_indices:
+            self._lens_selected_indices.clear()
+            self.update()
 
     def _lookup_lens_word(self, word: str, global_pos: QPoint) -> None:
         lang = (
@@ -2569,9 +2616,17 @@ class CaptureWindow(QWidget):
             return
         self.clear_lens_result()
 
-    def _start_lens_hold(self, word: str, rect: QRectF, global_pos: QPoint) -> None:
+    def _start_lens_hold(
+        self,
+        word: str,
+        rect: QRectF,
+        global_pos: QPoint,
+        *,
+        rects: Sequence[QRectF] | None = None,
+    ) -> None:
         self._lens_hold_word = word
         self._lens_hold_rect = rect
+        self._lens_hold_rects = list(rects) if rects else [rect]
         self._lens_hold_global_pos = global_pos
         self._lens_hold_started_at = time.monotonic()
         self._lens_hold_progress = 0.0
@@ -2585,6 +2640,7 @@ class CaptureWindow(QWidget):
             self._lens_hold_timer.stop()
         self._lens_hold_word = ""
         self._lens_hold_rect = None
+        self._lens_hold_rects = []
         self._lens_hold_global_pos = None
         self._lens_hold_started_at = 0.0
         self._lens_hold_progress = 0.0
@@ -2655,22 +2711,40 @@ class CaptureWindow(QWidget):
                 self._resize_origin = self._press_global_pos
                 self._resize_start_geo = self.geometry()
                 return
-            dict_active = self._dictionary_hover_enabled() or bool(
-                event.modifiers() & Qt.KeyboardModifier.ControlModifier
-            )
-            hit = (
-                self._hit_lens_word_at(event.position().toPoint())
+            ctrl_down = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            dict_active = self._dictionary_hover_enabled() or ctrl_down
+            found = (
+                self._hit_lens_word_index_at(event.position().toPoint())
                 if dict_active
                 else None
             )
-            if hit is not None:
-                px_rect = QRectF(
-                    hit.norm_rect.x() * self.width(),
-                    hit.norm_rect.y() * self.height(),
-                    hit.norm_rect.width() * self.width(),
-                    hit.norm_rect.height() * self.height(),
+            self._lens_press_ctrl = ctrl_down
+            self._lens_press_hit_idx = found[0] if found is not None else None
+            if found is not None:
+                idx, hit = found
+                px_rect = self._lens_hit_pixel_rect(hit)
+                if idx in self._lens_selected_indices:
+                    hold_rects = self._selected_lens_word_rects() or [px_rect]
+                    hold_word = self._selected_lens_words_phrase() or hit.word
+                elif ctrl_down and self._lens_selected_indices:
+                    hits = self._active_lens_word_hits()
+                    combined = sorted(
+                        i for i in (*self._lens_selected_indices, idx) if 0 <= i < len(hits)
+                    )
+                    hold_rects = [self._lens_hit_pixel_rect(hits[i]) for i in combined] or [px_rect]
+                    hold_word = join_selected_words([hits[i].word for i in combined]) or hit.word
+                else:
+                    hold_rects = [px_rect]
+                    hold_word = hit.word
+                self._start_lens_hold(
+                    hold_word,
+                    hold_rects[0],
+                    self._press_global_pos,
+                    rects=hold_rects,
                 )
-                self._start_lens_hold(hit.word, px_rect, self._press_global_pos)
+                if ctrl_down:
+                    event.accept()
+                    return
             if not self.is_locked():
                 self._drag_press(event)
             return
@@ -2749,6 +2823,17 @@ class CaptureWindow(QWidget):
         super().mouseMoveEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # type: ignore[override]
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self._lens_selected_indices:
+            if phrase := self._selected_lens_words_phrase():
+                rects = self._selected_lens_word_rects()
+                anchor_pt = rects[-1].center().toPoint() if rects else self.rect().center()
+                self._lookup_lens_word(phrase, self.mapToGlobal(anchor_pt))
+                event.accept()
+                return
+        if event.key() == Qt.Key.Key_Escape and self._lens_selected_indices:
+            self._clear_lens_word_selection()
+            event.accept()
+            return
         if event.key() == Qt.Key.Key_Escape and self.has_lens_result():
             self.clear_lens_result()
             return
@@ -2760,6 +2845,15 @@ class CaptureWindow(QWidget):
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
         triggered = self._lens_hold_triggered
+        moved_dist = (
+            (event.globalPosition().toPoint() - self._press_global_pos).manhattanLength()
+            if self._press_global_pos is not None
+            else 0
+        )
+        press_ctrl = self._lens_press_ctrl
+        press_hit_idx = self._lens_press_hit_idx
+        self._lens_press_ctrl = False
+        self._lens_press_hit_idx = None
         self._cancel_lens_hold()
         self._press_global_pos = None
         if self._resize_edges != Qt.Edge(0):
@@ -2770,6 +2864,24 @@ class CaptureWindow(QWidget):
                 self.reset_live_baseline(trigger_capture=True)
             event.accept()
             return
+        if (
+            not triggered
+            and moved_dist <= 4
+            and self.has_lens_result()
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            if press_ctrl and press_hit_idx is not None:
+                if press_hit_idx in self._lens_selected_indices:
+                    self._lens_selected_indices.discard(press_hit_idx)
+                else:
+                    self._lens_selected_indices.add(press_hit_idx)
+                self._drag_pos = None
+                self.update()
+                event.accept()
+                return
+            if not press_ctrl and self._lens_selected_indices:
+                self._lens_selected_indices.clear()
+                self.update()
         if triggered:
             self._drag_pos = None
             self._btn_drag.setCursor(
@@ -3196,6 +3308,17 @@ class CaptureWindow(QWidget):
     def _build_context_menu(self) -> QMenu:
         """Build the full right-click popup menu matching Query/Result windows."""
         menu = QMenu(self)
+        if self.has_lens_result() and self._lens_selected_indices:
+            if phrase := self._selected_lens_words_phrase():
+                display = phrase if len(phrase) <= 32 else f"{phrase[:29]}…"
+                rects = self._selected_lens_word_rects()
+                anchor = self.mapToGlobal(rects[-1].center().toPoint()) if rects else QCursor.pos()
+                menu.addAction(
+                    f"Look up '{display}' in Dictionary",
+                    lambda _c=False, w=phrase, p=anchor: self._lookup_lens_word(w, p),
+                )
+                menu.addAction("Clear word selection", self._clear_lens_word_selection)
+                menu.addSeparator()
         if presets_menu := menu.addMenu("Capture presets"):
             self._populate_presets_menu(presets_menu)
         reason = self.controller.capture_unavailable_reason()
@@ -3507,6 +3630,16 @@ class CaptureWindow(QWidget):
             if active_pm is not None and not active_pm.isNull():
                 painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
                 painter.drawPixmap(self.rect(), active_pm)
+            if self._lens_selected_indices:
+                accent_sel = QColor(themeColor())
+                sel_fill = QColor(accent_sel)
+                sel_fill.setAlpha(55)
+                sel_border = QColor(accent_sel)
+                sel_border.setAlpha(215)
+                painter.setPen(QPen(sel_border, 1.5))
+                painter.setBrush(sel_fill)
+                for sel_rect in self._selected_lens_word_rects():
+                    painter.drawRoundedRect(sel_rect, 3.0, 3.0)
             if self._lens_hover_word_rect is not None:
                 y = min(float(self.height() - 2), self._lens_hover_word_rect.bottom())
                 painter.setPen(QPen(QColor(56, 189, 248, 235), 2))
@@ -3516,35 +3649,43 @@ class CaptureWindow(QWidget):
                     int(self._lens_hover_word_rect.right()),
                     int(y),
                 )
-            if self._lens_hold_rect is not None and self._lens_hold_progress > 0.0:
-                accent = QColor(themeColor())
-                track_color = QColor(accent)
-                track_color.setAlpha(38)
-                fill_color = QColor(accent)
-                fill_color.setAlpha(115)
-                bar_color = QColor(accent)
-                bar_color.setAlpha(235)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(track_color)
-                painter.drawRoundedRect(self._lens_hold_rect, 3.0, 3.0)
-                fill_w = self._lens_hold_rect.width() * self._lens_hold_progress
-                if fill_w > 0.0:
-                    fill_rect = QRectF(
-                        self._lens_hold_rect.left(),
-                        self._lens_hold_rect.top(),
-                        fill_w,
-                        self._lens_hold_rect.height(),
-                    )
-                    painter.setBrush(fill_color)
-                    painter.drawRoundedRect(fill_rect, 3.0, 3.0)
-                    bar_rect = QRectF(
-                        self._lens_hold_rect.left(),
-                        self._lens_hold_rect.bottom() - 2.0,
-                        fill_w,
-                        2.0,
-                    )
-                    painter.setBrush(bar_color)
-                    painter.drawRect(bar_rect)
+            hold_rects = self._lens_hold_rects or (
+                [self._lens_hold_rect] if self._lens_hold_rect is not None else []
+            )
+            if hold_rects and self._lens_hold_progress > 0.0:
+                total_w = sum(r.width() for r in hold_rects)
+                if total_w > 0.0:
+                    accent = QColor(themeColor())
+                    track_color = QColor(accent)
+                    track_color.setAlpha(38)
+                    fill_color = QColor(accent)
+                    fill_color.setAlpha(115)
+                    bar_color = QColor(accent)
+                    bar_color.setAlpha(235)
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    remaining = total_w * self._lens_hold_progress
+                    for hrect in hold_rects:
+                        painter.setBrush(track_color)
+                        painter.drawRoundedRect(hrect, 3.0, 3.0)
+                        if remaining > 0.0:
+                            seg_w = min(hrect.width(), remaining)
+                            fill_rect = QRectF(
+                                hrect.left(),
+                                hrect.top(),
+                                seg_w,
+                                hrect.height(),
+                            )
+                            painter.setBrush(fill_color)
+                            painter.drawRoundedRect(fill_rect, 3.0, 3.0)
+                            bar_rect = QRectF(
+                                hrect.left(),
+                                hrect.bottom() - 2.0,
+                                seg_w,
+                                2.0,
+                            )
+                            painter.setBrush(bar_color)
+                            painter.drawRect(bar_rect)
+                            remaining -= seg_w
         else:
             painter.setBrush(fill_color)
             painter.setPen(Qt.PenStyle.NoPen)

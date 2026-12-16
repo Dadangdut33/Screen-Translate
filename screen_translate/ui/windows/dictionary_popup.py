@@ -20,7 +20,15 @@ from PyQt6.QtCore import (
     pyqtSignal,
     pyqtSlot,
 )
-from PyQt6.QtGui import QCursor, QDesktopServices, QIcon, QKeyEvent, QMouseEvent, QPixmap
+from PyQt6.QtGui import (
+    QCursor,
+    QDesktopServices,
+    QGuiApplication,
+    QIcon,
+    QKeyEvent,
+    QMouseEvent,
+    QPixmap,
+)
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
@@ -519,6 +527,48 @@ class _DictTranslateWorker(QRunnable):
             self.signals.error.emit(self.request_id, str(exc))
 
 
+class _DictBackendLangsSignals(QObject):
+    finished = pyqtSignal(str, object)
+
+
+class _DictBackendLangsWorker(QRunnable):
+    """Fetch backend supported language codes off the GUI thread."""
+
+    def __init__(self, backend_name: str, backend: TranslationBackend) -> None:
+        super().__init__()
+        self.backend_name = backend_name
+        self.backend = backend
+        self.signals = _DictBackendLangsSignals()
+        self.setAutoDelete(True)
+
+    @pyqtSlot()
+    def run(self) -> None:
+        langs: list[str] = []
+        try:
+            langs = [
+                str(c).strip()
+                for c in self.backend.available_languages()
+                if str(c).strip() and str(c).strip().lower() != "auto"
+            ]
+        except Exception:
+            langs = []
+        self.signals.finished.emit(self.backend_name, langs)
+
+
+def _backend_languages_cached(backend: Any) -> bool:
+    """Return True when *backend* can return supported languages without network/process I/O."""
+    if backend is None:
+        return True
+    checker = getattr(backend, "has_cached_languages", None)
+    if callable(checker):
+        return bool(checker())
+    if hasattr(backend, "_langs_loaded"):
+        return bool(backend._langs_loaded)
+    if hasattr(backend, "_language_info"):
+        return backend._language_info is not None
+    return True
+
+
 class DictionaryPopup(QWidget):
     """Sleek, frameless floating dictionary popover matching QuickTranslatePopup."""
 
@@ -553,6 +603,9 @@ class DictionaryPopup(QWidget):
         self._allow_language_change = False
         self._last_setting_target: str | None = None
         self._is_speaking = False
+        self._langs_fetch_in_flight: set[str] = set()
+        self._lookup_choices_sig: tuple[object, ...] | None = None
+        self._translate_choices_sig: tuple[object, ...] | None = None
 
         self.setObjectName("DictionaryPopup")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -1237,6 +1290,14 @@ class DictionaryPopup(QWidget):
         val = self.controller.settings.get("show_source_language_codes", True)
         return True if val is None else bool(val)
 
+    def prewarm_surface(self) -> None:
+        """Prepare widget styles, layout, and native handle offscreen so first show is instant."""
+        self.ensurePolished()
+        if (layout := self.layout()) is not None:
+            layout.activate()
+        if QGuiApplication.platformName() not in {"offscreen", "minimal"}:
+            self.winId()
+
     def _populate_lookup_languages(self, active_lang: str) -> None:
         from screen_translate.ui.pages.main_window import (
             format_language_label,
@@ -1246,23 +1307,28 @@ class DictionaryPopup(QWidget):
 
         norm = normalize_dict_lang(active_lang)
         raw_codes = list(_LOOKUP_LANGUAGE_CODES)
+        extra_code = ""
         if norm and norm != "auto" and not any(normalize_dict_lang(c) == norm for c in raw_codes):
             raw_codes.append(norm)
+            extra_code = norm
 
         show_flags = self._show_flags_enabled()
         show_codes = self._show_codes_enabled()
-        ordered = sort_language_codes(raw_codes, keep_auto_first=True)
-        choices: list[tuple[str, str, str, QIcon]] = []
-        for code in ordered:
-            base = language_base_label(code)
-            chip_label = "Auto" if code == "auto" else base
-            menu_label = format_language_label(code, prefix_code=show_codes)
-            icon = language_flag_icon(code) if show_flags else QIcon()
-            choices.append((code, chip_label, menu_label, icon))
+        sig: tuple[object, ...] = (extra_code, show_flags, show_codes)
 
         self._syncing_lookup_lang = True
         try:
-            self.btn_lookup_lang.set_choices(choices, show_icons=show_flags)
+            if sig != self._lookup_choices_sig:
+                ordered = sort_language_codes(raw_codes, keep_auto_first=True)
+                choices: list[tuple[str, str, str, QIcon]] = []
+                for code in ordered:
+                    base = language_base_label(code)
+                    chip_label = "Auto" if code == "auto" else base
+                    menu_label = format_language_label(code, prefix_code=show_codes)
+                    icon = language_flag_icon(code) if show_flags else QIcon()
+                    choices.append((code, chip_label, menu_label, icon))
+                self.btn_lookup_lang.set_choices(choices, show_icons=show_flags)
+                self._lookup_choices_sig = sig
             idx = self.btn_lookup_lang.findData(norm)
             if idx < 0:
                 idx = 0
@@ -1294,6 +1360,26 @@ class DictionaryPopup(QWidget):
                 return tgt
         return "en"
 
+    def _schedule_backend_langs_fetch(self, eng_name: str, backend_obj: TranslationBackend) -> None:
+        if not eng_name or eng_name in self._langs_fetch_in_flight:
+            return
+        self._langs_fetch_in_flight.add(eng_name)
+        worker = _DictBackendLangsWorker(eng_name, backend_obj)
+        worker.signals.finished.connect(self._on_backend_langs_loaded)
+        pool = QThreadPool.globalInstance()
+        if pool is not None:
+            pool.start(worker)
+        else:
+            worker.run()
+
+    @pyqtSlot(str, object)
+    def _on_backend_langs_loaded(self, backend_name: str, _langs_obj: object) -> None:
+        self._langs_fetch_in_flight.discard(backend_name)
+        info = self._resolve_translation_backend()
+        if info is not None and info[0] == backend_name:
+            self._translate_choices_sig = None
+            self._populate_translate_languages()
+
     def _populate_translate_languages(self) -> None:
         from screen_translate.ui.pages.main_window import (
             format_language_label,
@@ -1311,16 +1397,20 @@ class DictionaryPopup(QWidget):
 
         langs: list[str] = []
         info = self._resolve_translation_backend()
+        eng_name = info[0] if info is not None else ""
         backend_obj = info[1] if info is not None else None
         if backend_obj is not None and hasattr(backend_obj, "available_languages"):
-            try:
-                langs = [
-                    str(c).strip()
-                    for c in backend_obj.available_languages()
-                    if str(c).strip() and str(c).strip().lower() != "auto"
-                ]
-            except Exception:
-                langs = []
+            if _backend_languages_cached(backend_obj):
+                try:
+                    langs = [
+                        str(c).strip()
+                        for c in backend_obj.available_languages()
+                        if str(c).strip() and str(c).strip().lower() != "auto"
+                    ]
+                except Exception:
+                    langs = []
+            else:
+                self._schedule_backend_langs_fetch(eng_name, backend_obj)
         if not langs:
             langs = [
                 "en",
@@ -1348,20 +1438,23 @@ class DictionaryPopup(QWidget):
 
         show_flags = self._show_flags_enabled()
         show_codes = self._show_codes_enabled()
-        ordered = sort_language_codes(langs, backend=backend_obj, keep_auto_first=False)
-        choices = [
-            (
-                code,
-                code.upper(),
-                format_language_label(code, backend=backend_obj, prefix_code=show_codes),
-                language_flag_icon(code) if show_flags else QIcon(),
-            )
-            for code in ordered
-        ]
+        sig: tuple[object, ...] = (eng_name, tuple(langs), show_flags, show_codes)
 
         self._syncing_lang_combo = True
         try:
-            self.btn_translate_lang.set_choices(choices, show_icons=show_flags)
+            if sig != self._translate_choices_sig:
+                ordered = sort_language_codes(langs, backend=backend_obj, keep_auto_first=False)
+                choices = [
+                    (
+                        code,
+                        code.upper(),
+                        format_language_label(code, backend=backend_obj, prefix_code=show_codes),
+                        language_flag_icon(code) if show_flags else QIcon(),
+                    )
+                    for code in ordered
+                ]
+                self.btn_translate_lang.set_choices(choices, show_icons=show_flags)
+                self._translate_choices_sig = sig
             idx = self.btn_translate_lang.findData(target_code)
             if idx < 0:
                 idx = 0

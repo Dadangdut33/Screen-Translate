@@ -5,8 +5,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from PyQt6.QtCore import QPoint, QPointF, Qt, QThreadPool
-from PyQt6.QtGui import QMouseEvent
+from PyQt6.QtCore import QPoint, QPointF, QRect, Qt, QThreadPool
+from PyQt6.QtGui import QKeyEvent, QMouseEvent
 from PyQt6.QtTest import QTest
 
 from screen_translate.core import dictionary as dict_mod
@@ -16,9 +16,11 @@ from screen_translate.core.dictionary import (
     clean_lookup_word,
     clear_dictionary_cache,
     detect_word_language,
+    join_selected_words,
     lookup_dictionary,
     normalize_dict_lang,
     segment_word_at_index,
+    split_text_tokens,
 )
 from screen_translate.ui.widgets.dictionary_text_edit import DictionaryTextEdit
 from screen_translate.ui.windows.dictionary_popup import DictionaryPopup
@@ -816,3 +818,250 @@ def test_segment_word_nonblocking_when_tokenizers_unloaded(monkeypatch):
     )
     seg = segment_word_at_index("猫が走る", 0, allow_load=False)
     assert seg == ("猫", 0, 1)
+
+
+def test_split_text_tokens_nonblocking_and_join_selected_words(monkeypatch):
+    monkeypatch.setattr(dict_mod, "_JANOME_TOKENIZER", None)
+    monkeypatch.setattr(dict_mod, "_JANOME_FAILED", False)
+    monkeypatch.setattr(
+        dict_mod,
+        "_get_janome_tokenizer",
+        lambda: (_ for _ in ()).throw(AssertionError("allow_load=False must not load Janome synchronously")),
+    )
+    tokens = split_text_tokens("猫が走る", allow_load=False)
+    assert "".join(tokens) == "猫が走る"
+    assert join_selected_words(["猫", "が", "走る"]) == "猫が走る"
+    assert join_selected_words(["hello,", "world!"]) == "hello world"
+    assert join_selected_words(["bright", "星"]) == "bright 星"
+
+
+def test_dictionary_popup_skips_sync_language_fetch_when_uncached(app, monkeypatch):
+    import threading
+
+    monkeypatch.setattr(
+        "screen_translate.ui.windows.dictionary_popup.lookup_dictionary",
+        lambda *_a, **_kw: [],
+    )
+
+    class SlowUncachedBackend:
+        def __init__(self) -> None:
+            self._langs_loaded = False
+            self.calls = 0
+            self.uncached_main_thread_calls = 0
+
+        def has_cached_languages(self) -> bool:
+            return self._langs_loaded
+
+        def available_languages(self) -> list[str]:
+            self.calls += 1
+            if not self._langs_loaded and threading.current_thread() is threading.main_thread():
+                self.uncached_main_thread_calls += 1
+            self._langs_loaded = True
+            return ["en", "ja", "fr"]
+
+        def translate(self, text: str, _src: str, _dst: str) -> str:
+            return text
+
+    backend = SlowUncachedBackend()
+    ctrl = SimpleNamespace(
+        settings=SimpleNamespace(get=lambda _k, d=None: d),
+        _backends={"translators-google": backend},
+        active_backend_name=lambda: "translators-google",
+    )
+    popup = DictionaryPopup(ctrl)
+    # Language loading triggered during popup init must never block the main GUI thread while uncached.
+    assert backend.uncached_main_thread_calls == 0
+
+    try:
+        QThreadPool.globalInstance().waitForDone(1000)
+        app.processEvents()
+        assert backend.uncached_main_thread_calls == 0
+
+        backend._langs_loaded = False
+        backend.calls = 0
+        worker_started: list[bool] = []
+        orig_schedule = popup._schedule_backend_langs_fetch
+
+        def _record_schedule(name: str, obj: object) -> None:
+            worker_started.append(True)
+            orig_schedule(name, obj)
+
+        monkeypatch.setattr(popup, "_schedule_backend_langs_fetch", _record_schedule)
+        popup.lookup("apple", language="en", anchor_pos=QPoint(120, 120))
+        assert worker_started == [True]
+        assert backend.uncached_main_thread_calls == 0
+        assert popup.isVisible()
+        assert popup.btn_translate_lang.count() > 0
+        QThreadPool.globalInstance().waitForDone(1500)
+        app.processEvents()
+        assert backend.calls >= 1
+        assert backend.uncached_main_thread_calls == 0
+    finally:
+        popup.close()
+        popup.deleteLater()
+        app.processEvents()
+
+
+def test_ctrl_click_multi_word_selection_on_capture_lens_overlay_and_floating_window(
+    app, tmp_path, monkeypatch
+):
+    from PIL import Image
+
+    from screen_translate.config import settings as settings_mod
+    from screen_translate.config.settings import SettingsManager
+    from screen_translate.core.ocr.base import OCRTextBlock
+    from screen_translate.ui.windows.capture_window import CaptureWindow
+    from screen_translate.ui.windows.floating_text_window import DetachedWindow
+    from screen_translate.ui.windows.lens_overlay import LensOverlayWindow, TranslatedBlock
+
+    monkeypatch.setattr(settings_mod, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    s = SettingsManager()
+    looked_up: list[tuple[str, object]] = []
+    ctrl = SimpleNamespace(
+        settings=s,
+        lookup_dictionary_word=lambda word, **kw: looked_up.append((word, kw)) or True,
+        dictionary_hover_mode=lambda: True,
+        main_window=None,
+        capture_unavailable_reason=lambda: "",
+        active_ocr_backend_name=lambda: "Tesseract",
+        active_backend_name=lambda: "None",
+        available_backend_names=lambda: ["None"],
+        available_ocr_backend_names=lambda: ["Tesseract"],
+        supported_source_languages=lambda: ["en", "ja"],
+        supported_target_languages=lambda _src="en": ["en", "id"],
+    )
+
+    img = Image.new("RGB", (320, 120), (30, 30, 30))
+    blk = OCRTextBlock(x=10, y=10, width=300, height=50, text="bright blue sky", confidence=0.95)
+    tblocks = [TranslatedBlock(blk, "bright blue sky", (20, 20, 20), (245, 245, 245))]
+
+    # 1. Standalone LensOverlayWindow
+    lens = LensOverlayWindow(ctrl, img, tblocks, anchor_rect=QRect(40, 40, 320, 120))  # type: ignore[arg-type]
+    try:
+        lens.show()
+        app.processEvents()
+        hits = lens._active_word_hits()
+        assert [h.word for h in hits] == ["bright", "blue", "sky"]
+
+        for idx in (0, 2):
+            rect = lens._hit_pixel_rect(hits[idx])
+            center = rect.center()
+            gcenter = lens._image_label.mapToGlobal(center.toPoint())
+            press = QMouseEvent(
+                QMouseEvent.Type.MouseButtonPress,
+                center,
+                QPointF(gcenter),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.ControlModifier,
+            )
+            rel = QMouseEvent(
+                QMouseEvent.Type.MouseButtonRelease,
+                center,
+                QPointF(gcenter),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.ControlModifier,
+            )
+            lens._drag_press(press)
+            lens._drag_release(rel)
+
+        assert lens._selected_word_indices == {0, 2}
+        assert lens._selected_words_phrase() == "bright sky"
+        lens.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, int(Qt.Key.Key_Return), Qt.KeyboardModifier.NoModifier))
+        assert looked_up[-1][0] == "bright sky"
+
+        # First Escape clears word selection without closing overlay
+        lens.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, int(Qt.Key.Key_Escape), Qt.KeyboardModifier.NoModifier))
+        assert lens._selected_word_indices == set()
+        assert lens.isVisible()
+    finally:
+        lens.close()
+        app.processEvents()
+
+    # 2. Inline CaptureWindow Lens overlay
+    cap = CaptureWindow(ctrl)  # type: ignore[arg-type]
+    try:
+        cap.resize(320, 120)
+        cap.show_lens_result(img, tblocks, "bright blue sky", "bright blue sky", activate=False)
+        app.processEvents()
+        cap_hits = cap._active_lens_word_hits()
+        assert len(cap_hits) == 3
+
+        for idx in (0, 1):
+            rect = cap._lens_hit_pixel_rect(cap_hits[idx])
+            center = rect.center()
+            gcenter = cap.mapToGlobal(center.toPoint())
+            cap.mousePressEvent(
+                QMouseEvent(
+                    QMouseEvent.Type.MouseButtonPress,
+                    center,
+                    QPointF(gcenter),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                    Qt.KeyboardModifier.ControlModifier,
+                )
+            )
+            cap.mouseReleaseEvent(
+                QMouseEvent(
+                    QMouseEvent.Type.MouseButtonRelease,
+                    center,
+                    QPointF(gcenter),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.NoButton,
+                    Qt.KeyboardModifier.ControlModifier,
+                )
+            )
+
+        assert cap._selected_lens_words_phrase() == "bright blue"
+        cap.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, int(Qt.Key.Key_Return), Qt.KeyboardModifier.NoModifier))
+        assert looked_up[-1][0] == "bright blue"
+        cap.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, int(Qt.Key.Key_Escape), Qt.KeyboardModifier.NoModifier))
+        assert cap._lens_selected_indices == set()
+        assert cap.has_lens_result() is True
+    finally:
+        cap.close()
+        app.processEvents()
+
+    # 3. Detached Floating Window (_FloatingDictionaryView)
+    win = DetachedWindow(ctrl, "q")  # type: ignore[arg-type]
+    try:
+        win.set_text("bright blue sky")
+        win.resize(320, 120)
+        win.show()
+        app.processEvents()
+        view = win._label
+        for char_idx in (1, 13):  # "bright" and "sky"
+            c = view.textCursor()
+            c.setPosition(char_idx)
+            pt = QPointF(view.cursorRect(c).center())
+            gpt = QPointF(view.viewport().mapToGlobal(pt.toPoint()))
+            view.mousePressEvent(
+                QMouseEvent(
+                    QMouseEvent.Type.MouseButtonPress,
+                    pt,
+                    gpt,
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                    Qt.KeyboardModifier.ControlModifier,
+                )
+            )
+            view.mouseReleaseEvent(
+                QMouseEvent(
+                    QMouseEvent.Type.MouseButtonRelease,
+                    pt,
+                    gpt,
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.NoButton,
+                    Qt.KeyboardModifier.ControlModifier,
+                )
+            )
+
+        assert view.selected_words_phrase() == "bright sky"
+        view.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, int(Qt.Key.Key_Return), Qt.KeyboardModifier.NoModifier))
+        assert looked_up[-1][0] == "bright sky"
+        view.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, int(Qt.Key.Key_Escape), Qt.KeyboardModifier.NoModifier))
+        assert view.selected_words_phrase() == ""
+    finally:
+        win.close()
+        app.processEvents()
