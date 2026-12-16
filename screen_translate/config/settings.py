@@ -539,12 +539,16 @@ DEFAULTS: dict[str, Any] = {
     "capture_region_geometry": "",
     "capture_presets": [],
     "capture_window_toolbar_items": [],
+    "capture_window_locked": False,
+    "capture_preset_auto_switch": False,
     # Query/result window geometries
     "ex_qw_geometry": "",
     "ex_resw_geometry": "",
     "quick_translate_wrap_text": True,
     # Lens overlay appearance
     "lens_text_only_overlay": True,
+    "lens_auto_clear_seconds": 0,
+    "lens_clear_on_click_outside": False,
     "lens_font_family": "",
     "lens_font_size_mode": "auto",
     "lens_font_size": 14,

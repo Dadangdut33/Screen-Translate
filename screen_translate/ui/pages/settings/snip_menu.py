@@ -23,6 +23,7 @@ from PyQt6.QtWidgets import (
 )
 from qfluentwidgets import (
     BodyLabel,
+    CaptionLabel,
     CheckBox,
     ComboBox,
     LineEdit,
@@ -31,6 +32,7 @@ from qfluentwidgets import (
     TableWidget,
     ToolButton,
     isDarkTheme,
+    qconfig,
     setCustomStyleSheet,
     themeColor,
 )
@@ -56,6 +58,7 @@ from screen_translate.ui.widgets import (
     load_colored_qta_icon,
     load_qta_icon,
 )
+from screen_translate.ui.widgets.icons import load_primary_qta_icon
 
 from .common import confirm_action, confirm_reset_defaults
 from .custom_task_dialog import CustomActionsManagerDialog
@@ -363,6 +366,148 @@ class _RowDragHandle(QLabel):
         super().mouseReleaseEvent(event)
 
 
+class _SnipMenuPreviewBar(QFrame):
+    """Live compact preview strip of the floating Snip Quick Menu."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("SnipMenuLivePreview")
+        self._last_items: list[dict[str, Any]] = []
+        self._outer = QVBoxLayout(self)
+        self._outer.setContentsMargins(10, 7, 10, 7)
+        self._outer.setSpacing(5)
+        qconfig.themeChanged.connect(self._on_theme_changed)
+        self.destroyed.connect(self._disconnect_theme)
+
+    def _disconnect_theme(self, *_args: object) -> None:
+        try:
+            qconfig.themeChanged.disconnect(self._on_theme_changed)
+        except (TypeError, RuntimeError):
+            pass
+
+    def _on_theme_changed(self, *_args: object) -> None:
+        self.update_preview(self._last_items)
+
+    def _clear_preview(self) -> None:
+        while self._outer.count():
+            item = self._outer.takeAt(0)
+            if item is None:
+                continue
+            sub = item.layout()
+            if sub is not None:
+                while sub.count():
+                    si = sub.takeAt(0)
+                    if si is not None and (w := si.widget()) is not None:
+                        w.hide()
+                        w.deleteLater()
+                sub.deleteLater()
+            elif (w := item.widget()) is not None:
+                w.hide()
+                w.deleteLater()
+
+    def update_preview(self, items: list[dict[str, Any]]) -> None:
+        """Render *items* grouped by row into the live Quick Menu preview strip."""
+        self._last_items = [dict(it) for it in items]
+        self._clear_preview()
+
+        dark = isDarkTheme()
+        accent = themeColor().name()
+        bar_bg = "rgba(26, 26, 30, 240)" if dark else "rgba(250, 250, 252, 246)"
+        bar_border = "rgba(255, 255, 255, 36)" if dark else "rgba(0, 0, 0, 28)"
+        sep_color = "rgba(255, 255, 255, 28)" if dark else "rgba(0, 0, 0, 22)"
+        pill_bg = "rgba(255, 255, 255, 12)" if dark else "rgba(0, 0, 0, 8)"
+        pill_fg = "#f0f0f2" if dark else "#1c1c1e"
+        muted_fg = "#a1a1aa" if dark else "#63636e"
+
+        self.setStyleSheet(f"""
+            QFrame#SnipMenuLivePreview {{
+                background-color: {bar_bg};
+                border: 1px solid {bar_border};
+                border-radius: 9px;
+            }}
+        """)
+
+        header = CaptionLabel("LIVE PREVIEW", self)
+        header.setStyleSheet(f"color: {muted_fg}; font-size: 10px; font-weight: 600; letter-spacing: 0.5px;")
+        self._outer.addWidget(header)
+
+        rows: dict[int, list[dict[str, Any]]] = {r: [] for r in range(1, SNIP_MENU_MAX_ROWS + 1)}
+        for it in items:
+            if bool(it.get("enabled", True)):
+                rows.setdefault(normalize_snip_menu_row(it.get("row", 1)), []).append(it)
+        non_empty = [r for r in range(1, SNIP_MENU_MAX_ROWS + 1) if rows[r]]
+        if not non_empty:
+            empty = CaptionLabel("All Quick Menu items are disabled.", self)
+            empty.setStyleSheet(f"color: {muted_fg};")
+            self._outer.addWidget(empty)
+            return
+
+        first_action_seen = False
+        for idx_row, row_num in enumerate(non_empty):
+            if idx_row > 0:
+                hsep = QFrame(self)
+                hsep.setFixedHeight(1)
+                hsep.setStyleSheet(f"background-color: {sep_color}; border: none;")
+                self._outer.addWidget(hsep)
+            rl = QHBoxLayout()
+            rl.setContentsMargins(0, 0, 0, 0)
+            rl.setSpacing(4)
+            for it in rows[row_num]:
+                action = str(it.get("action", "translate"))
+                label = str(it.get("label", "") or action)
+                icon_name = str(it.get("icon", "") or default_icon_for_action(action))
+                show_text = bool(it.get("show_text", True))
+                if action in SNIP_MENU_CONTROL_IDS:
+                    ctrl_text = label if show_text else action.removeprefix("ctrl_")
+                    pill = QLabel(f" {ctrl_text} v " if action != "ctrl_swap" else " <-> ", self)
+                    pill.setFixedHeight(24)
+                    pill.setStyleSheet(
+                        f"background-color: {pill_bg}; color: {pill_fg}; "
+                        f"border: 1px solid {sep_color}; border-radius: 6px; padding: 0 6px; font-size: 11px;"
+                    )
+                    rl.addWidget(pill)
+                    continue
+                is_primary = not first_action_seen
+                first_action_seen = True
+                btn_color = str(it.get("button_color", "auto") or "auto")
+                icon_color = str(it.get("icon_color", "auto") or "auto")
+                text_color = str(it.get("text_color", "auto") or "auto")
+                has_custom_colors = any(c != "auto" for c in (btn_color, icon_color, text_color))
+                bg_hex, fg_hex, txt_hex = resolve_snip_item_colors(
+                    it, is_dark=dark, is_primary=is_primary, accent_hex=accent
+                )
+                if has_custom_colors:
+                    ico = load_colored_qta_icon(icon_name, fg_hex)
+                elif is_primary:
+                    ico = load_primary_qta_icon(icon_name)
+                else:
+                    ico = load_qta_icon(icon_name)
+                if show_text:
+                    btn: PushButton | ToolButton = (
+                        PrimaryPushButton(label, self) if is_primary else PushButton(label, self)
+                    )
+                    btn.setIcon(ico)
+                    btn.setFixedHeight(28)
+                    btn.setIconSize(QSize(14, 14))
+                else:
+                    btn = ToolButton(ico, self)
+                    btn.setFixedSize(26, 26)
+                    btn.setIconSize(QSize(14, 14))
+                if has_custom_colors:
+                    bg_rule = f"background-color: {bg_hex}; " if bg_hex else ""
+                    btn_qss = (
+                        f"PushButton, PrimaryPushButton, ToolButton {{ "
+                        f"{bg_rule}color: {txt_hex}; "
+                        f"border: 1px solid {sep_color}; border-radius: 6px; padding: 2px 9px; font-size: 11px; }}"
+                    )
+                    setCustomStyleSheet(btn, btn_qss, btn_qss)
+                btn.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                btn.setToolTip(label)
+                rl.addWidget(btn)
+            rl.addStretch(1)
+            self._outer.addLayout(rl)
+
+
 class SnipMenuEditorWidget(QWidget):
     """Customizable Snip Quick Task Menu editor."""
 
@@ -452,6 +597,9 @@ class SnipMenuEditorWidget(QWidget):
         toolbar.addWidget(self.btn_reset)
         layout.addLayout(toolbar)
 
+        self._preview_bar = _SnipMenuPreviewBar(self)
+        layout.addWidget(self._preview_bar)
+
         self.table = TableWidget(self)
         self.table.setObjectName("snip_menu_editor_table")
         self.table.setBorderVisible(True)
@@ -481,7 +629,7 @@ class SnipMenuEditorWidget(QWidget):
         header.setSectionResizeMode(9, QHeaderView.ResizeMode.ResizeToContents)
         self.table.setColumnWidth(3, 150)
         self.table.setColumnWidth(4, 210)
-        self.table.setMinimumHeight(320)
+        self.table.setMinimumHeight(250)
         self.table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.table.itemSelectionChanged.connect(self._sync_toolbar_buttons)
         self.table.cellDoubleClicked.connect(self._on_table_cell_double_clicked)
@@ -631,6 +779,8 @@ class SnipMenuEditorWidget(QWidget):
             self._loading = False
         self._sync_toolbar_buttons()
         self._update_column_widths()
+        if hasattr(self, "_preview_bar"):
+            self._preview_bar.update_preview(self._items)
 
     def _sync_toolbar_buttons(self) -> None:
         item_idx = self._current_item_index()
@@ -926,6 +1076,8 @@ class SnipMenuEditorWidget(QWidget):
 
     def save(self) -> list[dict[str, Any]]:
         self._items = save_snip_menu_items(self.s, self.collect_items())
+        if hasattr(self, "_preview_bar"):
+            self._preview_bar.update_preview(self._items)
         return self._items
 
     def _add_item(self) -> None:

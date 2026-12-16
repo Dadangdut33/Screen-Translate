@@ -1,5 +1,8 @@
+import os
+
 from PIL import Image
-from PyQt6.QtCore import QRect, QSize
+from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, QSize, Qt
+from PyQt6.QtGui import QMouseEvent
 from qfluentwidgets import ComboBox, PushButton, StrongBodyLabel, Theme, ToggleToolButton, setTheme
 
 from screen_translate.config import settings as settings_module
@@ -7,6 +10,7 @@ from screen_translate.config.capture_presets import (
     CAPTURE_PRESET_ACTION,
     CapturePreset,
     load_capture_presets,
+    preset_matches_window,
     save_capture_presets,
 )
 from screen_translate.config.capture_toolbar import (
@@ -18,12 +22,14 @@ from screen_translate.config.capture_toolbar import (
 )
 from screen_translate.config.settings import SettingsManager
 from screen_translate.core.ocr.base import OCRTextBlock
+from screen_translate.core.window_watcher import ForegroundWindowInfo
 from screen_translate.ui.controller import AppController
 from screen_translate.ui.hotkeys import normalize_binding, populate_grouped_hotkey_action_combo
 from screen_translate.ui.ocr_controller import OCRController
 from screen_translate.ui.pages.main_window import MainWindow
 from screen_translate.ui.pages.settings.capture import CapturePresetsSection
 from screen_translate.ui.pages.settings.capture_toolbar import CaptureToolbarEditorWidget
+from screen_translate.ui.pages.settings.snip_menu import SnipMenuEditorWidget
 from screen_translate.ui.pages.settings_page import SettingsPage
 from screen_translate.ui.pages.tools_page import ToolsPage
 from screen_translate.ui.widgets.capture_preset_dialog import (
@@ -32,7 +38,20 @@ from screen_translate.ui.widgets.capture_preset_dialog import (
     format_preset_summary,
 )
 from screen_translate.ui.windows.capture_window import CaptureWindow
-from screen_translate.ui.windows.lens_overlay import TranslatedBlock
+from screen_translate.ui.windows.lens_overlay import LensOverlayWindow, TranslatedBlock
+
+
+def _left_mouse_event(etype: QEvent.Type, local_pos: QPoint, global_pos: QPoint) -> QMouseEvent:
+    btn = Qt.MouseButton.LeftButton
+    buttons = Qt.MouseButton.NoButton if etype == QEvent.Type.MouseButtonRelease else btn
+    return QMouseEvent(
+        etype,
+        QPointF(local_pos),
+        QPointF(global_pos),
+        btn,
+        buttons,
+        Qt.KeyboardModifier.NoModifier,
+    )
 
 
 def test_capture_preset_restores_region_and_preferences_from_a_hotkey(app, monkeypatch, tmp_path):
@@ -44,12 +63,29 @@ def test_capture_preset_restores_region_and_preferences_from_a_hotkey(app, monke
     controller = AppController(settings)
     window = CaptureWindow(controller)
     controller.capture_window = window
-    preset = CapturePreset("test", "Game", (20, 30, 320, 180), "Virtual Overlay", "Tesseract", "None", "ja", "en", "lens")
+    preset = CapturePreset(
+        "test",
+        "Game",
+        (20, 30, 320, 180),
+        "Virtual Overlay",
+        "Tesseract",
+        "None",
+        "ja",
+        "en",
+        "lens",
+        auto_capture=True,
+        window_match="ffxiv, Final Fantasy",
+    )
     save_capture_presets(settings, [preset])
     action = f"{CAPTURE_PRESET_ACTION}{preset.id}"
     combo = ComboBox()
     try:
-        assert load_capture_presets(SettingsManager()) == [preset]
+        loaded = load_capture_presets(SettingsManager())
+        assert loaded == [preset]
+        assert preset_matches_window(preset, "FINAL FANTASY XIV", "ffxiv_dx11.exe")
+        assert preset_matches_window(preset, "Untitled", "ffxiv")
+        assert not preset_matches_window(preset, "Notepad", "notepad.exe")
+
         populate_grouped_hotkey_action_combo(combo, settings, action)
         assert combo.currentData() == action
         assert normalize_binding({"action": action, "shortcut": "ctrl+alt+1"})["action"] == action
@@ -128,6 +164,8 @@ def test_capture_presets_live_in_capture_settings_and_tray(app, monkeypatch, tmp
         "ja",
         "en",
         "lens",
+        auto_capture=True,
+        window_match="game.exe",
     )
     save_capture_presets(settings, [preset])
     settings.set(
@@ -173,13 +211,15 @@ def test_capture_presets_live_in_capture_settings_and_tray(app, monkeypatch, tmp
         app.processEvents()
 
 
-def test_lens_toggle_is_compact_icon_switch_button(app, monkeypatch, tmp_path):
+def test_lens_toggle_is_compact_icon_switch_button_and_auto_clear(app, monkeypatch, tmp_path):
     monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
     monkeypatch.setattr(OCRController, "refresh_all", lambda _self: None)
     monkeypatch.setattr(OCRController, "is_ready", lambda *_args: True)
     monkeypatch.setattr(OCRController, "warmup_active_engine", lambda _self: None)
 
     settings = SettingsManager()
+    settings.set("lens_auto_clear_seconds", 2)
+    settings.set("lens_clear_on_click_outside", True)
     controller = AppController(settings)
     win = CaptureWindow(controller)
     controller.capture_window = win
@@ -191,18 +231,47 @@ def test_lens_toggle_is_compact_icon_switch_button(app, monkeypatch, tmp_path):
 
         img = Image.new("RGB", (200, 80), (30, 30, 30))
         blk = OCRTextBlock(x=10, y=10, width=80, height=24, text="Orig")
+        win.move(500, 500)
+        win._hovered = False
         win.show_lens_result(img, [TranslatedBlock(blk, "Trans", (24, 24, 24), (245, 245, 245))], "Orig", "Trans", activate=False)
+        win._hovered = False
+        win._schedule_lens_auto_clear()
         app.processEvents()
 
         assert win._lens_showing_translated is True
         assert win._btn_lens_toggle.isChecked() is True
         assert "Translation overlay ON" in win._btn_lens_toggle.toolTip()
+        assert win._lens_auto_clear_timer.isActive()
 
         win._btn_lens_toggle.click()
         app.processEvents()
         assert win._lens_showing_translated is False
         assert win._btn_lens_toggle.isChecked() is False
         assert "Showing original image" in win._btn_lens_toggle.toolTip()
+
+        # Pauses auto-clear while hovered, clears when unhovered timeout fires
+        win._hovered = True
+        win._on_lens_auto_clear_timeout()
+        assert win.has_lens_result() is True
+        win._hovered = False
+        win._on_lens_auto_clear_timeout()
+        assert win.has_lens_result() is False
+
+        # Click-outside focus change clears Lens overlay
+        win.show_lens_result(img, [TranslatedBlock(blk, "Trans", (24, 24, 24), (245, 245, 245))], "Orig", "Trans", activate=False)
+        win._on_app_focus_window_changed(None)
+        assert win.has_lens_result() is False
+
+        # Standalone LensOverlayWindow also wires auto-clear timer cleanly
+        overlay = LensOverlayWindow(
+            controller,
+            img,
+            [TranslatedBlock(blk, "Trans", (24, 24, 24), (245, 245, 245))],
+            anchor_rect=QRect(20, 20, 200, 80),
+        )
+        assert overlay._auto_clear_timer.isActive()
+        overlay.close()
+        app.processEvents()
     finally:
         win.hide()
         win.deleteLater()
@@ -210,7 +279,98 @@ def test_lens_toggle_is_compact_icon_switch_button(app, monkeypatch, tmp_path):
         app.processEvents()
 
 
-def test_capture_toolbar_customization_reorder_visibility_and_extra_actions(app, monkeypatch, tmp_path):
+def test_capture_window_all_edge_resize_and_lock_toggle(app, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh_all", lambda _self: None)
+    monkeypatch.setattr(OCRController, "is_ready", lambda *_args: True)
+    monkeypatch.setattr(OCRController, "warmup_active_engine", lambda _self: None)
+
+    settings = SettingsManager()
+    controller = AppController(settings)
+    win = CaptureWindow(controller)
+    controller.capture_window = win
+    try:
+        win.setGeometry(100, 100, 200, 120)
+        win.show()
+        app.processEvents()
+
+        # Hit-test top-left corner and resize inward cleanly
+        win.mousePressEvent(_left_mouse_event(QEvent.Type.MouseButtonPress, QPoint(2, 2), QPoint(102, 102)))
+        win.mouseMoveEvent(_left_mouse_event(QEvent.Type.MouseMove, QPoint(22, 14), QPoint(122, 114)))
+        win.mouseReleaseEvent(_left_mouse_event(QEvent.Type.MouseButtonRelease, QPoint(22, 14), QPoint(122, 114)))
+        assert win.geometry() == QRect(120, 112, 180, 108)
+
+        # Lock prevents resizing and dragging
+        win.set_locked(True)
+        assert win.is_locked() is True
+        assert settings.get("capture_window_locked") is True
+        assert not win._btn_drag.isEnabled()
+        assert win._hit_test_resize_edges(QPoint(2, 2)) == Qt.Edge(0)
+
+        locked_geo = win.geometry()
+        win.mousePressEvent(_left_mouse_event(QEvent.Type.MouseButtonPress, QPoint(2, 2), QPoint(122, 114)))
+        win.mouseMoveEvent(_left_mouse_event(QEvent.Type.MouseMove, QPoint(40, 40), QPoint(160, 152)))
+        win.mouseReleaseEvent(_left_mouse_event(QEvent.Type.MouseButtonRelease, QPoint(40, 40), QPoint(160, 152)))
+        assert win.geometry() == locked_geo
+    finally:
+        win.hide()
+        win.deleteLater()
+        controller.deleteLater()
+        app.processEvents()
+
+
+def test_preset_cycling_and_foreground_window_auto_switch(app, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh_all", lambda _self: None)
+    monkeypatch.setattr(OCRController, "is_ready", lambda *_args: True)
+    monkeypatch.setattr(OCRController, "warmup_active_engine", lambda _self: None)
+
+    settings = SettingsManager()
+    settings.set("capture_preset_auto_switch", True)
+    p1 = CapturePreset("p1", "Novel", (10, 20, 300, 100), "Floating Window", "Tesseract", "None", "ja", "en", "lens")
+    p2 = CapturePreset(
+        "p2",
+        "Browser",
+        (30, 40, 400, 120),
+        "Floating Window",
+        "Tesseract",
+        "None",
+        "ko",
+        "en",
+        "translate",
+        window_match="chrome.exe",
+    )
+    save_capture_presets(settings, [p1, p2])
+
+    controller = AppController(settings)
+    win = CaptureWindow(controller)
+    controller.capture_window = win
+    try:
+        assert controller.execute_task_binding({"action": "capture_preset_cycle"})
+        assert win.active_preset_id() == "p1"
+        assert controller.execute_task_binding({"action": "capture_preset_cycle"})
+        assert win.active_preset_id() == "p2"
+        assert controller.execute_task_binding({"action": "capture_preset_cycle"})
+        assert win.active_preset_id() == "p1"
+
+        # Own PID is ignored
+        assert controller._check_foreground_window_preset(
+            ForegroundWindowInfo(pid=os.getpid(), title="chrome.exe", process_name="chrome.exe")
+        ) is False
+
+        # External matching window switches preset without activating focus
+        assert controller._check_foreground_window_preset(
+            ForegroundWindowInfo(pid=999999, title="Subtitles - Google Chrome", process_name="chrome.exe")
+        ) is True
+        assert win.active_preset_id() == "p2"
+    finally:
+        win.hide()
+        win.deleteLater()
+        controller.deleteLater()
+        app.processEvents()
+
+
+def test_capture_toolbar_and_snip_menu_live_previews_and_customization(app, monkeypatch, tmp_path):
     monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
     monkeypatch.setattr(OCRController, "refresh_all", lambda _self: None)
     monkeypatch.setattr(OCRController, "is_ready", lambda *_args: True)
@@ -237,15 +397,14 @@ def test_capture_toolbar_customization_reorder_visibility_and_extra_actions(app,
         app.processEvents()
         editor = settings_page.findChild(CaptureToolbarEditorWidget)
         assert editor is not None
+        assert hasattr(editor, "_preview_bar")
 
-        # Reorder row 0 and row 1
         first_action = editor._items[0]["action"]
         second_action = editor._items[1]["action"]
         assert editor.move_row(0, 1)
         assert editor._items[0]["action"] == second_action
         assert editor._items[1]["action"] == first_action
 
-        # Hide dict_mode, keep capture_trigger & add a preset action in Row 3, then save and verify live update
         custom_items = load_capture_toolbar_items(settings)
         for item in custom_items:
             if item["action"] == "dict_mode":
@@ -265,6 +424,7 @@ def test_capture_toolbar_customization_reorder_visibility_and_extra_actions(app,
         )
         save_capture_toolbar_items(settings, custom_items)
         controller.capture_toolbar_changed.emit()
+        editor.reload_from_settings()
         app.processEvents()
 
         assert "dict_mode" not in win._visible_toolbar_builtins
@@ -274,6 +434,13 @@ def test_capture_toolbar_customization_reorder_visibility_and_extra_actions(app,
             isinstance(w, PushButton) and w.text() == "Boss Bar"
             for w in win._dynamic_toolbar_widgets
         )
+
+        # Quick Menu live preview strip initializes cleanly as well
+        settings_page.open_page("Quick Menu")
+        app.processEvents()
+        snip_editor = settings_page.findChild(SnipMenuEditorWidget)
+        assert snip_editor is not None
+        assert hasattr(snip_editor, "_preview_bar")
     finally:
         settings_page.close()
         settings_page.deleteLater()
@@ -283,7 +450,7 @@ def test_capture_toolbar_customization_reorder_visibility_and_extra_actions(app,
         app.processEvents()
 
 
-def test_preset_name_dialog_rejects_empty_and_duplicate_names(app):
+def test_preset_name_dialog_validates_and_returns_options(app):
     setTheme(Theme.LIGHT, save=False)
     dlg = CapturePresetNameDialog(
         None,
@@ -291,6 +458,9 @@ def test_preset_name_dialog_rejects_empty_and_duplicate_names(app):
         initial_name="Existing",
         existing_names={"existing"},
         summary_lines=[("Region", "48x30 at (10, 20)")],
+        auto_capture=True,
+        window_match="game.exe",
+        show_options=True,
     )
     try:
         dlg._name_edit.setText("   ")
@@ -306,6 +476,8 @@ def test_preset_name_dialog_rejects_empty_and_duplicate_names(app):
         dlg._name_edit.setText("New Preset")
         dlg._on_confirm()
         assert dlg.preset_name() == "New Preset"
+        assert dlg.auto_capture() is True
+        assert dlg.window_match() == "game.exe"
     finally:
         dlg.close()
         dlg.deleteLater()

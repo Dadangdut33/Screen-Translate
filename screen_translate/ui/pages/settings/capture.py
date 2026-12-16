@@ -10,6 +10,7 @@ from PyQt6.QtWidgets import QColorDialog, QFrame, QHBoxLayout, QVBoxLayout, QWid
 from qfluentwidgets import (
     Action,
     CaptionLabel,
+    CheckBox,
     ComboBox,
     PrimaryPushButton,
     PushButton,
@@ -122,6 +123,27 @@ def _build_lens_appearance_button(dialog: Any) -> PushButton:
     return btn
 
 
+def _build_lens_auto_clear_spin(dialog: Any) -> SpinBox:
+    spin = SpinBox()
+    spin.setRange(0, 300)
+    spin.setSingleStep(5)
+    spin.setSpecialValueText("Off")
+    spin.setSuffix(" s")
+    try:
+        saved = max(0, min(300, int(dialog.s.get("lens_auto_clear_seconds", 0))))
+    except (TypeError, ValueError):
+        saved = 0
+    spin.setValue(saved)
+
+    def _apply() -> None:
+        dialog.s.set("lens_auto_clear_seconds", int(spin.value()))
+
+    debouncer = Debouncer(spin, 200, _apply)
+    spin.valueChanged.connect(debouncer.trigger)
+    spin.editingFinished.connect(debouncer.flush)
+    return spin
+
+
 def _build_capture_toolbar_button(dialog: Any) -> PushButton:
     btn = PushButton("Open Capture Toolbar settings…")
     btn.setIcon(load_qta_icon("mdi6.dock-top"))
@@ -186,6 +208,29 @@ class CapturePresetsSection(QFrame):
         self._btn_save.clicked.connect(self._save_current_preset)
         header.addWidget(self._btn_save)
         card_layout.addLayout(header)
+
+        auto_row = QHBoxLayout()
+        auto_row.setContentsMargins(0, 0, 0, 0)
+        auto_row.setSpacing(8)
+        self._chk_auto_switch = CheckBox(
+            "Auto-switch preset when active window matches (Windows)", self
+        )
+        self._chk_auto_switch.setChecked(
+            bool(self.controller.settings.get("capture_preset_auto_switch", False))
+        )
+        if sys.platform != "win32":
+            self._chk_auto_switch.setEnabled(False)
+            self._chk_auto_switch.setToolTip(
+                "Automatic foreground window switching is currently supported on Windows."
+            )
+        else:
+            self._chk_auto_switch.setToolTip(
+                "Automatically apply the first matching preset whenever its target window/game becomes active."
+            )
+        self._chk_auto_switch.toggled.connect(self._on_auto_switch_toggled)
+        auto_row.addWidget(self._chk_auto_switch)
+        auto_row.addStretch(1)
+        card_layout.addLayout(auto_row)
 
         rows_host = QWidget(self)
         self._rows_layout = QVBoxLayout(rows_host)
@@ -283,6 +328,18 @@ class CapturePresetsSection(QFrame):
                 hk_badge = CaptionLabel(hotkey_str, row)
                 hk_badge.setObjectName("PresetHotkeyBadge")
                 top_meta.addWidget(hk_badge)
+            if preset.auto_capture:
+                ac_badge = CaptionLabel("Auto-capture", row)
+                ac_badge.setObjectName("PresetFeatureBadge")
+                top_meta.addWidget(ac_badge)
+            if preset.window_match.strip():
+                wm_text = preset.window_match.strip()
+                if len(wm_text) > 28:
+                    wm_text = f"{wm_text[:25]}..."
+                wm_badge = CaptionLabel(f"Window: {wm_text}", row)
+                wm_badge.setObjectName("PresetHotkeyBadge")
+                wm_badge.setToolTip(f"Auto-switches when active window matches: {preset.window_match}")
+                top_meta.addWidget(wm_badge)
             top_meta.addStretch(1)
             info_col.addLayout(top_meta)
 
@@ -315,13 +372,13 @@ class CapturePresetsSection(QFrame):
 
     def _show_row_menu(self, preset: CapturePreset, anchor: QWidget) -> None:
         menu = RoundMenu(parent=self)
+        edit_act = Action(load_qta_icon("mdi6.pencil-outline"), "Edit Name & Rules…", menu)
+        edit_act.triggered.connect(lambda _c=False, p=preset: self._edit_preset(p))
+        menu.addAction(edit_act)
+
         upd_act = Action(load_qta_icon("mdi6.content-save-edit-outline"), "Update from Current Setup", menu)
         upd_act.triggered.connect(lambda _c=False, p=preset: self._update_preset(p))
         menu.addAction(upd_act)
-
-        ren_act = Action(load_qta_icon("mdi6.pencil-outline"), "Rename…", menu)
-        ren_act.triggered.connect(lambda _c=False, p=preset: self._rename_preset(p))
-        menu.addAction(ren_act)
 
         menu.addSeparator()
         del_act = Action(load_qta_icon("mdi6.trash-can-outline"), "Delete", menu)
@@ -329,6 +386,19 @@ class CapturePresetsSection(QFrame):
         menu.addAction(del_act)
 
         menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+
+    def _on_auto_switch_toggled(self, checked: bool) -> None:
+        self.controller.settings.set("capture_preset_auto_switch", bool(checked))
+        sync_fn = getattr(self.controller, "sync_preset_auto_switch", None)
+        if callable(sync_fn):
+            sync_fn()
+
+    def _edit_preset(self, preset: CapturePreset) -> None:
+        cap_win = getattr(self.controller, "capture_window", None)
+        if cap_win is not None and hasattr(cap_win, "edit_capture_preset"):
+            cap_win.edit_capture_preset(preset, parent=self)
+        elif cap_win is not None and hasattr(cap_win, "rename_capture_preset"):
+            cap_win.rename_capture_preset(preset, parent=self)
 
     def _open_capture_window(self) -> None:
         cap_win = getattr(self.controller, "capture_window", None)
@@ -506,6 +576,16 @@ def build_capture_page(dialog: Any) -> QWidget:
                 ),
                 parent=grp_overlay,
             ),
+            make_switch_setting_card(
+                icon=load_qta_icon("mdi6.lock-outline"),
+                title="Lock capture window position & size",
+                content="Prevent accidentally dragging or resizing the capture frame while clicking words inside it.",
+                checked=bool(dialog.s.get("capture_window_locked", False)),
+                on_changed=lambda value: _set_capture_bool(
+                    dialog, "capture_window_locked", value
+                ),
+                parent=grp_overlay,
+            ),
             WidgetSettingCard(
                 load_qta_icon("mdi6.opacity"),
                 "Idle fill opacity",
@@ -563,6 +643,21 @@ def build_capture_page(dialog: Any) -> QWidget:
                 "Enable text-only mode and customize Lens translated text fonts, colors, borders, and outlines.",
                 _build_lens_appearance_button(dialog),
                 grp_overlay,
+            ),
+            WidgetSettingCard(
+                load_qta_icon("mdi6.timer-sand"),
+                "Auto-clear Lens overlay after",
+                "Automatically clear Lens overlays after this many seconds when not hovered or inspecting a word.",
+                _build_lens_auto_clear_spin(dialog),
+                grp_overlay,
+            ),
+            make_switch_setting_card(
+                icon=load_qta_icon("mdi6.cursor-default-click-outline"),
+                title="Clear Lens overlay when clicking outside",
+                content="Automatically clear the active Lens overlay when focus moves to another window or app.",
+                checked=bool(dialog.s.get("lens_clear_on_click_outside", False)),
+                on_changed=lambda value: dialog.s.set("lens_clear_on_click_outside", bool(value)),
+                parent=grp_overlay,
             ),
             WidgetSettingCard(
                 load_qta_icon("mdi6.dock-top"),

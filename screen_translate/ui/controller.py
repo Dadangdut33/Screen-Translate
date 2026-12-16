@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -460,6 +462,13 @@ class AppController(QObject):
         self._backend_reload_timer.setSingleShot(True)
         self._backend_reload_timer.setInterval(450)
         self._backend_reload_timer.timeout.connect(self._execute_reload_translation_backends)
+
+        self._last_auto_switch_sig: tuple[int, str, str] | None = None
+        self._preset_watch_timer = QTimer(self)
+        self._preset_watch_timer.setInterval(900)
+        self._preset_watch_timer.timeout.connect(self._on_preset_watch_tick)
+        self.capture_presets_changed.connect(self.sync_preset_auto_switch)
+        QTimer.singleShot(400, self.sync_preset_auto_switch)
 
     # ------------------------------------------------------------------
     # Backend management
@@ -2759,6 +2768,53 @@ class AppController(QObject):
         runner.start()
         return True
 
+    def sync_preset_auto_switch(self) -> None:
+        """Start or stop background foreground-window polling for Capture Preset auto-switching."""
+        from PyQt6.QtGui import QGuiApplication
+
+        from screen_translate.config.capture_presets import load_capture_presets
+
+        self._last_auto_switch_sig = None
+        enabled = bool(self.settings.get("capture_preset_auto_switch", False))
+        has_rules = any(p.window_match.strip() for p in load_capture_presets(self.settings))
+        is_desktop = sys.platform == "win32" and QGuiApplication.platformName() not in {"offscreen", "minimal"}
+        if enabled and has_rules and is_desktop:
+            if not self._preset_watch_timer.isActive():
+                self._preset_watch_timer.start()
+        else:
+            self._preset_watch_timer.stop()
+
+    def _on_preset_watch_tick(self) -> None:
+        self._check_foreground_window_preset()
+
+    def _check_foreground_window_preset(self, info: Any = None) -> bool:
+        """Switch active Capture Preset if the foreground window matches a saved rule."""
+        from screen_translate.config.capture_presets import load_capture_presets, preset_matches_window
+        from screen_translate.core.window_watcher import get_foreground_window_info
+
+        if not bool(self.settings.get("capture_preset_auto_switch", False)):
+            return False
+        if self.capture_window is None or self.ocr.busy:
+            return False
+        fg = info if info is not None else get_foreground_window_info()
+        if fg is None or int(getattr(fg, "pid", 0)) == os.getpid():
+            return False
+        title = str(getattr(fg, "title", "") or "")
+        proc = str(getattr(fg, "process_name", "") or "")
+        presets = [p for p in load_capture_presets(self.settings) if p.window_match.strip()]
+        if not presets:
+            return False
+        match = next((p for p in presets if preset_matches_window(p, title, proc)), None)
+        if match is None:
+            return False
+        if match.id == self.capture_window.active_preset_id():
+            return False
+        sig = (int(getattr(fg, "pid", 0)), title, match.id)
+        if sig == self._last_auto_switch_sig:
+            return False
+        self._last_auto_switch_sig = sig
+        return bool(self.capture_window.apply_capture_preset(match, preserve_focus=True))
+
     def execute_task_binding(self, binding: dict[str, Any]) -> bool:
         """Execute a hotkey task binding with its custom workflow overrides."""
         from screen_translate.config.capture_presets import CAPTURE_PRESET_ACTION, load_capture_presets
@@ -2776,6 +2832,11 @@ class AppController(QObject):
             ident = action.removeprefix(CAPTURE_PRESET_ACTION)
             preset = next((p for p in load_capture_presets(self.settings) if p.id == ident), None)
             return bool(preset and self.capture_window is not None and self.capture_window.apply_capture_preset(preset))
+
+        if action == "capture_preset_cycle":
+            if self.capture_window is not None and hasattr(self.capture_window, "cycle_next_preset"):
+                return bool(self.capture_window.cycle_next_preset())
+            return False
 
         if is_custom_action_id(action):
             custom = find_custom_action(self.settings, action)

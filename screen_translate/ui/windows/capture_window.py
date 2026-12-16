@@ -205,6 +205,10 @@ class CaptureWindow(QWidget):
         )
         self.controller = controller
         self._drag_pos: QPoint | None = None
+        self._resize_edges = Qt.Edge(0)
+        self._resize_origin: QPoint | None = None
+        self._resize_start_geo: QRect | None = None
+        self._resize_margin = 6
         self._is_hidden_titlebar = False
         self._hovered = False
         self._menu_open = False
@@ -233,6 +237,9 @@ class CaptureWindow(QWidget):
         self._lens_hold_timer = QTimer(self)
         self._lens_hold_timer.setInterval(self._lens_hold_tick_ms)
         self._lens_hold_timer.timeout.connect(self._on_lens_hold_tick)
+        self._lens_auto_clear_timer = QTimer(self)
+        self._lens_auto_clear_timer.setSingleShot(True)
+        self._lens_auto_clear_timer.timeout.connect(self._on_lens_auto_clear_timeout)
         self._live_monitoring: bool = False
         self._live_armed: bool = False
         self._live_last_probe_sig: bytes | None = None
@@ -288,6 +295,10 @@ class CaptureWindow(QWidget):
             self.controller.status_idle.connect(self._on_live_pipeline_idle)
         if hasattr(self.controller, "capture_toolbar_changed"):
             self.controller.capture_toolbar_changed.connect(self.reload_toolbar_layout)
+        gui_app = QGuiApplication.instance()
+        if isinstance(gui_app, QGuiApplication):
+            gui_app.focusWindowChanged.connect(self._on_app_focus_window_changed)
+        self.destroyed.connect(self._disconnect_global_signals)
         ocr_ctrl = getattr(self.controller, "ocr", None)
         if ocr_ctrl is not None and hasattr(ocr_ctrl, "changed"):
             ocr_ctrl.changed.connect(self._refresh_engine_and_languages)
@@ -486,6 +497,13 @@ class CaptureWindow(QWidget):
         self._btn_click_through.setChecked(self.is_click_through())
         self._btn_click_through.toggled.connect(self.set_click_through)
 
+        self._btn_lock = ToggleToolButton(self._controls_bar)
+        self._btn_lock.setObjectName("capture_lock_button")
+        self._btn_lock.setFixedSize(28, 28)
+        self._btn_lock.setIconSize(QSize(15, 15))
+        self._btn_lock.setChecked(self.is_locked())
+        self._btn_lock.toggled.connect(self.set_locked)
+
         self._btn_open_main = TransparentToolButton(self._controls_bar)
         self._btn_open_main.setFixedSize(28, 28)
         self._btn_open_main.setIconSize(QSize(15, 15))
@@ -644,6 +662,7 @@ class CaptureWindow(QWidget):
         self._lens_showing_translated = True
         self._update_controls_visibility()
         self._show_overlay_preserving_focus(activate=activate)
+        self._schedule_lens_auto_clear()
         self.update()
 
     def refresh_lens_style(self) -> None:
@@ -1183,6 +1202,7 @@ class CaptureWindow(QWidget):
 
     def clear_lens_result(self) -> None:
         """Clear the embedded Lens overlay and return to transparent capture mode."""
+        self._lens_auto_clear_timer.stop()
         self._cancel_lens_hold()
         self._lens_translated_pixmap = None
         self._lens_original_pixmap = None
@@ -1237,6 +1257,23 @@ class CaptureWindow(QWidget):
             "Click-through: ON (clicks pass through the capture frame; toolbar stays clickable)"
             if enabled
             else "Click-through: OFF (click to pass mouse clicks through the capture frame)"
+        )
+
+    def _refresh_lock_button_icon(self, locked: bool) -> None:
+        custom = self._toolbar_icon_name("lock", "")
+        default_icon = "mdi6.lock-outline" if locked else "mdi6.lock-open-variant-outline"
+        icon_name = (
+            custom
+            if custom and custom not in {"mdi6.lock-outline", "mdi6.lock-open-variant-outline"}
+            else default_icon
+        )
+        self._btn_lock.setIcon(
+            load_primary_qta_icon(icon_name) if locked else load_qta_icon(icon_name)
+        )
+        self._btn_lock.setToolTip(
+            "Position & size LOCKED (click to unlock moving/resizing)"
+            if locked
+            else "Lock position & size (prevent accidental moving or resizing)"
         )
 
     def _hit_lens_word_at(self, local_pos: QPoint) -> Any:
@@ -1324,6 +1361,8 @@ class CaptureWindow(QWidget):
             self.trigger_capture(lens=False, after_action="ocr_only")
         elif action == "snip":
             self.controller.start_snip_capture()
+        elif action == "cycle_preset":
+            self.cycle_next_preset()
         elif action == "open_settings":
             self._open_manage_presets()
         else:
@@ -1445,6 +1484,11 @@ class CaptureWindow(QWidget):
                     self._visible_toolbar_builtins.add(action)
                     self._toolbar_builtin_cfg[action] = item
                     row_layout.addWidget(self._btn_click_through)
+                elif action == "lock":
+                    placed_builtins.add(action)
+                    self._visible_toolbar_builtins.add(action)
+                    self._toolbar_builtin_cfg[action] = item
+                    row_layout.addWidget(self._btn_lock)
                 elif action == "open_main":
                     placed_builtins.add(action)
                     self._visible_toolbar_builtins.add(action)
@@ -1545,6 +1589,7 @@ class CaptureWindow(QWidget):
         self._btn_lens_clear.setIcon(load_qta_icon(self._toolbar_icon_name("lens_clear", "mdi6.eraser")))
         self._refresh_dict_button_icon(self._btn_dict_mode.isChecked())
         self._refresh_click_through_button_icon(self.is_click_through())
+        self._refresh_lock_button_icon(self.is_locked())
         self._refresh_ocr_only_button_icon(self.chk_no_translation.isChecked())
         self._btn_ocr_picker.setIcon(load_qta_icon(self._toolbar_icon_name("ocr_picker", "mdi6.text-recognition")))
         self._btn_engine_picker.setIcon(load_qta_icon(self._toolbar_icon_name("engine_picker", "mdi6.translate")))
@@ -1595,6 +1640,7 @@ class CaptureWindow(QWidget):
         self._btn_presets.setVisible("presets" in vis)
         self._btn_dict_mode.setVisible("dict_mode" in vis)
         self._btn_click_through.setVisible("click_through" in vis)
+        self._btn_lock.setVisible("lock" in vis)
         self._btn_open_main.setVisible("open_main" in vis)
         self._btn_lens_copy.setVisible("copy" in vis)
         self._btn_close.setVisible("close" in vis)
@@ -1679,10 +1725,16 @@ class CaptureWindow(QWidget):
 
     def _update_controls_visibility(self) -> None:
         click_through = self.is_click_through()
+        locked = self.is_locked()
         show_controls = self.isVisible() and (
             click_through or (self._hovered and self.show_controls_on_hover())
         )
-        self._size_grip.setVisible(show_controls and not click_through)
+        self._size_grip.setVisible(show_controls and not click_through and not locked)
+        if hasattr(self, "_btn_drag"):
+            self._btn_drag.setEnabled(not locked)
+            self._btn_drag.setCursor(
+                Qt.CursorShape.ForbiddenCursor if locked else Qt.CursorShape.OpenHandCursor
+            )
         has_lens = self.has_lens_result()
         vis = self._visible_toolbar_builtins
         self._btn_lens_toggle.setVisible(has_lens and "lens_toggle" in vis)
@@ -1774,6 +1826,7 @@ class CaptureWindow(QWidget):
 
     def hideEvent(self, event: QHideEvent | None) -> None:  # type: ignore[override]
         self._cancel_lens_hold()
+        self._lens_auto_clear_timer.stop()
         if hasattr(self, "_controls_bar"):
             self._controls_bar.hide()
         if getattr(self, "_live_monitoring", False) and not getattr(
@@ -1784,7 +1837,9 @@ class CaptureWindow(QWidget):
 
     def closeEvent(self, event: QCloseEvent | None) -> None:  # type: ignore[override]
         self._cancel_lens_hold()
+        self._lens_auto_clear_timer.stop()
         self._hover_leave_timer.stop()
+        self._disconnect_global_signals()
         if hasattr(self, "_live_timer"):
             self._live_timer.stop()
             self._live_monitoring = False
@@ -1793,10 +1848,23 @@ class CaptureWindow(QWidget):
             self._controls_bar.close()
         super().closeEvent(event)
 
+    def _disconnect_global_signals(self, *_args: object) -> None:
+        try:
+            qconfig.themeChanged.disconnect(self._on_theme_changed)
+        except (TypeError, RuntimeError):
+            pass
+        gui_app = QGuiApplication.instance()
+        if isinstance(gui_app, QGuiApplication):
+            try:
+                gui_app.focusWindowChanged.disconnect(self._on_app_focus_window_changed)
+            except (TypeError, RuntimeError):
+                pass
+
     def eventFilter(self, watched: QObject | None, event: QEvent | None) -> bool:
         if watched is getattr(self, "_controls_bar", None) and event is not None:
             if event.type() == QEvent.Type.Enter:
                 self._hover_leave_timer.stop()
+                self._lens_auto_clear_timer.stop()
                 if not self._hovered:
                     self._hovered = True
                     self._update_controls_visibility()
@@ -1818,6 +1886,12 @@ class CaptureWindow(QWidget):
             self._btn_click_through.setChecked(ct_enabled)
             self._btn_click_through.blockSignals(False)
             self._refresh_click_through_button_icon(ct_enabled)
+        if hasattr(self, "_btn_lock"):
+            locked = self.is_locked()
+            self._btn_lock.blockSignals(True)
+            self._btn_lock.setChecked(locked)
+            self._btn_lock.blockSignals(False)
+            self._refresh_lock_button_icon(locked)
         self._apply_click_through()
         if (
             self._live_monitoring
@@ -1844,6 +1918,7 @@ class CaptureWindow(QWidget):
 
     def enterEvent(self, event: QEvent) -> None:  # type: ignore[override]
         self._hover_leave_timer.stop()
+        self._lens_auto_clear_timer.stop()
         if not self._hovered:
             self._hovered = True
             self._refresh_engine_and_languages()
@@ -1853,12 +1928,12 @@ class CaptureWindow(QWidget):
 
     def leaveEvent(self, event: QEvent) -> None:  # type: ignore[override]
         self._cancel_lens_hold()
-        if not self._menu_open and self._drag_pos is None:
+        if not self._menu_open and self._drag_pos is None and self._resize_edges == Qt.Edge(0):
             self._hover_leave_timer.start()
         super().leaveEvent(event)
 
     def _on_hover_leave_timeout(self) -> None:
-        if self._menu_open or self._drag_pos is not None:
+        if self._menu_open or self._drag_pos is not None or self._resize_edges != Qt.Edge(0):
             return
         if QApplication.activePopupWidget() is not None or self._has_open_combo_menu():
             self._hover_leave_timer.start()
@@ -1873,12 +1948,67 @@ class CaptureWindow(QWidget):
             return
         self._hovered = False
         self._update_controls_visibility()
+        self._schedule_lens_auto_clear()
         if self._live_monitoring:
             self._live_pending_sig = None
             self._live_needs_probe_baseline = True
             if QGuiApplication.platformName() not in {"offscreen", "minimal"}:
                 self._live_cooldown_until = time.monotonic() + 0.35
         self.update()
+
+    def _lens_auto_clear_seconds(self) -> int:
+        raw = self.controller.settings.get("lens_auto_clear_seconds", 0)
+        try:
+            sec = int(raw)
+        except (TypeError, ValueError):
+            return 0
+        return max(0, min(3600, sec))
+
+    def _dictionary_popup_visible(self) -> bool:
+        popup = getattr(self.controller, "dictionary_popup", None)
+        return bool(popup is not None and hasattr(popup, "isVisible") and popup.isVisible())
+
+    def _schedule_lens_auto_clear(self) -> None:
+        self._lens_auto_clear_timer.stop()
+        if not self.has_lens_result() or self._hovered:
+            return
+        secs = self._lens_auto_clear_seconds()
+        if secs > 0:
+            self._lens_auto_clear_timer.start(secs * 1000)
+
+    def _on_lens_auto_clear_timeout(self) -> None:
+        if not self.has_lens_result():
+            return
+        if self._hovered or self._menu_open or self._dictionary_popup_visible():
+            secs = self._lens_auto_clear_seconds()
+            if secs > 0:
+                self._lens_auto_clear_timer.start(min(secs * 1000, 1500))
+            return
+        self.clear_lens_result()
+
+    def _on_app_focus_window_changed(self, focus_win: object) -> None:
+        if not self.has_lens_result() or not self.isVisible():
+            return
+        if not bool(self.controller.settings.get("lens_clear_on_click_outside", False)):
+            return
+        if (
+            self._menu_open
+            or self._drag_pos is not None
+            or self._resize_edges != Qt.Edge(0)
+            or QApplication.activePopupWidget() is not None
+        ):
+            return
+        own_handles = [self.windowHandle()]
+        if hasattr(self, "_controls_bar"):
+            own_handles.append(self._controls_bar.windowHandle())
+        popup = getattr(self.controller, "dictionary_popup", None)
+        if popup is not None and hasattr(popup, "windowHandle"):
+            own_handles.append(popup.windowHandle())
+        if focus_win is not None and focus_win in own_handles:
+            return
+        if self._hovered:
+            return
+        self.clear_lens_result()
 
     def _start_lens_hold(self, word: str, rect: QRectF, global_pos: QPoint) -> None:
         self._lens_hold_word = word
@@ -1923,10 +2053,49 @@ class CaptureWindow(QWidget):
             return
         self.update()
 
+    def _hit_test_resize_edges(self, pos: QPoint) -> Qt.Edge:
+        if self.is_locked():
+            return Qt.Edge(0)
+        edges = Qt.Edge(0)
+        m = min(self._resize_margin, max(3, min(self.width(), self.height()) // 4))
+        if pos.x() <= m:
+            edges |= Qt.Edge.LeftEdge
+        elif pos.x() >= self.width() - m:
+            edges |= Qt.Edge.RightEdge
+        if pos.y() <= m:
+            edges |= Qt.Edge.TopEdge
+        elif pos.y() >= self.height() - m:
+            edges |= Qt.Edge.BottomEdge
+        return edges
+
+    @staticmethod
+    def _cursor_for_edges(edges: Qt.Edge) -> Qt.CursorShape:
+        if edges in (
+            Qt.Edge.LeftEdge | Qt.Edge.TopEdge,
+            Qt.Edge.RightEdge | Qt.Edge.BottomEdge,
+        ):
+            return Qt.CursorShape.SizeFDiagCursor
+        if edges in (
+            Qt.Edge.RightEdge | Qt.Edge.TopEdge,
+            Qt.Edge.LeftEdge | Qt.Edge.BottomEdge,
+        ):
+            return Qt.CursorShape.SizeBDiagCursor
+        if edges & (Qt.Edge.LeftEdge | Qt.Edge.RightEdge):
+            return Qt.CursorShape.SizeHorCursor
+        if edges & (Qt.Edge.TopEdge | Qt.Edge.BottomEdge):
+            return Qt.CursorShape.SizeVerCursor
+        return Qt.CursorShape.ArrowCursor
+
     def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
         if event.button() == Qt.MouseButton.LeftButton:
             self._cancel_lens_hold()
             self._press_global_pos = event.globalPosition().toPoint()
+            edges = self._hit_test_resize_edges(event.position().toPoint())
+            if edges:
+                self._resize_edges = edges
+                self._resize_origin = self._press_global_pos
+                self._resize_start_geo = self.geometry()
+                return
             dict_active = self._dictionary_hover_enabled() or bool(
                 event.modifiers() & Qt.KeyboardModifier.ControlModifier
             )
@@ -1943,11 +2112,31 @@ class CaptureWindow(QWidget):
                     hit.norm_rect.height() * self.height(),
                 )
                 self._start_lens_hold(hit.word, px_rect, self._press_global_pos)
-            self._drag_press(event)
+            if not self.is_locked():
+                self._drag_press(event)
             return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if (
+            self._resize_edges != Qt.Edge(0)
+            and self._resize_origin is not None
+            and self._resize_start_geo is not None
+            and event.buttons() == Qt.MouseButton.LeftButton
+        ):
+            delta = event.globalPosition().toPoint() - self._resize_origin
+            geo = QRect(self._resize_start_geo)
+            min_w, min_h = max(1, self.minimumWidth()), max(1, self.minimumHeight())
+            if self._resize_edges & Qt.Edge.LeftEdge:
+                geo.setLeft(min(geo.right() - min_w + 1, geo.left() + delta.x()))
+            if self._resize_edges & Qt.Edge.RightEdge:
+                geo.setRight(max(geo.left() + min_w - 1, geo.right() + delta.x()))
+            if self._resize_edges & Qt.Edge.TopEdge:
+                geo.setTop(min(geo.bottom() - min_h + 1, geo.top() + delta.y()))
+            if self._resize_edges & Qt.Edge.BottomEdge:
+                geo.setBottom(max(geo.top() + min_h - 1, geo.bottom() + delta.y()))
+            self.setGeometry(geo)
+            return
         if self._drag_pos is not None:
             if (
                 self._press_global_pos is None
@@ -1960,7 +2149,16 @@ class CaptureWindow(QWidget):
                 if self._lens_hover_word_rect is not None:
                     self._lens_hover_word_rect = None
                     self.update()
-                self._drag_move(event)
+                if not self.is_locked():
+                    self._drag_move(event)
+            return
+        edges = self._hit_test_resize_edges(event.position().toPoint())
+        if edges != Qt.Edge(0):
+            if self._lens_hover_word_rect is not None:
+                self._lens_hover_word_rect = None
+                self.update()
+            self.setCursor(self._cursor_for_edges(edges))
+            super().mouseMoveEvent(event)
             return
         if self.has_lens_result():
             dict_active = self._dictionary_hover_enabled() or bool(
@@ -1987,6 +2185,8 @@ class CaptureWindow(QWidget):
                     self._lens_hover_word_rect = None
                     self.update()
                 self.unsetCursor()
+        else:
+            self.unsetCursor()
         super().mouseMoveEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # type: ignore[override]
@@ -2003,9 +2203,19 @@ class CaptureWindow(QWidget):
         triggered = self._lens_hold_triggered
         self._cancel_lens_hold()
         self._press_global_pos = None
+        if self._resize_edges != Qt.Edge(0):
+            self._resize_edges = Qt.Edge(0)
+            self._resize_origin = None
+            self._resize_start_geo = None
+            if self._live_monitoring:
+                self.reset_live_baseline(trigger_capture=True)
+            event.accept()
+            return
         if triggered:
             self._drag_pos = None
-            self._btn_drag.setCursor(Qt.CursorShape.OpenHandCursor)
+            self._btn_drag.setCursor(
+                Qt.CursorShape.ForbiddenCursor if self.is_locked() else Qt.CursorShape.OpenHandCursor
+            )
             event.accept()
             return
         if self._drag_pos is not None:
@@ -2224,17 +2434,28 @@ class CaptureWindow(QWidget):
         source = str(settings.get("sourceLang", "auto"))
         target = str(settings.get("targetLang", "en"))
         output = self.live_output_mode()
-        name = (
-            current.name
-            if current
-            else self._preset_name(
-                parent=host,
+        if current is not None:
+            name = current.name
+            auto_cap = current.auto_capture
+            win_match = current.window_match
+        else:
+            existing = {p.name for p in load_capture_presets(settings)}
+            dlg = CapturePresetNameDialog(
+                host,
+                title="Save Capture Preset",
                 initial_name=suggest_preset_name(source, target, region, output),
+                existing_names=existing,
                 summary_lines=self._preset_summary_lines(region, mode, ocr_name, provider, source, target, output),
+                confirm_label="Save",
+                show_options=True,
             )
-        )
-        if not name:
-            return None
+            if dlg.exec() != int(dlg.DialogCode.Accepted):
+                return None
+            name = dlg.preset_name()
+            if not name:
+                return None
+            auto_cap = dlg.auto_capture()
+            win_match = dlg.window_match()
         preset = CapturePreset(
             current.id if current else new_preset_id(),
             name,
@@ -2245,6 +2466,8 @@ class CaptureWindow(QWidget):
             source,
             target,
             output,
+            auto_capture=auto_cap,
+            window_match=win_match,
         )
         presets = load_capture_presets(settings)
         if current is None:
@@ -2258,6 +2481,40 @@ class CaptureWindow(QWidget):
 
     def _save_capture_preset(self, current: CapturePreset | None = None) -> None:
         self.save_capture_preset(current)
+
+    def edit_capture_preset(self, preset: CapturePreset, *, parent: QWidget | None = None) -> bool:
+        """Edit an existing Capture Preset's name, auto-capture, and window match rules."""
+        settings = self.controller.settings
+        presets = load_capture_presets(settings)
+        existing = {p.name for p in presets if p.id != preset.id}
+        rect = QRect(*preset.region)
+        dlg = CapturePresetNameDialog(
+            self._dialog_host(parent),
+            title="Edit Capture Preset",
+            initial_name=preset.name,
+            existing_names=existing,
+            summary_lines=self._preset_summary_lines(
+                rect, preset.mode, preset.ocr, preset.provider, preset.source, preset.target, preset.output
+            ),
+            confirm_label="Save",
+            auto_capture=preset.auto_capture,
+            window_match=preset.window_match,
+            show_options=True,
+        )
+        if dlg.exec() != int(dlg.DialogCode.Accepted):
+            return False
+        name = dlg.preset_name()
+        if not name:
+            return False
+        updated = replace(
+            preset,
+            name=name,
+            auto_capture=dlg.auto_capture(),
+            window_match=dlg.window_match(),
+        )
+        save_capture_presets(settings, [updated if p.id == preset.id else p for p in presets])
+        self.notify_presets_changed()
+        return True
 
     def rename_capture_preset(self, preset: CapturePreset, *, parent: QWidget | None = None) -> bool:
         """Rename an existing Capture Preset via a Fluent dialog."""
@@ -2288,8 +2545,27 @@ class CaptureWindow(QWidget):
     def _delete_capture_preset(self, preset: CapturePreset) -> None:
         self.delete_capture_preset(preset)
 
+    def cycle_next_preset(self) -> bool:
+        """Advance cyclically to the next saved Capture Preset and apply it."""
+        presets = load_capture_presets(self.controller.settings)
+        if not presets:
+            return False
+        cur_id = self.active_preset_id()
+        next_idx = 0
+        if cur_id is not None:
+            for idx, p in enumerate(presets):
+                if p.id == cur_id:
+                    next_idx = (idx + 1) % len(presets)
+                    break
+        return self.apply_capture_preset(presets[next_idx])
+
     def apply_capture_preset(
-        self, preset: CapturePreset, *, trigger_capture: bool = False, parent: QWidget | None = None
+        self,
+        preset: CapturePreset,
+        *,
+        trigger_capture: bool | None = None,
+        preserve_focus: bool = False,
+        parent: QWidget | None = None,
     ) -> bool:
         """Restore a saved CapturePreset and optionally trigger capture immediately."""
         host = self._dialog_host(parent)
@@ -2301,14 +2577,18 @@ class CaptureWindow(QWidget):
         for screen in QApplication.screens():
             screens |= QRegion(screen.geometry())
         if not QRegion(rect).subtracted(screens).isEmpty():
-            show_preset_notice(host, "Capture region is unavailable", "The saved region is outside the current displays.")
+            if not preserve_focus:
+                show_preset_notice(
+                    host, "Capture region is unavailable", "The saved region is outside the current displays."
+                )
             return False
         if not controller.ocr.is_ready(preset.ocr) or preset.provider not in controller.available_backend_names():
-            show_preset_notice(
-                host,
-                "Capture preset is unavailable",
-                "Set up the saved OCR model and translation provider first.",
-            )
+            if not preserve_focus:
+                show_preset_notice(
+                    host,
+                    "Capture preset is unavailable",
+                    "Set up the saved OCR model and translation provider first.",
+                )
             return False
         self.set_live_monitoring(False)
         self._live_armed = False
@@ -2330,9 +2610,9 @@ class CaptureWindow(QWidget):
         self._active_preset_id = preset.id
         self.refresh_appearance()
         self.notify_presets_changed()
-        self.show()
-        self.raise_()
-        if trigger_capture:
+        self._show_overlay_preserving_focus(activate=not preserve_focus)
+        should_capture = preset.auto_capture if trigger_capture is None else bool(trigger_capture)
+        if should_capture:
             QTimer.singleShot(
                 80,
                 lambda out=preset.output: self.trigger_capture(lens=(out == "lens"), after_action=out),
@@ -2450,6 +2730,11 @@ class CaptureWindow(QWidget):
             act_click_through.setCheckable(True)
             act_click_through.setChecked(self.is_click_through())
             act_click_through.triggered.connect(self.set_click_through)
+
+        if (act_lock := menu.addAction("Lock Position & Size")) is not None:
+            act_lock.setCheckable(True)
+            act_lock.setChecked(self.is_locked())
+            act_lock.triggered.connect(self.set_locked)
 
         if (act_dict := menu.addAction("Dictionary Hover Mode")) is not None:
             act_dict.setCheckable(True)
@@ -2665,6 +2950,8 @@ class CaptureWindow(QWidget):
                 )
 
     def _drag_press(self, event: QMouseEvent) -> None:
+        if self.is_locked():
+            return
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_pos = (
                 event.globalPosition().toPoint() - self.frameGeometry().topLeft()
@@ -2672,12 +2959,16 @@ class CaptureWindow(QWidget):
             self._btn_drag.setCursor(Qt.CursorShape.ClosedHandCursor)
 
     def _drag_move(self, event: QMouseEvent) -> None:
+        if self.is_locked():
+            return
         if self._drag_pos and event.buttons() == Qt.MouseButton.LeftButton:
             self.move(event.globalPosition().toPoint() - self._drag_pos)
 
     def _drag_release(self, event: QMouseEvent) -> None:
         self._drag_pos = None
-        self._btn_drag.setCursor(Qt.CursorShape.OpenHandCursor)
+        self._btn_drag.setCursor(
+            Qt.CursorShape.ForbiddenCursor if self.is_locked() else Qt.CursorShape.OpenHandCursor
+        )
         if self._live_monitoring:
             self.reset_live_baseline(trigger_capture=True)
 
@@ -2710,6 +3001,28 @@ class CaptureWindow(QWidget):
         self.controller.settings.set(
             "capture_window_live_show_indicator", bool(enabled)
         )
+        self.update()
+
+    def is_locked(self) -> bool:
+        """Return whether moving and resizing the capture frame is locked."""
+        return bool(self.controller.settings.get("capture_window_locked", False))
+
+    def set_locked(self, locked: bool) -> None:
+        """Persist and apply position/size lock for the Capture Window frame."""
+        flag = bool(locked)
+        self.controller.settings.set("capture_window_locked", flag)
+        if flag:
+            self._drag_pos = None
+            self._resize_edges = Qt.Edge(0)
+            self._resize_origin = None
+            self._resize_start_geo = None
+            self.unsetCursor()
+        if hasattr(self, "_btn_lock"):
+            self._btn_lock.blockSignals(True)
+            self._btn_lock.setChecked(flag)
+            self._btn_lock.blockSignals(False)
+            self._refresh_lock_button_icon(flag)
+        self._update_controls_visibility()
         self.update()
 
     def is_click_through(self) -> bool:

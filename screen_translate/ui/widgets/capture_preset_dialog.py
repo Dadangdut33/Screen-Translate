@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+import sys
+
 from PyQt6.QtCore import QRect, Qt
 from PyQt6.QtWidgets import QDialog, QFrame, QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
+    Action,
     BodyLabel,
     CaptionLabel,
+    CheckBox,
     LineEdit,
     PrimaryPushButton,
     PushButton,
+    RoundMenu,
     StrongBodyLabel,
     isDarkTheme,
 )
 
 from screen_translate.config.capture_presets import CapturePreset
+from screen_translate.core.window_watcher import list_open_windows
 from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
 from screen_translate.ui.windows.quick_translate_popup import _friendly_engine_name
 
@@ -103,7 +109,7 @@ def _configure_standalone_dialog(dialog: QDialog, parent: QWidget | None, title:
 
 
 class CapturePresetNameDialog(QDialog):
-    """Standalone Fluent dialog to name or rename a Capture Preset."""
+    """Standalone Fluent dialog to create, edit, or rename a Capture Preset."""
 
     def __init__(
         self,
@@ -114,11 +120,15 @@ class CapturePresetNameDialog(QDialog):
         existing_names: set[str] | None = None,
         summary_lines: list[tuple[str, str]] | None = None,
         confirm_label: str = "Save",
+        auto_capture: bool = False,
+        window_match: str = "",
+        show_options: bool = False,
     ) -> None:
         super().__init__(parent)
         self._existing = {n.casefold() for n in (existing_names or set())}
+        self._show_options = show_options
         _configure_standalone_dialog(self, parent, title)
-        self.setMinimumWidth(380)
+        self.setMinimumWidth(410 if show_options else 380)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 18, 20, 18)
@@ -138,6 +148,37 @@ class CapturePresetNameDialog(QDialog):
         self._error_label.setWordWrap(True)
         self._error_label.hide()
         root.addWidget(self._error_label)
+
+        self._chk_auto_capture: CheckBox | None = None
+        self._match_edit: LineEdit | None = None
+        if show_options:
+            self._chk_auto_capture = CheckBox("Capture immediately when applied", self)
+            self._chk_auto_capture.setChecked(bool(auto_capture))
+            root.addWidget(self._chk_auto_capture)
+
+            match_lbl = CaptionLabel(
+                "Auto-switch when active window matches (comma-separated title or process, optional):",
+                self,
+            )
+            match_lbl.setObjectName("PresetDialogMuted")
+            match_lbl.setWordWrap(True)
+            root.addWidget(match_lbl)
+
+            match_row = QHBoxLayout()
+            match_row.setSpacing(6)
+            self._match_edit = LineEdit(self)
+            self._match_edit.setPlaceholderText("e.g., ffxiv, notepad.exe, Chrome")
+            self._match_edit.setText(window_match)
+            self._match_edit.setClearButtonEnabled(True)
+            match_row.addWidget(self._match_edit, 1)
+
+            if sys.platform == "win32":
+                pick_btn = PushButton("Pick…", self)
+                pick_btn.setIcon(load_qta_icon("mdi6.application-outline"))
+                pick_btn.setToolTip("Choose an open window or process name")
+                pick_btn.clicked.connect(lambda: self._show_open_windows_menu(pick_btn))
+                match_row.addWidget(pick_btn)
+            root.addLayout(match_row)
 
         if summary_lines:
             summary_card = QFrame(self)
@@ -198,6 +239,41 @@ class CapturePresetNameDialog(QDialog):
     def preset_name(self) -> str:
         """Return the trimmed preset name."""
         return self._name_edit.text().strip()
+
+    def auto_capture(self) -> bool:
+        """Return whether the preset should capture immediately on apply."""
+        return bool(self._chk_auto_capture is not None and self._chk_auto_capture.isChecked())
+
+    def window_match(self) -> str:
+        """Return comma-separated window/process match tokens."""
+        return self._match_edit.text().strip() if self._match_edit is not None else ""
+
+    def _show_open_windows_menu(self, anchor: QWidget) -> None:
+        menu = RoundMenu(parent=self)
+        menu.setMaxVisibleItems(12)
+        windows = list_open_windows()
+        if not windows:
+            empty = Action(load_qta_icon("mdi6.application-outline"), "No other open windows found", menu)
+            empty.setEnabled(False)
+            menu.addAction(empty)
+        else:
+            for info in windows[:25]:
+                token = info.process_name or info.title
+                short_title = info.title if len(info.title) <= 44 else f"{info.title[:41]}..."
+                label = f"{short_title} ({info.process_name})" if info.process_name else short_title
+                act = Action(load_qta_icon("mdi6.window-maximize"), label, menu)
+                act.triggered.connect(lambda _c=False, tok=token: self._append_window_match(tok))
+                menu.addAction(act)
+        menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+
+    def _append_window_match(self, token: str) -> None:
+        if self._match_edit is None or not token.strip():
+            return
+        cur = self._match_edit.text().strip()
+        if not cur:
+            self._match_edit.setText(token)
+        elif token.casefold() not in {p.strip().casefold() for p in cur.split(",") if p.strip()}:
+            self._match_edit.setText(f"{cur}, {token}")
 
 
 def confirm_delete_preset(parent: QWidget | None, preset_name: str) -> bool:

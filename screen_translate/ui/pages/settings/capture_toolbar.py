@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from PyQt6.QtCore import QEvent, QObject, QRect, Qt
+from PyQt6.QtCore import QEvent, QObject, QRect, QSize, Qt
 from PyQt6.QtGui import QMouseEvent, QPainter, QPaintEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
 )
 from qfluentwidgets import (
     BodyLabel,
+    CaptionLabel,
     CheckBox,
     ComboBox,
     LineEdit,
@@ -27,6 +28,7 @@ from qfluentwidgets import (
     TableWidget,
     ToolButton,
     isDarkTheme,
+    qconfig,
 )
 
 from screen_translate.config.capture_presets import CAPTURE_PRESET_ACTION, load_capture_presets
@@ -174,6 +176,150 @@ class _CaptureToolbarDragHandle(QLabel):
         super().mouseReleaseEvent(event)
 
 
+class _CaptureToolbarPreviewBar(QFrame):
+    """Live visual preview of the Capture Window floating toolbar rows."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("CaptureToolbarLivePreview")
+        self._last_items: list[dict[str, Any]] = []
+        self._outer = QVBoxLayout(self)
+        self._outer.setContentsMargins(10, 8, 10, 8)
+        self._outer.setSpacing(6)
+        qconfig.themeChanged.connect(self._on_theme_changed)
+        self.destroyed.connect(self._disconnect_theme)
+
+    def _disconnect_theme(self, *_args: object) -> None:
+        try:
+            qconfig.themeChanged.disconnect(self._on_theme_changed)
+        except (TypeError, RuntimeError):
+            pass
+
+    def _on_theme_changed(self, *_args: object) -> None:
+        self.update_preview(self._last_items)
+
+    def _clear_preview(self) -> None:
+        while self._outer.count():
+            item = self._outer.takeAt(0)
+            if item is None:
+                continue
+            sub = item.layout()
+            if sub is not None:
+                while sub.count():
+                    si = sub.takeAt(0)
+                    if si is not None and (w := si.widget()) is not None:
+                        w.hide()
+                        w.deleteLater()
+                sub.deleteLater()
+            elif (w := item.widget()) is not None:
+                w.hide()
+                w.deleteLater()
+
+    def update_preview(self, items: list[dict[str, Any]]) -> None:
+        """Render *items* grouped by row into the live preview strip."""
+        self._last_items = [dict(it) for it in items]
+        self._clear_preview()
+
+        dark = isDarkTheme()
+        bar_bg = "rgba(24, 24, 28, 244)" if dark else "rgba(251, 251, 252, 246)"
+        bar_border = "rgba(72, 74, 82, 220)" if dark else "rgba(204, 208, 216, 220)"
+        sep_color = "rgba(72, 74, 82, 180)" if dark else "rgba(208, 212, 220, 210)"
+        pill_bg = "rgba(255, 255, 255, 14)" if dark else "rgba(0, 0, 0, 10)"
+        pill_fg = "#f0f0f2" if dark else "#1c1c1e"
+        muted_fg = "#a1a1aa" if dark else "#63636e"
+
+        self.setStyleSheet(f"""
+            QFrame#CaptureToolbarLivePreview {{
+                background-color: {bar_bg};
+                border: 1px solid {bar_border};
+                border-radius: 9px;
+            }}
+        """)
+
+        header = CaptionLabel("LIVE PREVIEW", self)
+        header.setStyleSheet(f"color: {muted_fg}; font-size: 10px; font-weight: 600; letter-spacing: 0.5px;")
+        self._outer.addWidget(header)
+
+        rows: dict[int, list[dict[str, Any]]] = {r: [] for r in range(1, CAPTURE_TOOLBAR_MAX_ROWS + 1)}
+        for it in items:
+            if bool(it.get("enabled", True)):
+                rows.setdefault(normalize_capture_toolbar_row(it.get("row", 1)), []).append(it)
+
+        non_empty = [r for r in range(1, CAPTURE_TOOLBAR_MAX_ROWS + 1) if rows[r]]
+        if not non_empty:
+            empty = CaptionLabel("All toolbar items are disabled.", self)
+            empty.setStyleSheet(f"color: {muted_fg};")
+            self._outer.addWidget(empty)
+            return
+
+        for idx_row, row_num in enumerate(non_empty):
+            if idx_row > 0:
+                hsep = QFrame(self)
+                hsep.setFixedHeight(1)
+                hsep.setStyleSheet(f"background-color: {sep_color}; border: none;")
+                self._outer.addWidget(hsep)
+
+            rl = QHBoxLayout()
+            rl.setContentsMargins(0, 0, 0, 0)
+            rl.setSpacing(4)
+            for it in rows[row_num]:
+                action = str(it.get("action", ""))
+                icon_name = str(it.get("icon", "") or default_icon_for_toolbar_action(action))
+                label = str(it.get("label", "") or default_label_for_toolbar_action(action))
+                show_text = bool(it.get("show_text", False))
+
+                if action == "spacer":
+                    rl.addStretch(1)
+                    continue
+                if action == "separator":
+                    vsep = QFrame(self)
+                    vsep.setFixedSize(1, 16)
+                    vsep.setStyleSheet(f"background-color: {sep_color}; border: none;")
+                    rl.addWidget(vsep)
+                    continue
+                if action == "mode_switch":
+                    if show_text:
+                        pill = QLabel("Lens  |  Capture", self)
+                        pill.setFixedHeight(24)
+                        pill.setStyleSheet(
+                            f"background-color: {pill_bg}; color: {pill_fg}; "
+                            f"border: 1px solid {sep_color}; border-radius: 6px; padding: 0 8px; font-size: 11px;"
+                        )
+                        rl.addWidget(pill)
+                    else:
+                        for ico in ("mdi6.google-lens", "mdi6.camera-outline"):
+                            b = ToolButton(load_qta_icon(ico), self)
+                            b.setFixedSize(24, 24)
+                            b.setIconSize(QSize(13, 13))
+                            b.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                            rl.addWidget(b)
+                    continue
+                if action == "languages":
+                    lang_pill = QLabel("Source  v   <->   Target  v", self)
+                    lang_pill.setFixedHeight(24)
+                    lang_pill.setStyleSheet(
+                        f"background-color: {pill_bg}; color: {pill_fg}; "
+                        f"border: 1px solid {sep_color}; border-radius: 6px; padding: 0 8px; font-size: 11px;"
+                    )
+                    rl.addWidget(lang_pill)
+                    continue
+
+                if show_text:
+                    btn: PushButton | ToolButton = PushButton(label, self)
+                    btn.setIcon(load_qta_icon(icon_name))
+                    btn.setFixedHeight(28)
+                    btn.setIconSize(QSize(14, 14))
+                else:
+                    btn = ToolButton(load_qta_icon(icon_name), self)
+                    btn.setFixedSize(26, 26)
+                    btn.setIconSize(QSize(14, 14))
+                btn.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                btn.setToolTip(label)
+                rl.addWidget(btn)
+            rl.addStretch(1)
+            self._outer.addLayout(rl)
+
+
 class CaptureToolbarEditorWidget(QWidget):
     """Customizable Capture Window toolbar editor modeled on Quick Menu."""
 
@@ -241,6 +387,9 @@ class CaptureToolbarEditorWidget(QWidget):
         toolbar.addStretch(1)
         toolbar.addWidget(self.btn_reset)
         layout.addLayout(toolbar)
+
+        self._preview_bar = _CaptureToolbarPreviewBar(self)
+        layout.addWidget(self._preview_bar)
 
         self.table = TableWidget(self)
         self.table.setObjectName("capture_toolbar_editor_table")
@@ -407,6 +556,8 @@ class CaptureToolbarEditorWidget(QWidget):
             self._loading = False
         self._sync_toolbar_buttons()
         self._update_column_widths()
+        if hasattr(self, "_preview_bar"):
+            self._preview_bar.update_preview(self._items)
 
     def _sync_toolbar_buttons(self) -> None:
         item_idx = self._current_item_index()
@@ -578,6 +729,8 @@ class CaptureToolbarEditorWidget(QWidget):
     def save(self) -> list[dict[str, Any]]:
         """Persist current toolbar items and notify CaptureWindow."""
         self._items = save_capture_toolbar_items(self.s, self.collect_items())
+        if hasattr(self, "_preview_bar"):
+            self._preview_bar.update_preview(self._items)
         self._emit_toolbar_changed()
         return self._items
 

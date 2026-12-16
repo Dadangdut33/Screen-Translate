@@ -27,6 +27,7 @@ CAPTURE_TOOLBAR_BUILTIN_SPECS: tuple[ToolbarSpec, ...] = (
     ("presets", "Capture Presets", "mdi6.bookmark-multiple-outline", 1, False, True, True),
     ("dict_mode", "Dictionary Hover", "mdi6.book-open-variant", 1, False, True, True),
     ("click_through", "Click-Through", "mdi6.cursor-default-click-outline", 1, False, True, True),
+    ("lock", "Lock Position & Size", "mdi6.lock-open-variant-outline", 1, False, True, True),
     ("open_main", "Open Main Window", "mdi6.open-in-new", 1, False, True, True),
     ("copy", "Copy Result", "mdi6.content-copy", 1, False, True, True),
     ("separator", "Divider Line", "mdi6.minus", 1, False, False, False),
@@ -42,6 +43,7 @@ CAPTURE_TOOLBAR_EXTRA_SPECS: tuple[ToolbarSpec, ...] = (
     ("capture_lens", "Lens Overlay", "mdi6.google-lens", 1, True, True, True),
     ("capture_ocr_only", "OCR Only (Copy Text)", "mdi6.text-recognition", 1, True, True, True),
     ("snip", "Snip Screen Region", "mdi6.crop", 1, True, True, True),
+    ("cycle_preset", "Cycle Next Preset", "mdi6.skip-next-circle-outline", 1, True, True, True),
     ("open_settings", "Capture Settings", "mdi6.cog-outline", 1, True, True, True),
 )
 

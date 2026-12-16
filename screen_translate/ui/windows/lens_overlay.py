@@ -18,6 +18,7 @@ from PyQt6.QtGui import (
     QEnterEvent,
     QFont,
     QFontMetrics,
+    QGuiApplication,
     QImage,
     QKeyEvent,
     QMouseEvent,
@@ -819,9 +820,18 @@ class LensOverlayWindow(QWidget):
         self._leave_timer.setInterval(150)
         self._leave_timer.timeout.connect(self._check_hover_leave)
 
+        self._auto_clear_timer = QTimer(self)
+        self._auto_clear_timer.setSingleShot(True)
+        self._auto_clear_timer.timeout.connect(self._on_auto_clear_timeout)
+
         self._build_ui()
         self._refresh_canvas()
         self._position_overlay()
+        gui_app = QGuiApplication.instance()
+        if isinstance(gui_app, QGuiApplication):
+            gui_app.focusWindowChanged.connect(self._on_app_focus_window_changed)
+        self.destroyed.connect(self._disconnect_global_signals)
+        self._schedule_auto_clear()
 
     def _resolve_display_size(self) -> QSize:
         if self._anchor_rect is not None and self._anchor_rect.width() > 0 and self._anchor_rect.height() > 0:
@@ -1020,11 +1030,13 @@ class LensOverlayWindow(QWidget):
         )
         if not over_self and not over_bar:
             self._set_hovered(False)
+            self._schedule_auto_clear()
 
     def eventFilter(self, watched: QObject | None, event: QEvent | None) -> bool:
         if watched is self._toolbar and event is not None:
             if event.type() == QEvent.Type.Enter:
                 self._leave_timer.stop()
+                self._auto_clear_timer.stop()
                 self._set_hovered(True)
             elif event.type() == QEvent.Type.Leave:
                 self._leave_timer.start()
@@ -1032,6 +1044,7 @@ class LensOverlayWindow(QWidget):
 
     def enterEvent(self, event: QEnterEvent | None) -> None:
         self._leave_timer.stop()
+        self._auto_clear_timer.stop()
         self._set_hovered(True)
         super().enterEvent(event)
 
@@ -1045,9 +1058,67 @@ class LensOverlayWindow(QWidget):
         if hasattr(self, "_toolbar") and self._toolbar.isVisible():
             self._position_toolbar()
 
+    def _auto_clear_seconds(self) -> int:
+        settings = getattr(self.controller, "settings", None)
+        if settings is None:
+            return 0
+        try:
+            sec = int(settings.get("lens_auto_clear_seconds", 0))
+        except (TypeError, ValueError):
+            return 0
+        return max(0, min(3600, sec))
+
+    def _dictionary_popup_visible(self) -> bool:
+        popup = getattr(self.controller, "dictionary_popup", None)
+        return bool(popup is not None and hasattr(popup, "isVisible") and popup.isVisible())
+
+    def _schedule_auto_clear(self) -> None:
+        self._auto_clear_timer.stop()
+        if self._hovered:
+            return
+        secs = self._auto_clear_seconds()
+        if secs > 0:
+            self._auto_clear_timer.start(secs * 1000)
+
+    def _on_auto_clear_timeout(self) -> None:
+        if not self.isVisible():
+            return
+        if self._hovered or self._dictionary_popup_visible():
+            secs = self._auto_clear_seconds()
+            if secs > 0:
+                self._auto_clear_timer.start(min(secs * 1000, 1500))
+            return
+        self.close()
+
+    def _on_app_focus_window_changed(self, focus_win: object) -> None:
+        if not self.isVisible():
+            return
+        settings = getattr(self.controller, "settings", None)
+        if settings is None or not bool(settings.get("lens_clear_on_click_outside", False)):
+            return
+        if self._drag_pos is not None or self._hovered or QApplication.activePopupWidget() is not None:
+            return
+        own_handles = [self.windowHandle(), self._toolbar.windowHandle()]
+        popup = getattr(self.controller, "dictionary_popup", None)
+        if popup is not None and hasattr(popup, "windowHandle"):
+            own_handles.append(popup.windowHandle())
+        if focus_win is not None and focus_win in own_handles:
+            return
+        self.close()
+
+    def _disconnect_global_signals(self, *_args: object) -> None:
+        gui_app = QGuiApplication.instance()
+        if isinstance(gui_app, QGuiApplication):
+            try:
+                gui_app.focusWindowChanged.disconnect(self._on_app_focus_window_changed)
+            except (TypeError, RuntimeError):
+                pass
+
     def closeEvent(self, event: QCloseEvent | None) -> None:
         self._cancel_hold()
         self._leave_timer.stop()
+        self._auto_clear_timer.stop()
+        self._disconnect_global_signals()
         if hasattr(self, "_toolbar"):
             self._toolbar.hide()
             self._toolbar.close()

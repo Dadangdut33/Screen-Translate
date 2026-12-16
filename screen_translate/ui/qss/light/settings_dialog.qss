@@ -86,3 +86,12 @@ QDialog TableWidget {
     padding: 1px 7px;
     font: 600 11px --FontFamilies;
 }
+
+#PresetFeatureBadge {
+    background-color: rgba(22, 163, 74, 0.11);
+    border: 1px solid rgba(22, 163, 74, 0.35);
+    border-radius: 6px;
+    color: rgb(21, 128, 61);
+    padding: 1px 7px;
+    font: 600 11px --FontFamilies;
+}
