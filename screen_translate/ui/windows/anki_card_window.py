@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import random
-from dataclasses import replace
-from datetime import UTC, datetime
 from pathlib import Path
 
 from PyQt6.QtCore import QEvent, QPoint, Qt, pyqtSignal, pyqtSlot
@@ -38,7 +36,14 @@ from qfluentwidgets import (
     themeColor,
 )
 
-from screen_translate.core.anki import CardPreview, Flashcard, normalize_study_status
+from screen_translate.core.anki import (
+    CardPreview,
+    Flashcard,
+    is_card_due,
+    next_interval_label,
+    normalize_study_status,
+    schedule_sm2_review,
+)
 from screen_translate.ui.pronunciation_player import get_pronunciation_player
 from screen_translate.ui.theme.utils import load_icon
 from screen_translate.ui.widgets.icons import load_colored_qta_icon, load_primary_qta_icon, load_qta_icon
@@ -54,6 +59,7 @@ class AnkiCardWindow(QWidget):
 
     save_requested = pyqtSignal(object)
     study_progress_changed = pyqtSignal(object)
+    review_submitted = pyqtSignal(object, int)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(
@@ -452,9 +458,9 @@ class AnkiCardWindow(QWidget):
         return self._card_states.get(card.id, card)
 
     def _matches_status_filter(self, card: Flashcard, mode: str) -> bool:
-        status = normalize_study_status(card.study_status)
         if mode == "to_study":
-            return status in {"new", "learning"}
+            return is_card_due(card)
+        status = normalize_study_status(card.study_status)
         if mode == "learning":
             return status == "learning"
         if mode == "known":
@@ -465,7 +471,7 @@ class AnkiCardWindow(QWidget):
         resolved = [self._resolved_card(c) for c in self._deck_cards]
         counts = {
             "all": len(resolved),
-            "to_study": sum(1 for c in resolved if c.study_status in {"new", "learning"}),
+            "to_study": sum(1 for c in resolved if is_card_due(c)),
             "learning": sum(1 for c in resolved if c.study_status == "learning"),
             "known": sum(1 for c in resolved if c.study_status == "known"),
         }
@@ -568,16 +574,11 @@ class AnkiCardWindow(QWidget):
         self._answer_visible = not self._answer_visible
         self._render()
 
-    def _record_rating(self, new_status: str) -> Flashcard | None:
+    def _record_rating(self, rating: str) -> Flashcard | None:
         card = self._current_card()
         if card is None:
             return None
-        updated = replace(
-            card,
-            study_status=normalize_study_status(new_status),
-            review_count=card.review_count + 1,
-            last_reviewed_at=datetime.now(UTC).isoformat(timespec="seconds"),
-        )
+        updated = schedule_sm2_review(card, rating)
         self._card_states[card.id] = updated
         if 0 <= self._index < len(self._study_cards) and self._study_cards[self._index].id == card.id:
             self._study_cards[self._index] = updated
@@ -587,27 +588,24 @@ class AnkiCardWindow(QWidget):
         return updated
 
     def _mark_again(self) -> None:
-        if card := self._record_rating("learning"):
+        if card := self._record_rating("again"):
             self._again_ids.add(card.id)
             self._reviewed_ids.discard(card.id)
+            self.review_submitted.emit(card, 1)
         self._advance_or_complete()
 
     def _mark_good(self) -> None:
-        current = self._current_card()
-        target = (
-            "known"
-            if current is not None and current.study_status in {"learning", "known"}
-            else "learning"
-        )
-        if card := self._record_rating(target):
+        if card := self._record_rating("good"):
             self._reviewed_ids.add(card.id)
             self._again_ids.discard(card.id)
+            self.review_submitted.emit(card, 3)
         self._advance_or_complete()
 
     def _mark_easy(self) -> None:
-        if card := self._record_rating("known"):
+        if card := self._record_rating("easy"):
             self._reviewed_ids.add(card.id)
             self._again_ids.discard(card.id)
+            self.review_submitted.emit(card, 4)
         self._advance_or_complete()
 
     def speak_current_card(self) -> None:
@@ -617,7 +615,11 @@ class AnkiCardWindow(QWidget):
             return
         spoken_text = next((line.strip() for line in card.front.splitlines() if line.strip()), "")
         if spoken_text:
-            get_pronunciation_player().speak(spoken_text, language="auto")
+            get_pronunciation_player().speak(
+                spoken_text,
+                language="auto",
+                audio_path=card.audio_path,
+            )
 
     @pyqtSlot(str)
     def _on_playback_started(self, _text: str) -> None:
@@ -924,6 +926,9 @@ class AnkiCardWindow(QWidget):
 
         self.side_badge.setText("FRONT · ANSWER" if show_answer else "FRONT")
         if card is not None:
+            self.again_button.setToolTip(f"Again · next in {next_interval_label(card, 'again')} (1)")
+            self.good_button.setToolTip(f"Good · next in {next_interval_label(card, 'good')} (2)")
+            self.easy_button.setToolTip(f"Easy · next in {next_interval_label(card, 'easy')} (3)")
             self.deck_badge.setText(card.deck)
             self.deck_badge.setVisible(bool(card.deck))
             self._apply_face_typography(card.front, card.back)

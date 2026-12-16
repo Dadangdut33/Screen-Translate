@@ -129,6 +129,7 @@ class FlashcardViewer(SimpleCardWidget):
     open_file_requested = pyqtSignal()
     add_card_requested = pyqtSignal()
     connect_desktop_requested = pyqtSignal()
+    review_submitted = pyqtSignal(object, int)
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
@@ -665,12 +666,14 @@ class FlashcardViewer(SimpleCardWidget):
         if (card := self._current_card()) is not None:
             self._again_ids.add(card.id)
             self._reviewed_ids.discard(card.id)
+            self.review_submitted.emit(card, 1)
         self._advance_after_rating()
 
     def _mark_good(self) -> None:
         if (card := self._current_card()) is not None:
             self._reviewed_ids.add(card.id)
             self._again_ids.discard(card.id)
+            self.review_submitted.emit(card, 3)
         self._advance_after_rating()
 
     def _advance_after_rating(self) -> None:
@@ -692,7 +695,7 @@ class FlashcardViewer(SimpleCardWidget):
             return
         spoken = next((line.strip() for line in card.front.splitlines() if line.strip()), "")
         if spoken:
-            get_pronunciation_player().speak(spoken, language="auto")
+            get_pronunciation_player().speak(spoken, language="auto", audio_path=card.audio_path)
 
     def _save_to_collection(self) -> None:
         if (card := self._current_card()) and card.front and card.back:

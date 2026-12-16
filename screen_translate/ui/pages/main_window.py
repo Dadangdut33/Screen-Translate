@@ -1936,6 +1936,8 @@ class MainWindow(FluentWindow):
         sentence: str = "",
         image: Any = None,
         image_path: str = "",
+        audio_url: str = "",
+        audio_language: str = "auto",
     ) -> bool:
         del as_card, languages
         if not (source.strip() or target.strip()):
@@ -1955,6 +1957,8 @@ class MainWindow(FluentWindow):
             decks=decks,
             preview_image=image,
             recent_captures=getattr(self.controller, "recent_captures", None),
+            audio_url=audio_url,
+            audio_language=audio_language,
         )
         if card is None:
             return False

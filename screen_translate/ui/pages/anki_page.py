@@ -65,12 +65,19 @@ from screen_translate.core.anki import (
     load_local_decks,
     read_package_preview,
     read_text_cards,
+    save_anki_card_audio,
     save_anki_card_image,
     save_collection_cards,
+    schedule_sm2_review,
     update_collection_card,
+    write_package_cards,
     write_text_cards,
 )
 from screen_translate.core.ocr_images import load_ocr_image_manifest
+from screen_translate.core.pronunciation import (
+    fetch_pronunciation_audio,
+    find_cached_pronunciation_audio,
+)
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
 from screen_translate.ui.widgets.flashcard_viewer import FlashcardViewer
@@ -395,6 +402,8 @@ class _CardEditor(QDialog):
         *,
         preview_image: Any = None,
         recent_captures: Sequence[tuple[str, Any]] | None = None,
+        audio_url: str = "",
+        audio_language: str = "auto",
     ) -> None:
         super().__init__(parent)
         title = "Edit Card" if (card.front or card.back) else "Add Card"
@@ -403,11 +412,26 @@ class _CardEditor(QDialog):
             self.setWindowIcon(icon)
         if parent is not None and bool(parent.windowFlags() & Qt.WindowType.WindowStaysOnTopHint):
             self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
-        self.setMinimumSize(500, 480)
+        self.setMinimumSize(500, 520)
         StyleSheet.AUXILIARY_WINDOW.apply(self)
 
         self._preview_image: Any = preview_image
         self._image_path: str = card.image_path.strip()
+        self._audio_url: str = str(audio_url or "").strip()
+        self._audio_language: str = str(audio_language or "auto").strip() or "auto"
+        self._audio_job: _AnkiJob | None = None
+        self._closed: bool = False
+        self._audio_path: str = ""
+        if card.audio_path and Path(card.audio_path).is_file():
+            self._audio_path = card.audio_path.strip()
+        elif card.front.strip():
+            cached_audio = find_cached_pronunciation_audio(
+                card.front.strip(),
+                self._audio_language,
+                audio_url=self._audio_url,
+            )
+            if cached_audio is not None:
+                self._audio_path = str(cached_audio)
         self._recent_captures: list[tuple[str, Any]] = list(recent_captures or ())
 
         outer = QVBoxLayout(self)
@@ -485,6 +509,28 @@ class _CardEditor(QDialog):
         self.image_preview.setFixedHeight(78)
         img_col.addWidget(self.image_preview)
         form.addRow("Screenshot", img_wrap)
+
+        aud_wrap = QWidget(self)
+        aud_row = QHBoxLayout(aud_wrap)
+        aud_row.setContentsMargins(0, 0, 0, 0)
+        aud_row.setSpacing(8)
+        self.include_audio = CheckBox("Attach audio", aud_wrap)
+        self.include_audio.toggled.connect(lambda _checked: self._sync_audio_preview())
+        aud_row.addWidget(self.include_audio)
+        self.audio_label = CaptionLabel("", aud_wrap)
+        self.audio_label.setTextFormat(Qt.TextFormat.PlainText)
+        aud_row.addWidget(self.audio_label, 1)
+        self.fetch_audio_btn = PushButton(load_qta_icon("mdi6.volume-high"), "Fetch", aud_wrap)
+        self.fetch_audio_btn.setToolTip("Fetch pronunciation audio clip")
+        self.fetch_audio_btn.clicked.connect(self._fetch_audio_clip)
+        aud_row.addWidget(self.fetch_audio_btn)
+        self.choose_audio_btn = PushButton(load_qta_icon("mdi6.music-note-plus"), "From file…", aud_wrap)
+        self.choose_audio_btn.clicked.connect(self._choose_audio_file)
+        aud_row.addWidget(self.choose_audio_btn)
+        self.clear_audio_btn = PushButton(load_qta_icon("mdi6.close"), "Remove", aud_wrap)
+        self.clear_audio_btn.clicked.connect(self._clear_audio)
+        aud_row.addWidget(self.clear_audio_btn)
+        form.addRow("Audio", aud_wrap)
         outer.addLayout(form, 1)
 
         buttons = QHBoxLayout()
@@ -504,11 +550,92 @@ class _CardEditor(QDialog):
         )
         self.include_image.setChecked(has_initial_img)
         self._sync_image_preview()
+        has_initial_aud = bool(self._audio_path and Path(self._audio_path).is_file())
+        self.include_audio.setChecked(has_initial_aud)
+        self._sync_audio_preview()
         self._validate_fields()
         (self.back if card.front else self.front).setFocus()
 
+    def done(self, result: int) -> None:
+        self._closed = True
+        super().done(result)
+
     def _validate_fields(self) -> None:
         self.yesButton.setEnabled(bool(self.front.toPlainText().strip() and self.back.toPlainText().strip()))
+        if hasattr(self, "fetch_audio_btn"):
+            self.fetch_audio_btn.setEnabled(self._audio_job is None and bool(self.front.toPlainText().strip()))
+
+    def resolved_audio_source(self) -> str:
+        """Return the active audio file path when audio attachment is enabled."""
+        if not self.include_audio.isChecked():
+            return ""
+        if self._audio_path and Path(self._audio_path).is_file():
+            return self._audio_path
+        return ""
+
+    def _sync_audio_preview(self, status_override: str = "") -> None:
+        has_aud = bool(self._audio_path and Path(self._audio_path).is_file())
+        self.include_audio.setEnabled(has_aud)
+        self.clear_audio_btn.setEnabled(has_aud)
+        self.fetch_audio_btn.setEnabled(self._audio_job is None and bool(self.front.toPlainText().strip()))
+        if status_override:
+            self.audio_label.setText(status_override)
+        elif has_aud and self.include_audio.isChecked():
+            self.audio_label.setText(Path(self._audio_path).name)
+        elif has_aud:
+            self.audio_label.setText("Audio disabled")
+        else:
+            self.audio_label.setText("No audio")
+
+    def _fetch_audio_clip(self) -> None:
+        word = self.front.toPlainText().strip()
+        if not word or self._audio_job is not None:
+            return
+        word_first_line = next((line.strip() for line in word.splitlines() if line.strip()), word)
+        job = _AnkiJob(
+            lambda: fetch_pronunciation_audio(
+                word_first_line,
+                self._audio_language,
+                audio_url=self._audio_url,
+            )
+        )
+        self._audio_job = job
+        job.signals.finished.connect(self._on_audio_fetched)
+        self._sync_audio_preview("Fetching audio…")
+        pool = QThreadPool.globalInstance()
+        if pool is not None:
+            pool.start(job)
+        else:
+            job.run()
+
+    def _on_audio_fetched(self, result: object, error: str) -> None:
+        self._audio_job = None
+        if self._closed:
+            return
+        if not error and result is not None and Path(str(result)).is_file():
+            self._audio_path = str(result)
+            self.include_audio.setChecked(True)
+            self._sync_audio_preview()
+        else:
+            self._sync_audio_preview("Audio unavailable")
+
+    def _choose_audio_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Choose Audio Clip",
+            "",
+            "Audio files (*.mp3 *.ogg *.wav *.m4a)",
+        )
+        if not path:
+            return
+        self._audio_path = path
+        self.include_audio.setChecked(True)
+        self._sync_audio_preview()
+
+    def _clear_audio(self) -> None:
+        self._audio_path = ""
+        self.include_audio.setChecked(False)
+        self._sync_audio_preview()
 
     def resolved_image_source(self) -> Any:
         """Return the active PIL Image or file path when screenshot attachment is enabled."""
@@ -585,6 +712,8 @@ def edit_flashcard(
     *,
     preview_image: Any = None,
     recent_captures: Sequence[tuple[str, Any]] | None = None,
+    audio_url: str = "",
+    audio_language: str = "auto",
 ) -> Flashcard | None:
     editor = _CardEditor(
         card,
@@ -592,11 +721,15 @@ def edit_flashcard(
         decks=decks,
         preview_image=preview_image,
         recent_captures=recent_captures,
+        audio_url=audio_url,
+        audio_language=audio_language,
     )
     if not editor.exec():
         return None
     img_source = editor.resolved_image_source()
     saved_image_path = save_anki_card_image(img_source, card.id) if img_source is not None else ""
+    aud_source = editor.resolved_audio_source()
+    saved_audio_path = save_anki_card_audio(aud_source, card.id) if aud_source else ""
     edited = Flashcard.create(
         editor.front.toPlainText(),
         editor.back.toPlainText(),
@@ -607,6 +740,10 @@ def edit_flashcard(
         study_status=card.study_status,
         review_count=card.review_count,
         last_reviewed_at=card.last_reviewed_at,
+        audio_path=saved_audio_path,
+        due_at=card.due_at,
+        interval_days=card.interval_days,
+        ease_factor=card.ease_factor,
     )
     return replace(edited, id=card.id)
 
@@ -643,7 +780,9 @@ class AnkiPage(QWidget):
         self._active_source: tuple[str, str] | None = None
         self._file_source: tuple[str, str, CardPreview, str, bool] | None = None
         self._card_window: AnkiCardWindow | None = None
+        self._card_window_is_desktop: bool = False
         self._job: _AnkiJob | None = None
+        self._sync_jobs: set[_AnkiJob] = set()
         self._on_success: Callable[[Any], None] | None = None
 
         layout = QVBoxLayout(self)
@@ -689,6 +828,7 @@ class AnkiPage(QWidget):
         self.viewer.open_file_requested.connect(self._open_deck_file)
         self.viewer.add_card_requested.connect(self._new_card)
         self.viewer.connect_desktop_requested.connect(lambda: self._show_section("desktop"))
+        self.viewer.review_submitted.connect(self._on_viewer_review_submitted)
 
         # Anki Desktop tab
         desktop = SimpleCardWidget(self)
@@ -720,7 +860,18 @@ class AnkiPage(QWidget):
         self.model = ComboBox(self.desktop_controls)
         self.front = ComboBox(self.desktop_controls)
         self.back = ComboBox(self.desktop_controls)
-        for fields in ((("Deck", self.deck), ("Note type", self.model)), (("Front field", self.front), ("Back field", self.back))):
+        self.sentence_field = ComboBox(self.desktop_controls)
+        self.picture_field = ComboBox(self.desktop_controls)
+        self.audio_field = ComboBox(self.desktop_controls)
+        for fields in (
+            (("Deck", self.deck), ("Note type", self.model)),
+            (("Front field", self.front), ("Back field", self.back)),
+            (
+                ("Sentence field", self.sentence_field),
+                ("Picture field", self.picture_field),
+                ("Audio field", self.audio_field),
+            ),
+        ):
             form = QFormLayout()
             for label, combo in fields:
                 combo.setAccessibleName(label)
@@ -730,6 +881,9 @@ class AnkiPage(QWidget):
         self.model.currentIndexChanged.connect(self._load_fields)
         self.front.currentIndexChanged.connect(self._destination_changed)
         self.back.currentIndexChanged.connect(self._destination_changed)
+        self.sentence_field.currentIndexChanged.connect(self._destination_changed)
+        self.picture_field.currentIndexChanged.connect(self._destination_changed)
+        self.audio_field.currentIndexChanged.connect(self._destination_changed)
         controls.addLayout(destinations)
         deck_actions = QHBoxLayout()
         self.preview_deck = PushButton("Study in Viewer", self.desktop_controls)
@@ -854,6 +1008,9 @@ class AnkiPage(QWidget):
         self.export_text = PushButton("Export as TSV…", collection)
         self.export_text.clicked.connect(self._export_text)
         files.addWidget(self.export_text)
+        self.export_apkg = PushButton("Export as .apkg…", collection)
+        self.export_apkg.clicked.connect(self._export_collection_package)
+        files.addWidget(self.export_apkg)
         files.addStretch(1)
         collection_layout.addLayout(files)
 
@@ -887,6 +1044,7 @@ class AnkiPage(QWidget):
             title = deck or "Collection"
             selected_id = selected[0].id if selected else ""
             allow_copy = False
+            is_desktop = False
         else:
             cards = list(self.viewer._cards.cards)
             decks = tuple(dict.fromkeys(card.deck for card in cards if card.deck))
@@ -895,11 +1053,14 @@ class AnkiPage(QWidget):
             current = self.viewer._current_card()
             selected_id = current.id if current is not None else ""
             allow_copy = not self.viewer.save_to_collection.isHidden()
+            is_desktop = bool(self._active_source and self._active_source[0] == "desktop")
 
+        self._card_window_is_desktop = is_desktop
         if self._card_window is None:
             self._card_window = AnkiCardWindow()
             self._card_window.save_requested.connect(self._copy_preview_card)
             self._card_window.study_progress_changed.connect(self._on_card_study_progress)
+            self._card_window.review_submitted.connect(self._on_card_window_review_submitted)
         self._card_window.load_cards(title, preview, selected_id=selected_id, allow_copy=allow_copy)
         host = self.window()
         if host is not None and host.isVisible():
@@ -1039,6 +1200,47 @@ class AnkiPage(QWidget):
             ]
             self._populate_table()
 
+    def _on_viewer_review_submitted(self, card: Flashcard, ease: int) -> None:
+        if self._active_source is not None and self._active_source[0] == "desktop":
+            self._sync_desktop_review(card, ease)
+        elif self._active_source is not None and self._active_source[0] == "collection":
+            rating = {1: "again", 3: "good", 4: "easy"}.get(ease, "good")
+            updated = schedule_sm2_review(card, rating)
+            self._on_card_study_progress(updated)
+
+    def _on_card_window_review_submitted(self, card: Flashcard, ease: int) -> None:
+        if self._card_window_is_desktop:
+            self._sync_desktop_review(card, ease)
+
+    def _sync_desktop_review(self, card: Flashcard, ease: int) -> None:
+        if not self._profile or not card.id.isdigit():
+            return
+        card_id = int(card.id)
+        client = AnkiConnect(self.api_key.text().strip())
+        expected = self._profile
+
+        def work() -> list[bool]:
+            if client.invoke("getActiveProfile") != expected:
+                raise AnkiError("The active Anki profile changed. Connect again before continuing.")
+            return client.answer_cards([(card_id, ease)])
+
+        job = _AnkiJob(work)
+
+        def done(result: object, error: str) -> None:
+            self._sync_jobs.discard(job)
+            if error:
+                self._set_status(f"Could not sync review to Anki: {error}")
+            elif isinstance(result, list) and result and result[0]:
+                self._set_status("Synced review to Anki Desktop.")
+
+        job.signals.finished.connect(done)
+        self._sync_jobs.add(job)
+        pool = QThreadPool.globalInstance()
+        if pool is not None:
+            pool.start(job)
+        else:
+            job.run()
+
     def _on_collection_deck_changed(self) -> None:
         self._populate_table()
 
@@ -1097,6 +1299,10 @@ class AnkiPage(QWidget):
                         tip_parts.append(f"<i>Sentence: {escape(card.sentence)}</i>")
                     if card.image_path and Path(card.image_path).is_file():
                         tip_parts.append("<i>Has screenshot attachment</i>")
+                    if card.audio_path and Path(card.audio_path).is_file():
+                        tip_parts.append("<i>Has audio attachment</i>")
+                    if card.interval_days > 0:
+                        tip_parts.append(f"<i>Interval: {card.interval_days}d</i>")
                 tooltip = "<br>".join(tip_parts)
                 item.setToolTip(f"<p>{tooltip}</p>")
                 self.table.setItem(row, column, item)
@@ -1106,7 +1312,18 @@ class AnkiPage(QWidget):
     def _destination(self) -> AnkiDestination | None:
         deck, model, front, back = (combo.currentText() for combo in (self.deck, self.model, self.front, self.back))
         if all((deck, model, front, back)) and front != back:
-            return AnkiDestination(deck, model, front, back)
+            sentence = str(self.sentence_field.currentData() or "")
+            picture = str(self.picture_field.currentData() or "")
+            audio = str(self.audio_field.currentData() or "")
+            return AnkiDestination(
+                deck,
+                model,
+                front,
+                back,
+                sentence=sentence,
+                picture=picture,
+                audio=audio,
+            )
         return None
 
     def _sync_controls(self) -> None:
@@ -1127,6 +1344,7 @@ class AnkiPage(QWidget):
         self.table.setEnabled(enabled)
         self.import_text.setEnabled(enabled)
         self.export_text.setEnabled(enabled and bool(self._cards))
+        self.export_apkg.setEnabled(enabled and bool(self._cards))
         self.edit.setEnabled(len(selected) == 1)
         self.study_collection.setEnabled(bool(self._cards))
         self.open_card_window_btn.setEnabled(bool(self._cards))
@@ -1185,6 +1403,31 @@ class AnkiPage(QWidget):
         combo.setCurrentIndex(max(0, combo.findText(preferred)) if choices else -1)
         combo.blockSignals(False)
 
+    @staticmethod
+    def _fill_optional_field(
+        combo: ComboBox,
+        choices: list[str],
+        preferred: str,
+        auto_names: frozenset[str],
+        excluded: set[str],
+    ) -> None:
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("(Append to Back)", userData="")
+        for name in choices:
+            combo.addItem(name, userData=name)
+        selected = ""
+        if preferred and preferred in choices:
+            selected = preferred
+        else:
+            for name in choices:
+                if name not in excluded and name.strip().casefold() in auto_names:
+                    selected = name
+                    break
+        idx = combo.findData(selected)
+        combo.setCurrentIndex(max(0, idx))
+        combo.blockSignals(False)
+
     def _connect(self) -> None:
         client = AnkiConnect(self.api_key.text().strip())
         self._profile = ""
@@ -1210,6 +1453,8 @@ class AnkiPage(QWidget):
         model = self.model.currentText()
         self._fill(self.front, [], "")
         self._fill(self.back, [], "")
+        for optional_combo in (self.sentence_field, self.picture_field, self.audio_field):
+            self._fill_optional_field(optional_combo, [], "", frozenset(), set())
         if not model:
             self._set_status(f"Connected to {self._profile}. Create a note type in Anki to continue.")
             self._sync_controls()
@@ -1217,11 +1462,34 @@ class AnkiPage(QWidget):
 
         def done(fields: list[str]) -> None:
             saved = self.settings.get("anki_destination", {})
-            front = saved.get("front", "Front") if saved.get("model") == model else "Front"
-            back = saved.get("back", "Back") if saved.get("model") == model else "Back"
+            same_model = saved.get("model") == model
+            front = saved.get("front", "Front") if same_model else "Front"
+            back = saved.get("back", "Back") if same_model else "Back"
             self._fill(self.front, fields, front)
             remaining = [name for name in fields if name != self.front.currentText()]
             self._fill(self.back, fields, back if back in remaining else (remaining[0] if remaining else ""))
+            excluded = {self.front.currentText(), self.back.currentText()}
+            self._fill_optional_field(
+                self.sentence_field,
+                fields,
+                saved.get("sentence", "") if same_model else "",
+                frozenset({"sentence", "example", "context"}),
+                excluded,
+            )
+            self._fill_optional_field(
+                self.picture_field,
+                fields,
+                saved.get("picture", "") if same_model else "",
+                frozenset({"picture", "image", "screenshot"}),
+                excluded,
+            )
+            self._fill_optional_field(
+                self.audio_field,
+                fields,
+                saved.get("audio", "") if same_model else "",
+                frozenset({"audio", "sound", "pronunciation"}),
+                excluded,
+            )
             self._set_status(
                 f"Connected to Anki profile {self._profile}." if remaining else "Select a note type with at least two fields."
             )
@@ -1442,6 +1710,39 @@ class AnkiPage(QWidget):
                 lambda: write_text_cards(Path(filename), cards),
                 lambda _: self._set_status(f"Exported {len(cards)} card(s)."),
             )
+
+    def _export_collection_package(self) -> None:
+        if not self._cards:
+            return
+        box = MessageBox(
+            "Export Anki package",
+            f"Export {len(self._cards)} card(s) to a standalone .apkg package with images and audio.",
+            self.window(),
+        )
+        scheduling = CheckBox("Include local study progress (SM-2)", box.widget)
+        box.textLayout.addWidget(scheduling)
+        if not box.exec():
+            return
+        include = scheduling.isChecked()
+        deck_label = self._selected_collection_deck() or "collection"
+        safe_name = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in deck_label).strip("_") or "collection"
+        filename, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Anki package",
+            f"{safe_name}.apkg",
+            "Anki deck packages (*.apkg)",
+        )
+        if not filename:
+            return
+        path = Path(filename).resolve()
+        if path.suffix.casefold() != ".apkg":
+            path = path.with_name(path.name + ".apkg")
+        cards = list(self._cards)
+        self._run(
+            "Writing Anki package…",
+            lambda: write_package_cards(path, cards, include_scheduling=include),
+            lambda _: self._set_status(f"Exported {len(cards)} card(s) to {path.name}."),
+        )
 
     def _import_package(self) -> None:
         filename, _ = QFileDialog.getOpenFileName(self, "Import package into Anki", "", "Anki deck packages (*.apkg)")

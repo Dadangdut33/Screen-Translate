@@ -1708,6 +1708,9 @@ class DictionaryPopup(QWidget):
                 extra_kwargs["image"] = self._context_image
             if self._context_image_path:
                 extra_kwargs["image_path"] = self._context_image_path
+            if self._current_audio_url:
+                extra_kwargs["audio_url"] = self._current_audio_url
+            extra_kwargs["audio_language"] = self._current_lang or "auto"
             if main.save_translation_for_review(
                 self,
                 word,

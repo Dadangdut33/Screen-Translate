@@ -4,20 +4,23 @@ from __future__ import annotations
 
 import base64
 import csv
+import hashlib
 import html
 import json
 import re
+import shutil
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
 from io import StringIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import IO, Any
 from uuid import uuid4
-from zipfile import BadZipFile, ZipFile
+from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
 import requests
 
@@ -37,6 +40,12 @@ _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|(?<=[。\uff01\uff1f])\s*|\r?\n+
 _WHITESPACE_RE = re.compile(r"\s+")
 _MAX_ANKI_IMAGE_WIDTH = 1280
 _MAX_ANKI_IMAGE_BYTES = 8 * 1024 * 1024
+_MAX_ANKI_AUDIO_BYTES = 5 * 1024 * 1024
+_AUDIO_EXTENSIONS = frozenset({".mp3", ".ogg", ".wav", ".m4a"})
+_DEFAULT_EASE_FACTOR = 2.5
+_MIN_EASE_FACTOR = 1.3
+_MAX_EASE_FACTOR = 3.5
+_ANKI_MODEL_ID = 1710420001
 
 
 def normalize_study_status(value: object) -> str:
@@ -47,6 +56,31 @@ def normalize_study_status(value: object) -> str:
 
 class AnkiError(RuntimeError):
     """Anki is unavailable or rejected an operation."""
+
+
+def _clamp_interval_days(value: object) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int | float | str):
+        try:
+            return max(0, int(value))
+        except ValueError:
+            return 0
+    return 0
+
+
+def _clamp_ease_factor(value: object) -> float:
+    if isinstance(value, bool):
+        return _DEFAULT_EASE_FACTOR
+    if isinstance(value, int | float | str):
+        try:
+            parsed = float(value)
+        except ValueError:
+            return _DEFAULT_EASE_FACTOR
+        if parsed != parsed:  # NaN guard
+            return _DEFAULT_EASE_FACTOR
+        return max(_MIN_EASE_FACTOR, min(_MAX_EASE_FACTOR, parsed))
+    return _DEFAULT_EASE_FACTOR
 
 
 @dataclass(frozen=True)
@@ -61,6 +95,10 @@ class Flashcard:
     study_status: str = "new"
     review_count: int = 0
     last_reviewed_at: str = ""
+    audio_path: str = ""
+    due_at: str = ""
+    interval_days: int = 0
+    ease_factor: float = _DEFAULT_EASE_FACTOR
 
     @classmethod
     def create(
@@ -75,6 +113,10 @@ class Flashcard:
         study_status: str = "new",
         review_count: int = 0,
         last_reviewed_at: str = "",
+        audio_path: str = "",
+        due_at: str = "",
+        interval_days: int = 0,
+        ease_factor: float = _DEFAULT_EASE_FACTOR,
     ) -> Flashcard:
         normalized_deck = deck.strip() or DEFAULT_DECK
         return cls(
@@ -88,6 +130,10 @@ class Flashcard:
             normalize_study_status(study_status),
             max(0, int(review_count)),
             str(last_reviewed_at or "").strip(),
+            str(audio_path or "").strip(),
+            str(due_at or "").strip(),
+            _clamp_interval_days(interval_days),
+            _clamp_ease_factor(ease_factor),
         )
 
     @classmethod
@@ -103,6 +149,10 @@ class Flashcard:
         study_status: str = "new",
         review_count: int = 0,
         last_reviewed_at: str = "",
+        audio_path: str = "",
+        due_at: str = "",
+        interval_days: int = 0,
+        ease_factor: float = _DEFAULT_EASE_FACTOR,
     ) -> Flashcard:
         return cls.create(
             front,
@@ -114,6 +164,10 @@ class Flashcard:
             study_status=study_status,
             review_count=review_count,
             last_reviewed_at=last_reviewed_at,
+            audio_path=audio_path,
+            due_at=due_at,
+            interval_days=interval_days,
+            ease_factor=ease_factor,
         )
 
 
@@ -195,6 +249,10 @@ def load_drafts(settings: SettingsManager) -> list[Flashcard]:
         raw_reviews = row.get("review_count", 0)
         review_count = max(0, int(raw_reviews)) if isinstance(raw_reviews, int | str) and str(raw_reviews).lstrip("-").isdigit() else 0
         last_reviewed_at = str(row.get("last_reviewed_at") or "").strip()
+        audio_path = str(row.get("audio_path") or "").strip()
+        due_at = str(row.get("due_at") or "").strip()
+        interval_days = _clamp_interval_days(row.get("interval_days", 0))
+        ease_factor = _clamp_ease_factor(row.get("ease_factor", _DEFAULT_EASE_FACTOR))
         drafts.append(
             Flashcard(
                 ident,
@@ -207,6 +265,10 @@ def load_drafts(settings: SettingsManager) -> list[Flashcard]:
                 study_status,
                 review_count,
                 last_reviewed_at,
+                audio_path,
+                due_at,
+                interval_days,
+                ease_factor,
             )
         )
     return drafts
@@ -238,6 +300,10 @@ def add_drafts(settings: SettingsManager, drafts: list[Flashcard]) -> int:
                     normalize_study_status(card.study_status),
                     max(0, int(card.review_count)),
                     card.last_reviewed_at,
+                    str(card.audio_path or "").strip(),
+                    str(card.due_at or "").strip(),
+                    _clamp_interval_days(card.interval_days),
+                    _clamp_ease_factor(card.ease_factor),
                 )
             )
             existing.add(pair)
@@ -338,6 +404,126 @@ def save_anki_card_image(source: Any, card_id: str) -> str:
         return ""
 
 
+def save_anki_card_audio(source: str | Path | None, card_id: str) -> str:
+    """Copy a local audio clip into ``anki_media/`` and return its path."""
+    if not source or not card_id:
+        return ""
+    try:
+        src_path = Path(str(source)).expanduser()
+    except (TypeError, ValueError, OSError):
+        return ""
+    ext = src_path.suffix.lower()
+    if ext not in _AUDIO_EXTENSIONS or not src_path.is_file():
+        return ""
+    try:
+        if src_path.stat().st_size <= 0 or src_path.stat().st_size > _MAX_ANKI_AUDIO_BYTES:
+            return ""
+    except OSError:
+        return ""
+
+    media_dir = anki_media_dir()
+    media_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        if src_path.resolve().parent == media_dir.resolve():
+            return str(src_path)
+    except OSError:
+        pass
+    safe_id = "".join(ch for ch in str(card_id) if ch.isalnum() or ch in {"-", "_"}) or uuid4().hex
+    dest = media_dir / f"{safe_id}{ext}"
+    try:
+        shutil.copy2(src_path, dest)
+        return str(dest)
+    except OSError:
+        return ""
+
+
+def _parse_iso_utc(raw: str) -> datetime | None:
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def is_card_due(card: Flashcard, *, now: datetime | None = None) -> bool:
+    """Return True if *card* should appear in the active 'To Study' queue."""
+    status = normalize_study_status(card.study_status)
+    if status in {"new", "learning"}:
+        return True
+    if not card.due_at:
+        return False
+    parsed = _parse_iso_utc(card.due_at)
+    if parsed is None:
+        return False
+    now_utc = _parse_iso_utc(now.isoformat()) if now is not None else datetime.now(UTC)
+    assert now_utc is not None
+    return parsed <= now_utc
+
+
+def schedule_sm2_review(
+    card: Flashcard,
+    rating: str,
+    *,
+    now: datetime | None = None,
+) -> Flashcard:
+    """Apply a lightweight Anki-compatible SM-2 review interval update."""
+    norm_rating = str(rating or "").strip().lower()
+    now_utc = now if now is not None else datetime.now(UTC)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=UTC)
+    else:
+        now_utc = now_utc.astimezone(UTC)
+
+    cur_ivl = _clamp_interval_days(card.interval_days)
+    cur_ease = _clamp_ease_factor(card.ease_factor)
+
+    if norm_rating == "again":
+        next_ivl = 0
+        next_ease = max(_MIN_EASE_FACTOR, round(cur_ease - 0.20, 2))
+        next_status = "learning"
+        due_dt = now_utc + timedelta(minutes=10)
+    elif norm_rating == "easy":
+        next_ivl = 4 if cur_ivl <= 0 else max(cur_ivl + 2, round(cur_ivl * cur_ease * 1.3))
+        next_ease = min(_MAX_EASE_FACTOR, round(cur_ease + 0.15, 2))
+        next_status = "known"
+        due_dt = now_utc + timedelta(days=next_ivl)
+    else:
+        if cur_ivl <= 0:
+            next_ivl = 1
+            next_status = "known" if normalize_study_status(card.study_status) in {"learning", "known"} else "learning"
+        elif cur_ivl == 1:
+            next_ivl = 6
+            next_status = "known"
+        else:
+            next_ivl = max(cur_ivl + 1, round(cur_ivl * cur_ease))
+            next_status = "known"
+        next_ease = cur_ease
+        due_dt = now_utc + timedelta(days=next_ivl)
+
+    return replace(
+        card,
+        study_status=next_status,
+        review_count=max(0, int(card.review_count)) + 1,
+        last_reviewed_at=now_utc.isoformat(timespec="seconds"),
+        due_at=due_dt.isoformat(timespec="seconds"),
+        interval_days=next_ivl,
+        ease_factor=next_ease,
+    )
+
+
+def next_interval_label(card: Flashcard, rating: str) -> str:
+    """Return a concise human-readable next interval label (e.g. ``10m``, ``1d``, ``6d``)."""
+    if str(rating or "").strip().lower() == "again":
+        return "10m"
+    updated = schedule_sm2_review(card, rating)
+    return f"{updated.interval_days}d"
+
+
 load_collection_cards = load_drafts
 save_collection_cards = save_drafts
 add_collection_cards = add_drafts
@@ -350,16 +536,20 @@ class _AnkiTextParser(HTMLParser):
         self.omit = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in {"script", "style"}:
+        if tag in {"script", "style", "rp"}:
             self.omit += 1
+        elif tag == "rt" and not self.omit:
+            self.parts.append("(")
         elif tag == "br" and not self.omit:
             self.parts.append("\n")
         elif tag in _BLOCK_TAGS:
             self._block_break()
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in {"script", "style"} and self.omit:
+        if tag in {"script", "style", "rp"} and self.omit:
             self.omit -= 1
+        elif tag == "rt" and not self.omit:
+            self.parts.append(")")
         elif tag in _BLOCK_TAGS:
             self._block_break()
 
@@ -450,11 +640,21 @@ def _note_preview(ident: int, fields: str, tags: str, names: list[str], deck: st
     front = values[prompt_index]
     if not front:
         return None
-    answer = [value for i, value in enumerate(values) if i != prompt_index and value]
+    sentence = ""
+    sentence_index: int | None = None
+    if names:
+        other_nonempty = [i for i, value in enumerate(values) if i != prompt_index and value]
+        if len(other_nonempty) > 1:
+            for i, name in enumerate(names[:len(values)]):
+                if i != prompt_index and name.casefold() in {"sentence", "example"} and values[i]:
+                    sentence_index = i
+                    sentence = values[i]
+                    break
+    answer = [value for i, value in enumerate(values) if i not in {prompt_index, sentence_index} and value]
     if _CLOZE.search(front):
         answer.insert(0, _CLOZE.sub(lambda match: match[1], front))
         front = _CLOZE.sub(lambda match: f"[{match[2] or '…'}]", front)
-    return Flashcard(str(ident), front, "\n\n".join(answer), tuple(tags.split()), deck)
+    return Flashcard(str(ident), front, "\n\n".join(answer), tuple(tags.split()), deck, sentence=sentence)
 
 
 def read_package_preview(path: Path) -> CardPreview:
@@ -584,12 +784,332 @@ def write_text_cards(path: Path, cards: list[Flashcard]) -> None:
             tmp.unlink(missing_ok=True)
 
 
+def write_package_cards(path: Path, cards: list[Flashcard], *, include_scheduling: bool = False) -> None:
+    """Write an Anki-2.1-compatible offline ``.apkg`` deck package atomically."""
+    if not cards:
+        raise AnkiError("No cards to export.")
+
+    now_utc = datetime.now(UTC)
+    crt_dt = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+    crt_sec = int(crt_dt.timestamp())
+    now_sec = int(now_utc.timestamp())
+    now_ms = int(now_utc.timestamp() * 1000)
+
+    decks_dict: dict[str, dict[str, Any]] = {
+        "1": {
+            "id": 1,
+            "name": DEFAULT_DECK,
+            "mod": now_sec,
+            "usn": 0,
+            "lrnToday": [0, 0],
+            "revToday": [0, 0],
+            "newToday": [0, 0],
+            "timeToday": [0, 0],
+            "collapsed": False,
+            "desc": "",
+            "dyn": 0,
+            "conf": 1,
+            "extendNew": 10,
+            "extendRev": 50,
+        }
+    }
+    deck_ids: dict[str, int] = {DEFAULT_DECK: 1}
+    for card in cards:
+        deck_name = _normalize_deck_name(card.deck)
+        if deck_name in deck_ids:
+            continue
+        candidate = int(hashlib.sha1(deck_name.encode("utf-8")).hexdigest()[:10], 16) + 100
+        while str(candidate) in decks_dict:
+            candidate += 1
+        deck_ids[deck_name] = candidate
+        decks_dict[str(candidate)] = {
+            "id": candidate,
+            "name": deck_name,
+            "mod": now_sec,
+            "usn": 0,
+            "lrnToday": [0, 0],
+            "revToday": [0, 0],
+            "newToday": [0, 0],
+            "timeToday": [0, 0],
+            "collapsed": False,
+            "desc": "",
+            "dyn": 0,
+            "conf": 1,
+            "extendNew": 10,
+            "extendRev": 50,
+        }
+
+    field_defs = [
+        {"name": name, "ord": idx, "sticky": False, "rtl": False, "font": "Arial", "size": 20, "media": []}
+        for idx, name in enumerate(("Front", "Back", "Sentence", "Picture", "Audio"))
+    ]
+    models_dict = {
+        str(_ANKI_MODEL_ID): {
+            "id": _ANKI_MODEL_ID,
+            "name": "Screen Translate",
+            "type": 0,
+            "mod": now_sec,
+            "usn": 0,
+            "sortf": 0,
+            "did": 1,
+            "tmpls": [
+                {
+                    "name": "Card 1",
+                    "ord": 0,
+                    "qfmt": "{{Front}}{{#Sentence}}<div class='sentence'>{{Sentence}}</div>{{/Sentence}}",
+                    "afmt": (
+                        "{{FrontSide}}<hr id=answer>{{Back}}"
+                        "{{#Picture}}<div class='picture'>{{Picture}}</div>{{/Picture}}"
+                        "{{#Audio}}<div class='audio'>{{Audio}}</div>{{/Audio}}"
+                    ),
+                    "bqfmt": "",
+                    "bafmt": "",
+                    "did": None,
+                }
+            ],
+            "flds": field_defs,
+            "css": (
+                ".card { font-family: arial; font-size: 20px; text-align: center; color: black; background-color: white; }\n"
+                ".sentence { margin-top: 12px; font-size: 16px; opacity: 0.85; }\n"
+                ".picture img { max-width: 100%; margin-top: 12px; border-radius: 6px; }\n"
+                ".audio { margin-top: 8px; }"
+            ),
+            "latexPre": (
+                "\\documentclass[12pt]{article}\n\\special{papersize=3in,5in}\n\\usepackage[utf8]{inputenc}\n"
+                "\\usepackage{amssymb,amsmath}\n\\pagestyle{empty}\n\\setlength{\\parindent}{0in}\n\\begin{document}\n"
+            ),
+            "latexPost": "\\end{document}",
+            "latexsvg": False,
+            "req": [[0, "any", [0]]],
+        }
+    }
+    conf_dict = {
+        "activeDecks": [1],
+        "curDeck": 1,
+        "newSpread": 0,
+        "collapseTime": 1200,
+        "timeLim": 0,
+        "estTimes": True,
+        "dueCounts": True,
+        "curModel": _ANKI_MODEL_ID,
+        "nextPos": len(cards) + 1,
+        "sortType": "noteFld",
+        "sortBackwards": False,
+        "addToCur": True,
+    }
+    dconf_dict = {
+        "1": {
+            "id": 1,
+            "mod": 0,
+            "name": DEFAULT_DECK,
+            "usn": 0,
+            "maxTaken": 60,
+            "autoplay": True,
+            "timer": 0,
+            "replayq": True,
+            "new": {"bury": False, "delays": [1, 10], "initialFactor": 2500, "ints": [1, 4, 7], "order": 1, "perDay": 20},
+            "rev": {"bury": False, "ease4": 1.3, "fuzz": 0.05, "ivlFct": 1, "maxIvl": 36500, "minSpace": 1, "perDay": 200},
+            "lapse": {"delays": [10], "leechAction": 0, "leechFails": 8, "minInt": 1, "mult": 0},
+        }
+    }
+
+    media_manifest: dict[str, str] = {}
+    media_blobs: list[tuple[str, bytes]] = []
+    media_index = 0
+
+    def _attach_media(src_raw: str, prefix: str, max_bytes: int) -> str:
+        nonlocal media_index
+        if not src_raw:
+            return ""
+        src_path = Path(src_raw)
+        if not src_path.is_file():
+            return ""
+        try:
+            if src_path.stat().st_size > max_bytes:
+                return ""
+            blob = src_path.read_bytes()
+        except OSError:
+            return ""
+        fname = f"st_{prefix}_{src_path.name}"
+        zip_key = str(media_index)
+        media_index += 1
+        media_manifest[zip_key] = fname
+        media_blobs.append((zip_key, blob))
+        return fname
+
+    tmp_apkg: Path | None = None
+    try:
+        with TemporaryDirectory(dir=path.parent) as tmp_dir:
+            db_path = Path(tmp_dir) / "collection.anki2"
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE col (
+                        id integer primary key,
+                        crt integer not null,
+                        mod integer not null,
+                        scm integer not null,
+                        ver integer not null,
+                        dty integer not null,
+                        usn integer not null,
+                        ls integer not null,
+                        conf text not null,
+                        models text not null,
+                        decks text not null,
+                        dconf text not null,
+                        tags text not null
+                    );
+                    CREATE TABLE notes (
+                        id integer primary key,
+                        guid text not null,
+                        mid integer not null,
+                        mod integer not null,
+                        usn integer not null,
+                        tags text not null,
+                        flds text not null,
+                        sfld integer not null,
+                        csum integer not null,
+                        flags integer not null,
+                        data text not null
+                    );
+                    CREATE TABLE cards (
+                        id integer primary key,
+                        nid integer not null,
+                        did integer not null,
+                        ord integer not null,
+                        mod integer not null,
+                        usn integer not null,
+                        type integer not null,
+                        queue integer not null,
+                        due integer not null,
+                        ivl integer not null,
+                        factor integer not null,
+                        reps integer not null,
+                        lapses integer not null,
+                        left integer not null,
+                        odue integer not null,
+                        odid integer not null,
+                        flags integer not null,
+                        data text not null
+                    );
+                    CREATE TABLE revlog (
+                        id integer primary key,
+                        cid integer not null,
+                        usn integer not null,
+                        ease integer not null,
+                        ivl integer not null,
+                        lastIvl integer not null,
+                        factor integer not null,
+                        time integer not null,
+                        type integer not null
+                    );
+                    CREATE TABLE graves (
+                        usn integer not null,
+                        oid integer not null,
+                        type integer not null
+                    );
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO col VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        1,
+                        crt_sec,
+                        now_ms,
+                        now_ms,
+                        11,
+                        0,
+                        0,
+                        0,
+                        json.dumps(conf_dict),
+                        json.dumps(models_dict),
+                        json.dumps(decks_dict),
+                        json.dumps(dconf_dict),
+                        "{}",
+                    ),
+                )
+
+                note_rows: list[tuple[Any, ...]] = []
+                card_rows: list[tuple[Any, ...]] = []
+                for idx, card in enumerate(cards):
+                    nid = now_ms + idx + 1
+                    cid = now_ms + len(cards) + idx + 100
+                    did = deck_ids.get(_normalize_deck_name(card.deck), 1)
+                    guid = hashlib.sha1(f"{card.id}:{idx}".encode()).hexdigest()[:10]
+                    pic_name = _attach_media(card.image_path, f"img_{idx}", _MAX_ANKI_IMAGE_BYTES)
+                    aud_name = _attach_media(card.audio_path, f"aud_{idx}", _MAX_ANKI_AUDIO_BYTES)
+
+                    front_html = html.escape(card.front).replace("\n", "<br>")
+                    back_html = html.escape(card.back).replace("\n", "<br>")
+                    sent_html = html.escape(card.sentence).replace("\n", "<br>") if card.sentence else ""
+                    pic_html = f'<img src="{html.escape(pic_name, quote=True)}">' if pic_name else ""
+                    aud_html = f"[sound:{aud_name}]" if aud_name else ""
+                    flds = "\x1f".join((front_html, back_html, sent_html, pic_html, aud_html))
+                    tags_str = f" {' '.join(card.tags)} " if card.tags else ""
+                    csum = int(hashlib.sha1(card.front.encode("utf-8")).hexdigest()[:8], 16)
+                    note_rows.append((nid, guid, _ANKI_MODEL_ID, now_sec, 0, tags_str, flds, card.front, csum, 0, ""))
+
+                    ctype, cqueue, cdue, civl, cfactor, creps, cleft = 0, 0, idx + 1, 0, 0, 0, 0
+                    if include_scheduling:
+                        status = normalize_study_status(card.study_status)
+                        factor_int = round(_clamp_ease_factor(card.ease_factor) * 1000)
+                        reps_int = max(0, int(card.review_count))
+                        ivl_int = _clamp_interval_days(card.interval_days)
+                        due_dt = _parse_iso_utc(card.due_at)
+                        if status == "known" and ivl_int > 0:
+                            ctype = 2
+                            cqueue = 2
+                            civl = ivl_int
+                            cfactor = factor_int
+                            creps = reps_int
+                            cdue = max(0, int(((due_dt or now_utc) - crt_dt).days))
+                        elif status == "learning":
+                            ctype = 1
+                            cqueue = 1
+                            civl = 0
+                            cfactor = factor_int
+                            creps = reps_int
+                            cdue = int((due_dt or now_utc).timestamp())
+                            cleft = 1001
+
+                    card_rows.append((cid, nid, did, 0, now_sec, 0, ctype, cqueue, cdue, civl, cfactor, creps, 0, cleft, 0, 0, 0, ""))
+
+                conn.executemany("INSERT INTO notes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", note_rows)
+                conn.executemany("INSERT INTO cards VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", card_rows)
+                conn.executescript(
+                    """
+                    CREATE INDEX ix_notes_usn ON notes (usn);
+                    CREATE INDEX ix_cards_usn ON cards (usn);
+                    CREATE INDEX ix_revlog_usn ON revlog (usn);
+                    CREATE INDEX ix_cards_nid ON cards (nid);
+                    CREATE INDEX ix_cards_sched ON cards (did, queue, due);
+                    CREATE INDEX ix_notes_csum ON notes (csum);
+                    """
+                )
+                conn.commit()
+
+            with NamedTemporaryFile(dir=path.parent, suffix=".apkg", delete=False) as holder:
+                tmp_apkg = Path(holder.name)
+            with ZipFile(tmp_apkg, "w", compression=ZIP_DEFLATED) as archive:
+                archive.write(db_path, "collection.anki2")
+                archive.writestr("media", json.dumps(media_manifest))
+                for zip_key, blob in media_blobs:
+                    archive.writestr(zip_key, blob)
+            tmp_apkg.replace(path)
+    finally:
+        if tmp_apkg is not None:
+            tmp_apkg.unlink(missing_ok=True)
+
+
 @dataclass(frozen=True)
 class AnkiDestination:
     deck: str
     model: str
     front: str
     back: str
+    sentence: str = ""
+    picture: str = ""
+    audio: str = ""
 
 
 class AnkiConnect:
@@ -645,7 +1165,13 @@ class AnkiConnect:
             }
             if card.sentence:
                 escaped_sentence = html.escape(card.sentence).replace("\n", "<br>")
-                rendered_fields[destination.back] += f"<br><br><hr><small>{escaped_sentence}</small>"
+                if destination.sentence and destination.sentence != destination.back:
+                    if destination.sentence == destination.front:
+                        rendered_fields[destination.front] += f"<br><br><small>{escaped_sentence}</small>"
+                    else:
+                        rendered_fields[destination.sentence] = escaped_sentence
+                else:
+                    rendered_fields[destination.back] += f"<br><br><hr><small>{escaped_sentence}</small>"
             note: dict[str, Any] = {
                 "deckName": destination.deck,
                 "modelName": destination.model,
@@ -661,7 +1187,22 @@ class AnkiConnect:
                         {
                             "data": encoded,
                             "filename": f"st_{card.id}_{img_path.name}",
-                            "fields": [destination.back],
+                            "fields": [destination.picture or destination.back],
+                        }
+                    ]
+            if card.audio_path:
+                aud_path = Path(card.audio_path)
+                if (
+                    aud_path.suffix.lower() in _AUDIO_EXTENSIONS
+                    and aud_path.is_file()
+                    and aud_path.stat().st_size <= _MAX_ANKI_AUDIO_BYTES
+                ):
+                    encoded_audio = base64.b64encode(aud_path.read_bytes()).decode("ascii")
+                    note["audio"] = [
+                        {
+                            "data": encoded_audio,
+                            "filename": f"st_{card.id}_{aud_path.name}",
+                            "fields": [destination.audio or destination.back],
                         }
                     ]
             notes.append(note)
@@ -697,11 +1238,37 @@ class AnkiConnect:
                 front_text, back_text = front.get("value"), back.get("value")
                 if not isinstance(front_text, str) or not isinstance(back_text, str):
                     continue
+                sentence_text = ""
+                if destination.sentence:
+                    sent_entry = fields.get(destination.sentence, {})
+                    if isinstance(sent_entry, dict) and isinstance(sent_entry.get("value"), str):
+                        sentence_text = _plain_text(sent_entry["value"])
                 a, b = _plain_text(front_text), _plain_text(back_text)
                 if a and b:
                     tags = note.get("tags")
-                    cards.append(Flashcard.draft(a, b, " ".join(tag for tag in tags if isinstance(tag, str)) if isinstance(tags, list) else ""))
+                    cards.append(
+                        Flashcard.draft(
+                            a,
+                            b,
+                            " ".join(tag for tag in tags if isinstance(tag, str)) if isinstance(tags, list) else "",
+                            sentence=sentence_text,
+                        )
+                    )
         return cards
+
+    def answer_cards(self, answers: list[tuple[int, int]]) -> list[bool]:
+        """Submit review ease ratings (1=Again..4=Easy) for Anki Desktop card IDs."""
+        if not answers:
+            return []
+        payload: list[dict[str, int]] = []
+        for card_id, ease in answers:
+            if type(card_id) is not int or card_id <= 0 or type(ease) is not int or ease not in {1, 2, 3, 4}:
+                raise AnkiError("Invalid Anki card review rating.")
+            payload.append({"cardId": card_id, "ease": ease})
+        result = self.invoke("answerCards", answers=payload)
+        if not isinstance(result, list) or len(result) != len(payload) or any(type(v) is not bool for v in result):
+            raise AnkiError("AnkiConnect returned an invalid review confirmation.")
+        return [bool(v) for v in result]
 
     def preview_deck(self, deck: str) -> CardPreview:
         ids = self.invoke("findCards", query=self.deck_query(deck))

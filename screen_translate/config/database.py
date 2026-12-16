@@ -18,7 +18,7 @@ from PyQt6.QtCore import QSettings
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _BASE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -129,7 +129,11 @@ _BASE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         image_path TEXT NOT NULL DEFAULT '',
         study_status TEXT NOT NULL DEFAULT 'new',
         review_count INTEGER NOT NULL DEFAULT 0,
-        last_reviewed_at TEXT NOT NULL DEFAULT ''
+        last_reviewed_at TEXT NOT NULL DEFAULT '',
+        audio_path TEXT NOT NULL DEFAULT '',
+        due_at TEXT NOT NULL DEFAULT '',
+        interval_days INTEGER NOT NULL DEFAULT 0,
+        ease_factor REAL NOT NULL DEFAULT 2.5
     )
     """,
     """
@@ -182,8 +186,24 @@ def _migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE anki_cards ADD COLUMN {col_name} {col_def}")
 
 
+def _migrate_v2_to_v3(conn: sqlite3.Connection) -> None:
+    """Add audio attachment and SM-2 scheduling columns to v2 ``anki_cards`` tables."""
+    existing_card_cols = {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(anki_cards)").fetchall()
+    }
+    for col_name, col_def in (
+        ("audio_path", "TEXT NOT NULL DEFAULT ''"),
+        ("due_at", "TEXT NOT NULL DEFAULT ''"),
+        ("interval_days", "INTEGER NOT NULL DEFAULT 0"),
+        ("ease_factor", "REAL NOT NULL DEFAULT 2.5"),
+    ):
+        if col_name not in existing_card_cols:
+            conn.execute(f"ALTER TABLE anki_cards ADD COLUMN {col_name} {col_def}")
+
+
 SCHEMA_MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (2, _migrate_v1_to_v2),
+    (3, _migrate_v2_to_v3),
 )
 
 
@@ -985,11 +1005,37 @@ class AppDatabase:
                 self._seed_meta(conn, "anki_decks")
 
     @staticmethod
+    def _clamp_ease_factor(value: Any) -> float:
+        if isinstance(value, bool):
+            return 2.5
+        if isinstance(value, (int, float, str)):
+            try:
+                parsed = float(value)
+            except ValueError:
+                return 2.5
+            if parsed != parsed:
+                return 2.5
+            return max(1.3, min(3.5, parsed))
+        return 2.5
+
+    @staticmethod
+    def _clamp_interval_days(value: Any) -> int:
+        if isinstance(value, bool):
+            return 0
+        if isinstance(value, (int, float, str)):
+            try:
+                return max(0, int(value))
+            except ValueError:
+                return 0
+        return 0
+
+    @staticmethod
     def _load_anki_cards(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         rows = conn.execute(
             """
             SELECT id, deck_name, front, back, tags_json,
-                   sentence, image_path, study_status, review_count, last_reviewed_at
+                   sentence, image_path, study_status, review_count, last_reviewed_at,
+                   audio_path, due_at, interval_days, ease_factor
             FROM anki_cards
             ORDER BY position ASC
             """
@@ -1011,6 +1057,10 @@ class AppDatabase:
                     "study_status": study_status,
                     "review_count": max(0, int(r["review_count"] or 0)),
                     "last_reviewed_at": str(r["last_reviewed_at"] or ""),
+                    "audio_path": str(r["audio_path"] or ""),
+                    "due_at": str(r["due_at"] or ""),
+                    "interval_days": AppDatabase._clamp_interval_days(r["interval_days"]),
+                    "ease_factor": AppDatabase._clamp_ease_factor(r["ease_factor"]),
                 }
             )
         return result
@@ -1053,6 +1103,10 @@ class AppDatabase:
                     study_status = status_raw if status_raw in {"new", "learning", "known"} else "new"
                     review_count = max(0, int(row.get("review_count") or 0))
                     last_reviewed_at = str(row.get("last_reviewed_at") or "").strip()
+                    audio_path = str(row.get("audio_path") or "").strip()
+                    due_at = str(row.get("due_at") or "").strip()
+                    interval_days = self._clamp_interval_days(row.get("interval_days", 0))
+                    ease_factor = self._clamp_ease_factor(row.get("ease_factor", 2.5))
                     card_rows.append(
                         (
                             cid,
@@ -1066,6 +1120,10 @@ class AppDatabase:
                             study_status,
                             review_count,
                             last_reviewed_at,
+                            audio_path,
+                            due_at,
+                            interval_days,
+                            ease_factor,
                         )
                     )
                     pos += 1
@@ -1079,9 +1137,10 @@ class AppDatabase:
                         """
                         INSERT INTO anki_cards (
                             id, position, deck_name, front, back, tags_json,
-                            sentence, image_path, study_status, review_count, last_reviewed_at
+                            sentence, image_path, study_status, review_count, last_reviewed_at,
+                            audio_path, due_at, interval_days, ease_factor
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         card_rows,
                     )

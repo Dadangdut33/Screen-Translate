@@ -459,3 +459,69 @@ def test_capture_gallery_picker_and_auto_attached_app_captures(app, monkeypatch,
         mw.close()
         mw.deleteLater()
         app.processEvents()
+
+
+def test_sm2_scheduling_due_queue_and_card_audio(app, monkeypatch, tmp_path) -> None:
+    import hashlib
+    from datetime import UTC, datetime, timedelta
+
+    from screen_translate.core.anki import (
+        is_card_due,
+        next_interval_label,
+        save_anki_card_audio,
+        schedule_sm2_review,
+    )
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    now = datetime(2026, 12, 16, 12, 0, 0, tzinfo=UTC)
+
+    # SM-2 progression and legacy due-date handling
+    card = Flashcard.create("剣", "sword")
+    assert is_card_due(card, now=now) is True
+    assert next_interval_label(card, "good") == "1d"
+    assert next_interval_label(card, "easy") == "4d"
+
+    step1 = schedule_sm2_review(card, "good", now=now)
+    assert (step1.study_status, step1.interval_days, step1.review_count) == ("learning", 1, 1)
+    assert is_card_due(step1, now=now) is True
+
+    step2 = schedule_sm2_review(step1, "good", now=now + timedelta(days=1))
+    assert (step2.study_status, step2.interval_days, step2.review_count) == ("known", 6, 2)
+    assert is_card_due(step2, now=now + timedelta(days=2)) is False
+    assert is_card_due(step2, now=now + timedelta(days=7)) is True
+
+    step_again = schedule_sm2_review(step2, "again", now=now + timedelta(days=7))
+    assert step_again.study_status == "learning"
+    assert step_again.interval_days == 0
+    assert step_again.ease_factor < step2.ease_factor
+
+    legacy_known = Flashcard.create("山", "mountain", study_status="known")
+    assert is_card_due(legacy_known, now=now) is False
+
+    # Audio cache hit auto-attaches in _CardEditor & persists via save_anki_card_audio
+    cache_dir = tmp_path / "pron_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(pronunciation, "pronunciation_cache_dir", lambda: cache_dir)
+    audio_url = "https://example.com/sword.mp3"
+    digest = hashlib.sha256(f"url:{audio_url}".encode()).hexdigest()[:24]
+    cached_mp3 = cache_dir / f"{digest}.mp3"
+    cached_mp3.write_bytes(b"ID3-cached-sword")
+
+    assert pronunciation.find_cached_pronunciation_audio("sword", "en", audio_url=audio_url) == cached_mp3
+
+    host_page = AnkiPage(SettingsManager())
+    editor = _CardEditor(
+        Flashcard.create("sword", "a bladed weapon"),
+        host_page,
+        audio_url=audio_url,
+        audio_language="en",
+    )
+    try:
+        assert editor.include_audio.isChecked() is True
+        assert editor.resolved_audio_source() == str(cached_mp3)
+        saved_aud = save_anki_card_audio(editor.resolved_audio_source(), "c_audio")
+        assert Path(saved_aud).is_file()
+        assert Path(saved_aud).read_bytes() == b"ID3-cached-sword"
+    finally:
+        editor.close()
+        host_page.close()

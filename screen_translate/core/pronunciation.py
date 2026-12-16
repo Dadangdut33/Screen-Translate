@@ -120,6 +120,43 @@ def fetch_wiktionary_audio_url(
     return ""
 
 
+def _cached_audio_path(cache_dir: Path, cache_key: str) -> Path | None:
+    if not cache_dir.is_dir():
+        return None
+    digest = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:24]
+    for ext in (".mp3", ".ogg", ".wav"):
+        cached = cache_dir / f"{digest}{ext}"
+        if cached.is_file() and cached.stat().st_size > 0:
+            return cached
+    return None
+
+
+def find_cached_pronunciation_audio(
+    text: str,
+    language: str = "auto",
+    *,
+    audio_url: str = "",
+) -> Path | None:
+    """Return an already-cached audio file path for *text* without network or directory creation."""
+    cleaned = " ".join(str(text or "").split()).strip()
+    cache_dir = pronunciation_cache_dir()
+    if not cache_dir.is_dir():
+        return None
+
+    direct_url = str(audio_url or "").strip()
+    if direct_url.startswith("//"):
+        direct_url = f"https:{direct_url}"
+    if direct_url.startswith(("https://", "http://")):
+        if hit := _cached_audio_path(cache_dir, f"url:{direct_url}"):
+            return hit
+
+    if not cleaned:
+        return None
+    tts_lang = resolve_tts_language(cleaned, language)
+    snippet = cleaned[:_TTS_TEXT_LIMIT]
+    return _cached_audio_path(cache_dir, f"tts:{tts_lang}:{snippet}")
+
+
 def _download_audio_file(
     url: str,
     cache_key: str,
@@ -128,12 +165,10 @@ def _download_audio_file(
     timeout: float = 6.0,
 ) -> Path | None:
     cache_dir = pronunciation_cache_dir()
+    if hit := _cached_audio_path(cache_dir, cache_key):
+        return hit
     cache_dir.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:24]
-    for ext in (".mp3", ".ogg", ".wav"):
-        cached = cache_dir / f"{digest}{ext}"
-        if cached.is_file() and cached.stat().st_size > 0:
-            return cached
 
     try:
         resp = requests.get(

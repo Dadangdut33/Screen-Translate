@@ -117,18 +117,26 @@ class PronunciationPlayer(QObject):
         *,
         language: str = "auto",
         audio_url: str = "",
+        audio_path: str = "",
         settings: Any = None,
     ) -> bool:
-        """Speak *text* asynchronously using Wiktionary audio, TTS, or offline OS speech."""
+        """Speak *text* asynchronously using local audio, Wiktionary audio, TTS, or OS speech."""
         cleaned = " ".join(str(text or "").split()).strip()
-        if not cleaned:
+        local_path = Path(str(audio_path or "").strip()) if audio_path else None
+        has_local = bool(local_path is not None and local_path.is_file())
+        if not cleaned and not has_local:
             return False
 
         self.stop()
         self._request_id += 1
         req_id = self._request_id
         self._is_playing = True
-        self.playback_started.emit(cleaned)
+        label = cleaned or (local_path.stem if local_path is not None else "")
+        self.playback_started.emit(label)
+
+        if has_local and local_path is not None:
+            self._on_resolved(req_id, label, str(local_path), True)
+            return True
 
         proxies = build_translation_proxies(settings) if settings is not None else None
         worker = _PronunciationWorker(

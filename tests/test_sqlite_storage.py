@@ -411,9 +411,19 @@ def test_sqlite_v1_to_v2_migration_and_wal_pragma_reads(monkeypatch, tmp_path):
         )
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(anki_cards)").fetchall()}
         jm = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
-    assert uv == db_mod.SCHEMA_VERSION == 2
-    assert meta_ver == "2"
-    assert {"sentence", "image_path", "study_status", "review_count", "last_reviewed_at"} <= cols
+    assert uv == db_mod.SCHEMA_VERSION == 3
+    assert meta_ver == "3"
+    assert {
+        "sentence",
+        "image_path",
+        "study_status",
+        "review_count",
+        "last_reviewed_at",
+        "audio_path",
+        "due_at",
+        "interval_days",
+        "ease_factor",
+    } <= cols
     assert jm == "wal"
 
     # Repeated single-connection get_setting() reads preserve WAL mode and return migrated rows.

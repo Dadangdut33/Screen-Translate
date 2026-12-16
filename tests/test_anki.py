@@ -544,3 +544,167 @@ def test_primary_buttons_have_high_contrast_icon_and_text_in_both_themes(app, se
         win.deleteLater()
         app.processEvents()
         setTheme(old_theme, save=False, lazy=False)
+
+
+def test_write_package_cards_exports_valid_apkg_with_media_and_scheduling(tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    from PIL import Image
+
+    img_path = tmp_path / "shot.png"
+    Image.new("RGB", (40, 24), color=(12, 34, 56)).save(img_path, format="PNG")
+    aud_path = tmp_path / "voice.mp3"
+    aud_path.write_bytes(b"ID3-fake-mp3")
+
+    due_iso = (datetime.now(UTC) + timedelta(days=6)).isoformat(timespec="seconds")
+    cards = [
+        Flashcard.create(
+            "漢字",
+            "kanji character",
+            "vocab jlpt",
+            deck="Japanese::Core",
+            sentence="漢字を読む。",
+            image_path=str(img_path),
+            audio_path=str(aud_path),
+            study_status="known",
+            review_count=3,
+            interval_days=6,
+            ease_factor=2.6,
+            due_at=due_iso,
+        ),
+        Flashcard.create("water", "air", deck=DEFAULT_DECK),
+    ]
+    out_path = tmp_path / "exported.apkg"
+    anki.write_package_cards(out_path, cards, include_scheduling=True)
+
+    assert out_path.is_file()
+    with ZipFile(out_path) as archive:
+        names = set(archive.namelist())
+        assert {"collection.anki2", "media", "0", "1"} <= names
+        manifest = json.loads(archive.read("media").decode("utf-8"))
+        assert len(manifest) == 2
+        assert any(v.endswith("shot.png") for v in manifest.values())
+        assert any(v.endswith("voice.mp3") for v in manifest.values())
+        db_bytes = archive.read("collection.anki2")
+
+    db_file = tmp_path / "check.sqlite"
+    db_file.write_bytes(db_bytes)
+    with closing(sqlite3.connect(db_file)) as conn:
+        card_rows = conn.execute("SELECT type, queue, ivl, factor, reps FROM cards ORDER BY id").fetchall()
+        assert card_rows[0] == (2, 2, 6, 2600, 3)
+        assert card_rows[1][:3] == (0, 0, 0)
+
+    preview = anki.read_package_preview(out_path)
+    assert len(preview.cards) == 2
+    assert set(preview.decks) == {"Japanese::Core", DEFAULT_DECK}
+    first = next(c for c in preview.cards if c.front == "漢字")
+    assert first.back == "kanji character"
+    assert first.sentence == "漢字を読む。"
+    assert first.deck == "Japanese::Core"
+
+
+def test_custom_field_mapping_furigana_and_audio_in_ankiconnect(tmp_path, monkeypatch):
+    import base64
+
+    assert anki._plain_text("<ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby>") == "漢字(かんじ)"
+
+    img_path = tmp_path / "img.png"
+    img_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+    aud_path = tmp_path / "clip.mp3"
+    aud_path.write_bytes(b"ID3-clip")
+
+    sent_notes: list[dict] = []
+    client = AnkiConnect()
+
+    def invoke(action, **params):
+        if action == "canAddNotes":
+            return [True] * len(params["notes"])
+        if action == "addNotes":
+            sent_notes.extend(params["notes"])
+            return [701]
+        if action == "findNotes":
+            return [701]
+        if action == "notesInfo":
+            return [
+                {
+                    "modelName": "Mining",
+                    "fields": {
+                        "Word": {"value": "<ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby>"},
+                        "Meaning": {"value": "kanji"},
+                        "Sentence": {"value": "漢字を書く"},
+                    },
+                    "tags": ["jlpt"],
+                }
+            ]
+        return None
+
+    monkeypatch.setattr(client, "invoke", invoke)
+    dest = AnkiDestination(
+        "Japanese",
+        "Mining",
+        "Word",
+        "Meaning",
+        sentence="Sentence",
+        picture="Image",
+        audio="Audio",
+    )
+    card = Flashcard.create(
+        "漢字",
+        "kanji",
+        sentence="漢字を書く",
+        image_path=str(img_path),
+        audio_path=str(aud_path),
+    )
+    added = client.add_cards(dest, [card])
+    assert added == {card.id}
+    note = sent_notes[0]
+    assert note["fields"] == {"Word": "漢字", "Meaning": "kanji", "Sentence": "漢字を書く"}
+    assert note["picture"][0]["fields"] == ["Image"]
+    assert note["audio"][0]["fields"] == ["Audio"]
+    assert base64.b64decode(note["audio"][0]["data"]) == b"ID3-clip"
+
+    read_back, = client.read_deck(dest)
+    assert (read_back.front, read_back.back, read_back.sentence) == ("漢字(かんじ)", "kanji", "漢字を書く")
+
+
+def test_ankiconnect_review_sync_from_viewer_and_card_window(app, settings, monkeypatch):
+    answer_calls: list[list[dict]] = []
+
+    def invoke(_client, action, **params):
+        if action == "getActiveProfile":
+            return "Personal"
+        if action == "findCards":
+            return [555]
+        if action == "cardsInfo":
+            return [{"cardId": 555, "question": "庭", "answer": "庭\ngarden"}]
+        if action == "answerCards":
+            answer_calls.append(params["answers"])
+            return [True] * len(params["answers"])
+        return None
+
+    monkeypatch.setattr(AnkiConnect, "invoke", invoke)
+    page = AnkiPage(settings)
+    try:
+        page.show()
+        page._profile = "Personal"
+        page.deck.addItem("Japanese")
+        page.deck.setCurrentIndex(0)
+        page._preview_connected_deck()
+        assert QThreadPool.globalInstance().waitForDone(2000)
+        app.processEvents()
+
+        page.viewer.flip.click()
+        page.viewer.good_button.click()
+        assert QThreadPool.globalInstance().waitForDone(2000)
+        app.processEvents()
+        assert answer_calls[-1] == [{"cardId": 555, "ease": 3}]
+
+        card_win = page.open_card_window()
+        assert isinstance(card_win, AnkiCardWindow)
+        card_win.flip.click()
+        card_win.easy_button.click()
+        assert QThreadPool.globalInstance().waitForDone(2000)
+        app.processEvents()
+        assert answer_calls[-1] == [{"cardId": 555, "ease": 4}]
+    finally:
+        page.close()
