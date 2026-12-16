@@ -24,6 +24,7 @@ from PyQt6.QtGui import (
     QMouseEvent,
     QMoveEvent,
     QPainter,
+    QPainterPath,
     QPen,
     QPixmap,
     QScreen,
@@ -665,6 +666,336 @@ def compute_lens_word_hits(
                         hits.append(LensWordHit(word=cleaned, norm_rect=nr))
                 x_cursor += tok_w
     return hits
+
+
+def draw_fluent_loading_pill(
+    painter: QPainter,
+    bounds: QRectF,
+    *,
+    stage: str,
+    angle: int,
+    font: QFont,
+    dark: bool | None = None,
+    accent_color: QColor | None = None,
+) -> None:
+    """Paint a centered frosted Fluent loading pill with an animated spinner arc."""
+    w = bounds.width()
+    h = bounds.height()
+    if w < 18.0 or h < 18.0:
+        return
+
+    is_dark = isDarkTheme() if dark is None else dark
+    accent = accent_color or QColor(themeColor())
+    pill_bg = QColor(24, 24, 28, 234) if is_dark else QColor(250, 251, 253, 240)
+    pill_border = QColor(78, 82, 92, 220) if is_dark else QColor(196, 202, 212, 225)
+    text_color = QColor(244, 244, 248) if is_dark else QColor(24, 26, 32)
+    track_color = QColor(255, 255, 255, 42) if is_dark else QColor(0, 0, 0, 28)
+
+    label = stage or "Reading text..."
+    pill_font = QFont(font)
+    pill_font.setPointSize(9)
+    pill_font.setWeight(QFont.Weight.DemiBold)
+    fm = QFontMetrics(pill_font)
+    text_w = fm.horizontalAdvance(label)
+
+    compact_only = w < max(124.0, float(text_w) + 54.0) or h < 36.0
+    spinner_sz = 14.0
+    cx = bounds.center().x()
+    cy = bounds.center().y()
+    if compact_only:
+        badge_sz = min(28.0, max(16.0, min(w, h) - 6.0))
+        pill_rect = QRectF(
+            cx - badge_sz / 2.0,
+            cy - badge_sz / 2.0,
+            badge_sz,
+            badge_sz,
+        )
+        painter.setPen(QPen(pill_border, 1.0))
+        painter.setBrush(pill_bg)
+        painter.drawEllipse(pill_rect)
+        spin_d = min(13.0, badge_sz - 8.0)
+        spin_rect = QRectF(
+            cx - spin_d / 2.0,
+            cy - spin_d / 2.0,
+            spin_d,
+            spin_d,
+        )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(track_color, 2.0))
+        painter.drawEllipse(spin_rect)
+        painter.setPen(QPen(accent, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawArc(spin_rect, -angle * 16, -240 * 16)
+        return
+
+    pill_h = 30.0
+    pill_w = min(w - 16.0, float(text_w) + 48.0)
+    pill_x = cx - pill_w / 2.0
+    pill_y = cy - pill_h / 2.0
+    pill_rect = QRectF(pill_x, pill_y, pill_w, pill_h)
+
+    painter.setPen(QPen(pill_border, 1.0))
+    painter.setBrush(pill_bg)
+    painter.drawRoundedRect(pill_rect, pill_h / 2.0, pill_h / 2.0)
+
+    spin_x = pill_x + 12.0
+    spin_y = pill_y + (pill_h - spinner_sz) / 2.0
+    spin_rect = QRectF(spin_x, spin_y, spinner_sz, spinner_sz)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.setPen(QPen(track_color, 2.0))
+    painter.drawEllipse(spin_rect)
+    painter.setPen(QPen(accent, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    painter.drawArc(spin_rect, -angle * 16, -240 * 16)
+
+    text_rect = QRectF(
+        spin_x + spinner_sz + 8.0,
+        pill_y,
+        max(10.0, pill_w - (spinner_sz + 34.0)),
+        pill_h,
+    )
+    painter.setFont(pill_font)
+    painter.setPen(text_color)
+    elided = fm.elidedText(label, Qt.TextElideMode.ElideRight, round(text_rect.width()))
+    painter.drawText(
+        text_rect,
+        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+        elided,
+    )
+
+
+def draw_subtle_loading_badge(
+    painter: QPainter,
+    bounds: QRectF,
+    *,
+    angle: int,
+    dark: bool | None = None,
+    accent_color: QColor | None = None,
+    align_corner: bool = True,
+) -> None:
+    """Paint a minimal low-profile circular spinner badge with no text or scrim."""
+    w = bounds.width()
+    h = bounds.height()
+    if w < 14.0 or h < 14.0:
+        return
+
+    is_dark = isDarkTheme() if dark is None else dark
+    accent = accent_color or QColor(themeColor())
+    badge_bg = QColor(24, 24, 28, 198) if is_dark else QColor(250, 251, 253, 212)
+    badge_border = QColor(86, 90, 102, 165) if is_dark else QColor(186, 192, 204, 185)
+    track_color = QColor(255, 255, 255, 44) if is_dark else QColor(0, 0, 0, 30)
+
+    badge_sz = min(22.0, max(14.0, min(w, h) - 6.0))
+    if align_corner and w >= badge_sz + 14.0 and h >= badge_sz + 14.0:
+        bx = bounds.left() + 7.0
+        by = bounds.top() + 7.0
+    else:
+        bx = bounds.center().x() - badge_sz / 2.0
+        by = bounds.center().y() - badge_sz / 2.0
+
+    badge_rect = QRectF(bx, by, badge_sz, badge_sz)
+    painter.setPen(QPen(badge_border, 1.0))
+    painter.setBrush(badge_bg)
+    painter.drawEllipse(badge_rect)
+
+    spin_d = max(8.0, badge_sz - 10.0)
+    spin_rect = QRectF(
+        badge_rect.center().x() - spin_d / 2.0,
+        badge_rect.center().y() - spin_d / 2.0,
+        spin_d,
+        spin_d,
+    )
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.setPen(QPen(track_color, 1.8))
+    painter.drawEllipse(spin_rect)
+    painter.setPen(QPen(accent, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    painter.drawArc(spin_rect, -angle * 16, -240 * 16)
+
+
+class LensLoadingOverlay(QWidget):
+    """Frameless floating Fluent loading indicator shown while snip OCR/translation runs."""
+
+    def __init__(
+        self,
+        *,
+        anchor_rect: QRect | None = None,
+        preview_image: Image.Image | None = None,
+        stage: str = "Reading text...",
+        compact_pill: bool = False,
+        subtle_compact: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(
+            parent,
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool,
+        )
+        self.setObjectName("LensLoadingOverlay")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+
+        self._stage = str(stage or "Reading text...")
+        self._subtle_compact = bool(subtle_compact)
+        self._compact_pill = bool(compact_pill or preview_image is None or self._subtle_compact)
+        self._preview_pixmap: QPixmap | None = (
+            pil_to_qpixmap(preview_image.convert("RGB"))
+            if (preview_image is not None and not self._compact_pill and not self._subtle_compact)
+            else None
+        )
+        self._anchor_rect = QRect(anchor_rect) if anchor_rect is not None else None
+        self._angle = 0
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._on_tick)
+
+        self._apply_geometry()
+
+    def stage(self) -> str:
+        """Return the current loading status label."""
+        return self._stage
+
+    def set_stage(self, stage: str) -> None:
+        """Update the loading status label and repaint."""
+        cleaned = str(stage or "").strip()
+        if not cleaned or cleaned == self._stage:
+            return
+        self._stage = cleaned
+        if self._subtle_compact:
+            self.setToolTip(self._stage)
+            return
+        if self._compact_pill:
+            self._apply_geometry()
+        self.update()
+
+    def _apply_geometry(self) -> None:
+        ref_point = (
+            self._anchor_rect.center()
+            if (self._anchor_rect is not None and not self._anchor_rect.isEmpty())
+            else QCursor.pos()
+        )
+        screen = QApplication.screenAt(ref_point) or QApplication.primaryScreen()
+        sg = screen.availableGeometry() if screen is not None else QRect(0, 0, 1920, 1080)
+
+        if self._subtle_compact:
+            size = 28
+            if self._anchor_rect is not None and not self._anchor_rect.isEmpty():
+                target_x = self._anchor_rect.x() + 6
+                target_y = self._anchor_rect.y() + 6
+            else:
+                target_x = ref_point.x() - size // 2
+                target_y = ref_point.y() - size // 2
+            x = max(sg.left(), min(sg.right() - size + 1, target_x))
+            y = max(sg.top(), min(sg.bottom() - size + 1, target_y))
+            self.setGeometry(x, y, size, size)
+            self.setToolTip(self._stage)
+            return
+
+        if (
+            not self._compact_pill
+            and self._anchor_rect is not None
+            and not self._anchor_rect.isEmpty()
+        ):
+            w = max(36, min(sg.width(), self._anchor_rect.width()))
+            h = max(28, min(sg.height(), self._anchor_rect.height()))
+            x = max(sg.left(), min(sg.right() - w + 1, self._anchor_rect.x()))
+            y = max(sg.top(), min(sg.bottom() - h + 1, self._anchor_rect.y()))
+            self.setGeometry(x, y, w, h)
+            return
+
+        pill_font = QFont(self.font())
+        pill_font.setPointSize(9)
+        pill_font.setWeight(QFont.Weight.DemiBold)
+        fm = QFontMetrics(pill_font)
+        w = max(144, fm.horizontalAdvance(self._stage) + 64)
+        h = 36
+        cx = ref_point.x() if (self._anchor_rect is not None and not self._anchor_rect.isEmpty()) else sg.center().x()
+        cy = ref_point.y() if (self._anchor_rect is not None and not self._anchor_rect.isEmpty()) else sg.center().y()
+        x = max(sg.left(), min(sg.right() - w + 1, cx - w // 2))
+        y = max(sg.top(), min(sg.bottom() - h + 1, cy - h // 2))
+        self.setGeometry(x, y, w, h)
+
+    def _on_tick(self) -> None:
+        if not self.isVisible():
+            self._timer.stop()
+            return
+        self._angle = (self._angle + 12) % 360
+        self.update()
+
+    def showEvent(self, event: object) -> None:  # type: ignore[override]
+        super().showEvent(event)  # type: ignore[arg-type]
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def hideEvent(self, event: object) -> None:  # type: ignore[override]
+        self._timer.stop()
+        super().hideEvent(event)  # type: ignore[arg-type]
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # type: ignore[override]
+        self._timer.stop()
+        super().closeEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # type: ignore[override]
+        if event.key() == Qt.Key.Key_Escape:
+            self.close()
+            return
+        super().keyPressEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.RightButton:
+            self.close()
+            return
+        super().mousePressEvent(event)
+
+    def paintEvent(self, event: object) -> None:  # type: ignore[override]
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        dark = isDarkTheme()
+        accent = QColor(themeColor())
+
+        if self._subtle_compact:
+            draw_subtle_loading_badge(
+                painter,
+                QRectF(self.rect()),
+                angle=self._angle,
+                dark=dark,
+                accent_color=accent,
+                align_corner=False,
+            )
+            painter.end()
+            return
+
+        if (
+            not self._compact_pill
+            and self._preview_pixmap is not None
+            and not self._preview_pixmap.isNull()
+        ):
+            outer = QRectF(1.0, 1.0, max(1.0, self.width() - 2.0), max(1.0, self.height() - 2.0))
+            radius = min(6.0, outer.width() / 4.0, outer.height() / 4.0)
+            painter.save()
+            clip_path = QPainterPath()
+            clip_path.addRoundedRect(outer, radius, radius)
+            painter.setClipPath(clip_path)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            painter.drawPixmap(self.rect(), self._preview_pixmap)
+            painter.fillRect(self.rect(), QColor(12, 14, 18, 128) if dark else QColor(18, 22, 28, 92))
+            painter.restore()
+
+            border_col = QColor(accent)
+            border_col.setAlpha(185)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(border_col, 1.5))
+            painter.drawRoundedRect(outer, radius, radius)
+
+        draw_fluent_loading_pill(
+            painter,
+            QRectF(self.rect()),
+            stage=self._stage,
+            angle=self._angle,
+            font=self.font(),
+            dark=dark,
+            accent_color=accent,
+        )
+        painter.end()
 
 
 class _LensImageLabel(QLabel):

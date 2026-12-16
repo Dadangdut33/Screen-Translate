@@ -411,6 +411,8 @@ DEFAULTS: dict[str, Any] = {
     "capture_window_live_show_indicator": True,
     "capture_window_exclude_from_capture": True,
     "capture_window_click_through": False,
+    "show_capture_loading_indicator": True,
+    "capture_loading_indicator_style": "standard",
     # LibreTranslate
     "libre_api_key": "",
     "libre_host": "translate.argosopentech.com",

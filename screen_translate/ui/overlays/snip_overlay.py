@@ -634,6 +634,7 @@ class SnipOverlay(QWidget):
         self._selecting = False
         self._mode = "menu"
         self._task_context: dict[str, Any] | None = None
+        self._action_bar_dirty: bool = True
 
         self.setWindowTitle(f"Snip Overlay (Screen {screen_index + 1})")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -676,13 +677,14 @@ class SnipOverlay(QWidget):
         self._active = True
         self._mode = mode
         self._task_context = dict(task_context) if task_context is not None else None
-        self.action_bar.rebuild_actions(task_context=self._task_context)
+        self._action_bar_dirty = True
         self.action_bar.hide()
 
         self.setWindowTitle(f"Snip Overlay (Screen {self.screen_index + 1})")
         self.setGeometry(screen.geometry())
         if self.windowHandle() is not None:
             self.windowHandle().setScreen(screen)
+        self.update()
         self.showFullScreen()
         self.raise_()
         self.activateWindow()
@@ -692,6 +694,10 @@ class SnipOverlay(QWidget):
         """Hide the overlay without capturing."""
         self._active = False
         self._selecting = False
+        self._start = None
+        self._current = None
+        self._screen_pixmap = None
+        self._action_bar_dirty = True
         self.action_bar.hide()
         self.hide()
 
@@ -733,6 +739,9 @@ class SnipOverlay(QWidget):
                 self._cancel_all()
                 return
             if self._should_show_action_menu():
+                if self._action_bar_dirty:
+                    self.action_bar.rebuild_actions(task_context=self._task_context)
+                    self._action_bar_dirty = False
                 self._position_action_bar(sel)
                 self.update()
                 return

@@ -34,6 +34,7 @@ from PyQt6.QtGui import (
     QMouseEvent,
     QMoveEvent,
     QPainter,
+    QPainterPath,
     QPen,
     QPixmap,
     QRegion,
@@ -265,6 +266,19 @@ class CaptureWindow(QWidget):
         self._hover_leave_timer.timeout.connect(self._on_hover_leave_timeout)
         self._engines_dirty = False
         self._lang_request_id = 0
+        self._last_engine_lang_sig: tuple[object, ...] | None = None
+        self._controls_bar_theme_dark: bool | None = None
+        self._controls_bar_size_dirty: bool = True
+        self._last_compact_key: tuple[object, ...] | None = None
+        self._toolbar_layout_revision: int = 0
+        self._last_controls_has_lens: bool | None = None
+        self._loading_active: bool = False
+        self._loading_stage: str = ""
+        self._loading_preview_pixmap: QPixmap | None = None
+        self._loading_angle: int = 0
+        self._loading_timer = QTimer(self)
+        self._loading_timer.setInterval(33)
+        self._loading_timer.timeout.connect(self._on_loading_tick)
         self._active_preset_id: str | None = None
         self._dynamic_toolbar_widgets: list[QWidget] = []
         self._toolbar_text_clones: dict[str, QWidget] = {}
@@ -308,7 +322,7 @@ class CaptureWindow(QWidget):
         self.destroyed.connect(self._disconnect_global_signals)
         ocr_ctrl = getattr(self.controller, "ocr", None)
         if ocr_ctrl is not None and hasattr(ocr_ctrl, "changed"):
-            ocr_ctrl.changed.connect(self._refresh_engine_and_languages)
+            ocr_ctrl.changed.connect(self._on_ocr_changed)
         self.refresh_appearance()
         self.refresh_ocr_readiness()
 
@@ -635,6 +649,7 @@ class CaptureWindow(QWidget):
             render_lens_pixmap,
         )
 
+        self._stop_loading_state()
         if (
             str(self.controller.settings.get("capture_mode", "Floating Window"))
             == "Virtual Overlay"
@@ -840,6 +855,65 @@ class CaptureWindow(QWidget):
         )
         if engine and hasattr(self.controller, "set_active_ocr_backend"):
             self.controller.set_active_ocr_backend(engine)
+        self._last_engine_lang_sig = self._engine_language_signature()
+
+    def _engine_language_signature(self) -> tuple[object, ...]:
+        """Return a cheap value signature for OCR, translation engine, and language state."""
+        s = self.controller.settings
+        ocr_name = (
+            self.controller.active_ocr_backend_name()
+            if hasattr(self.controller, "active_ocr_backend_name")
+            else str(s.get("ocr_backend", "Tesseract"))
+        )
+        return (
+            str(ocr_name),
+            str(self.controller.active_backend_name()),
+            str(s.get("last_translation_engine", "translators-google")),
+            bool(s.get("show_language_flags", True)),
+            bool(s.get("show_source_language_codes", True)),
+            str(s.get("sourceLang", "auto")),
+            str(s.get("targetLang", "en")),
+        )
+
+    @pyqtSlot()
+    def _on_ocr_changed(self) -> None:
+        if not self.isVisible():
+            self._engines_dirty = True
+            return
+        self._engines_dirty = False
+        self._refresh_engine_and_languages()
+
+    def _sync_engine_and_languages_if_needed(self) -> None:
+        """Sync engine/language combos only when underlying controller state has changed."""
+        if self._engines_dirty:
+            self._engines_dirty = False
+            self._refresh_engine_and_languages()
+            return
+        sig = self._engine_language_signature()
+        prev = self._last_engine_lang_sig
+        if sig == prev:
+            return
+        if prev is not None and sig[:5] == prev[:5]:
+            # Only sourceLang/targetLang changed: update combo selection in-place without rebuilding items.
+            src_code = str(sig[5])
+            tgt_code = str(sig[6])
+            self._syncing_combos = True
+            try:
+                src_idx = self._find_lang_index(self.cb_source, src_code)
+                if src_idx >= 0:
+                    self.cb_source.setCurrentIndex(src_idx)
+                tgt_idx = self._find_lang_index(self.cb_target, tgt_code)
+                if tgt_idx >= 0:
+                    self.cb_target.setCurrentIndex(tgt_idx)
+                engine_name = str(
+                    self.cb_engine.currentData() or self.controller.active_backend_name()
+                )
+                self._update_source_language_tooltip(engine_name)
+            finally:
+                self._syncing_combos = False
+            self._last_engine_lang_sig = sig
+            return
+        self._refresh_engine_and_languages()
 
     def _refresh_engine_and_languages(self) -> None:
         """Populate the Capture Window's OCR, translation engine, and language combos from controller state."""
@@ -887,6 +961,8 @@ class CaptureWindow(QWidget):
 
             self._populate_languages_for_current_engine()
             self._apply_translation_mode_state(no_translation)
+            self._last_engine_lang_sig = self._engine_language_signature()
+            self._engines_dirty = False
         finally:
             self._syncing_combos = False
 
@@ -939,6 +1015,7 @@ class CaptureWindow(QWidget):
                 ).strip()
                 self.controller.set_active_backend(selected or "translators-google")
         self._apply_translation_mode_state(bool(checked))
+        self._last_engine_lang_sig = self._engine_language_signature()
         self._sync_main_window_state()
 
     def _format_language_label(
@@ -1148,6 +1225,7 @@ class CaptureWindow(QWidget):
                 self.cb_engine.currentData() or self.controller.active_backend_name()
             )
             self._update_source_language_tooltip(engine_name)
+            self._last_engine_lang_sig = self._engine_language_signature()
             self._sync_main_window_state()
 
     def _on_target_lang_changed(self, _index: int) -> None:
@@ -1156,6 +1234,7 @@ class CaptureWindow(QWidget):
         code = str(self.cb_target.currentData() or "").strip()
         if code:
             self.controller.settings.set("targetLang", code)
+            self._last_engine_lang_sig = self._engine_language_signature()
             self._sync_main_window_state()
 
     def _on_engine_changed(self, _index: int) -> None:
@@ -1171,6 +1250,7 @@ class CaptureWindow(QWidget):
             self._populate_languages_for_current_engine()
         finally:
             self._syncing_combos = False
+        self._last_engine_lang_sig = self._engine_language_signature()
         self._sync_main_window_state()
 
     def _swap_languages(self) -> None:
@@ -1195,12 +1275,14 @@ class CaptureWindow(QWidget):
                     )
         finally:
             self._syncing_combos = False
+        self._last_engine_lang_sig = self._engine_language_signature()
         self._sync_main_window_state()
 
     def clear_lens_result(self) -> None:
         """Clear the embedded Lens overlay and return to transparent capture mode."""
         self._lens_auto_clear_timer.stop()
         self._cancel_lens_hold()
+        self._stop_loading_state()
         self._lens_translated_pixmap = None
         self._lens_original_pixmap = None
         self._lens_source_image = None
@@ -1871,7 +1953,11 @@ class CaptureWindow(QWidget):
                 row_layout.addStretch(1)
             self._controls_outer.addLayout(row_layout)
 
+        self._toolbar_layout_revision += 1
+        self._last_compact_key = None
+        self._controls_bar_size_dirty = True
         self._refresh_button_icons()
+        self._apply_controls_bar_stylesheet(force=True)
         self._sync_mode_ui()
         self._update_controls_visibility()
 
@@ -2009,12 +2095,24 @@ class CaptureWindow(QWidget):
             )
 
     def _on_theme_changed(self) -> None:
+        self._last_compact_key = None
         self._refresh_button_icons()
+        self._apply_controls_bar_stylesheet(force=True)
         self._update_controls_visibility()
 
-    def _update_compact_buttons(self) -> None:
+    def _update_compact_buttons(self, *, force: bool = False) -> None:
         """Swap between full text+icon buttons and centered icon ToolButtons based on width."""
         compact = self.width() < 520
+        compact_key = (
+            compact,
+            self.has_lens_result(),
+            self._lens_showing_translated,
+            self._toolbar_layout_revision,
+        )
+        if not force and self._last_compact_key == compact_key:
+            return
+        self._last_compact_key = compact_key
+        self._controls_bar_size_dirty = True
         vis = self._visible_toolbar_builtins
         clones = self._toolbar_text_clones
 
@@ -2104,15 +2202,53 @@ class CaptureWindow(QWidget):
                 cb.setMinimumWidth(90)
                 cb.setMaximumWidth(168)
 
-    def _position_controls_bar(self) -> None:
+    def _apply_controls_bar_stylesheet(self, *, force: bool = False) -> None:
+        """Apply controls-bar QSS only when theme changes or layout reloads."""
+        dark = isDarkTheme()
+        if not force and self._controls_bar_theme_dark == dark:
+            return
+        self._controls_bar_theme_dark = dark
+        if dark:
+            bar_bg = "rgba(20, 20, 22, 244)"
+            bar_border = "rgba(72, 74, 82, 220)"
+            sep_color = "rgba(62, 64, 72, 180)"
+            switch_bg = "rgba(255, 255, 255, 10)"
+        else:
+            bar_bg = "rgba(251, 251, 252, 246)"
+            bar_border = "rgba(204, 208, 216, 220)"
+            sep_color = "rgba(218, 222, 228, 200)"
+            switch_bg = "rgba(0, 0, 0, 10)"
+        self._controls_bar.setStyleSheet(f"""
+            QFrame#CaptureControlsBar {{
+                background-color: {bar_bg};
+                border: 1px solid {bar_border};
+                border-radius: 9px;
+            }}
+            QFrame#CaptureModeSwitch {{
+                background-color: {switch_bg};
+                border: 1px solid {sep_color};
+                border-radius: 7px;
+            }}
+            QFrame#CaptureHSep, QFrame#CaptureVSep {{
+                background-color: {sep_color};
+                border: none;
+            }}
+            """)
+
+    def _position_controls_bar(self, *, recompute_size: bool = True) -> None:
         """Position the external floating controls bar above (or below) CaptureWindow."""
         if self._is_wayland:
             return
-        self._controls_bar.adjustSize()
-        hint_w = self._controls_bar.sizeHint().width()
-        bar_w = max(hint_w, min(self.width(), 520)) if self._toolbar_has_flex else hint_w
-        bar_h = self._controls_bar.sizeHint().height()
-        self._controls_bar.resize(bar_w, bar_h)
+        if recompute_size or self._controls_bar_size_dirty or self._controls_bar.width() <= 0:
+            self._controls_bar.adjustSize()
+            hint_w = self._controls_bar.sizeHint().width()
+            bar_w = max(hint_w, min(self.width(), 520)) if self._toolbar_has_flex else hint_w
+            bar_h = self._controls_bar.sizeHint().height()
+            self._controls_bar.resize(bar_w, bar_h)
+            self._controls_bar_size_dirty = False
+        else:
+            bar_w = self._controls_bar.width()
+            bar_h = self._controls_bar.height()
 
         gap = 4
         screen = (
@@ -2151,6 +2287,9 @@ class CaptureWindow(QWidget):
                     Qt.CursorShape.ForbiddenCursor if locked else Qt.CursorShape.OpenHandCursor
                 )
         has_lens = self.has_lens_result()
+        if has_lens != self._last_controls_has_lens:
+            self._last_controls_has_lens = has_lens
+            self._controls_bar_size_dirty = True
         vis = self._visible_toolbar_builtins
         clones = self._toolbar_text_clones
         if "lens_toggle" in clones:
@@ -2164,39 +2303,16 @@ class CaptureWindow(QWidget):
         else:
             self._btn_lens_clear.setVisible(has_lens and "lens_clear" in vis)
         self._update_compact_buttons()
-        if isDarkTheme():
-            bar_bg = "rgba(20, 20, 22, 244)"
-            bar_border = "rgba(72, 74, 82, 220)"
-            sep_color = "rgba(62, 64, 72, 180)"
-            switch_bg = "rgba(255, 255, 255, 10)"
-        else:
-            bar_bg = "rgba(251, 251, 252, 246)"
-            bar_border = "rgba(204, 208, 216, 220)"
-            sep_color = "rgba(218, 222, 228, 200)"
-            switch_bg = "rgba(0, 0, 0, 10)"
-        self._controls_bar.setStyleSheet(f"""
-            QFrame#CaptureControlsBar {{
-                background-color: {bar_bg};
-                border: 1px solid {bar_border};
-                border-radius: 9px;
-            }}
-            QFrame#CaptureModeSwitch {{
-                background-color: {switch_bg};
-                border: 1px solid {sep_color};
-                border-radius: 7px;
-            }}
-            QFrame#CaptureHSep, QFrame#CaptureVSep {{
-                background-color: {sep_color};
-                border: none;
-            }}
-            """)
+        self._apply_controls_bar_stylesheet()
+        was_visible = self._controls_bar.isVisible()
         if show_controls:
-            self._position_controls_bar()
-            self._controls_bar.show()
-            self._controls_bar.raise_()
-            if hasattr(self.controller, "raise_detached_windows"):
-                self.controller.raise_detached_windows()
-        else:
+            self._position_controls_bar(recompute_size=self._controls_bar_size_dirty)
+            if not was_visible:
+                self._controls_bar.show()
+                self._controls_bar.raise_()
+                if hasattr(self.controller, "raise_detached_windows"):
+                    self.controller.raise_detached_windows()
+        elif was_visible:
             self._controls_bar.hide()
 
     def _sync_capture_exclusion(self) -> None:
@@ -2233,7 +2349,9 @@ class CaptureWindow(QWidget):
         super().resizeEvent(event)  # type: ignore[arg-type]
         self._update_compact_buttons()
         if hasattr(self, "_controls_bar") and self._controls_bar.isVisible():
-            self._position_controls_bar()
+            self._position_controls_bar(
+                recompute_size=self._controls_bar_size_dirty or self._toolbar_has_flex
+            )
         if getattr(self, "_live_monitoring", False) and self._drag_pos is None:
             self._live_last_probe_sig = None
             self._live_pending_sig = None
@@ -2242,7 +2360,7 @@ class CaptureWindow(QWidget):
     def moveEvent(self, event: QMoveEvent | None) -> None:  # type: ignore[override]
         super().moveEvent(event)
         if hasattr(self, "_controls_bar") and self._controls_bar.isVisible():
-            self._position_controls_bar()
+            self._position_controls_bar(recompute_size=False)
         if getattr(self, "_live_monitoring", False) and self._drag_pos is None:
             self._live_last_probe_sig = None
             self._live_pending_sig = None
@@ -2251,6 +2369,8 @@ class CaptureWindow(QWidget):
     def hideEvent(self, event: QHideEvent | None) -> None:  # type: ignore[override]
         self._cancel_lens_hold()
         self._lens_auto_clear_timer.stop()
+        if not getattr(self, "_capturing_live_hide", False):
+            self._loading_timer.stop()
         if hasattr(self, "_controls_bar"):
             self._controls_bar.hide()
         if getattr(self, "_live_monitoring", False) and not getattr(
@@ -2263,6 +2383,7 @@ class CaptureWindow(QWidget):
         self._cancel_lens_hold()
         self._lens_auto_clear_timer.stop()
         self._hover_leave_timer.stop()
+        self._stop_loading_state()
         self._disconnect_global_signals()
         if hasattr(self, "_live_timer"):
             self._live_timer.stop()
@@ -2345,7 +2466,7 @@ class CaptureWindow(QWidget):
         self._lens_auto_clear_timer.stop()
         if not self._hovered:
             self._hovered = True
-            self._refresh_engine_and_languages()
+            self._sync_engine_and_languages_if_needed()
             self._update_controls_visibility()
             self.update()
         super().enterEvent(event)  # type: ignore[arg-type]
@@ -3235,6 +3356,112 @@ class CaptureWindow(QWidget):
             if not self.rect().contains(self.mapFromGlobal(self.cursor().pos())):
                 self._hover_leave_timer.start()
 
+    def loading_indicator_enabled(self) -> bool:
+        """Return whether CaptureWindow shows a loading indicator while OCR/translation runs."""
+        return bool(self.controller.settings.get("show_capture_loading_indicator", True))
+
+    def loading_indicator_style(self) -> str:
+        """Return the configured loading indicator style ('standard' or 'compact')."""
+        raw = str(
+            self.controller.settings.get("capture_loading_indicator_style", "standard")
+        ).strip().lower()
+        return "compact" if raw == "compact" else "standard"
+
+    def is_loading(self) -> bool:
+        """Return True while CaptureWindow is displaying an active capture/OCR/translation indicator."""
+        return self._loading_active
+
+    def _stop_loading_state(self) -> None:
+        self._loading_timer.stop()
+        self._loading_active = False
+        self._loading_stage = ""
+        self._loading_preview_pixmap = None
+
+    def set_loading(
+        self,
+        active: bool,
+        stage: str = "Reading text...",
+        *,
+        preview_image: Any = None,
+    ) -> None:
+        """Show or hide the in-frame Fluent loading indicator (with optional new-capture preview)."""
+        if not active:
+            if not self._loading_active and self._loading_preview_pixmap is None:
+                return
+            self._stop_loading_state()
+            self.update()
+            return
+        self._loading_active = True
+        self._loading_stage = str(stage or "Reading text...")
+        if preview_image is not None:
+            from screen_translate.ui.windows.lens_overlay import pil_to_qpixmap
+
+            self._loading_preview_pixmap = pil_to_qpixmap(preview_image)
+        else:
+            self._loading_preview_pixmap = None
+        if not self._loading_timer.isActive():
+            self._loading_timer.start()
+        self.update()
+
+    def update_loading_stage(self, stage: str) -> None:
+        """Update the loading indicator label while an async capture task is in flight."""
+        cleaned = str(stage or "").strip()
+        if not self._loading_active or not cleaned or cleaned == self._loading_stage:
+            return
+        self._loading_stage = cleaned
+        self.update()
+
+    @pyqtSlot()
+    def _on_loading_tick(self) -> None:
+        if not self._loading_active or not self.isVisible():
+            self._loading_timer.stop()
+            return
+        self._loading_angle = (self._loading_angle + 12) % 360
+        self.update()
+
+    def _draw_loading_overlay(
+        self, painter: QPainter, outer: QRectF, radius: float
+    ) -> None:
+        """Paint optional captured-frame preview and a centered Fluent loading pill or subtle badge."""
+        from screen_translate.ui.windows.lens_overlay import (
+            draw_fluent_loading_pill,
+            draw_subtle_loading_badge,
+        )
+
+        dark = isDarkTheme()
+        if self.loading_indicator_style() == "compact":
+            draw_subtle_loading_badge(
+                painter,
+                outer,
+                angle=self._loading_angle,
+                dark=dark,
+                align_corner=True,
+            )
+            return
+
+        if (
+            self._loading_preview_pixmap is not None
+            and not self._loading_preview_pixmap.isNull()
+        ):
+            painter.save()
+            clip_path = QPainterPath()
+            clip_path.addRoundedRect(outer, radius, radius)
+            painter.setClipPath(clip_path)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            painter.drawPixmap(self.rect(), self._loading_preview_pixmap)
+            scrim = QColor(12, 14, 18, 128) if dark else QColor(18, 22, 28, 92)
+            painter.fillRect(self.rect(), scrim)
+            painter.restore()
+
+        draw_fluent_loading_pill(
+            painter,
+            QRectF(self.rect()),
+            stage=self._loading_stage or "Reading text...",
+            angle=self._loading_angle,
+            font=self.font(),
+            dark=dark,
+        )
+
     def paintEvent(self, event: object) -> None:  # type: ignore[override]
         """Draw a subtle translucent overlay focused on a crisp boundary border."""
         painter = QPainter(self)
@@ -3308,6 +3535,9 @@ class CaptureWindow(QWidget):
             painter.setBrush(fill_color)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawRoundedRect(outer, radius, radius)
+
+        if self._loading_active:
+            self._draw_loading_overlay(painter, outer, radius)
 
         border_opacity = self.border_opacity()
         if self._hovered and border_opacity > 0.0:
@@ -4128,6 +4358,26 @@ class CaptureWindow(QWidget):
                             source="capture-window",
                         )
                     if use_lens or after_action == "lens":
+                        if not live:
+                            if self.has_lens_result():
+                                self.clear_lens_result()
+                            if self.loading_indicator_enabled():
+                                ocr_ov = str(task_context.get("ocr_engine") or "") if task_context else ""
+                                eff_ocr = ocr_ov or (
+                                    self.controller.active_ocr_backend_name()
+                                    if hasattr(self.controller, "active_ocr_backend_name")
+                                    else str(self.controller.settings.get("ocr_backend", "Tesseract"))
+                                )
+                                is_vision_fn = getattr(self.controller, "is_vision_ocr_engine", None)
+                                is_vision = bool(is_vision_fn(eff_ocr)) if callable(is_vision_fn) else False
+                                if hasattr(self.controller, "set_capture_loading_source"):
+                                    self.controller.set_capture_loading_source("capture_window")
+                                use_compact = self.loading_indicator_style() == "compact"
+                                self.set_loading(
+                                    True,
+                                    "Translating..." if is_vision else "Reading text...",
+                                    preview_image=None if use_compact else pil_img,
+                                )
                         self.controller.run_lens_ocr(
                             pil_img,
                             anchor_rect=capture_rect,
@@ -4142,6 +4392,27 @@ class CaptureWindow(QWidget):
                             and task_context.get("override_after_capture")
                             else (after_action or "translate")
                         )
+                        if not live:
+                            if self.has_lens_result():
+                                self.clear_lens_result()
+                            if (
+                                action in {"translate", "ocr_only", "grab_result"}
+                                and self.loading_indicator_enabled()
+                            ):
+                                ocr_ov = str(task_context.get("ocr_engine") or "") if task_context else ""
+                                eff_ocr = ocr_ov or (
+                                    self.controller.active_ocr_backend_name()
+                                    if hasattr(self.controller, "active_ocr_backend_name")
+                                    else str(self.controller.settings.get("ocr_backend", "Tesseract"))
+                                )
+                                is_vision_fn = getattr(self.controller, "is_vision_ocr_engine", None)
+                                is_vision = bool(is_vision_fn(eff_ocr)) if callable(is_vision_fn) else False
+                                if hasattr(self.controller, "set_capture_loading_source"):
+                                    self.controller.set_capture_loading_source("capture_window")
+                                self.set_loading(
+                                    True,
+                                    "Translating..." if (is_vision and action != "ocr_only") else "Reading text...",
+                                )
                         self.controller.execute_snip_action(
                             action,
                             pil_img,

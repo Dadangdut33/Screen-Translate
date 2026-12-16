@@ -51,6 +51,12 @@ _SNIP_ACTION_ITEMS: tuple[tuple[str, str], ...] = (
 )
 
 
+_LOADING_STYLE_ITEMS: tuple[tuple[str, str], ...] = (
+    ("Standard (Pill & preview)", "standard"),
+    ("Compact (Subtle corner spinner)", "compact"),
+)
+
+
 def refresh_capture_window_ui(dialog: Any) -> None:
     """Apply capture-mode and appearance UI changes immediately to the capture window."""
     if dialog.controller.capture_window:
@@ -142,6 +148,26 @@ def _build_lens_auto_clear_spin(dialog: Any) -> SpinBox:
     spin.valueChanged.connect(debouncer.trigger)
     spin.editingFinished.connect(debouncer.flush)
     return spin
+
+
+def _build_loading_style_combo(dialog: Any) -> ComboBox:
+    combo = ComboBox()
+    combo.setObjectName("capture_loading_indicator_style")
+    for label, style_id in _LOADING_STYLE_ITEMS:
+        combo.addItem(label, userData=style_id)
+    saved = str(dialog.s.get("capture_loading_indicator_style", "standard")).strip().lower()
+    idx = combo.findData(saved if saved in {"standard", "compact"} else "standard")
+    combo.setCurrentIndex(max(0, idx))
+
+    def _on_changed(_idx: int) -> None:
+        dialog.s.set(
+            "capture_loading_indicator_style",
+            str(combo.currentData() or "standard"),
+        )
+        refresh_capture_window_ui(dialog)
+
+    combo.currentIndexChanged.connect(_on_changed)
+    return combo
 
 
 def _build_capture_toolbar_button(dialog: Any) -> PushButton:
@@ -491,6 +517,37 @@ def build_capture_page(dialog: Any) -> QWidget:
                 grp_mode,
             )
         )
+    loading_enabled = bool(dialog.s.get("show_capture_loading_indicator", True))
+    loading_style_combo = _build_loading_style_combo(dialog)
+    loading_style_card = WidgetSettingCard(
+        load_qta_icon("mdi6.progress-helper"),
+        "Loading indicator style",
+        "Choose between a centered status pill with preview or a subtle corner spinner.",
+        loading_style_combo,
+        grp_mode,
+    )
+    loading_style_card.setEnabled(loading_enabled)
+    loading_style_combo.setEnabled(loading_enabled)
+
+    def _on_loading_toggle_changed(enabled: bool) -> None:
+        flag = bool(enabled)
+        dialog.s.set("show_capture_loading_indicator", flag)
+        loading_style_card.setEnabled(flag)
+        loading_style_combo.setEnabled(flag)
+        if not flag and hasattr(dialog.controller, "clear_capture_loading"):
+            dialog.controller.clear_capture_loading()
+        refresh_capture_window_ui(dialog)
+
+    loading_toggle_card = make_switch_setting_card(
+        icon=load_qta_icon("mdi6.loading"),
+        title="Show loading indicator",
+        content="Display a loading indicator while OCR and translation run after a capture or snip.",
+        checked=loading_enabled,
+        on_changed=_on_loading_toggle_changed,
+        parent=grp_mode,
+    )
+    loading_toggle_card.setObjectName("show_capture_loading_indicator")
+
     grp_mode.addSettingCards(
         [
             make_switch_setting_card(
@@ -515,6 +572,8 @@ def build_capture_page(dialog: Any) -> QWidget:
                 _build_snip_default_action_combo(dialog),
                 grp_mode,
             ),
+            loading_toggle_card,
+            loading_style_card,
             make_switch_setting_card(
                 icon=load_qta_icon("mdi6.content-save-outline"),
                 title="Save captured images to disk",

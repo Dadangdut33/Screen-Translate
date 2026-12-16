@@ -117,7 +117,10 @@ if TYPE_CHECKING:
     from screen_translate.ui.windows.capture_window import CaptureWindow
     from screen_translate.ui.windows.dictionary_popup import DictionaryPopup
     from screen_translate.ui.windows.floating_text_window import FloatingTextWindow
-    from screen_translate.ui.windows.lens_overlay import LensOverlayWindow
+    from screen_translate.ui.windows.lens_overlay import (
+        LensLoadingOverlay,
+        LensOverlayWindow,
+    )
     from screen_translate.ui.windows.mask_window import MaskWindow
     from screen_translate.ui.windows.quick_translate_popup import QuickTranslatePopup
 
@@ -443,6 +446,8 @@ class AppController(QObject):
         self._last_unavail_notice: tuple[str, float] = ("", 0.0)
         self._active_custom_runners: list[Any] = []
         self._lens_overlays: list[LensOverlayWindow] = []
+        self._capture_loading_source: str | None = None
+        self._loading_overlay: LensLoadingOverlay | None = None
         self._snip_hidden_capture_window: bool = False
         self.snip_language_preferences: dict[str, dict[str, str]] = {}
         self._snip_hidden_lens_overlays: list[LensOverlayWindow] = []
@@ -1522,6 +1527,95 @@ class AppController(QObject):
         return self.resolve_ocr_language_for_backend(backend_name or self.active_backend_name(), selected) is not None
 
     # ------------------------------------------------------------------
+    # Capture / Snip loading state & stale overlay cleanup
+    # ------------------------------------------------------------------
+
+    def set_capture_loading_source(self, source: str | None) -> None:
+        """Record which capture flow owns the active loading indicator."""
+        self._capture_loading_source = source
+
+    def _close_existing_lens_overlays(self) -> None:
+        """Close all open standalone Lens overlays immediately."""
+        overlays = list(self._lens_overlays)
+        self._lens_overlays.clear()
+        for existing in overlays:
+            existing.close()
+
+    def _show_snip_loading_overlay(
+        self,
+        anchor_rect: QRect | None,
+        *,
+        stage: str,
+        preview_image: Any = None,
+        compact_pill: bool = False,
+    ) -> None:
+        """Display a non-blocking Fluent loading indicator for an active snip operation."""
+        if not bool(self.settings.get("show_capture_loading_indicator", True)):
+            return
+
+        from screen_translate.ui.windows.lens_overlay import LensLoadingOverlay
+
+        if self._loading_overlay is not None:
+            try:
+                self._loading_overlay.close()
+            except RuntimeError:
+                pass
+            self._loading_overlay = None
+
+        style = str(
+            self.settings.get("capture_loading_indicator_style", "standard")
+        ).strip().lower()
+        subtle_compact = style == "compact"
+        overlay = LensLoadingOverlay(
+            anchor_rect=anchor_rect,
+            preview_image=None if subtle_compact else preview_image,
+            stage=stage,
+            compact_pill=compact_pill,
+            subtle_compact=subtle_compact,
+        )
+        overlay.destroyed.connect(
+            lambda _obj=None, w=overlay: self._on_loading_overlay_destroyed(w)
+        )
+        self._loading_overlay = overlay
+        self._capture_loading_source = "snip"
+        overlay.show()
+        overlay.raise_()
+
+    def _on_loading_overlay_destroyed(self, overlay: LensLoadingOverlay) -> None:
+        if self._loading_overlay is overlay:
+            self._loading_overlay = None
+
+    def _update_capture_loading_stage(self, stage: str) -> None:
+        """Advance the active Capture Window or Snip loading indicator label."""
+        if self._loading_overlay is not None:
+            try:
+                self._loading_overlay.set_stage(stage)
+            except RuntimeError:
+                self._loading_overlay = None
+        if (
+            self._capture_loading_source == "capture_window"
+            and self.capture_window is not None
+        ):
+            self.capture_window.update_loading_stage(stage)
+
+    def clear_capture_loading(self) -> None:
+        """Dismiss any active Capture Window or Snip loading indicator."""
+        overlay = self._loading_overlay
+        self._loading_overlay = None
+        if overlay is not None:
+            try:
+                overlay.close()
+            except RuntimeError:
+                pass
+        if (
+            self.capture_window is not None
+            and hasattr(self.capture_window, "is_loading")
+            and self.capture_window.is_loading()
+        ):
+            self.capture_window.set_loading(False)
+        self._capture_loading_source = None
+
+    # ------------------------------------------------------------------
     # Async OCR
     # ------------------------------------------------------------------
 
@@ -1533,7 +1627,7 @@ class AppController(QObject):
         translate: bool = True,
         grab_result: bool = False,
         task_context: dict[str, Any] | None = None,
-    ) -> None:
+    ) -> bool:
         """Run OCR asynchronously on *pil_image*.
 
         Emits :attr:`ocr_started`, then either :attr:`ocr_completed` (text)
@@ -1541,11 +1635,14 @@ class AppController(QObject):
 
         Args:
             pil_image: Pillow Image to process.
+
+        Returns:
+            True if an asynchronous OCR/vision job was started.
         """
         ctx = task_context if task_context is not None else self._active_task_context
         ocr_override = self._task_ocr_engine(ctx)
         if not ocr_override and self.capture_unavailable_reason():
-            return  # Continuous capture must not queue stale images behind a slow model.
+            return False  # Continuous capture must not queue stale images behind a slow model.
         self._active_task_context = dict(ctx) if ctx is not None else None
         self._pending_ocr_translate = translate
         self._pending_ocr_grab_result = grab_result
@@ -1565,7 +1662,7 @@ class AppController(QObject):
             if started:
                 self.ocr_started.emit()
                 self.status_busy.emit()
-            return
+            return bool(started)
         normalized = self.normalize_backend_language_code(backend_name, selected)
         overrides = self.backend_ocr_overrides(backend_name, effective_ocr)
         if selected in overrides:
@@ -1575,6 +1672,8 @@ class AppController(QObject):
             self._pending_ocr_run_id = effective_run_id
             self.ocr_started.emit()
             self.status_busy.emit()
+            return True
+        return False
 
     def run_lens_ocr(
         self,
@@ -1589,6 +1688,7 @@ class AppController(QObject):
         ctx = task_context if task_context is not None else self._active_task_context
         ocr_override = self._task_ocr_engine(ctx)
         if not ocr_override and self.capture_unavailable_reason():
+            self.clear_capture_loading()
             return
         self._active_task_context = dict(ctx) if ctx is not None else None
         selected = self._task_source_lang(ctx)
@@ -1599,6 +1699,10 @@ class AppController(QObject):
         self._pending_lens_rect = QRect(anchor_rect) if anchor_rect is not None else None
         self._pending_lens_blocks = []
         self._pending_lens_in_capture_window = bool(in_capture_window)
+        is_live = self._is_live_context()
+
+        if not in_capture_window and not is_live:
+            self._close_existing_lens_overlays()
 
         if self.is_vision_ocr_engine(effective_ocr):
             source = self.normalize_backend_language_code(backend_name, selected)
@@ -1614,6 +1718,15 @@ class AppController(QObject):
                 self._pending_ocr_run_id = effective_run_id
                 self.ocr_started.emit()
                 self.status_busy.emit()
+                if not in_capture_window and not is_live:
+                    self._show_snip_loading_overlay(
+                        anchor_rect,
+                        stage="Translating...",
+                        preview_image=pil_image,
+                        compact_pill=False,
+                    )
+            else:
+                self.clear_capture_loading()
             return
 
         normalized = self.normalize_backend_language_code(backend_name, selected)
@@ -1624,6 +1737,15 @@ class AppController(QObject):
             self._pending_ocr_run_id = effective_run_id
             self.ocr_started.emit()
             self.status_busy.emit()
+            if not in_capture_window and not is_live:
+                self._show_snip_loading_overlay(
+                    anchor_rect,
+                    stage="Reading text...",
+                    preview_image=pil_image,
+                    compact_pill=False,
+                )
+        else:
+            self.clear_capture_loading()
 
     def _is_live_context(self) -> bool:
         """Return True when the active OCR/translation task originated from live monitoring."""
@@ -1635,6 +1757,7 @@ class AppController(QObject):
         image = self._pending_lens_image
         is_live = self._is_live_context()
         if image is None:
+            self.clear_capture_loading()
             self.status_idle.emit()
             return
         if not blocks:
@@ -1644,6 +1767,7 @@ class AppController(QObject):
             self._pending_lens_rect = None
             self._pending_ocr_run_id = ""
             self._pending_lens_in_capture_window = False
+            self.clear_capture_loading()
             if is_live:
                 self._last_live_ocr_text = ""
                 self._active_task_context = None
@@ -1690,6 +1814,7 @@ class AppController(QObject):
         request = self._build_translation_request(original_text)
         if request is None:
             self._active_task_context = None
+            self.clear_capture_loading()
             self.status_idle.emit()
             return
 
@@ -1704,6 +1829,7 @@ class AppController(QObject):
         worker.signals.finished.connect(self._on_lens_blocks_translated)
         worker.signals.error.connect(self._on_translation_error)
         self.translation_started.emit()
+        self._update_capture_loading_stage("Translating...")
         self._pool.start(worker)
 
     @pyqtSlot(object)
@@ -1713,6 +1839,7 @@ class AppController(QObject):
         image = self._pending_lens_image
         blocks = self._pending_lens_blocks
         if image is None or not blocks:
+            self.clear_capture_loading()
             self.status_idle.emit()
             return
         pairs = list(zip(blocks, [str(t) for t in translations], strict=False))
@@ -1769,6 +1896,7 @@ class AppController(QObject):
             self._last_live_ocr_text = ""
             self._active_task_context = None
             self._task_hid_main_window = False
+            self.clear_capture_loading()
             if in_capture_win and self.capture_window is not None:
                 self.capture_window.clear_lens_result()
             self.status_idle.emit()
@@ -1777,6 +1905,8 @@ class AppController(QObject):
             self._last_live_ocr_text = cleaned
         if image is not None:
             self._show_lens_overlay(image, result.blocks, "", result.full_text)
+        else:
+            self.clear_capture_loading()
         if result.full_text:
             self._last_translated_text = result.full_text
         if self._resolve_after_flag("copy_translated_text", bool(self.settings.get("auto_copy_translated", False))) and result.full_text:
@@ -1841,10 +1971,10 @@ class AppController(QObject):
                 anchor_rect=anchor_rect,
                 activate=not self._is_live_context(),
             )
+            self.clear_capture_loading()
             return
 
-        for existing in list(self._lens_overlays):
-            existing.close()
+        self._close_existing_lens_overlays()
 
         overlay = LensOverlayWindow(self, image, blocks, anchor_rect=anchor_rect)
         overlay.destroyed.connect(lambda _obj=None, w=overlay: self._remove_lens_overlay(w))
@@ -1852,6 +1982,7 @@ class AppController(QObject):
         overlay.show()
         overlay.raise_()
         overlay.activateWindow()
+        self.clear_capture_loading()
 
     def _remove_lens_overlay(self, overlay: LensOverlayWindow) -> None:
         if overlay in self._lens_overlays:
@@ -1875,6 +2006,7 @@ class AppController(QObject):
                 )
                 self._active_task_context = None
                 self._task_hid_main_window = False
+                self.clear_capture_loading()
                 self.status_idle.emit()
                 return
             self._last_live_ocr_text = cleaned
@@ -1903,6 +2035,7 @@ class AppController(QObject):
         if is_live:
             self._active_task_context = None
             self._task_hid_main_window = False
+        self.clear_capture_loading()
         self.status_idle.emit()
 
     @pyqtSlot(str)
@@ -1932,6 +2065,7 @@ class AppController(QObject):
                 self._pending_ocr_run_id = ""
                 self._active_task_context = None
                 self._task_hid_main_window = False
+                self.clear_capture_loading()
                 self.status_idle.emit()
                 return
             self._last_live_ocr_text = cleaned
@@ -1983,6 +2117,7 @@ class AppController(QObject):
             )
             self._pending_ocr_grab_result = False
             self._pending_ocr_run_id = ""
+            self.clear_capture_loading()
 
     @pyqtSlot(str)
     def _on_ocr_error(self, error: str) -> None:
@@ -1999,6 +2134,7 @@ class AppController(QObject):
         self._pending_lens_rect = None
         self._pending_lens_blocks = []
         self._pending_lens_in_capture_window = False
+        self.clear_capture_loading()
         self._report_ocr_error(error, suppress_modal=is_live)
 
     @pyqtSlot(str)
@@ -2037,6 +2173,7 @@ class AppController(QObject):
         """
         request = self._build_translation_request(text)
         if request is None:
+            self.clear_capture_loading()
             return
 
         worker = _TranslationWorker(
@@ -2048,6 +2185,7 @@ class AppController(QObject):
         worker.signals.finished.connect(self._on_translation_done)
         worker.signals.error.connect(self._on_translation_error)
         self.translation_started.emit()
+        self._update_capture_loading_stage("Translating...")
         self.status_busy.emit()
         self._pool.start(worker)
 
@@ -2177,6 +2315,7 @@ class AppController(QObject):
             self.translation_completed.emit(result)
             self._active_task_context = None
             self._task_hid_main_window = False
+        self.clear_capture_loading()
         self.status_idle.emit()
 
     @pyqtSlot(str)
@@ -2191,6 +2330,7 @@ class AppController(QObject):
         if not is_live:
             play_action_sound(self.settings, "error", task_context=self._active_task_context)
         self.translation_failed.emit(error)
+        self.clear_capture_loading()
         self.status_idle.emit()
         self._pending_history_query = ""
         self._pending_ocr_run_id = ""
@@ -3114,6 +3254,7 @@ class AppController(QObject):
         task_context: dict[str, Any] | None = None,
     ) -> bool:
         """Start snip capture, using external region tools when needed on Wayland."""
+        self.clear_capture_loading()
         if mode != "copy_image" and not (task_context and task_context.get("ocr_engine")):
             if reason := self.capture_unavailable_reason(self._task_source_lang(task_context)):
                 self.notify_capture_unavailable(reason)
@@ -3216,21 +3357,46 @@ class AppController(QObject):
                 source="task-workflow",
             )
 
+        is_capture_window_source = self._capture_loading_source == "capture_window"
         if action == "lens":
             self.run_lens_ocr(pil_image, anchor_rect=anchor_rect, run_id=run_id, task_context=ctx)
-        elif action == "grab_result":
-            self.run_ocr(pil_image, run_id=run_id, translate=True, grab_result=True, task_context=ctx)
-        elif action == "ocr_only":
-            self.run_ocr(pil_image, run_id=run_id, translate=False, task_context=ctx)
         elif action == "copy_image":
+            self.clear_capture_loading()
             self.copy_image_to_clipboard(pil_image)
             play_action_sound(self.settings, "copy", task_context=ctx)
             self._finalize_post_task_visibility(kind="copy_image", original_text="", translated_text="")
         elif action == "save_image":
+            self.clear_capture_loading()
             self.save_snip_image_dialog(pil_image)
             self._finalize_post_task_visibility(kind="save_image", original_text="", translated_text="")
         else:
-            self.run_ocr(pil_image, run_id=run_id, translate=True, task_context=ctx)
+            translate_flag = action != "ocr_only"
+            grab_flag = action == "grab_result"
+            started = self.run_ocr(
+                pil_image,
+                run_id=run_id,
+                translate=translate_flag,
+                grab_result=grab_flag,
+                task_context=ctx,
+            )
+            if not started:
+                self.clear_capture_loading()
+            elif (
+                not is_capture_window_source
+                and anchor_rect is not None
+                and not self._is_live_context()
+            ):
+                eff_ocr = self._task_ocr_engine(ctx) or self.active_ocr_backend_name()
+                stage = (
+                    "Translating..."
+                    if (self.is_vision_ocr_engine(eff_ocr) and translate_flag)
+                    else "Reading text..."
+                )
+                self._show_snip_loading_overlay(
+                    anchor_rect,
+                    stage=stage,
+                    compact_pill=True,
+                )
 
     def copy_image_to_clipboard(self, pil_image: Any) -> None:
         """Copy a Pillow image to the system clipboard."""
@@ -3490,6 +3656,7 @@ class AppController(QObject):
             close = getattr(backend, "close", None)
             if callable(close):
                 close()
+        self.clear_capture_loading()
         for overlay in list(self._lens_overlays):
             overlay.close()
         if self.quick_translate_popup is not None:
