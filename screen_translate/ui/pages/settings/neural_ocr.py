@@ -293,7 +293,7 @@ class NeuralOCRSettings(QWidget):
         runtime_form.addRow("uv:", uv_row)
         layout.addWidget(runtime_group)
 
-        models_group = QGroupBox("Step 2: Languages && Models", self)
+        models_group = QGroupBox("Step 2: Languages & Models", self)
         form = QFormLayout(models_group)
         self.models_step_hint = QLabel("", models_group)
         self.models_step_hint.setWordWrap(True)

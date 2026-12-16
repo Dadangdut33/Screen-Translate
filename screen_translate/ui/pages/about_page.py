@@ -824,7 +824,7 @@ class AboutPage(QWidget):
         self._btn_funding.setEnabled(bool(self._funding_links))
         update_row.addWidget(self._btn_funding)
 
-        self._btn_repo_activity = PushButton("Contributors && Commits", hero)
+        self._btn_repo_activity = PushButton("Contributors & Commits", hero)
         self._btn_repo_activity.setObjectName("btn_repo_activity")
         self._btn_repo_activity.setIcon(load_qta_icon("mdi6.source-commit"))
         self._btn_repo_activity.setToolTip("View GitHub contributors and recent commits")

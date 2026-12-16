@@ -51,6 +51,7 @@ from screen_translate.ipc import (
 from screen_translate.logging_setup import setup_logging
 from screen_translate.ui.controller import AppController
 from screen_translate.ui.hotkeys import HotkeyManager
+from screen_translate.ui.literal_ampersand import install_literal_ampersand_style
 from screen_translate.ui.pages import (
     AboutPage,
     HistoryPage,
@@ -99,6 +100,7 @@ def main() -> None:
     # --- QApplication must be the first Qt object created ---
     app = QApplication(sys.argv)
     app.installEventFilter(WheelFocusFilter(app))
+    install_literal_ampersand_style(app)
     app.setApplicationName("screen-translate")
     app.setApplicationDisplayName("Screen Translate")
     app.setApplicationVersion(__version__)

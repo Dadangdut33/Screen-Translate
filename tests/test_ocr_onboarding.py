@@ -419,7 +419,7 @@ def test_ocr_performance_reset_to_defaults_and_clean_titles(controller, app, mon
         assert titles == [
             "Compute Device",
             "Step 1: Runtime",
-            "Step 2: Languages && Models",
+            "Step 2: Languages & Models",
             "Setup status",
             "Performance and recognition",
         ]

@@ -229,7 +229,7 @@ def build_deepl_section(dialog: Any) -> QWidget:
     fl_routing.addRow(routing_hint)
     layout.addWidget(grp_routing)
 
-    grp_status = QGroupBox("Connection && Quota", page)
+    grp_status = QGroupBox("Connection & Quota", page)
     status_layout = QVBoxLayout(grp_status)
     status_layout.setContentsMargins(14, 18, 14, 14)
     status_layout.setSpacing(8)

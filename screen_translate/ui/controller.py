@@ -3488,7 +3488,7 @@ class AppController(QObject):
             action_id = str(item.get("action", "translate"))
             if action_id == "reselect":
                 continue
-            label = str(item.get("label", action_id)).replace("&", "&&")
+            label = str(item.get("label", action_id))
             _bg, icon_hex, _fg = resolve_snip_item_colors(
                 item,
                 is_dark=dark,

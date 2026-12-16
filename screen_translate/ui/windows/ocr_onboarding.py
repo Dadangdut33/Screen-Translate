@@ -624,7 +624,7 @@ class OCROnboardingWindow(QDialog):
         self.setup_button = PushButton("Open setup", self)
         self.setup_button.clicked.connect(self._open_setup)
 
-        self.next_capture_button = PrimaryPushButton("Next: OS && Capture →", self)
+        self.next_capture_button = PrimaryPushButton("Next: OS & Capture →", self)
         self.next_capture_button.clicked.connect(self._open_os_capture_page)
 
         self.next_keybinds_button = PrimaryPushButton("Next: Keybinds →", self)
