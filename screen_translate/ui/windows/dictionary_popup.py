@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pyperclip
 from PyQt6.QtCore import (
@@ -45,6 +45,7 @@ from qfluentwidgets import (
     themeColor,
 )
 
+from screen_translate.core.anki import extract_sentence_context
 from screen_translate.core.dictionary import (
     DictionaryEntry,
     DictionarySense,
@@ -55,6 +56,7 @@ from screen_translate.core.dictionary import (
 )
 from screen_translate.core.translation.base import TranslationBackend
 from screen_translate.core.translation.proxy import build_translation_proxies
+from screen_translate.ui.pronunciation_player import get_pronunciation_player
 from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
 from screen_translate.ui.widgets.language_flags import language_flag_icon
 
@@ -505,6 +507,7 @@ class _DictTranslateWorker(QRunnable):
                         language=entry.language,
                         part_of_speech=entry.part_of_speech,
                         phonetic=entry.phonetic,
+                        audio_url=entry.audio_url,
                         senses=new_senses,
                         synonyms=list(entry.synonyms),
                         source_name=entry.source_name,
@@ -538,6 +541,10 @@ class DictionaryPopup(QWidget):
         self._current_word = ""
         self._current_lang = "auto"
         self._current_url = ""
+        self._current_audio_url = ""
+        self._context_sentence = ""
+        self._context_image: Any = None
+        self._context_image_path = ""
         self._entries: list[DictionaryEntry] = []
         self._translated_entries: list[DictionaryEntry] | None = None
         self._showing_translated = False
@@ -545,6 +552,7 @@ class DictionaryPopup(QWidget):
         self._syncing_lookup_lang = False
         self._allow_language_change = False
         self._last_setting_target: str | None = None
+        self._is_speaking = False
 
         self.setObjectName("DictionaryPopup")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -554,6 +562,10 @@ class DictionaryPopup(QWidget):
         self._build_ui()
         self._apply_theme_styles()
         qconfig.themeChanged.connect(self._apply_theme_styles)
+        player = get_pronunciation_player()
+        player.playback_started.connect(self._on_playback_started)
+        player.playback_finished.connect(self._on_playback_finished)
+        player.playback_failed.connect(self._on_playback_finished)
         self.destroyed.connect(self._disconnect_theme)
 
     def _disconnect_theme(self) -> None:
@@ -561,6 +573,16 @@ class DictionaryPopup(QWidget):
             qconfig.themeChanged.disconnect(self._apply_theme_styles)
         except (RuntimeError, TypeError):
             pass
+        player = get_pronunciation_player()
+        for sig, slot in (
+            (player.playback_started, self._on_playback_started),
+            (player.playback_finished, self._on_playback_finished),
+            (player.playback_failed, self._on_playback_finished),
+        ):
+            try:
+                sig.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -600,8 +622,18 @@ class DictionaryPopup(QWidget):
         self.lbl_phonetic.setObjectName("DictPopupPhonetic")
         self.lbl_phonetic.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.lbl_phonetic.hide()
+        self.btn_speak = TransparentToolButton(self._header)
+        self.btn_speak.setObjectName("DictSpeakButton")
+        self.btn_speak.setFixedSize(24, 24)
+        self.btn_speak.setIconSize(QSize(15, 15))
+        self.btn_speak.setAccessibleName("Pronounce word")
+        self.btn_speak.setToolTip("Pronounce word (Alt+S)")
+        self.btn_speak.setShortcut("Alt+S")
+        self.btn_speak.clicked.connect(self._speak_word)
+        self.btn_speak.setEnabled(False)
         title_row.addWidget(self.lbl_word)
         title_row.addWidget(self.lbl_phonetic)
+        title_row.addWidget(self.btn_speak)
         title_row.addStretch(1)
 
         subtitle_row = QHBoxLayout()
@@ -740,6 +772,12 @@ class DictionaryPopup(QWidget):
                 load_primary_qta_icon("mdi6.translate")
                 if self._showing_translated
                 else load_qta_icon("mdi6.translate")
+            )
+        if hasattr(self, "btn_speak"):
+            self.btn_speak.setIcon(
+                load_primary_qta_icon("mdi6.volume-high")
+                if self._is_speaking
+                else load_qta_icon("mdi6.volume-high")
             )
         self.btn_pin.setIcon(load_qta_icon("mdi6.pin" if self._pinned else "mdi6.pin-outline"))
         self.btn_open_web.setIcon(load_qta_icon("mdi6.open-in-new"))
@@ -912,6 +950,10 @@ class DictionaryPopup(QWidget):
         anchor_pos: QPoint | None = None,
         keep_position: bool = False,
         allow_language_change: bool = False,
+        sentence: str = "",
+        image: Any = None,
+        image_path: str = "",
+        preserve_context: bool = False,
     ) -> None:
         """Show the popup near *anchor_pos* and look up *word* off the GUI thread."""
         cleaned = word.strip()
@@ -924,6 +966,12 @@ class DictionaryPopup(QWidget):
                 effective_lang = detected
         self._current_word = cleaned
         self._current_lang = effective_lang
+        self._current_audio_url = ""
+        self._is_speaking = False
+        if not preserve_context:
+            self._context_sentence = str(sentence or "").strip()
+            self._context_image = image
+            self._context_image_path = str(image_path or "").strip()
         self._allow_language_change = bool(allow_language_change)
         def_lang = "english"
         if hasattr(self.controller, "settings"):
@@ -942,6 +990,7 @@ class DictionaryPopup(QWidget):
         self.btn_translate.setChecked(False)
         self.btn_translate.setEnabled(False)
         self.btn_translate.blockSignals(False)
+        self.btn_speak.setEnabled(True)
         self._populate_lookup_languages(effective_lang)
         self.btn_lookup_lang.setVisible(self._allow_language_change)
         self._populate_translate_languages()
@@ -989,10 +1038,16 @@ class DictionaryPopup(QWidget):
         self._translate_req_id += 1
         self._current_word = ""
         self._current_lang = "auto"
+        self._current_audio_url = ""
+        self._context_sentence = ""
+        self._context_image = None
+        self._context_image_path = ""
+        self._is_speaking = False
         self._allow_language_change = False
         self._entries = []
         self._translated_entries = None
         self._showing_translated = False
+        self.btn_speak.setEnabled(False)
 
         self.lbl_word.setText("Dictionary")
         self.lbl_phonetic.hide()
@@ -1065,7 +1120,11 @@ class DictionaryPopup(QWidget):
         subtitle_suffix: str = "",
     ) -> None:
         self._clear_body()
-        self.btn_make_card.setEnabled(bool(entries))
+        self.btn_make_card.setEnabled(bool(entries or self._current_word))
+        self.btn_speak.setEnabled(bool(self._current_word))
+        self._current_audio_url = next(
+            (e.audio_url for e in entries if e.audio_url), ""
+        )
 
         if not entries:
             self.lbl_subtitle.setText("No dictionary entry found")
@@ -1220,6 +1279,7 @@ class DictionaryPopup(QWidget):
                 language=chosen,
                 keep_position=True,
                 allow_language_change=self._allow_language_change,
+                preserve_context=True,
             )
 
     def _default_translate_target(self) -> str:
@@ -1502,23 +1562,72 @@ class DictionaryPopup(QWidget):
             if cb is not None:
                 cb.setText(text)
         self.btn_copy.setIcon(load_qta_icon("mdi6.check"))
-        QTimer.singleShot(
-            1200,
-            lambda: self.btn_copy.setIcon(load_qta_icon("mdi6.content-copy")),
+        QTimer.singleShot(1200, self._reset_copy_icon)
+
+    @pyqtSlot()
+    def _reset_copy_icon(self) -> None:
+        self.btn_copy.setIcon(load_qta_icon("mdi6.content-copy"))
+
+    def _speak_word(self) -> None:
+        word = self._current_word.strip()
+        if not word:
+            return
+        settings = getattr(self.controller, "settings", None)
+        get_pronunciation_player().speak(
+            word,
+            language=self._current_lang or "auto",
+            audio_url=self._current_audio_url,
+            settings=settings,
         )
+
+    @pyqtSlot(str)
+    def _on_playback_started(self, text: str) -> None:
+        if self.isVisible() and text == self._current_word.strip():
+            self._is_speaking = True
+            self._refresh_icons()
+
+    @pyqtSlot()
+    @pyqtSlot(str)
+    def _on_playback_finished(self, *_args: object) -> None:
+        if self._is_speaking:
+            self._is_speaking = False
+            self._refresh_icons()
 
     def _make_anki_card(self) -> None:
         main = self.controller.main_window
         entries = self._translated_entries if self._showing_translated and self._translated_entries else self._entries
-        if main is not None and entries:
+        word = self._current_word.strip()
+        definition = ""
+        if entries:
             entry = entries[0]
+            word = (entry.word or word).strip()
             definition = next((sense.definition for sense in entry.senses if sense.definition.strip()), "")
-            if main.save_translation_for_review(self, entry.word or self._current_word, definition, as_card=True):
+        sentence = (
+            extract_sentence_context(self._context_sentence, word)
+            if self._context_sentence
+            else ""
+        )
+        if main is not None and word:
+            extra_kwargs: dict[str, Any] = {}
+            if sentence:
+                extra_kwargs["sentence"] = sentence
+            if self._context_image is not None:
+                extra_kwargs["image"] = self._context_image
+            if self._context_image_path:
+                extra_kwargs["image_path"] = self._context_image_path
+            if main.save_translation_for_review(
+                self,
+                word,
+                definition,
+                as_card=True,
+                **extra_kwargs,
+            ):
                 self.btn_make_card.setIcon(load_qta_icon("mdi6.check"))
-                QTimer.singleShot(
-                    1200,
-                    lambda: self.btn_make_card.setIcon(load_qta_icon("mdi6.cards-outline")),
-                )
+                QTimer.singleShot(1200, self._reset_make_card_icon)
+
+    @pyqtSlot()
+    def _reset_make_card_icon(self) -> None:
+        self.btn_make_card.setIcon(load_qta_icon("mdi6.cards-outline"))
 
     # ------------------------------------------------------------------
     # Positioning, Dragging, & Auto-Dismiss

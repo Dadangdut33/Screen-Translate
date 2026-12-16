@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+from pathlib import Path
 
 from PyQt6.QtCore import (
     QAbstractListModel,
@@ -15,7 +16,7 @@ from PyQt6.QtCore import (
     Qt,
     pyqtSignal,
 )
-from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent
+from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent, QPixmap
 from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -47,6 +48,7 @@ from qfluentwidgets import (
 )
 
 from screen_translate.core.anki import CardPreview, Flashcard
+from screen_translate.ui.pronunciation_player import get_pronunciation_player
 from screen_translate.ui.widgets.icons import load_colored_qta_icon, load_primary_qta_icon, load_qta_icon
 
 _SEARCH_ROLE = Qt.ItemDataRole.UserRole + 1
@@ -330,8 +332,15 @@ class FlashcardViewer(SimpleCardWidget):
         self.deck_badge = QLabel("", self.card_surface)
         self.deck_badge.hide()
         card_top.addWidget(self.deck_badge)
+        self.speak_button = ToolButton(load_qta_icon("mdi6.volume-high"), self.card_surface)
+        self.speak_button.setObjectName("ViewerSpeakButton")
+        self.speak_button.setAccessibleName("Pronounce card")
+        self.speak_button.setFixedSize(26, 26)
+        self.speak_button.setToolTip("Pronounce word (R)")
+        self.speak_button.clicked.connect(self._speak_current_card)
+        card_top.addWidget(self.speak_button)
         card_top.addStretch(1)
-        self.shortcut_hint = CaptionLabel("Space to flip  ·  ← → navigate", self.card_surface)
+        self.shortcut_hint = CaptionLabel("Space to flip  ·  ← → navigate  ·  R audio", self.card_surface)
         card_top.addWidget(self.shortcut_hint)
         surface_layout.addLayout(card_top)
 
@@ -363,6 +372,17 @@ class FlashcardViewer(SimpleCardWidget):
         self.front_label.installEventFilter(self)
         face_layout.addWidget(self.front_label)
 
+        self.sentence_label = QLabel("", face_host)
+        self.sentence_label.setAccessibleName("Card sentence")
+        self.sentence_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.sentence_label.setWordWrap(True)
+        self.sentence_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.sentence_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.sentence_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.sentence_label.installEventFilter(self)
+        self.sentence_label.hide()
+        face_layout.addWidget(self.sentence_label)
+
         self.answer_divider = QFrame(face_host)
         self.answer_divider.setFrameShape(QFrame.Shape.HLine)
         self.answer_divider.setFixedHeight(1)
@@ -379,6 +399,12 @@ class FlashcardViewer(SimpleCardWidget):
         self.back_label.installEventFilter(self)
         self.back_label.hide()
         face_layout.addWidget(self.back_label)
+
+        self.image_label = QLabel(face_host)
+        self.image_label.setAccessibleName("Card screenshot")
+        self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.image_label.hide()
+        face_layout.addWidget(self.image_label)
 
         face_layout.addStretch(1)
         self.card_scroll.setWidget(face_host)
@@ -496,6 +522,10 @@ class FlashcardViewer(SimpleCardWidget):
                 return
             if key == Qt.Key.Key_2 and self._answer_visible:
                 self._mark_good()
+                event.accept()
+                return
+            if key == Qt.Key.Key_R:
+                self._speak_current_card()
                 event.accept()
                 return
         super().keyPressEvent(event)
@@ -656,6 +686,14 @@ class FlashcardViewer(SimpleCardWidget):
         source = self._filter.mapToSource(self.list.currentIndex())
         return self._cards.cards[source.row()] if source.isValid() else None
 
+    def _speak_current_card(self) -> None:
+        card = self._current_card()
+        if card is None or not card.front.strip():
+            return
+        spoken = next((line.strip() for line in card.front.splitlines() if line.strip()), "")
+        if spoken:
+            get_pronunciation_player().speak(spoken, language="auto")
+
     def _save_to_collection(self) -> None:
         if (card := self._current_card()) and card.front and card.back:
             self.save_requested.emit(card)
@@ -753,6 +791,12 @@ class FlashcardViewer(SimpleCardWidget):
         muted_fg = "rgba(244, 244, 244, 0.55)" if dark else "rgba(28, 28, 28, 0.55)"
         self.front_label.setStyleSheet(f"color: {front_fg}; background: transparent;")
         self.back_label.setStyleSheet(f"color: {back_fg}; background: transparent;")
+        sentence_bg = "rgba(255, 255, 255, 0.05)" if dark else "rgba(0, 0, 0, 0.04)"
+        sentence_border = "rgba(255, 255, 255, 0.08)" if dark else "rgba(0, 0, 0, 0.08)"
+        self.sentence_label.setStyleSheet(
+            f"color: {back_fg}; background-color: {sentence_bg}; border: 1px solid {sentence_border}; "
+            "border-radius: 10px; padding: 8px 12px; font-size: 13px;"
+        )
         self.shortcut_hint.setStyleSheet(f"color: {muted_fg}; background: transparent;")
 
         self._style_tag_pills()
@@ -766,6 +810,7 @@ class FlashcardViewer(SimpleCardWidget):
         self.previous.setEnabled(current.isValid() and current.row() > 0)
         self.next.setEnabled(current.isValid() and current.row() + 1 < count)
         self.save_to_collection.setEnabled(card is not None and bool(card.front and card.back))
+        self.speak_button.setEnabled(card is not None and bool(card.front.strip()))
 
         if card is not None:
             pos_index = current.row() + 1
@@ -797,16 +842,37 @@ class FlashcardViewer(SimpleCardWidget):
             self.deck_badge.setVisible(bool(card.deck))
             self._apply_face_typography(card.front, card.back)
             self.front_label.setText(card.front)
+            self.sentence_label.setText(card.sentence)
+            self.sentence_label.setVisible(bool(card.sentence))
             self.answer_divider.setVisible(show_answer)
             self.back_label.setText(card.back)
             self.back_label.setVisible(show_answer)
+            show_img = False
+            if show_answer and card.image_path and Path(card.image_path).is_file():
+                pm = QPixmap(card.image_path)
+                if not pm.isNull():
+                    scaled = pm.scaled(
+                        340,
+                        170,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                    self.image_label.setPixmap(scaled)
+                    show_img = True
+            if not show_img:
+                self.image_label.clear()
+            self.image_label.setVisible(show_img)
             self._update_tag_pills(card.tags)
         else:
             self.deck_badge.hide()
             self.front_label.setText("No matching cards" if self.search.text() else "")
+            self.sentence_label.clear()
+            self.sentence_label.hide()
             self.answer_divider.hide()
             self.back_label.clear()
             self.back_label.hide()
+            self.image_label.clear()
+            self.image_label.hide()
             self._update_tag_pills(())
 
         self._apply_theme_styles()

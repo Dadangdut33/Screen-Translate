@@ -2654,6 +2654,9 @@ class AppController(QObject):
         language: str = "auto",
         anchor_pos: Any = None,
         allow_language_change: bool = False,
+        sentence: str = "",
+        image: Any = None,
+        image_path: str = "",
     ) -> bool:
         """Open the floating Dictionary popup for *word*."""
         cleaned = word.strip()
@@ -2665,6 +2668,9 @@ class AppController(QObject):
             language=language,
             anchor_pos=anchor_pos,
             allow_language_change=allow_language_change,
+            sentence=sentence,
+            image=image,
+            image_path=image_path,
         )
         return True
 

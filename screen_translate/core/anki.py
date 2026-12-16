@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import csv
 import html
 import json
@@ -20,10 +21,11 @@ from zipfile import BadZipFile, ZipFile
 
 import requests
 
-from screen_translate.config.settings import SettingsManager
+from screen_translate.config.settings import SettingsManager, resolve_settings_directory
 
 ANKI_ADDON_URL = "https://ankiweb.net/shared/info/2055492159"
 DEFAULT_DECK = "Default"
+STUDY_STATUSES = ("new", "learning", "known")
 _ENDPOINT = "http://127.0.0.1:8765/"
 _SEPARATORS = {"tab": "\t", "comma": ",", "semicolon": ";", "space": " ", "pipe": "|", "colon": ":"}
 _BLOCK_TAGS = frozenset({"div", "hr", "p", "li"})
@@ -31,6 +33,16 @@ _PACKAGE_COLLECTIONS = ("collection.anki21b", "collection.anki21", "collection.a
 _PACKAGE_DB_LIMIT = 256 * 1024 * 1024
 _PREVIEW_TEXT_LIMIT = 12 * 1024 * 1024
 _CLOZE = re.compile(r"\{\{c\d+::(.*?)(?:::(.*?))?\}\}", re.DOTALL)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|(?<=[。\uff01\uff1f])\s*|\r?\n+")
+_WHITESPACE_RE = re.compile(r"\s+")
+_MAX_ANKI_IMAGE_WIDTH = 1280
+_MAX_ANKI_IMAGE_BYTES = 8 * 1024 * 1024
+
+
+def normalize_study_status(value: object) -> str:
+    """Normalize a study status value to ``'new'``, ``'learning'``, or ``'known'``."""
+    raw = str(value or "").strip().lower()
+    return raw if raw in STUDY_STATUSES else "new"
 
 
 class AnkiError(RuntimeError):
@@ -44,15 +56,65 @@ class Flashcard:
     back: str
     tags: tuple[str, ...] = ()
     deck: str = DEFAULT_DECK
+    sentence: str = ""
+    image_path: str = ""
+    study_status: str = "new"
+    review_count: int = 0
+    last_reviewed_at: str = ""
 
     @classmethod
-    def create(cls, front: str, back: str, tags: str = "", deck: str = DEFAULT_DECK) -> Flashcard:
+    def create(
+        cls,
+        front: str,
+        back: str,
+        tags: str = "",
+        deck: str = DEFAULT_DECK,
+        *,
+        sentence: str = "",
+        image_path: str = "",
+        study_status: str = "new",
+        review_count: int = 0,
+        last_reviewed_at: str = "",
+    ) -> Flashcard:
         normalized_deck = deck.strip() or DEFAULT_DECK
-        return cls(uuid4().hex, front.strip(), back.strip(), tuple(dict.fromkeys(tags.split())), normalized_deck)
+        return cls(
+            uuid4().hex,
+            front.strip(),
+            back.strip(),
+            tuple(dict.fromkeys(tags.split())),
+            normalized_deck,
+            sentence.strip(),
+            image_path.strip(),
+            normalize_study_status(study_status),
+            max(0, int(review_count)),
+            str(last_reviewed_at or "").strip(),
+        )
 
     @classmethod
-    def draft(cls, front: str, back: str, tags: str = "", deck: str = DEFAULT_DECK) -> Flashcard:
-        return cls.create(front, back, tags, deck)
+    def draft(
+        cls,
+        front: str,
+        back: str,
+        tags: str = "",
+        deck: str = DEFAULT_DECK,
+        *,
+        sentence: str = "",
+        image_path: str = "",
+        study_status: str = "new",
+        review_count: int = 0,
+        last_reviewed_at: str = "",
+    ) -> Flashcard:
+        return cls.create(
+            front,
+            back,
+            tags,
+            deck,
+            sentence=sentence,
+            image_path=image_path,
+            study_status=study_status,
+            review_count=review_count,
+            last_reviewed_at=last_reviewed_at,
+        )
 
 
 @dataclass(frozen=True)
@@ -127,6 +189,12 @@ def load_drafts(settings: SettingsManager) -> list[Flashcard]:
             continue
         tags = row.get("tags")
         deck = _normalize_deck_name(row.get("deck"))
+        sentence = str(row.get("sentence") or "").strip()
+        image_path = str(row.get("image_path") or "").strip()
+        study_status = normalize_study_status(row.get("study_status", "new"))
+        raw_reviews = row.get("review_count", 0)
+        review_count = max(0, int(raw_reviews)) if isinstance(raw_reviews, int | str) and str(raw_reviews).lstrip("-").isdigit() else 0
+        last_reviewed_at = str(row.get("last_reviewed_at") or "").strip()
         drafts.append(
             Flashcard(
                 ident,
@@ -134,6 +202,11 @@ def load_drafts(settings: SettingsManager) -> list[Flashcard]:
                 back,
                 tuple(t for t in tags if isinstance(t, str)) if isinstance(tags, list) else (),
                 deck,
+                sentence,
+                image_path,
+                study_status,
+                review_count,
+                last_reviewed_at,
             )
         )
     return drafts
@@ -153,7 +226,20 @@ def add_drafts(settings: SettingsManager, drafts: list[Flashcard]) -> int:
         deck = _normalize_deck_name(card.deck)
         pair = (deck, card.front, card.back)
         if card.front and card.back and pair not in existing:
-            saved.append(Flashcard(card.id, card.front, card.back, card.tags, deck))
+            saved.append(
+                Flashcard(
+                    card.id,
+                    card.front,
+                    card.back,
+                    card.tags,
+                    deck,
+                    card.sentence,
+                    card.image_path,
+                    normalize_study_status(card.study_status),
+                    max(0, int(card.review_count)),
+                    card.last_reviewed_at,
+                )
+            )
             existing.add(pair)
             if deck not in decks:
                 decks.append(deck)
@@ -164,6 +250,92 @@ def add_drafts(settings: SettingsManager, drafts: list[Flashcard]) -> int:
         if decks_changed:
             save_local_decks(settings, decks)
     return count
+
+
+def update_collection_card(settings: SettingsManager, updated: Flashcard) -> bool:
+    """Update an existing saved card in the local collection by ID, returning True if found."""
+    cards = load_drafts(settings)
+    for i, existing in enumerate(cards):
+        if existing.id == updated.id:
+            cards[i] = updated
+            save_drafts(settings, cards)
+            return True
+    return False
+
+
+def extract_sentence_context(full_text: str, word: str, *, max_len: int = 260) -> str:
+    """Extract the most relevant sentence around *word* from captured/translated text."""
+    cleaned_full = _WHITESPACE_RE.sub(" ", str(full_text or "")).strip()
+    if not cleaned_full:
+        return ""
+
+    target = str(word or "").strip().casefold()
+    raw_lines = [line.strip() for line in str(full_text or "").splitlines() if line.strip()]
+    candidates: list[str] = []
+    for line in raw_lines:
+        parts = _SENTENCE_SPLIT_RE.split(line)
+        for part in parts:
+            s = _WHITESPACE_RE.sub(" ", part).strip()
+            if s:
+                candidates.append(s)
+
+    if target:
+        for cand in candidates:
+            if target in cand.casefold():
+                return cand if len(cand) <= max_len else f"{cand[: max_len - 3].rstrip()}..."
+        for line in raw_lines:
+            norm_line = _WHITESPACE_RE.sub(" ", line).strip()
+            if target in norm_line.casefold():
+                return norm_line if len(norm_line) <= max_len else f"{norm_line[: max_len - 3].rstrip()}..."
+
+    if candidates:
+        first = candidates[0]
+        if len(cleaned_full) <= max_len:
+            return cleaned_full
+        return first if len(first) <= max_len else f"{first[: max_len - 3].rstrip()}..."
+    return cleaned_full if len(cleaned_full) <= max_len else f"{cleaned_full[: max_len - 3].rstrip()}..."
+
+
+def anki_media_dir() -> Path:
+    """Return the persistent directory storing cropped Anki screenshot attachments."""
+    return resolve_settings_directory() / "anki_media"
+
+
+def save_anki_card_image(source: Any, card_id: str) -> str:
+    """Persist a PIL Image or existing file path under ``anki_media/`` and return its path."""
+    if source is None or not card_id:
+        return ""
+    media_dir = anki_media_dir()
+    media_dir.mkdir(parents=True, exist_ok=True)
+    safe_id = "".join(ch for ch in str(card_id) if ch.isalnum() or ch in {"-", "_"}) or uuid4().hex
+    dest = media_dir / f"{safe_id}.png"
+
+    try:
+        from PIL import Image
+
+        if isinstance(source, (str, Path)):
+            src_path = Path(str(source)).expanduser()
+            if not src_path.is_file():
+                return ""
+            try:
+                if src_path.resolve().parent == media_dir.resolve():
+                    return str(src_path)
+            except OSError:
+                pass
+            with Image.open(src_path) as opened:
+                img = opened.convert("RGB")
+        elif isinstance(source, Image.Image):
+            img = source.convert("RGB")
+        else:
+            return ""
+
+        if img.width > _MAX_ANKI_IMAGE_WIDTH:
+            new_h = max(1, round(img.height * (_MAX_ANKI_IMAGE_WIDTH / img.width)))
+            img = img.resize((_MAX_ANKI_IMAGE_WIDTH, new_h), Image.Resampling.LANCZOS)
+        img.save(dest, format="PNG", optimize=True)
+        return str(dest)
+    except Exception:
+        return ""
 
 
 load_collection_cards = load_drafts
@@ -398,7 +570,14 @@ def write_text_cards(path: Path, cards: list[Flashcard]) -> None:
             tmp = Path(writer.name)
             writer.write("#separator:Tab\n#html:false\n#columns:Front\tBack\tTags\n#tags column:3\n")
             rows = csv.writer(writer, delimiter="\t", lineterminator="\n", quoting=csv.QUOTE_ALL)
-            rows.writerows((card.front, card.back, " ".join(card.tags)) for card in cards)
+            rows.writerows(
+                (
+                    card.front,
+                    f"{card.back}\n\n{card.sentence}" if card.sentence else card.back,
+                    " ".join(card.tags),
+                )
+                for card in cards
+            )
         tmp.replace(path)
     finally:
         if tmp is not None:
@@ -460,14 +639,32 @@ class AnkiConnect:
     def add_cards(self, destination: AnkiDestination, cards: list[Flashcard]) -> set[str]:
         notes = []
         for card in cards:
-            fields = {destination.front: card.front, destination.back: card.back}
-            notes.append({
+            rendered_fields: dict[str, str] = {
+                destination.front: html.escape(card.front).replace("\n", "<br>"),
+                destination.back: html.escape(card.back).replace("\n", "<br>"),
+            }
+            if card.sentence:
+                escaped_sentence = html.escape(card.sentence).replace("\n", "<br>")
+                rendered_fields[destination.back] += f"<br><br><hr><small>{escaped_sentence}</small>"
+            note: dict[str, Any] = {
                 "deckName": destination.deck,
                 "modelName": destination.model,
-                "fields": {key: html.escape(value).replace("\n", "<br>") for key, value in fields.items()},
+                "fields": rendered_fields,
                 "options": {"allowDuplicate": False},
                 "tags": list(card.tags),
-            })
+            }
+            if card.image_path:
+                img_path = Path(card.image_path)
+                if img_path.is_file() and img_path.stat().st_size <= _MAX_ANKI_IMAGE_BYTES:
+                    encoded = base64.b64encode(img_path.read_bytes()).decode("ascii")
+                    note["picture"] = [
+                        {
+                            "data": encoded,
+                            "filename": f"st_{card.id}_{img_path.name}",
+                            "fields": [destination.back],
+                        }
+                    ]
+            notes.append(note)
         eligible = self.invoke("canAddNotes", notes=notes)
         if not isinstance(eligible, list) or len(eligible) != len(notes) or any(type(value) is not bool for value in eligible):
             raise AnkiError("AnkiConnect returned an invalid validation result.")

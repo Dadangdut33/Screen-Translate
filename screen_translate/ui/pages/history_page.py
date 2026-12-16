@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import QSize, Qt, pyqtSlot
@@ -366,8 +367,18 @@ class HistoryPage(QWidget):
     def _review_selected(self) -> None:
         main = self.controller.main_window
         if main is not None and (entry := self._selected_entry()):
+            img_path = next(
+                (p for p in (entry.ocr_image_paths or []) if p and Path(p).is_file()),
+                "",
+            )
             main.save_translation_for_review(
-                self, entry.query, entry.result, as_card=True, languages=(entry.from_lang, entry.to_lang),
+                self,
+                entry.query,
+                entry.result,
+                as_card=True,
+                languages=(entry.from_lang, entry.to_lang),
+                sentence=entry.query,
+                image_path=img_path,
             )
 
     @pyqtSlot(str)

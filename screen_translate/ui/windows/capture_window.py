@@ -1378,9 +1378,23 @@ class CaptureWindow(QWidget):
             if self._lens_showing_translated
             else str(self.controller.settings.get("sourceLang", "auto"))
         )
+        needle = word.strip().casefold()
+        candidates = (
+            [b.translated_text for b in self._lens_blocks]
+            if self._lens_showing_translated
+            else [b.block.text for b in self._lens_blocks]
+        )
+        sentence = next(
+            (txt for txt in candidates if txt.strip() and (not needle or needle in txt.casefold())),
+            "",
+        ) or "\n".join(txt.strip() for txt in candidates if txt.strip())
         if hasattr(self.controller, "lookup_dictionary_word"):
             self.controller.lookup_dictionary_word(
-                word, language=lang, anchor_pos=global_pos
+                word,
+                language=lang,
+                anchor_pos=global_pos,
+                sentence=sentence,
+                image=self._lens_source_image,
             )
 
     def _toolbar_icon_name(self, action: str, default: str) -> str:

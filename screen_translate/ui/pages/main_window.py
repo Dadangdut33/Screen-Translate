@@ -6,7 +6,7 @@ import logging
 import time
 from collections.abc import Callable
 from functools import lru_cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pycountry
 from PyQt6.QtCore import (
@@ -1649,7 +1649,10 @@ class MainWindow(FluentWindow):
         )
         if hasattr(self.controller, "lookup_dictionary_word"):
             self.controller.lookup_dictionary_word(
-                word, language=lang, anchor_pos=global_pos
+                word,
+                language=lang,
+                anchor_pos=global_pos,
+                sentence=self.tb_query.toPlainText(),
             )
 
     @pyqtSlot(str, QPoint)
@@ -1660,7 +1663,10 @@ class MainWindow(FluentWindow):
         )
         if hasattr(self.controller, "lookup_dictionary_word"):
             self.controller.lookup_dictionary_word(
-                word, language=lang, anchor_pos=global_pos
+                word,
+                language=lang,
+                anchor_pos=global_pos,
+                sentence=self.tb_result.toPlainText(),
             )
 
     @pyqtSlot()
@@ -1939,6 +1945,9 @@ class MainWindow(FluentWindow):
         *,
         as_card: bool = True,
         languages: tuple[str, str] | None = None,
+        sentence: str = "",
+        image: Any = None,
+        image_path: str = "",
     ) -> bool:
         del as_card, languages
         if not (source.strip() or target.strip()):
@@ -1946,7 +1955,13 @@ class MainWindow(FluentWindow):
         from screen_translate.core.anki import Flashcard, add_collection_cards, load_local_decks
 
         decks = load_local_decks(self.controller.settings)
-        card = edit_flashcard(parent, Flashcard.create(source, target), decks=decks)
+        draft = Flashcard.create(
+            source,
+            target,
+            sentence=sentence,
+            image_path=image_path,
+        )
+        card = edit_flashcard(parent, draft, decks=decks, preview_image=image)
         if card is None:
             return False
         added = add_collection_cards(self.controller.settings, [card])

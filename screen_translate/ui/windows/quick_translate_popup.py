@@ -1086,7 +1086,12 @@ class QuickTranslatePopup(QWidget):
     def _on_result_word_clicked(self, word: str, global_pos: QPoint) -> None:
         if word and hasattr(self.controller, "lookup_dictionary_word"):
             lang = str(self.cb_target.currentData() or "auto")
-            self.controller.lookup_dictionary_word(word, language=lang, anchor_pos=global_pos)
+            self.controller.lookup_dictionary_word(
+                word,
+                language=lang,
+                anchor_pos=global_pos,
+                sentence=self._translated_text,
+            )
 
     def _on_original_word_clicked(self, word: str, global_pos: QPoint) -> None:
         cleaned = word.strip()
@@ -1094,19 +1099,31 @@ class QuickTranslatePopup(QWidget):
             cleaned = cleaned.removeprefix("Original:").strip()
         if cleaned and hasattr(self.controller, "lookup_dictionary_word"):
             lang = str(self.cb_source.currentData() or "auto")
-            self.controller.lookup_dictionary_word(cleaned, language=lang, anchor_pos=global_pos)
+            self.controller.lookup_dictionary_word(
+                cleaned,
+                language=lang,
+                anchor_pos=global_pos,
+                sentence=self._source_text,
+            )
 
     def _open_dictionary(self) -> None:
         selected = self.lbl_result.selectedText().strip()
         if selected:
             word = selected
             lang = str(self.cb_target.currentData() or "auto")
+            sentence = self._translated_text
         else:
             word = self._source_text.strip() or self._translated_text.strip()
             lang = str(self.cb_source.currentData() or "auto")
+            sentence = self._source_text or self._translated_text
         if word and hasattr(self.controller, "lookup_dictionary_word"):
             anchor = self.mapToGlobal(QPoint(16, self.height()))
-            self.controller.lookup_dictionary_word(word, language=lang, anchor_pos=anchor)
+            self.controller.lookup_dictionary_word(
+                word,
+                language=lang,
+                anchor_pos=anchor,
+                sentence=sentence,
+            )
 
     def _on_pin_toggled(self, checked: bool) -> None:
         self._pinned = bool(checked)

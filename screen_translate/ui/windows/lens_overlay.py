@@ -1515,8 +1515,24 @@ class LensOverlayWindow(QWidget):
             if self._show_original
             else str(self.controller.settings.get("targetLang", "en"))
         )
+        needle = word.strip().casefold()
+        candidates = (
+            [b.block.text for b in self._blocks]
+            if self._show_original
+            else [b.translated_text for b in self._blocks]
+        )
+        sentence = next(
+            (txt for txt in candidates if txt.strip() and (not needle or needle in txt.casefold())),
+            "",
+        ) or (self.original_text() if self._show_original else self.translated_text())
         if hasattr(self.controller, "lookup_dictionary_word"):
-            self.controller.lookup_dictionary_word(word, language=lang, anchor_pos=global_pos)
+            self.controller.lookup_dictionary_word(
+                word,
+                language=lang,
+                anchor_pos=global_pos,
+                sentence=sentence,
+                image=self._source_image,
+            )
 
     def _on_toggle_original(self, checked: bool) -> None:
         self._cancel_hold()

@@ -84,6 +84,7 @@ class DictionaryEntry:
     language: str
     part_of_speech: str = ""
     phonetic: str = ""
+    audio_url: str = ""
     senses: list[DictionarySense] = field(default_factory=list)
     synonyms: list[str] = field(default_factory=list)
     source_name: str = ""
@@ -551,11 +552,21 @@ def _query_freedictionaryapi(
         pos = str(raw.get("partOfSpeech") or "").strip()
 
         phonetic = ""
+        audio_url = ""
         prons = raw.get("pronunciations")
         if isinstance(prons, list):
             for p in prons:
-                if isinstance(p, dict) and str(p.get("text") or "").strip():
+                if not isinstance(p, dict):
+                    continue
+                if not phonetic and str(p.get("text") or "").strip():
                     phonetic = str(p["text"]).strip()
+                if not audio_url:
+                    for key in ("audio", "audioUrl", "url"):
+                        cand = str(p.get(key) or "").strip()
+                        if cand.startswith(("https://", "http://")):
+                            audio_url = cand
+                            break
+                if phonetic and audio_url:
                     break
 
         senses: list[DictionarySense] = []
@@ -606,6 +617,7 @@ def _query_freedictionaryapi(
                     language=lang_name,
                     part_of_speech=pos,
                     phonetic=phonetic,
+                    audio_url=audio_url,
                     senses=senses[:6],
                     synonyms=entry_syns,
                     source_name="Wiktionary (FreeDictionaryAPI)",

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import random
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
 
-from PyQt6.QtCore import QEvent, QPoint, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent
+from PyQt6.QtCore import QEvent, QPoint, Qt, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent, QPixmap
 from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -26,6 +29,7 @@ from qfluentwidgets import (
     SmoothScrollArea,
     StrongBodyLabel,
     SubtitleLabel,
+    TogglePushButton,
     ToggleToolButton,
     ToolButton,
     TransparentToolButton,
@@ -34,7 +38,8 @@ from qfluentwidgets import (
     themeColor,
 )
 
-from screen_translate.core.anki import CardPreview, Flashcard
+from screen_translate.core.anki import CardPreview, Flashcard, normalize_study_status
+from screen_translate.ui.pronunciation_player import get_pronunciation_player
 from screen_translate.ui.widgets.icons import load_colored_qta_icon, load_primary_qta_icon, load_qta_icon
 
 
@@ -47,6 +52,7 @@ class AnkiCardWindow(QWidget):
     """Frameless, draggable, pinnable flashcard study window."""
 
     save_requested = pyqtSignal(object)
+    study_progress_changed = pyqtSignal(object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(
@@ -55,16 +61,19 @@ class AnkiCardWindow(QWidget):
         )
         self.setObjectName("AnkiCardWindow")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setMinimumSize(420, 320)
-        self.resize(580, 460)
+        self.setMinimumSize(460, 360)
+        self.resize(600, 500)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         self._all_cards: list[Flashcard] = []
         self._deck_cards: list[Flashcard] = []
         self._study_cards: list[Flashcard] = []
+        self._card_states: dict[str, Flashcard] = {}
+        self._active_status_filter: str = "all"
         self._index = 0
         self._answer_visible = False
         self._allow_copy = False
+        self._is_speaking = False
         self._reviewed_ids: set[str] = set()
         self._again_ids: set[str] = set()
         self._drag_pos: QPoint | None = None
@@ -73,6 +82,10 @@ class AnkiCardWindow(QWidget):
 
         self._build_ui()
         qconfig.themeChanged.connect(self._apply_theme_styles)
+        player = get_pronunciation_player()
+        player.playback_started.connect(self._on_playback_started)
+        player.playback_finished.connect(self._on_playback_finished)
+        player.playback_failed.connect(self._on_playback_finished)
         self.destroyed.connect(self._disconnect_theme)
         self._apply_theme_styles()
         self._render()
@@ -146,6 +159,29 @@ class AnkiCardWindow(QWidget):
         self.progress_bar.setValue(0)
         shell_layout.addWidget(self.progress_bar)
 
+        # Study status filter strip (micro-reviews between loading screens)
+        self.filter_bar = QWidget(self._shell)
+        filter_layout = QHBoxLayout(self.filter_bar)
+        filter_layout.setContentsMargins(16, 6, 16, 2)
+        filter_layout.setSpacing(6)
+        self.filter_all = TogglePushButton("All", self.filter_bar)
+        self.filter_to_study = TogglePushButton("To Study", self.filter_bar)
+        self.filter_learning = TogglePushButton("Learning", self.filter_bar)
+        self.filter_known = TogglePushButton("Known", self.filter_bar)
+        self._filter_buttons: dict[str, TogglePushButton] = {
+            "all": self.filter_all,
+            "to_study": self.filter_to_study,
+            "learning": self.filter_learning,
+            "known": self.filter_known,
+        }
+        for key, btn in self._filter_buttons.items():
+            btn.setObjectName(f"AnkiFilter_{key}")
+            btn.setFixedHeight(24)
+            btn.clicked.connect(lambda _c=False, k=key: self.set_status_filter(k))
+            filter_layout.addWidget(btn)
+        filter_layout.addStretch(1)
+        shell_layout.addWidget(self.filter_bar)
+
         # Center stack: active study card vs session complete
         self.body_stack = QStackedWidget(self._shell)
         shell_layout.addWidget(self.body_stack, 1)
@@ -153,7 +189,7 @@ class AnkiCardWindow(QWidget):
         # Page 0: Study card
         self.study_page = QWidget(self.body_stack)
         study_layout = QVBoxLayout(self.study_page)
-        study_layout.setContentsMargins(20, 12, 20, 8)
+        study_layout.setContentsMargins(20, 10, 20, 8)
         study_layout.setSpacing(8)
 
         meta_row = QHBoxLayout()
@@ -163,8 +199,17 @@ class AnkiCardWindow(QWidget):
         self.deck_badge = QLabel("", self.study_page)
         self.deck_badge.hide()
         meta_row.addWidget(self.deck_badge)
+        self.status_badge = QLabel("NEW", self.study_page)
+        meta_row.addWidget(self.status_badge)
+        self.speak_button = ToolButton(load_qta_icon("mdi6.volume-high"), self.study_page)
+        self.speak_button.setObjectName("AnkiSpeakButton")
+        self.speak_button.setAccessibleName("Pronounce card")
+        self.speak_button.setFixedSize(26, 26)
+        self.speak_button.setToolTip("Pronounce word (R)")
+        self.speak_button.clicked.connect(self.speak_current_card)
+        meta_row.addWidget(self.speak_button)
         meta_row.addStretch(1)
-        self.shortcut_hint = CaptionLabel("Click card or Space to flip", self.study_page)
+        self.shortcut_hint = CaptionLabel("Space flip · R audio", self.study_page)
         meta_row.addWidget(self.shortcut_hint)
         study_layout.addLayout(meta_row)
 
@@ -195,6 +240,17 @@ class AnkiCardWindow(QWidget):
         self.front_label.installEventFilter(self)
         face_layout.addWidget(self.front_label)
 
+        self.sentence_label = QLabel("", face_host)
+        self.sentence_label.setAccessibleName("Card sentence")
+        self.sentence_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.sentence_label.setWordWrap(True)
+        self.sentence_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.sentence_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.sentence_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.sentence_label.installEventFilter(self)
+        self.sentence_label.hide()
+        face_layout.addWidget(self.sentence_label)
+
         self.answer_divider = QFrame(face_host)
         self.answer_divider.setFrameShape(QFrame.Shape.HLine)
         self.answer_divider.setFixedHeight(1)
@@ -211,6 +267,12 @@ class AnkiCardWindow(QWidget):
         self.back_label.installEventFilter(self)
         self.back_label.hide()
         face_layout.addWidget(self.back_label)
+
+        self.image_label = QLabel(face_host)
+        self.image_label.setAccessibleName("Card screenshot")
+        self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.image_label.hide()
+        face_layout.addWidget(self.image_label)
 
         face_layout.addStretch(1)
         self.card_scroll.setWidget(face_host)
@@ -301,12 +363,19 @@ class AnkiCardWindow(QWidget):
         footer_layout.addWidget(self.again_button)
 
         self.good_button = PrimaryPushButton(load_primary_qta_icon("mdi6.check"), "Good", footer)
-        self.good_button.setMinimumWidth(110)
+        self.good_button.setMinimumWidth(92)
         self.good_button.setFixedHeight(36)
         self.good_button.setToolTip("Mark reviewed and continue (2)")
         self.good_button.clicked.connect(self._mark_good)
         self.good_button.hide()
         footer_layout.addWidget(self.good_button)
+
+        self.easy_button = PushButton(load_qta_icon("mdi6.check-all"), "Easy", footer)
+        self.easy_button.setFixedHeight(36)
+        self.easy_button.setToolTip("Mark as Known and continue (3)")
+        self.easy_button.clicked.connect(self._mark_easy)
+        self.easy_button.hide()
+        footer_layout.addWidget(self.easy_button)
 
         footer_layout.addStretch(1)
 
@@ -327,6 +396,16 @@ class AnkiCardWindow(QWidget):
             qconfig.themeChanged.disconnect(self._apply_theme_styles)
         except (RuntimeError, TypeError):
             pass
+        player = get_pronunciation_player()
+        for sig, slot in (
+            (player.playback_started, self._on_playback_started),
+            (player.playback_finished, self._on_playback_finished),
+            (player.playback_failed, self._on_playback_finished),
+        ):
+            try:
+                sig.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
 
     def closeEvent(self, event: object) -> None:
         self._disconnect_theme()
@@ -343,6 +422,8 @@ class AnkiCardWindow(QWidget):
         self.title_label.setText(title or "Study Card")
         self.setWindowTitle(f"{title or 'Study Card'} — Anki Card")
         self._all_cards = list(preview.cards)
+        self._card_states = {card.id: card for card in self._all_cards}
+        self._active_status_filter = "all"
         self._allow_copy = allow_copy
         self.save_button.setVisible(allow_copy and bool(self._all_cards))
 
@@ -361,9 +442,58 @@ class AnkiCardWindow(QWidget):
 
         self._apply_deck_filter("", selected_id=selected_id)
 
+    def _resolved_card(self, card: Flashcard) -> Flashcard:
+        return self._card_states.get(card.id, card)
+
+    def _matches_status_filter(self, card: Flashcard, mode: str) -> bool:
+        status = normalize_study_status(card.study_status)
+        if mode == "to_study":
+            return status in {"new", "learning"}
+        if mode == "learning":
+            return status == "learning"
+        if mode == "known":
+            return status == "known"
+        return True
+
+    def _update_filter_pills(self) -> None:
+        resolved = [self._resolved_card(c) for c in self._deck_cards]
+        counts = {
+            "all": len(resolved),
+            "to_study": sum(1 for c in resolved if c.study_status in {"new", "learning"}),
+            "learning": sum(1 for c in resolved if c.study_status == "learning"),
+            "known": sum(1 for c in resolved if c.study_status == "known"),
+        }
+        labels = {
+            "all": f"All ({counts['all']})",
+            "to_study": f"To Study ({counts['to_study']})",
+            "learning": f"Learning ({counts['learning']})",
+            "known": f"Known ({counts['known']})",
+        }
+        for key, btn in self._filter_buttons.items():
+            btn.blockSignals(True)
+            btn.setText(labels[key])
+            btn.setChecked(self._active_status_filter == key)
+            btn.blockSignals(False)
+        self.filter_bar.setVisible(bool(self._deck_cards))
+
+    def set_status_filter(self, mode: str) -> None:
+        """Filter the active study queue by ``all``, ``to_study``, ``learning``, or ``known``."""
+        normalized = mode if mode in self._filter_buttons else "all"
+        self._active_status_filter = normalized
+        current = self._current_card()
+        selected_id = current.id if current is not None else ""
+        resolved = [self._resolved_card(c) for c in self._deck_cards]
+        self._study_cards = [c for c in resolved if self._matches_status_filter(c, normalized)]
+        self._index = next((i for i, c in enumerate(self._study_cards) if c.id == selected_id), 0)
+        self._answer_visible = False
+        self.body_stack.setCurrentWidget(self.study_page)
+        self._render()
+
     def _apply_deck_filter(self, deck: str, *, selected_id: str = "") -> None:
-        self._deck_cards = [card for card in self._all_cards if not deck or card.deck == deck]
-        self._study_cards = list(self._deck_cards)
+        self._deck_cards = [self._resolved_card(card) for card in self._all_cards if not deck or card.deck == deck]
+        self._study_cards = [
+            c for c in self._deck_cards if self._matches_status_filter(c, self._active_status_filter)
+        ]
         self._reviewed_ids.clear()
         self._again_ids.clear()
         self._index = next((i for i, card in enumerate(self._study_cards) if card.id == selected_id), 0)
@@ -385,7 +515,8 @@ class AnkiCardWindow(QWidget):
         self._render()
 
     def _study_again(self) -> None:
-        self._study_cards = list(self._deck_cards)
+        resolved = [self._resolved_card(c) for c in self._deck_cards]
+        self._study_cards = [c for c in resolved if self._matches_status_filter(c, self._active_status_filter)]
         self._reviewed_ids.clear()
         self._again_ids.clear()
         self._index = 0
@@ -394,7 +525,7 @@ class AnkiCardWindow(QWidget):
         self._render()
 
     def _review_again_cards(self) -> None:
-        cards = [card for card in self._deck_cards if card.id in self._again_ids]
+        cards = [self._resolved_card(card) for card in self._deck_cards if card.id in self._again_ids]
         if not cards:
             return
         self._study_cards = cards
@@ -406,7 +537,7 @@ class AnkiCardWindow(QWidget):
 
     def _current_card(self) -> Flashcard | None:
         if 0 <= self._index < len(self._study_cards):
-            return self._study_cards[self._index]
+            return self._resolved_card(self._study_cards[self._index])
         return None
 
     def _step(self, offset: int) -> None:
@@ -431,17 +562,77 @@ class AnkiCardWindow(QWidget):
         self._answer_visible = not self._answer_visible
         self._render()
 
+    def _record_rating(self, new_status: str) -> Flashcard | None:
+        card = self._current_card()
+        if card is None:
+            return None
+        updated = replace(
+            card,
+            study_status=normalize_study_status(new_status),
+            review_count=card.review_count + 1,
+            last_reviewed_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        )
+        self._card_states[card.id] = updated
+        if 0 <= self._index < len(self._study_cards) and self._study_cards[self._index].id == card.id:
+            self._study_cards[self._index] = updated
+        self._all_cards = [updated if c.id == updated.id else c for c in self._all_cards]
+        self._deck_cards = [updated if c.id == updated.id else c for c in self._deck_cards]
+        self.study_progress_changed.emit(updated)
+        return updated
+
     def _mark_again(self) -> None:
-        if card := self._current_card():
+        if card := self._record_rating("learning"):
             self._again_ids.add(card.id)
             self._reviewed_ids.discard(card.id)
         self._advance_or_complete()
 
     def _mark_good(self) -> None:
-        if card := self._current_card():
+        current = self._current_card()
+        target = (
+            "known"
+            if current is not None and current.study_status in {"learning", "known"}
+            else "learning"
+        )
+        if card := self._record_rating(target):
             self._reviewed_ids.add(card.id)
             self._again_ids.discard(card.id)
         self._advance_or_complete()
+
+    def _mark_easy(self) -> None:
+        if card := self._record_rating("known"):
+            self._reviewed_ids.add(card.id)
+            self._again_ids.discard(card.id)
+        self._advance_or_complete()
+
+    def speak_current_card(self) -> None:
+        """Pronounce the current card's front word/phrase."""
+        card = self._current_card()
+        if card is None or not card.front.strip():
+            return
+        spoken_text = next((line.strip() for line in card.front.splitlines() if line.strip()), "")
+        if spoken_text:
+            get_pronunciation_player().speak(spoken_text, language="auto")
+
+    @pyqtSlot(str)
+    def _on_playback_started(self, _text: str) -> None:
+        if self.isVisible():
+            self._is_speaking = True
+            self._refresh_speak_icon()
+
+    @pyqtSlot()
+    @pyqtSlot(str)
+    def _on_playback_finished(self, *_args: object) -> None:
+        if self._is_speaking:
+            self._is_speaking = False
+            self._refresh_speak_icon()
+
+    def _refresh_speak_icon(self) -> None:
+        if hasattr(self, "speak_button"):
+            self.speak_button.setIcon(
+                load_primary_qta_icon("mdi6.volume-high")
+                if self._is_speaking
+                else load_qta_icon("mdi6.volume-high")
+            )
 
     def _advance_or_complete(self) -> None:
         if self._index + 1 < len(self._study_cards):
@@ -543,6 +734,14 @@ class AnkiCardWindow(QWidget):
                 self._mark_good()
                 event.accept()
                 return
+            if key == Qt.Key.Key_3 and self._answer_visible:
+                self._mark_easy()
+                event.accept()
+                return
+            if key == Qt.Key.Key_R:
+                self.speak_current_card()
+                event.accept()
+                return
         super().keyPressEvent(event)
 
     def _update_tag_pills(self, tags: tuple[str, ...]) -> None:
@@ -637,13 +836,38 @@ class AnkiCardWindow(QWidget):
         muted_fg = "rgba(244, 244, 244, 0.55)" if dark else "rgba(28, 28, 28, 0.55)"
         self.front_label.setStyleSheet(f"color: {front_fg}; background: transparent;")
         self.back_label.setStyleSheet(f"color: {back_fg}; background: transparent;")
+        sentence_bg = "rgba(255, 255, 255, 0.05)" if dark else "rgba(0, 0, 0, 0.04)"
+        sentence_border = "rgba(255, 255, 255, 0.08)" if dark else "rgba(0, 0, 0, 0.08)"
+        self.sentence_label.setStyleSheet(
+            f"color: {back_fg}; background-color: {sentence_bg}; border: 1px solid {sentence_border}; "
+            "border-radius: 10px; padding: 8px 12px; font-size: 13px;"
+        )
         self.shortcut_hint.setStyleSheet(f"color: {muted_fg}; background: transparent;")
         self._complete_icon.setPixmap(load_colored_qta_icon("mdi6.check-decagram-outline", accent_hex).pixmap(48, 48))
 
+        card = self._current_card()
+        st = normalize_study_status(card.study_status) if card is not None else "new"
+        if st == "known":
+            st_bg = "rgba(34, 197, 94, 42)" if dark else "rgba(22, 163, 74, 28)"
+            st_fg = "#86efac" if dark else "#15803d"
+        elif st == "learning":
+            st_bg = "rgba(245, 158, 11, 42)" if dark else "rgba(217, 119, 6, 26)"
+            st_fg = "#fcd34d" if dark else "#b45309"
+        else:
+            st_bg = pill_bg
+            st_fg = pill_fg
+        self.status_badge.setText(st.upper())
+        self.status_badge.setStyleSheet(
+            f"background-color: {st_bg}; color: {st_fg}; "
+            "border-radius: 9px; padding: 2px 9px; font-size: 11px; font-weight: 700;"
+        )
+
         self._style_tag_pills()
         self._refresh_pin_icon()
+        self._refresh_speak_icon()
 
     def _render(self) -> None:
+        self._update_filter_pills()
         total = len(self._study_cards)
         in_complete = self.body_stack.currentWidget() is self.complete_page
         card = self._current_card() if not in_complete else None
@@ -651,6 +875,7 @@ class AnkiCardWindow(QWidget):
 
         self.shuffle_button.setEnabled(total > 1)
         self.save_button.setEnabled(card is not None and bool(card.front and card.back))
+        self.speak_button.setEnabled(card is not None and bool(card.front.strip()))
 
         if in_complete:
             self.position_pill.setText(f"{total:,} / {total:,}")
@@ -663,6 +888,7 @@ class AnkiCardWindow(QWidget):
             self.hide_answer.hide()
             self.again_button.hide()
             self.good_button.hide()
+            self.easy_button.hide()
             self._apply_theme_styles()
             return
 
@@ -688,6 +914,7 @@ class AnkiCardWindow(QWidget):
         self.hide_answer.setVisible(show_answer)
         self.again_button.setVisible(show_answer)
         self.good_button.setVisible(show_answer)
+        self.easy_button.setVisible(show_answer)
 
         self.side_badge.setText("FRONT · ANSWER" if show_answer else "FRONT")
         if card is not None:
@@ -695,16 +922,41 @@ class AnkiCardWindow(QWidget):
             self.deck_badge.setVisible(bool(card.deck))
             self._apply_face_typography(card.front, card.back)
             self.front_label.setText(card.front)
+            self.sentence_label.setText(card.sentence)
+            self.sentence_label.setVisible(bool(card.sentence))
             self.answer_divider.setVisible(show_answer)
             self.back_label.setText(card.back)
             self.back_label.setVisible(show_answer)
+            show_img = False
+            if show_answer and card.image_path and Path(card.image_path).is_file():
+                pm = QPixmap(card.image_path)
+                if not pm.isNull():
+                    scaled = pm.scaled(
+                        360,
+                        180,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                    self.image_label.setPixmap(scaled)
+                    show_img = True
+            if not show_img:
+                self.image_label.clear()
+            self.image_label.setVisible(show_img)
             self._update_tag_pills(card.tags)
         else:
             self.deck_badge.hide()
-            self.front_label.setText("No cards available")
+            self.front_label.setText(
+                "No cards match this filter"
+                if self._deck_cards
+                else "No cards available"
+            )
+            self.sentence_label.clear()
+            self.sentence_label.hide()
             self.answer_divider.hide()
             self.back_label.clear()
             self.back_label.hide()
+            self.image_label.clear()
+            self.image_label.hide()
             self._update_tag_pills(())
 
         self._apply_theme_styles()

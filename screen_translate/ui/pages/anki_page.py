@@ -5,11 +5,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import replace
 from html import escape
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, QUrl, pyqtSignal
-from PyQt6.QtGui import QCloseEvent, QDesktopServices, QShowEvent
+from PyQt6.QtGui import QCloseEvent, QDesktopServices, QPixmap, QShowEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -17,6 +18,7 @@ from PyQt6.QtWidgets import (
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
+    QLabel,
     QStackedWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -60,7 +62,9 @@ from screen_translate.core.anki import (
     load_local_decks,
     read_package_preview,
     read_text_cards,
+    save_anki_card_image,
     save_collection_cards,
+    update_collection_card,
     write_text_cards,
 )
 from screen_translate.ui.theme.style_sheet import StyleSheet
@@ -91,14 +95,24 @@ class _DeckNameDialog(MessageBoxBase):
 
 
 class _CardEditor(QDialog):
-    def __init__(self, card: Flashcard, parent: QWidget, decks: list[str] | None = None) -> None:
+    def __init__(
+        self,
+        card: Flashcard,
+        parent: QWidget,
+        decks: list[str] | None = None,
+        *,
+        preview_image: Any = None,
+    ) -> None:
         super().__init__(parent)
         title = "Edit Card" if (card.front or card.back) else "Add Card"
         self.setWindowTitle(title)
         if parent is not None and bool(parent.windowFlags() & Qt.WindowType.WindowStaysOnTopHint):
             self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
-        self.setMinimumSize(460, 360)
+        self.setMinimumSize(500, 480)
         StyleSheet.AUXILIARY_WINDOW.apply(self)
+
+        self._preview_image: Any = preview_image
+        self._image_path: str = card.image_path.strip()
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(20, 18, 20, 18)
@@ -123,14 +137,50 @@ class _CardEditor(QDialog):
             field.setAccessibleName(label)
             field.setPlainText(value)
             field.setAcceptRichText(False)
-            field.setMinimumHeight(88)
+            field.setMinimumHeight(76)
             field.textChanged.connect(self._validate_fields)
             form.addRow(label, field)
+
+        self.sentence = TextEdit(self)
+        self.sentence.setAccessibleName("Sentence context")
+        self.sentence.setPlaceholderText("Optional example or captured sentence (editable to fix OCR typos)...")
+        self.sentence.setAcceptRichText(False)
+        self.sentence.setPlainText(card.sentence)
+        self.sentence.setMinimumHeight(62)
+        self.sentence.setMaximumHeight(92)
+        form.addRow("Sentence", self.sentence)
+
         self.tags = LineEdit(self)
         self.tags.setAccessibleName("Tags")
         self.tags.setPlaceholderText("Separate tags with spaces")
         self.tags.setText(" ".join(card.tags))
         form.addRow("Tags", self.tags)
+
+        img_wrap = QWidget(self)
+        img_col = QVBoxLayout(img_wrap)
+        img_col.setContentsMargins(0, 0, 0, 0)
+        img_col.setSpacing(6)
+        img_controls = QHBoxLayout()
+        img_controls.setContentsMargins(0, 0, 0, 0)
+        img_controls.setSpacing(8)
+        self.include_image = CheckBox("Attach screenshot", img_wrap)
+        self.include_image.toggled.connect(self._sync_image_preview)
+        img_controls.addWidget(self.include_image)
+        img_controls.addStretch(1)
+        self.choose_image_btn = PushButton(load_qta_icon("mdi6.image-plus-outline"), "Choose image…", img_wrap)
+        self.choose_image_btn.clicked.connect(self._choose_image_file)
+        img_controls.addWidget(self.choose_image_btn)
+        self.clear_image_btn = PushButton(load_qta_icon("mdi6.close"), "Remove", img_wrap)
+        self.clear_image_btn.clicked.connect(self._clear_image)
+        img_controls.addWidget(self.clear_image_btn)
+        img_col.addLayout(img_controls)
+
+        self.image_preview = QLabel(img_wrap)
+        self.image_preview.setAccessibleName("Screenshot preview")
+        self.image_preview.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.image_preview.setFixedHeight(78)
+        img_col.addWidget(self.image_preview)
+        form.addRow("Screenshot", img_wrap)
         outer.addLayout(form, 1)
 
         buttons = QHBoxLayout()
@@ -144,22 +194,102 @@ class _CardEditor(QDialog):
         buttons.addWidget(self.yesButton)
         outer.addLayout(buttons)
 
+        has_initial_img = bool(
+            self._preview_image is not None
+            or (self._image_path and Path(self._image_path).is_file())
+        )
+        self.include_image.setChecked(has_initial_img)
+        self._sync_image_preview()
         self._validate_fields()
         (self.back if card.front else self.front).setFocus()
 
     def _validate_fields(self) -> None:
         self.yesButton.setEnabled(bool(self.front.toPlainText().strip() and self.back.toPlainText().strip()))
 
+    def resolved_image_source(self) -> Any:
+        """Return the active PIL Image or file path when screenshot attachment is enabled."""
+        if not self.include_image.isChecked():
+            return None
+        if self._preview_image is not None:
+            return self._preview_image
+        if self._image_path and Path(self._image_path).is_file():
+            return self._image_path
+        return None
 
-def edit_flashcard(parent: QWidget, card: Flashcard, decks: list[str] | None = None) -> Flashcard | None:
-    editor = _CardEditor(card, parent.window(), decks=decks)
+    def _load_preview_pixmap(self) -> QPixmap | None:
+        if self._preview_image is not None:
+            try:
+                buf = BytesIO()
+                self._preview_image.convert("RGB").save(buf, format="PNG")
+                pm = QPixmap()
+                if pm.loadFromData(buf.getvalue(), "PNG") and not pm.isNull():
+                    return pm
+            except Exception:
+                return None
+        if self._image_path and Path(self._image_path).is_file():
+            pm = QPixmap(self._image_path)
+            return pm if not pm.isNull() else None
+        return None
+
+    def _sync_image_preview(self) -> None:
+        has_img = bool(
+            self._preview_image is not None
+            or (self._image_path and Path(self._image_path).is_file())
+        )
+        self.include_image.setEnabled(has_img)
+        self.clear_image_btn.setEnabled(has_img)
+        pm = self._load_preview_pixmap() if (has_img and self.include_image.isChecked()) else None
+        if pm is not None:
+            scaled = pm.scaled(144, 74, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            self.image_preview.setPixmap(scaled)
+            self.image_preview.show()
+        else:
+            self.image_preview.clear()
+            self.image_preview.hide()
+
+    def _choose_image_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Choose Screenshot Image",
+            "",
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp)",
+        )
+        if not path:
+            return
+        self._preview_image = None
+        self._image_path = path
+        self.include_image.setChecked(True)
+        self._sync_image_preview()
+
+    def _clear_image(self) -> None:
+        self._preview_image = None
+        self._image_path = ""
+        self.include_image.setChecked(False)
+        self._sync_image_preview()
+
+
+def edit_flashcard(
+    parent: QWidget,
+    card: Flashcard,
+    decks: list[str] | None = None,
+    *,
+    preview_image: Any = None,
+) -> Flashcard | None:
+    editor = _CardEditor(card, parent.window(), decks=decks, preview_image=preview_image)
     if not editor.exec():
         return None
+    img_source = editor.resolved_image_source()
+    saved_image_path = save_anki_card_image(img_source, card.id) if img_source is not None else ""
     edited = Flashcard.create(
         editor.front.toPlainText(),
         editor.back.toPlainText(),
         editor.tags.text(),
         editor.deck.currentText(),
+        sentence=editor.sentence.toPlainText(),
+        image_path=saved_image_path,
+        study_status=card.study_status,
+        review_count=card.review_count,
+        last_reviewed_at=card.last_reviewed_at,
     )
     return replace(edited, id=card.id)
 
@@ -452,6 +582,7 @@ class AnkiPage(QWidget):
         if self._card_window is None:
             self._card_window = AnkiCardWindow()
             self._card_window.save_requested.connect(self._copy_preview_card)
+            self._card_window.study_progress_changed.connect(self._on_card_study_progress)
         self._card_window.load_cards(title, preview, selected_id=selected_id, allow_copy=allow_copy)
         host = self.window()
         if host is not None and host.isVisible():
@@ -568,12 +699,28 @@ class AnkiPage(QWidget):
         target_deck = card.deck.strip() or self._selected_collection_deck() or DEFAULT_DECK
         added = add_collection_cards(
             self.settings,
-            [Flashcard.create(card.front, card.back, " ".join(card.tags), deck=target_deck)],
+            [
+                Flashcard.create(
+                    card.front,
+                    card.back,
+                    " ".join(card.tags),
+                    deck=target_deck,
+                    sentence=card.sentence,
+                    image_path=card.image_path,
+                )
+            ],
         )
         self.refresh_collection()
         self._set_status(
             f"Saved card to {target_deck}." if added else f"This card is already in {target_deck}."
         )
+
+    def _on_card_study_progress(self, updated: Flashcard) -> None:
+        if update_collection_card(self.settings, updated):
+            self._all_cards = [
+                updated if c.id == updated.id else c for c in self._all_cards
+            ]
+            self._populate_table()
 
     def _on_collection_deck_changed(self) -> None:
         self._populate_table()
@@ -623,9 +770,17 @@ class AnkiPage(QWidget):
         self.table.setRowCount(len(self._cards))
         for row, card in enumerate(self._cards):
             for column, content in enumerate((card.front, card.back, card.deck, " ".join(card.tags))):
-                item = QTableWidgetItem(content.replace("\n", " "))
+                display = content.replace("\n", " ")
+                item = QTableWidgetItem(display)
                 item.setData(Qt.ItemDataRole.AccessibleTextRole, content)
-                tooltip = escape(content).replace("\n", "<br>")
+                tip_parts = [escape(content).replace("\n", "<br>")]
+                if column == 0:
+                    tip_parts.append(f"<i>Status: {escape(card.study_status.title())}</i>")
+                    if card.sentence:
+                        tip_parts.append(f"<i>Sentence: {escape(card.sentence)}</i>")
+                    if card.image_path and Path(card.image_path).is_file():
+                        tip_parts.append("<i>Has screenshot attachment</i>")
+                tooltip = "<br>".join(tip_parts)
                 item.setToolTip(f"<p>{tooltip}</p>")
                 self.table.setItem(row, column, item)
         self.table.blockSignals(False)

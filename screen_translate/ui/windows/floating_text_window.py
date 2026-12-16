@@ -420,7 +420,10 @@ class DetachedWindow(QWidget):
         )
         if hasattr(self.controller, "lookup_dictionary_word"):
             self.controller.lookup_dictionary_word(
-                word, language=lang, anchor_pos=global_pos
+                word,
+                language=lang,
+                anchor_pos=global_pos,
+                sentence=self._label.text(),
             )
 
     def _apply_settings(self) -> None:

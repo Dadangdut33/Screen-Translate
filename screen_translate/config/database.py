@@ -216,7 +216,12 @@ class AppDatabase:
                         deck_name TEXT NOT NULL REFERENCES anki_decks(name) ON DELETE CASCADE,
                         front TEXT NOT NULL,
                         back TEXT NOT NULL,
-                        tags_json TEXT NOT NULL DEFAULT '[]'
+                        tags_json TEXT NOT NULL DEFAULT '[]',
+                        sentence TEXT NOT NULL DEFAULT '',
+                        image_path TEXT NOT NULL DEFAULT '',
+                        study_status TEXT NOT NULL DEFAULT 'new',
+                        review_count INTEGER NOT NULL DEFAULT 0,
+                        last_reviewed_at TEXT NOT NULL DEFAULT ''
                     );
                     CREATE INDEX IF NOT EXISTS idx_anki_cards_deck
                         ON anki_cards(deck_name, position);
@@ -250,6 +255,18 @@ class AppDatabase:
                     (str(SCHEMA_VERSION),),
                 )
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                existing_card_cols = {
+                    str(row[1]) for row in conn.execute("PRAGMA table_info(anki_cards)").fetchall()
+                }
+                for col_name, col_def in (
+                    ("sentence", "TEXT NOT NULL DEFAULT ''"),
+                    ("image_path", "TEXT NOT NULL DEFAULT ''"),
+                    ("study_status", "TEXT NOT NULL DEFAULT 'new'"),
+                    ("review_count", "INTEGER NOT NULL DEFAULT 0"),
+                    ("last_reviewed_at", "TEXT NOT NULL DEFAULT ''"),
+                ):
+                    if col_name not in existing_card_cols:
+                        conn.execute(f"ALTER TABLE anki_cards ADD COLUMN {col_name} {col_def}")
 
     def verify_integrity(self) -> tuple[bool, str]:
         """Run SQLite ``integrity_check`` and ``foreign_key_check``."""
@@ -864,7 +881,8 @@ class AppDatabase:
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 """
-                SELECT id, deck_name, front, back, tags_json
+                SELECT id, deck_name, front, back, tags_json,
+                       sentence, image_path, study_status, review_count, last_reviewed_at
                 FROM anki_cards
                 ORDER BY position ASC
                 """
@@ -872,6 +890,8 @@ class AppDatabase:
         result: list[dict[str, Any]] = []
         for r in rows:
             tags = _safe_json_loads(r["tags_json"], [])
+            status_raw = str(r["study_status"] or "").strip().lower()
+            study_status = status_raw if status_raw in {"new", "learning", "known"} else "new"
             result.append(
                 {
                     "id": str(r["id"]),
@@ -879,6 +899,11 @@ class AppDatabase:
                     "back": str(r["back"]),
                     "tags": [str(t) for t in tags] if isinstance(tags, list) else [],
                     "deck": str(r["deck_name"]),
+                    "sentence": str(r["sentence"] or ""),
+                    "image_path": str(r["image_path"] or ""),
+                    "study_status": study_status,
+                    "review_count": max(0, int(r["review_count"] or 0)),
+                    "last_reviewed_at": str(r["last_reviewed_at"] or ""),
                 }
             )
         return result
@@ -912,12 +937,33 @@ class AppDatabase:
                         next_deck_pos += 1
                     tags = row.get("tags")
                     tags_list = [str(t) for t in tags] if isinstance(tags, (list, tuple)) else []
+                    sentence = str(row.get("sentence") or "").strip()
+                    image_path = str(row.get("image_path") or "").strip()
+                    status_raw = str(row.get("study_status") or "").strip().lower()
+                    study_status = status_raw if status_raw in {"new", "learning", "known"} else "new"
+                    review_count = max(0, int(row.get("review_count") or 0))
+                    last_reviewed_at = str(row.get("last_reviewed_at") or "").strip()
                     conn.execute(
                         """
-                        INSERT INTO anki_cards (id, position, deck_name, front, back, tags_json)
-                        VALUES (?, ?, ?, ?, ?, ?)
+                        INSERT INTO anki_cards (
+                            id, position, deck_name, front, back, tags_json,
+                            sentence, image_path, study_status, review_count, last_reviewed_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (cid, pos, deck, front, back, json.dumps(tags_list)),
+                        (
+                            cid,
+                            pos,
+                            deck,
+                            front,
+                            back,
+                            json.dumps(tags_list),
+                            sentence,
+                            image_path,
+                            study_status,
+                            review_count,
+                            last_reviewed_at,
+                        ),
                     )
                     pos += 1
                 self._seed_meta(conn, "anki_drafts")
