@@ -534,7 +534,9 @@ def test_settings_page_includes_quick_menu_tab(app, monkeypatch, tmp_path):
 
         page.open_page("Translation")
         app.processEvents()
-        assert page.sizeHint().height() < 400
+        current_trans = page._pages.currentWidget()
+        assert current_trans is not None
+        assert page.sizeHint().height() <= current_trans.sizeHint().height() + 48
     finally:
         from PyQt6.QtCore import QEvent
         from PyQt6.QtWidgets import QApplication

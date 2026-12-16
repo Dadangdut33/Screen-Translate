@@ -1185,7 +1185,8 @@ def test_capture_window_live_monitoring_toggle_diff_and_dedup(controller, app, m
         assert isinstance(win._btn_live, ToggleToolButton)
         assert win._btn_live.isVisible()
         assert "Live monitoring" in win._btn_live.toolTip()
-        assert win._controls_bar.layout().itemAt(0).layout().indexOf(win._btn_live) + 1 == win._controls_bar.layout().itemAt(0).layout().indexOf(win._btn_dict_mode)
+        row0 = win._controls_bar.layout().itemAt(0).layout()
+        assert row0.indexOf(win._btn_live) < row0.indexOf(win._btn_presets) < row0.indexOf(win._btn_dict_mode)
         assert win._btn_mode_lens.isVisible()
         assert win._btn_mode_capture.isVisible()
         assert win._btn_mode_capture.isChecked()
@@ -1386,6 +1387,7 @@ def test_capture_settings_live_sensitivity_preset_sync(controller, app):
 
         # Manually change pixel tolerance -> switches preset combo to Custom
         delta_spin.setValue(50)
+        delta_spin.editingFinished.emit()
         assert controller.settings.get("capture_window_live_pixel_delta") == 50
         assert sens_combo.currentText() == "Custom"
     finally:

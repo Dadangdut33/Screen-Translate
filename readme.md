@@ -151,10 +151,10 @@ Screen Translate is built around a few simple workflows depending on what you ar
    - Screen Translate detects each text block, translates it, samples the surrounding background colors, and draws the translated text right over the image in a floating overlay window. You can toggle between original and translated text, click words for dictionary definitions, or copy/save the result.
 
 4. **Capture Window for Subtitles, Games, & Visual Novels (`shift+alt+c`)**
-   - Press `shift+alt+c` (or click **Capture Window** in the tray / sidebar) to open a transparent capture frame. Drag and resize it over the dialogue box or subtitle area you want to watch.
-   - Switch directly between **Lens** and **Capture** mode in the hover toolbar, press **Translate** for a one-shot capture, or toggle the **Live** icon to arm continuous **Live Monitoring** (which starts once you press **Translate**).
-   - To reuse this setup, hover over the Capture Window toolbar, open the bookmark icon (**Capture presets**), and choose **Save current capture setup…**. Give it a name such as `Game subtitles`. The preset saves the region, OCR model, translation provider and languages, and Lens or Capture output.
-   - Next time, choose **Capture presets → Game subtitles → Restore**, then press **Translate** when you are ready. You can also bind the preset in **Settings → Hotkeys** under **Capture Presets**. If the display layout changes, resize the capture region and update the preset from the same menu.
+   - Press `shift+alt+c` (or click **Capture Window** in the tray / sidebar) to open a transparent capture frame. Drag from its body or resize from any edge or corner (down to `32x24` px for small HUD labels), and use the **Lock** toggle when you do not want to bump its position or size.
+   - Switch directly between **Lens** and **Capture** mode in the floating toolbar, press **Translate** for a one-shot capture, toggle Original/Translation with the Lens switch icon, or turn on **Live** monitoring. Optionally configure Lens auto-clear timers or clear-on-click-outside in **Settings → Capture**.
+   - Customize buttons, order, icons, labels, presets, and rows (`1–7`) with a live preview in **Settings → Capture Toolbar** (or right-click → **Customize Toolbar…**).
+   - Save named **Capture Presets** in **Settings → Capture**, Capture Window, or the system tray to store a region, OCR engine, languages, output mode, optional auto-capture, and (on Windows) automatic active-window matching rules — or bind individual presets and **Cycle Next Preset** in **Settings → Hotkeys**.
 
 5. **Quick Translate & Interactive Dictionary (`shift+alt+q`)**
    - Select text anywhere on your desktop and press `shift+alt+q` to open a compact floating translation box near your cursor.

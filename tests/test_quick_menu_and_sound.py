@@ -240,6 +240,7 @@ def test_sound_settings_page_and_custom_task_override(app, monkeypatch, tmp_path
         assert w.table.rowCount() == len(sound.SOUND_ACTIONS)
 
         w.slider_volume.setValue(45)
+        w._volume_debouncer.flush()
         assert settings.get("sound_feedback_volume") == 45
 
         w.chk_global_enabled.setChecked(False)

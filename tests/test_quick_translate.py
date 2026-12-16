@@ -237,7 +237,7 @@ def test_capture_window_inline_engine_language_and_util_buttons(app, monkeypatch
         assert ja_idx >= 0 and en_idx >= 0
         assert "Japanese" in win.cb_source.itemText(ja_idx)
         assert "\u26a0" in win.cb_source.itemText(ja_idx)
-        assert win.cb_source.itemText(en_idx) == "English"
+        assert "English" in win.cb_source.itemText(en_idx)
 
         # Change engine from CaptureWindow toolbar
         deepl_idx = win.cb_engine.findData("translators-deepl")
