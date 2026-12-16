@@ -3,12 +3,41 @@
 from __future__ import annotations
 
 import json
+import logging
 import shutil
+import sqlite3
 from pathlib import Path
 from typing import Any
 
-from platformdirs import user_config_dir
+from platformdirs import user_config_dir, user_data_dir
 from PyQt6.QtCore import QSettings
+
+from screen_translate.config.database import (
+    SQLITE_ROUTED_KEYS,
+    AppDatabase,
+    ProgressCallback,
+    StorageUpgradeReport,
+    detect_legacy_upgrade_needed,
+    open_or_initialize_database,
+    resolve_database_path,
+)
+
+logger = logging.getLogger(__name__)
+
+_ACTIVE_DB_PATH: Path | None = None
+_ACTIVE_STORAGE_MODE: str = "sqlite"
+_LEGACY_HISTORY_FILE: Path = Path(user_data_dir("screen-translate", "Dadangdut33")) / "history.json"
+
+
+def active_database_context() -> tuple[Path | None, str]:
+    """Return the active ``(db_path, storage_mode)`` registered by ``SettingsManager``."""
+    return _ACTIVE_DB_PATH, _ACTIVE_STORAGE_MODE
+
+
+def _set_active_database_context(db_path: Path | None, storage_mode: str) -> None:
+    global _ACTIVE_DB_PATH, _ACTIVE_STORAGE_MODE
+    _ACTIVE_DB_PATH = db_path
+    _ACTIVE_STORAGE_MODE = storage_mode
 
 # ---------------------------------------------------------------------------
 # Single canonical location for the settings file (with optional custom dir)
@@ -580,19 +609,108 @@ DEFAULTS: dict[str, Any] = {
 
 
 class SettingsManager:
-    """Thin wrapper around QSettings providing typed get/set and factory defaults.
+    """Persistent settings store with hybrid SQLite storage for relational data and history.
 
-    All settings are persisted to an INI file at *SETTINGS_PATH* so that
-    every change is saved immediately without an explicit "Save" action.
+    Scalar preferences stay in ``settings.ini`` via QSettings while relational
+    entities (presets, custom actions, hotkeys, toolbars, Anki drafts/decks,
+    provider profiles, and history) live in a paired SQLite database when active,
+    falling back transparently to legacy INI/JSON if an upgrade fails.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, auto_upgrade: bool = True) -> None:
         """Create or open the persistent settings store."""
         self._path: Path = active_settings_path()
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._qs = QSettings(str(self._path), QSettings.Format.IniFormat)
+        self._db_path: Path = resolve_database_path(self._path)
+        self._db: AppDatabase | None = None
+        self._storage_mode: str = "legacy_fallback"
+        self._upgrade_report: StorageUpgradeReport | None = None
         set_saved_images_directory_override(str(self.get("saved_images_directory", "")))
         set_log_directory_override(str(self.get("log_directory", "")))
+        if auto_upgrade:
+            self.ensure_storage_ready()
+
+    def _legacy_history_candidate(self) -> Path | None:
+        """Only auto-import global legacy history.json when not running against an isolated test INI."""
+        if SETTINGS_PATH == _DEFAULT_SETTINGS_PATH:
+            return _LEGACY_HISTORY_FILE
+        candidate = self._path.parent / "history.json"
+        return candidate if candidate.is_file() else None
+
+    @property
+    def db(self) -> AppDatabase | None:
+        """Return the active ``AppDatabase`` handle when in SQLite mode, else ``None``."""
+        return self._db if self._storage_mode == "sqlite" else None
+
+    @property
+    def database_path(self) -> Path:
+        """Return the paired SQLite database path."""
+        return self._db_path
+
+    @property
+    def storage_mode(self) -> str:
+        """Return ``'sqlite'`` or ``'legacy_fallback'``."""
+        return self._storage_mode
+
+    @property
+    def storage_upgrade_report(self) -> StorageUpgradeReport | None:
+        """Return the latest initialization/upgrade report, if any."""
+        return self._upgrade_report
+
+    def needs_storage_upgrade(self) -> bool:
+        """Return True when legacy INI/JSON structured data has not yet been upgraded to SQLite."""
+        return detect_legacy_upgrade_needed(
+            self._path,
+            self._db_path,
+            self._legacy_history_candidate(),
+        )
+
+    def ensure_storage_ready(
+        self,
+        progress_callback: ProgressCallback | None = None,
+    ) -> StorageUpgradeReport:
+        """Initialize or upgrade SQLite storage, degrading cleanly to ``legacy_fallback`` on error."""
+        self._qs.sync()
+        db, report = open_or_initialize_database(
+            self._path,
+            self._db_path,
+            legacy_history_path=self._legacy_history_candidate(),
+            progress_callback=progress_callback,
+        )
+        self._upgrade_report = report
+        if db is not None and not report.fallback_active:
+            self._db = db
+            self._storage_mode = "sqlite"
+            _set_active_database_context(self._db_path, "sqlite")
+        else:
+            self._db = None
+            self._storage_mode = "legacy_fallback"
+            _set_active_database_context(None, "legacy_fallback")
+        return report
+
+    def retry_storage_upgrade(
+        self,
+        progress_callback: ProgressCallback | None = None,
+    ) -> StorageUpgradeReport:
+        """Retry initializing/upgrading SQLite storage after a prior fallback."""
+        return self.ensure_storage_ready(progress_callback=progress_callback)
+
+    def activate_legacy_fallback(self, error: str = "") -> StorageUpgradeReport:
+        """Explicitly switch to ``legacy_fallback`` mode without altering legacy files."""
+        self._db = None
+        self._storage_mode = "legacy_fallback"
+        _set_active_database_context(None, "legacy_fallback")
+        report = StorageUpgradeReport(
+            ok=False,
+            upgraded=False,
+            fallback_active=True,
+            schema_version=1,
+            db_path=str(self._db_path),
+            error=error,
+        )
+        self._upgrade_report = report
+        return report
 
     @property
     def settings_file_path(self) -> Path:
@@ -618,7 +736,14 @@ class SettingsManager:
         target_ini = target_dir / "settings.ini"
 
         old_ini = self._path
+        old_db = self._db_path
+        target_db = resolve_database_path(target_ini)
         self._qs.sync()
+        if self._db is not None:
+            try:
+                self._db.checkpoint_wal()
+            except sqlite3.Error:
+                pass
 
         try:
             same_file = old_ini.resolve() == target_ini.resolve()
@@ -635,10 +760,26 @@ class SettingsManager:
             elif not target_ini.is_file() and old_ini.is_file():
                 shutil.copy2(old_ini, target_ini)
 
+            if old_db.is_file():
+                if move_existing or not target_db.is_file():
+                    shutil.copy2(old_db, target_db)
+                if move_existing:
+                    for candidate in (
+                        old_db,
+                        Path(f"{old_db}-wal"),
+                        Path(f"{old_db}-shm"),
+                    ):
+                        try:
+                            candidate.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+
         _write_custom_settings_dir(target_dir if cleaned else None)
         self._path = target_ini
         SETTINGS_PATH = str(target_ini) if cleaned else _DEFAULT_SETTINGS_PATH
         self._qs = QSettings(str(self._path), QSettings.Format.IniFormat)
+        self._db_path = target_db
+        self.ensure_storage_ready()
         set_saved_images_directory_override(str(self.get("saved_images_directory", "")))
         set_log_directory_override(str(self.get("log_directory", "")))
         return target_dir
@@ -658,6 +799,14 @@ class SettingsManager:
             The stored or default value, cast to the type of the default.
         """
         fallback: Any = DEFAULTS.get(key, default)
+        if self._storage_mode == "sqlite" and self._db is not None and key in SQLITE_ROUTED_KEYS:
+            try:
+                db_val = self._db.get_setting(key)
+                if db_val is not None:
+                    return db_val
+            except sqlite3.Error as exc:
+                logger.warning("SQLite read failed for %s; falling back to INI: %s", key, exc)
+
         raw = self._qs.value(key, fallback)
 
         # QSettings reads everything as strings; coerce back to bool/int/float
@@ -706,6 +855,13 @@ class SettingsManager:
             key: Settings key name.
             value: New value to persist.
         """
+        if self._storage_mode == "sqlite" and self._db is not None and key in SQLITE_ROUTED_KEYS:
+            try:
+                self._db.set_setting(key, value)
+                return
+            except sqlite3.Error as exc:
+                logger.warning("SQLite write failed for %s; mirroring to INI fallback: %s", key, exc)
+
         if isinstance(value, (dict, list)):
             self._qs.setValue(key, json.dumps(value, sort_keys=True))
         else:
@@ -717,8 +873,13 @@ class SettingsManager:
             set_log_directory_override(str(value or ""))
 
     def restore_defaults(self) -> None:
-        """Wipe all stored settings and rewrite defaults."""
+        """Wipe all stored settings and rewrite defaults (preserving translation history)."""
         self._qs.clear()
+        if self._storage_mode == "sqlite" and self._db is not None:
+            try:
+                self._db.clear_config_tables()
+            except sqlite3.Error as exc:
+                logger.warning("Failed to clear SQLite config tables during reset: %s", exc)
         for key, val in DEFAULTS.items():
             self.set(key, val)
 
@@ -728,7 +889,13 @@ class SettingsManager:
         Returns:
             List of key strings.
         """
-        return self._qs.allKeys()  # type: ignore[return-value]
+        keys = {str(k) for k in self._qs.allKeys()}
+        if self._storage_mode == "sqlite" and self._db is not None:
+            try:
+                keys.update(self._db.seeded_keys())
+            except sqlite3.Error:
+                pass
+        return sorted(keys)
 
     # Convenience attribute-style access --------------------------------
 

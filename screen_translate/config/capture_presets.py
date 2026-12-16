@@ -97,6 +97,10 @@ def delete_capture_preset_cascade(settings: SettingsManager, preset_id: str) -> 
         return {"presets": 0, "hotkeys": 0, "toolbar_items": 0, "snip_items": 0, "custom_steps": 0}
 
     action_key = f"{CAPTURE_PRESET_ACTION}{target_id}"
+    db = getattr(settings, "db", None)
+    if getattr(settings, "storage_mode", "") == "sqlite" and db is not None:
+        return db.delete_capture_preset(target_id)
+
     presets = load_capture_presets(settings)
     kept_presets = [p for p in presets if p.id != target_id]
     removed_presets = len(presets) - len(kept_presets)

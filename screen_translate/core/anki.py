@@ -105,6 +105,9 @@ def delete_local_deck(settings: SettingsManager, name: str) -> int:
     cleaned = name.strip()
     if not cleaned or cleaned == DEFAULT_DECK:
         raise AnkiError("The Default deck cannot be deleted.")
+    db = getattr(settings, "db", None)
+    if getattr(settings, "storage_mode", "") == "sqlite" and db is not None:
+        return db.delete_anki_deck(cleaned)
     cards = load_drafts(settings)
     remaining = [card for card in cards if card.deck != cleaned]
     removed = len(cards) - len(remaining)

@@ -8,6 +8,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from PyQt6.QtCore import QUrl
+from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import QFileDialog, QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
@@ -128,7 +130,12 @@ def build_settings_export_payload(
     """Collect selected settings categories into a versioned JSON-serializable payload."""
     exported: dict[str, Any] = {}
     all_keys = set(DEFAULTS.keys())
-    if hasattr(settings, "_qs"):
+    if hasattr(settings, "all_keys"):
+        try:
+            all_keys.update(str(k) for k in settings.all_keys())
+        except Exception:
+            pass
+    elif hasattr(settings, "_qs"):
         try:
             all_keys.update(str(k) for k in settings._qs.allKeys())
         except Exception:
@@ -181,8 +188,17 @@ def apply_settings_import_payload(
     raw_settings = payload.get("settings")
     if not isinstance(raw_settings, dict):
         return 0
+    _PARENT_ORDER = {
+        "capture_presets": 0,
+        "custom_actions": 1,
+        "anki_decks": 2,
+    }
+    ordered_items = sorted(
+        raw_settings.items(),
+        key=lambda kv: (_PARENT_ORDER.get(str(kv[0]), 10), str(kv[0])),
+    )
     written = 0
-    for key, value in raw_settings.items():
+    for key, value in ordered_items:
         if not isinstance(key, str) or key == "windows_elevated_startup":
             continue
         cat = classify_setting_key(key)
@@ -320,7 +336,113 @@ class BackupImportWidget(QWidget):
         imp_btn_row.addStretch(1)
         imp_vl.addLayout(imp_btn_row)
         vl.addWidget(imp_card)
+
+        # ── Database & Storage Card ──
+        storage_card = CardWidget(self)
+        storage_card.setObjectName("DatabaseStorageCard")
+        st_vl = QVBoxLayout(storage_card)
+        st_vl.setContentsMargins(16, 14, 16, 14)
+        st_vl.setSpacing(8)
+
+        st_vl.addWidget(StrongBodyLabel("Database & Storage", storage_card))
+        self._lbl_storage_status = BodyLabel(storage_card)
+        self._lbl_storage_status.setObjectName("storage_status_label")
+        self._lbl_storage_status.setWordWrap(True)
+        self._lbl_storage_counts = CaptionLabel(storage_card)
+        self._lbl_storage_counts.setObjectName("storage_counts_label")
+        self._lbl_storage_counts.setWordWrap(True)
+        st_vl.addWidget(self._lbl_storage_status)
+        st_vl.addWidget(self._lbl_storage_counts)
+
+        st_btn_row = QHBoxLayout()
+        st_btn_row.setSpacing(8)
+        self.btn_verify_db = PushButton("Verify Integrity", storage_card)
+        self.btn_verify_db.setObjectName("btn_verify_sqlite_db")
+        self.btn_verify_db.setIcon(load_qta_icon("mdi6.database-check-outline"))
+        self.btn_verify_db.clicked.connect(self._verify_storage_integrity)
+
+        self.btn_open_data_dir = PushButton("Open Data Folder", storage_card)
+        self.btn_open_data_dir.setObjectName("btn_open_data_folder")
+        self.btn_open_data_dir.setIcon(load_qta_icon("mdi6.folder-open-outline"))
+        self.btn_open_data_dir.clicked.connect(self._open_data_directory)
+
+        self.btn_upgrade_storage = PrimaryPushButton("Upgrade Storage…", storage_card)
+        self.btn_upgrade_storage.setObjectName("btn_upgrade_sqlite_storage")
+        self.btn_upgrade_storage.setIcon(load_primary_qta_icon("mdi6.database-arrow-up-outline"))
+        self.btn_upgrade_storage.clicked.connect(self._run_storage_upgrade_dialog)
+
+        st_btn_row.addWidget(self.btn_verify_db)
+        st_btn_row.addWidget(self.btn_open_data_dir)
+        st_btn_row.addWidget(self.btn_upgrade_storage)
+        st_btn_row.addStretch(1)
+        st_vl.addLayout(st_btn_row)
+        vl.addWidget(storage_card)
         vl.addStretch(1)
+        self.refresh_storage_status()
+
+    def refresh_storage_status(self) -> None:
+        """Update the Database & Storage card with active mode, path, size, and counts."""
+        mode = getattr(self.s, "storage_mode", "legacy_fallback")
+        db_path: Path | None = getattr(self.s, "database_path", None)
+        db = getattr(self.s, "db", None)
+        if mode == "sqlite" and db is not None and db_path is not None:
+            size_kb = (db_path.stat().st_size / 1024.0) if db_path.is_file() else 0.0
+            self._lbl_storage_status.setText(
+                f"Mode: SQLite Database (Schema v1) · {db_path} ({size_kb:.1f} KB)"
+            )
+            counts = db.summary_counts()
+            self._lbl_storage_counts.setText(
+                f"Presets: {counts['capture_presets']} · Hotkeys: {counts['hotkey_bindings']} · "
+                f"Custom Tasks: {counts['custom_actions']} · Anki Cards: {counts['anki_cards']} · "
+                f"History: {counts['history_entries']}"
+            )
+            self.btn_verify_db.setEnabled(True)
+            self.btn_upgrade_storage.setVisible(False)
+        else:
+            report = getattr(self.s, "storage_upgrade_report", None)
+            err_note = f" ({report.error})" if report and report.error else ""
+            self._lbl_storage_status.setText(
+                f"Mode: Safe Mode (Legacy INI / JSON){err_note}"
+            )
+            ini_path = getattr(self.s, "settings_file_path", "")
+            self._lbl_storage_counts.setText(f"Active legacy store: {ini_path}")
+            self.btn_verify_db.setEnabled(False)
+            self.btn_upgrade_storage.setVisible(True)
+
+    def _verify_storage_integrity(self) -> None:
+        db = getattr(self.s, "db", None)
+        if db is None:
+            return
+        ok, details = db.verify_integrity()
+        if ok:
+            self.refresh_storage_status()
+            InfoBar.success(
+                "Database Integrity OK",
+                "PRAGMA integrity_check and foreign_key_check passed with 0 errors.",
+                parent=self.window(),
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=3500,
+            )
+        else:
+            InfoBar.error(
+                "Database Integrity Issue",
+                details,
+                parent=self.window(),
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=6000,
+            )
+
+    def _open_data_directory(self) -> None:
+        target = getattr(self.s, "settings_directory", None)
+        if isinstance(target, Path):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+    def _run_storage_upgrade_dialog(self) -> None:
+        from screen_translate.ui.widgets.storage_upgrade_dialog import StorageUpgradeDialog
+
+        dlg = StorageUpgradeDialog(self.s, parent=self.window())
+        dlg.exec()
+        self.refresh_storage_status()
 
     @staticmethod
     def _set_all_checks(checks: dict[str, CheckBox], state: bool) -> None:
@@ -471,6 +593,7 @@ class BackupImportWidget(QWidget):
             include_credentials=self.chk_import_creds.isChecked(),
         )
         self._refresh_live_components(selected)
+        self.refresh_storage_status()
         InfoBar.success(
             "Settings imported",
             f"Restored {written} setting(s) across {len(selected)} category(ies).",

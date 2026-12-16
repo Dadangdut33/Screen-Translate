@@ -1,17 +1,22 @@
-"""Translation history persistence (JSON, same format as original app)."""
+"""Translation history persistence (SQLite primary storage with JSON failsafe)."""
 
 from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
 from platformdirs import user_data_dir
 
+from screen_translate.config.database import AppDatabase
+from screen_translate.config.settings import active_database_context
+
 logger = logging.getLogger(__name__)
 
-_HISTORY_PATH: Path = Path(user_data_dir("screen-translate", "Dadangdut33")) / "history.json"
+_DEFAULT_HISTORY_PATH: Path = Path(user_data_dir("screen-translate", "Dadangdut33")) / "history.json"
+_HISTORY_PATH: Path = _DEFAULT_HISTORY_PATH
 
 
 @dataclass
@@ -33,29 +38,74 @@ def _ensure_dir() -> None:
     _HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 
+def _resolve_sqlite_history_db() -> AppDatabase | None:
+    """Return an initialized ``AppDatabase`` when SQLite history is active, else ``None``."""
+    # Respect tests monkeypatching _HISTORY_PATH to an isolated temp path.
+    if _HISTORY_PATH != _DEFAULT_HISTORY_PATH:
+        db_path = _HISTORY_PATH.with_suffix(".db")
+        try:
+            db = AppDatabase(db_path)
+            if not db_path.is_file():
+                db.initialize_schema(wal=True)
+                if _HISTORY_PATH.is_file():
+                    raw = json.loads(_HISTORY_PATH.read_text("utf-8"))
+                    if isinstance(raw, dict) and isinstance(raw.get("tl_history"), list):
+                        db.seed_legacy_history_rows(
+                            [e for e in raw["tl_history"] if isinstance(e, dict)]
+                        )
+            return db
+        except Exception as exc:
+            logger.warning("Isolated SQLite history unavailable; falling back to JSON: %s", exc)
+            return None
+
+    active_db_path, mode = active_database_context()
+    if mode != "sqlite" or active_db_path is None:
+        return None
+    try:
+        db = AppDatabase(active_db_path)
+        if not active_db_path.is_file():
+            db.initialize_schema(wal=True)
+        return db
+    except Exception as exc:
+        logger.warning("Active SQLite database unavailable for history; using JSON: %s", exc)
+        return None
+
+
+def _dict_to_entry(item: dict[str, object]) -> HistoryEntry:
+    raw_id = item.get("id", 0)
+    rec_id = int(raw_id) if isinstance(raw_id, (int, float, str)) else 0
+    raw_tags = item.get("ocr_image_tags")
+    raw_paths = item.get("ocr_image_paths")
+    return HistoryEntry(
+        id=rec_id,
+        from_lang=str(item.get("from", "")),
+        to_lang=str(item.get("to", "")),
+        query=str(item.get("query", "")),
+        result=str(item.get("result", "")),
+        engine=str(item.get("engine", "")),
+        ocr_run_id=str(item.get("ocr_run_id", "")),
+        ocr_image_tags=[str(x) for x in raw_tags] if isinstance(raw_tags, list) else [],
+        ocr_image_paths=[str(x) for x in raw_paths] if isinstance(raw_paths, list) else [],
+    )
+
+
 def load_history() -> list[HistoryEntry]:
-    """Load history from disk.
+    """Load history from SQLite (or legacy ``history.json`` in fallback mode).
 
     Returns:
         List of HistoryEntry objects (oldest first).
     """
+    db = _resolve_sqlite_history_db()
+    if db is not None:
+        try:
+            return [_dict_to_entry(row) for row in db.load_history_rows()]
+        except sqlite3.Error as exc:
+            logger.warning("SQLite load_history failed; falling back to JSON: %s", exc)
+
     _ensure_dir()
     try:
         data = json.loads(_HISTORY_PATH.read_text("utf-8"))
-        return [
-            HistoryEntry(
-                id=item["id"],
-                from_lang=item.get("from", ""),
-                to_lang=item.get("to", ""),
-                query=item.get("query", ""),
-                result=item.get("result", ""),
-                engine=item.get("engine", ""),
-                ocr_run_id=item.get("ocr_run_id", ""),
-                ocr_image_tags=list(item.get("ocr_image_tags", []) or []),
-                ocr_image_paths=list(item.get("ocr_image_paths", []) or []),
-            )
-            for item in data.get("tl_history", [])
-        ]
+        return [_dict_to_entry(item) for item in data.get("tl_history", []) if isinstance(item, dict)]
     except FileNotFoundError:
         return []
     except Exception as exc:
@@ -69,6 +119,14 @@ def append_history(entry: dict[str, object]) -> HistoryEntry:
     Args:
         entry: Dict with keys ``from``, ``to``, ``query``, ``result``, ``engine``.
     """
+    db = _resolve_sqlite_history_db()
+    if db is not None:
+        try:
+            row_data = db.append_history_row(entry)
+            return _dict_to_entry(row_data)
+        except sqlite3.Error as exc:
+            logger.warning("SQLite append_history failed; falling back to JSON: %s", exc)
+
     _ensure_dir()
     existing = load_history()
     new_id = len(existing)
@@ -104,6 +162,14 @@ def delete_history_by_ids(ids: set[int]) -> None:
     Args:
         ids: Set of record IDs to remove.
     """
+    db = _resolve_sqlite_history_db()
+    if db is not None:
+        try:
+            db.delete_history_rows(ids)
+            return
+        except sqlite3.Error as exc:
+            logger.warning("SQLite delete_history_by_ids failed; falling back to JSON: %s", exc)
+
     entries = [e for e in load_history() if e.id not in ids]
     for idx, entry in enumerate(entries):
         entry.id = idx
@@ -112,6 +178,14 @@ def delete_history_by_ids(ids: set[int]) -> None:
 
 def clear_history() -> None:
     """Remove all history records."""
+    db = _resolve_sqlite_history_db()
+    if db is not None:
+        try:
+            db.clear_history_rows()
+            return
+        except sqlite3.Error as exc:
+            logger.warning("SQLite clear_history failed; falling back to JSON: %s", exc)
+
     _save([])
 
 

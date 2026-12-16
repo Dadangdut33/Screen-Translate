@@ -146,8 +146,8 @@ def main() -> None:
     # Keep running when the last window is hidden (tray mode)
     app.setQuitOnLastWindowClosed(False)
     # set size for main window
-    # --- Settings (restore before any window is shown) ---
-    settings = SettingsManager()
+    # --- Settings (defer SQLite upgrade until theme/logging are ready) ---
+    settings = SettingsManager(auto_upgrade=False)
     elevated = is_running_as_admin()
     if (
         sys.platform == "win32" and not elevated and pending_ipc_request is None
@@ -176,6 +176,20 @@ def main() -> None:
     logger.info("Screen Translate v%s starting", __version__)
 
     silent_start = bool(args.silent) or pending_ipc_request is not None
+    if settings.needs_storage_upgrade() and not silent_start:
+        from screen_translate.ui.widgets.storage_upgrade_dialog import StorageUpgradeDialog
+
+        upgrade_dlg = StorageUpgradeDialog(settings)
+        upgrade_dlg.exec()
+        if settings.storage_mode != "sqlite" and settings.storage_upgrade_report is None:
+            settings.activate_legacy_fallback("Storage upgrade skipped by user")
+    else:
+        settings.ensure_storage_ready()
+    if settings.storage_mode == "legacy_fallback":
+        logger.warning(
+            "Running in legacy INI/JSON safe mode (report=%s)",
+            settings.storage_upgrade_report,
+        )
     splash: StartupSplashScreen | None = None
     if not silent_start:
         splash = _show_startup_splash(app, settings)
@@ -291,6 +305,19 @@ def main() -> None:
                     450,
                     lambda: _maybe_show_update_changelog(settings, main_win),
                 )
+                if settings.storage_mode == "legacy_fallback":
+                    from qfluentwidgets import InfoBar, InfoBarPosition
+
+                    QTimer.singleShot(
+                        700,
+                        lambda: InfoBar.warning(
+                            "Running in Legacy Storage Safe Mode",
+                            "Your original settings.ini and history.json are active. Visit Settings → Backup & Import to retry SQLite upgrade.",
+                            parent=main_win,
+                            position=InfoBarPosition.TOP_RIGHT,
+                            duration=7000,
+                        ),
+                    )
 
             if bool(settings.get("checkUpdateOnStart", True)) and not silent_start:
                 QTimer.singleShot(
