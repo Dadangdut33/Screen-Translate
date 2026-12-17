@@ -132,6 +132,7 @@ from screen_translate.ui.widgets import (
     load_qta_icon,
 )
 from screen_translate.ui.widgets.dictionary_text_edit import DictionaryTextEdit
+from screen_translate.ui.widgets.reader_marks_panel import MarksPanel
 from screen_translate.ui.widgets.reader_panels import WORD_COLORS, AnkiPanel, GlossaryPanel, VocabularyPanel, dot_icon
 from screen_translate.ui.window_geometry import fit_window, restore_state, save_window
 from screen_translate.ui.windows.lens_overlay import (
@@ -846,6 +847,7 @@ class _ReaderTextPane(DictionaryTextEdit):
         self._block_texts: dict[tuple[int, int], str] = {}
         self._layers: dict[str, list[QTextEdit.ExtraSelection]] = {}
         self._sentences: dict[tuple[int, int], list[tuple[int, int, str]]] = {}
+        self._custom_highlight_entries: list[tuple[str, QTextEdit.ExtraSelection]] = []
         self._custom_highlights: list[QTextEdit.ExtraSelection] = []
 
         self.setReadOnly(True)
@@ -925,6 +927,7 @@ class _ReaderTextPane(DictionaryTextEdit):
         self._unit_spans.clear()
         self._block_spans.clear()
         self._block_texts.clear()
+        self._custom_highlight_entries.clear()
         self._custom_highlights.clear()
         self._layers.clear()
         self._sentences.clear()
@@ -1021,8 +1024,9 @@ class _ReaderTextPane(DictionaryTextEdit):
         doc = self.document()
         if doc is None or not highlights:
             return
+        existing_ids = {hid for hid, _ in self._custom_highlight_entries}
         for hl in highlights:
-            if hl.target_lang not in ("*", self.highlight_language):
+            if hl.id in existing_ids or hl.target_lang not in ("*", self.highlight_language):
                 continue
             abs_start = unit_start + hl.start_offset
             abs_end = unit_start + hl.end_offset
@@ -1042,7 +1046,9 @@ class _ReaderTextPane(DictionaryTextEdit):
                     sel.cursor.setPosition(start + len(hl.selected_text.encode("utf-16-le")) // 2,
                                            QTextCursor.MoveMode.KeepAnchor)
                 sel.format.setBackground(_HIGHLIGHT_RGBA.get(hl.color, _HIGHLIGHT_RGBA["yellow"]))
-                self._custom_highlights.append(sel)
+                self._custom_highlight_entries.append((hl.id, sel))
+                existing_ids.add(hl.id)
+        self._custom_highlights = [sel for _, sel in self._custom_highlight_entries]
 
     def append_unit(
         self,
@@ -1186,6 +1192,71 @@ class _ReaderTextPane(DictionaryTextEdit):
         color.setAlpha(60)
         mark.format.setBackground(color)
         self.set_layer(layer, [mark])
+
+    def _reapply_all_selections(self) -> None:
+        self._custom_highlights = [sel for _, sel in self._custom_highlight_entries]
+        super().setExtraSelections(self._custom_highlights + [s for layer in self._layers.values() for s in layer])
+
+    def recolor_highlight(self, highlight_id: str, color: str) -> bool:
+        updated = False
+        rgba = _HIGHLIGHT_RGBA.get(color, _HIGHLIGHT_RGBA["yellow"])
+        for hid, sel in self._custom_highlight_entries:
+            if hid == highlight_id:
+                sel.format.setBackground(rgba)
+                updated = True
+        if updated:
+            self._reapply_all_selections()
+        return updated
+
+    def remove_highlight(self, highlight_id: str) -> bool:
+        kept = [(hid, sel) for hid, sel in self._custom_highlight_entries if hid != highlight_id]
+        if len(kept) == len(self._custom_highlight_entries):
+            return False
+        self._custom_highlight_entries = kept
+        self._reapply_all_selections()
+        return True
+
+    def find_highlight_span(self, hl: ReaderHighlight) -> tuple[int, int] | None:
+        doc = self.document()
+        span = next((s for s in self._unit_spans if s[0] == hl.unit_index), None)
+        if doc is None or span is None:
+            return None
+        _u, unit_start, _unit_end = span
+        abs_start = unit_start + hl.start_offset
+        abs_end = unit_start + hl.end_offset
+        if hl.start_offset >= 0 and abs_end > abs_start and abs_end <= doc.characterCount():
+            cur = QTextCursor(doc)
+            cur.setPosition(abs_start)
+            cur.setPosition(abs_end, QTextCursor.MoveMode.KeepAnchor)
+            if cur.selectedText().replace("\u2029", "\n").strip() == hl.selected_text:
+                return (abs_start, abs_end)
+
+        needle = hl.selected_text.strip()
+        if not needle:
+            return None
+        block_text = self._block_texts.get((hl.unit_index, hl.block_index), "")
+        if block_text.count(needle) == 1:
+            b_start = next(
+                (s for u, b, s, _ in self._block_spans if (u, b) == (hl.unit_index, hl.block_index)),
+                None,
+            )
+            if b_start is not None:
+                rel = len(block_text[: block_text.index(needle)].encode("utf-16-le")) // 2
+                nlen = len(needle.encode("utf-16-le")) // 2
+                return (b_start + rel, b_start + rel + nlen)
+
+        unit_hits: list[tuple[int, int]] = []
+        for u, b, b_start, _ in self._block_spans:
+            if u != hl.unit_index:
+                continue
+            bt = self._block_texts.get((u, b), "")
+            if needle in bt:
+                if bt.count(needle) > 1:
+                    return None
+                rel = len(bt[: bt.index(needle)].encode("utf-16-le")) // 2
+                nlen = len(needle.encode("utf-16-le")) // 2
+                unit_hits.append((b_start + rel, b_start + rel + nlen))
+        return unit_hits[0] if len(unit_hits) == 1 else None
 
     def sentences(self, unit: int, block: int, start: int) -> list[tuple[int, int, str]]:
         """Return absolute QTextCursor offsets, even for supplementary characters."""
@@ -1620,6 +1691,11 @@ class ReaderWindow(FluentWidget):
         self._progress_save_timer.setInterval(500)
         self._progress_save_timer.timeout.connect(self._persist_current_progress)
 
+        self._emphasis_timer = QTimer(self)
+        self._emphasis_timer.setSingleShot(True)
+        self._emphasis_timer.setInterval(1600)
+        self._emphasis_timer.timeout.connect(self._clear_emphasis_layers)
+
         self.setWindowTitle(f"{self._book.display_title} — Screen Translate Reader")
         if not (icon := load_icon()).isNull():
             self.setWindowIcon(icon)
@@ -1640,8 +1716,8 @@ class ReaderWindow(FluentWidget):
         self._sync_title_bar_margins()
         qconfig.themeChanged.connect(self._apply_reader_styles)
         self.destroyed.connect(self._disconnect_theme)
-        self._load_toc_and_sidebar()
         self._load_notes()
+        self._load_toc_and_sidebar()
         self._apply_reader_styles()
         self._apply_view_mode(self._view_mode)
         self._relayout_toolbar()
@@ -2019,14 +2095,19 @@ class ReaderWindow(FluentWidget):
         self.toc_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.toc_list.customContextMenuRequested.connect(self._edit_toc_at)
 
-        self.marks_list = ListWidget(self.toc_panel)
-        self.marks_list.setStyleSheet("background: transparent;")
-        self.marks_list.setWordWrap(True)
-        self.marks_list.setTextElideMode(Qt.TextElideMode.ElideNone)
-        self.marks_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.marks_list.setUniformItemSizes(False)
-        self.marks_list.itemClicked.connect(self._on_mark_clicked)
-        self.toc_stack.addWidget(self.marks_list)
+        self.marks_panel = MarksPanel(self.toc_panel)
+        self.marks_panel.bookmark_jump_requested.connect(self._jump_to_bookmark)
+        self.marks_panel.bookmark_rename_requested.connect(self._rename_bookmark)
+        self.marks_panel.bookmark_delete_requested.connect(self._delete_bookmark)
+        self.marks_panel.highlight_jump_requested.connect(self._jump_to_highlight)
+        self.marks_panel.highlight_recolor_requested.connect(self._recolor_highlight)
+        self.marks_panel.highlight_delete_requested.connect(self._delete_highlight)
+        self.marks_panel.highlight_link_note_requested.connect(self._link_note_for_highlight)
+        self.marks_panel.note_open_requested.connect(self._open_mark_note)
+        self.marks_panel.note_jump_requested.connect(self._jump_to_mark_note)
+        self.marks_panel.note_delete_requested.connect(self._delete_mark_note)
+        self.marks_panel.export_requested.connect(self._export_filtered_marks)
+        self.toc_stack.addWidget(self.marks_panel)
         toc_layout.addWidget(self.toc_stack, 1)
         from .reader_tools import ReadingStats
 
@@ -2792,6 +2873,7 @@ class ReaderWindow(FluentWidget):
             self._status_timer.stop()
         self._note_save_timer.stop()
         self._progress_save_timer.stop()
+        self._emphasis_timer.stop()
         self.pdf_canvas_scroll.dispose()
         self._flush_active_note()
         self._persist_current_progress()
@@ -2907,18 +2989,21 @@ class ReaderWindow(FluentWidget):
             self.toc_list.addItem(it)
         self.toc_list.blockSignals(False)
 
-        self.marks_list.clear()
-        prefix = "Pg" if (self._book and self._book.format == "pdf") else "Ch"
-        for bm in self.store.list_bookmarks(self.book_id):
-            it = QListWidgetItem(f"Bookmark · {prefix} {bm.unit_index + 1} {bm.label}".strip())
-            it.setData(Qt.ItemDataRole.UserRole, ("bookmark", bm.unit_index))
-            self.marks_list.addItem(it)
-        for hl in self.store.list_highlights(self.book_id):
-            snippet = hl.selected_text[:36].replace("\n", " ")
-            it = QListWidgetItem(f"[{hl.color.upper()}] {prefix} {hl.unit_index + 1}: {snippet}")
-            it.setData(Qt.ItemDataRole.UserRole, ("highlight", hl.unit_index))
-            self.marks_list.addItem(it)
+        self._refresh_marks_sidebar()
         self._sync_active_toc_row()
+        self._update_status_bar()
+
+    def _refresh_marks_sidebar(self) -> None:
+        if not hasattr(self, "marks_panel"):
+            return
+        self.marks_panel.set_data(
+            bookmarks=self.store.list_bookmarks(self.book_id),
+            highlights=self.store.list_highlights(self.book_id),
+            notes=self.store.list_notes(self.book_id),
+            toc_entries=self._toc_entries,
+            is_pdf=bool(self._book and self._book.format == "pdf"),
+            target_lang=self._target_lang,
+        )
         self._update_status_bar()
 
     def _edit_toc_at(self, pos: QPoint) -> None:
@@ -2941,10 +3026,210 @@ class ReaderWindow(FluentWidget):
         if isinstance(idx, int):
             self._jump_to_unit(idx)
 
-    def _on_mark_clicked(self, item: QListWidgetItem) -> None:
-        data = item.data(Qt.ItemDataRole.UserRole)
-        if isinstance(data, tuple) and len(data) == 2 and isinstance(data[1], int):
-            self._jump_to_unit(data[1])
+    def _jump_to_bookmark(self, bm: ReaderBookmark) -> None:
+        self._jump_to_unit(bm.unit_index)
+        ratio = max(0.0, min(1.0, float(bm.scroll_ratio)))
+        if ratio > 0.0 and self.original_stack.currentWidget() is not self.pdf_canvas_scroll:
+            self._apply_unit_ratio(bm.unit_index, ratio)
+            QTimer.singleShot(25, lambda u=bm.unit_index, r=ratio: self._apply_unit_ratio(u, r))
+
+    def _rename_bookmark(self, bookmark_id: str, new_label: str) -> None:
+        self.store.update_bookmark_label(bookmark_id, new_label)
+        self._refresh_marks_sidebar()
+        self.book_data_changed.emit(self.book_id)
+
+    def _delete_bookmark(self, bookmark_id: str) -> None:
+        self.store.delete_bookmark(bookmark_id)
+        self._refresh_marks_sidebar()
+        self._sync_unit_controls()
+        self.book_data_changed.emit(self.book_id)
+
+    def _clear_emphasis_layers(self) -> None:
+        if hasattr(self, "original_pane"):
+            self.original_pane.set_layer("emphasis", [])
+        if hasattr(self, "translated_pane"):
+            self.translated_pane.set_layer("emphasis", [])
+
+    def _emphasize_pane_range(self, pane: _ReaderTextPane, abs_start: int, abs_end: int) -> None:
+        doc = pane.document()
+        if doc is None:
+            return
+        max_pos = max(0, doc.characterCount() - 1)
+        s = max(0, min(max_pos, abs_start))
+        e = max(s, min(max_pos, abs_end))
+        cur = QTextCursor(doc)
+        cur.setPosition(s)
+        self._syncing_scroll = True
+        try:
+            pane.setTextCursor(cur)
+            pane.ensureCursorVisible()
+            if (vp := pane.viewport()) is not None and (sb := pane.verticalScrollBar()) is not None:
+                rect = pane.cursorRect(cur)
+                delta = rect.center().y() - (vp.height() // 2)
+                sb.setValue(max(sb.minimum(), min(sb.maximum(), sb.value() + delta)))
+        finally:
+            self._syncing_scroll = False
+
+        mark = QTextEdit.ExtraSelection()
+        mark.cursor = QTextCursor(doc)
+        mark.cursor.setPosition(s)
+        mark.cursor.setPosition(e, QTextCursor.MoveMode.KeepAnchor)
+        col = themeColor()
+        col.setAlpha(115)
+        mark.format.setBackground(col)
+        other = self.translated_pane if pane is self.original_pane else self.original_pane
+        other.set_layer("emphasis", [])
+        pane.set_layer("emphasis", [mark])
+        self._emphasis_timer.stop()
+        self._emphasis_timer.start()
+
+    def _jump_to_highlight(self, hl: ReaderHighlight) -> None:
+        is_orig = hl.target_lang == ""
+        is_legacy = hl.target_lang == "*"
+        needs_rerender = False
+        if not is_orig and not is_legacy:
+            if hl.target_lang and hl.target_lang != self._target_lang:
+                self.prompt_target_combo.blockSignals(True)
+                self.prompt_target_combo.select_code(hl.target_lang)
+                self.prompt_target_combo.blockSignals(False)
+                self._target_lang = hl.target_lang
+                needs_rerender = True
+            if self._view_mode in {"original", "lens"}:
+                self._apply_view_mode("side_by_side")
+                needs_rerender = False
+        elif is_orig:
+            if not self._is_epub and self._pdf_show_page_image:
+                self.pdf_canvas_btn.setChecked(False)
+            if self._view_mode == "lens":
+                has_tr = self.store.load_translation(self.book_id, hl.unit_index, self._target_lang) is not None
+                self._apply_view_mode("side_by_side" if has_tr else "original")
+                needs_rerender = False
+            elif self._view_mode == "translated":
+                self._apply_view_mode("side_by_side")
+                needs_rerender = False
+
+        if is_legacy:
+            panes: tuple[_ReaderTextPane, ...] = (self.translated_pane, self.original_pane)
+        else:
+            panes = (self.original_pane,) if is_orig else (self.translated_pane,)
+
+        if self._current_unit != hl.unit_index:
+            self._jump_to_unit(hl.unit_index)
+        elif needs_rerender or hl.unit_index not in panes[0]._loaded_units:
+            self._render_stream_from(hl.unit_index)
+
+        for pane in panes:
+            if pane is self.translated_pane and self.translated_stack.currentWidget() is not self.translated_pane:
+                continue
+            span = pane.find_highlight_span(hl)
+            if span is not None:
+                self._emphasize_pane_range(pane, span[0], span[1])
+                return
+
+        if not is_orig and not is_legacy and self.translated_stack.currentWidget() is not self.translated_pane:
+            InfoBar.warning(
+                "Translation unavailable",
+                "Translate this page first to view highlights in the translated pane.",
+                duration=4000,
+                parent=self,
+            )
+            return
+        InfoBar.warning(
+            "Highlight passage changed",
+            "The passage moved or changed since this highlight was created.",
+            duration=4000,
+            parent=self,
+        )
+
+    def _recolor_highlight(self, highlight_id: str, color: str) -> None:
+        self.store.update_highlight(highlight_id, color=color)
+        self.original_pane.recolor_highlight(highlight_id, color)
+        self.translated_pane.recolor_highlight(highlight_id, color)
+        self._refresh_marks_sidebar()
+        self.book_data_changed.emit(self.book_id)
+
+    def _delete_highlight(self, highlight_id: str) -> None:
+        self.store.delete_highlight(highlight_id)
+        self.original_pane.remove_highlight(highlight_id)
+        self.translated_pane.remove_highlight(highlight_id)
+        self._refresh_marks_sidebar()
+        self.book_data_changed.emit(self.book_id)
+
+    def _link_note_for_highlight(self, hl: ReaderHighlight) -> None:
+        self._flush_active_note()
+        if hl.note_id and (existing := self.store.get_note(hl.note_id)):
+            self._open_mark_note(existing)
+            return
+        prefix = "Page" if (self._book and self._book.format == "pdf") else "Chapter"
+        created = self.store.save_note(
+            ReaderNote.create(
+                self.book_id,
+                f"{prefix} {hl.unit_index + 1} Highlight Note",
+                f"> {hl.selected_text}\n\n",
+                unit_index=hl.unit_index,
+                quote_text=hl.selected_text,
+            )
+        )
+        self.store.update_highlight(hl.id, note_id=created.id)
+        self._load_notes(select_id=created.id)
+        self.notes_btn.setChecked(True)
+        self.note_editor.setFocus()
+        self._refresh_marks_sidebar()
+        self.book_data_changed.emit(self.book_id)
+
+    def _open_mark_note(self, note: ReaderNote) -> None:
+        self._flush_active_note()
+        latest = self.store.get_note(note.id) or note
+        self._load_notes(select_id=latest.id)
+        self.notes_btn.setChecked(True)
+        if latest.unit_index >= 0 and latest.unit_index != self._current_unit:
+            self._jump_to_unit(latest.unit_index)
+        self.note_editor.setFocus()
+
+    def _jump_to_mark_note(self, note: ReaderNote) -> None:
+        if note.unit_index >= 0:
+            self._jump_to_unit(note.unit_index)
+        self._open_mark_note(note)
+
+    def _delete_mark_note(self, note_id: str) -> None:
+        for hl in self.store.list_highlights(self.book_id):
+            if hl.note_id == note_id:
+                self.store.update_highlight(hl.id, clear_note=True)
+        self.store.delete_note(note_id)
+        if self._active_note_id == note_id:
+            self._active_note_id = ""
+        self._load_notes()
+        self._refresh_marks_sidebar()
+        self.book_data_changed.emit(self.book_id)
+
+    def _export_filtered_marks(self) -> None:
+        self._flush_active_note()
+        if self._book is None:
+            return
+        bms, hls, notes = self.marks_panel.filtered_marks()
+        if not (bms or hls or notes):
+            InfoBar.info("Export Marks", "No marks match the current filters.", duration=3000, parent=self)
+            return
+        safe_name = "".join(c if c.isalnum() or c in {"-", "_"} else "_" for c in self._book.title).strip("_") or "marks"
+        filename, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Filtered Marks",
+            f"{safe_name}_marks.md",
+            "Markdown (*.md);;Plain text (*.txt);;JSON (*.json)",
+        )
+        if not filename:
+            return
+        path = Path(filename)
+        fmt = path.suffix.lstrip(".").lower() or "md"
+        export_notes_document(
+            path,
+            books={self._book.id: self._book},
+            notes=notes,
+            highlights=hls,
+            bookmarks=bms,
+            fmt=fmt,
+        )
+        InfoBar.success("Exported Marks", f"Saved filtered marks to {path.name}.", duration=3000, parent=self)
 
     def _go_unit(self, unit_index: int) -> None:
         self._jump_to_unit(unit_index)
@@ -3241,7 +3526,7 @@ class ReaderWindow(FluentWidget):
 
     def _maybe_load_next_unit(self) -> None:
         """Append the next page/chapter into the continuous reading stream (Kodoo style)."""
-        if self._loading_next_unit or self._doc is None or self._book is None or not self.original_pane._loaded_units:
+        if self._syncing_scroll or self._loading_next_unit or self._doc is None or self._book is None or not self.original_pane._loaded_units:
             return
         if self.original_stack.currentWidget() is not self.original_pane:
             return
@@ -3294,7 +3579,7 @@ class ReaderWindow(FluentWidget):
 
     def _maybe_load_prev_unit(self) -> None:
         """Prepend the previous page/chapter smoothly when scrolling up to the top."""
-        if self._loading_prev_unit or self._doc is None or self._book is None or not self.original_pane._loaded_units:
+        if self._syncing_scroll or self._loading_prev_unit or self._doc is None or self._book is None or not self.original_pane._loaded_units:
             return
         if self.original_stack.currentWidget() is not self.original_pane:
             return
@@ -4492,8 +4777,19 @@ class ReaderWindow(FluentWidget):
             for bm in existing:
                 self.store.delete_bookmark(bm.id)
         else:
-            self.store.add_bookmark(ReaderBookmark.create(self.book_id, self._current_unit))
-        self._load_toc_and_sidebar()
+            ratio = (
+                self._current_unit_ratio
+                if self._is_epub
+                else (
+                    0.0
+                    if self.original_stack.currentWidget() is self.pdf_canvas_scroll
+                    else self.original_pane.unit_scroll_fraction(self._current_unit)
+                )
+            )
+            self.store.add_bookmark(
+                ReaderBookmark.create(self.book_id, self._current_unit, scroll_ratio=max(0.0, min(1.0, float(ratio))))
+            )
+        self._refresh_marks_sidebar()
         self._sync_unit_controls()
         self.book_data_changed.emit(self.book_id)
 
@@ -4755,6 +5051,7 @@ class ReaderWindow(FluentWidget):
         idx = self.note_combo.findData(saved.id)
         if idx >= 0:
             self.note_combo.setItemText(idx, saved.title or "Book Note")
+        self._refresh_marks_sidebar()
         self.book_data_changed.emit(self.book_id)
 
     def _insert_quote_at_cursor(self) -> None:
@@ -4783,15 +5080,21 @@ class ReaderWindow(FluentWidget):
         )
         self._load_notes(select_id=note.id)
         self._rlog.debug("Reader.UI", f"note created unit={self._current_unit}")
+        self._refresh_marks_sidebar()
         self.book_data_changed.emit(self.book_id)
 
     def _delete_active_note(self) -> None:
         if not self._active_note_id:
             return
-        self.store.delete_note(self._active_note_id)
+        deleted_id = self._active_note_id
+        for hl in self.store.list_highlights(self.book_id):
+            if hl.note_id == deleted_id:
+                self.store.update_highlight(hl.id, clear_note=True)
+        self.store.delete_note(deleted_id)
         self._rlog.debug("Reader.UI", "note deleted")
         self._active_note_id = ""
         self._load_notes()
+        self._refresh_marks_sidebar()
         self.book_data_changed.emit(self.book_id)
 
     def _add_note_with_quote(self, quote: str, unit_idx: int | None = None) -> None:
@@ -4811,6 +5114,7 @@ class ReaderWindow(FluentWidget):
         self._rlog.debug("Reader.UI", f"note created_with_quote unit={resolved_unit}")
         self.notes_btn.setChecked(True)
         self.note_editor.setFocus()
+        self._refresh_marks_sidebar()
         self.book_data_changed.emit(self.book_id)
 
     def _show_note_preview(self) -> None:

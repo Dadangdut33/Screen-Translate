@@ -1300,3 +1300,231 @@ def test_reader_responsive_toolbar_overflow_and_status_bar(
         ctrl.shutdown()
         app.processEvents()
         setTheme(old_theme, save=False, lazy=False)
+
+
+def _make_sample_epub(path: Path, chapters: list[tuple[str, str]]) -> Path:
+    from ebooklib import epub
+
+    book = epub.EpubBook()
+    book.set_identifier("sample-marks-epub")
+    book.set_title("Lighthouse Chronicles")
+    book.set_language("en")
+    book.add_author("Tester")
+    items = []
+    toc = []
+    for idx, (title, body) in enumerate(chapters):
+        ch = epub.EpubHtml(title=title, file_name=f"chap_{idx + 1}.xhtml", lang="en")
+        paras = "".join(f"<p>{line}</p>" for line in body.splitlines() if line.strip())
+        ch.content = f"<html><body><h1>{title}</h1>{paras}</body></html>"
+        book.add_item(ch)
+        items.append(ch)
+        toc.append(ch)
+    book.toc = tuple(toc)
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = items
+    epub.write_epub(str(path), book)
+    return path
+
+
+@pytest.mark.parametrize("theme", [Theme.LIGHT, Theme.DARK])
+def test_reader_marks_sidebar_categories_filters_actions_and_navigation(
+    app, monkeypatch, tmp_path: Path, theme: Theme
+) -> None:
+    from qfluentwidgets import qconfig
+
+    from screen_translate.core.reader import (
+        ReaderBookmark,
+        ReaderHighlight,
+        ReaderNote,
+        TranslatedBlockItem,
+        TranslatedUnit,
+    )
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.refresh_all", lambda _s: None)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.is_ready", lambda *_a: True)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.warmup_active_engine", lambda _s: None)
+    monkeypatch.setattr("PyQt6.QtWidgets.QWidget.showMaximized", lambda self: self.show())
+    monkeypatch.setattr("PyQt6.QtWidgets.QWidget.showFullScreen", lambda self: self.show())
+
+    old_theme = qconfig.theme
+    setTheme(theme, save=False, lazy=False)
+
+    s = SettingsManager()
+    s.set("reader_view_mode", "original")
+    s.set("reader_target_lang", "fr")
+    ctrl = AppController(s)
+    page = ReaderPage(ctrl)
+    try:
+        long_lines = "\n".join(f"Paragraph {n}: obsidian lighthouse beam across dark water." for n in range(1, 24))
+        ep_path = _make_sample_epub(
+            tmp_path / "lighthouse.epub",
+            [
+                ("Arrival", f"Aria walked past the obsidian lighthouse before dawn.\n{long_lines}"),
+                ("Interlude", "Second chapter calm tide over the stone harbor."),
+                ("Beacon", "Third chapter beacon shines bright in mist."),
+                ("Interlude", "Fourth chapter duplicate title echoes again."),
+            ],
+        )
+        book, = page.import_paths([ep_path], storage_mode="copy")
+        page.store.save_translation(
+            TranslatedUnit(
+                book_id=book.id,
+                unit_index=2,
+                target_lang="fr",
+                source_blocks=(),
+                translated_blocks=(TranslatedBlockItem(index=0, text="Le phare brille fort dans la brume."),),
+                engine="Mock",
+            )
+        )
+        page.store.save_translation(
+            TranslatedUnit(
+                book_id=book.id,
+                unit_index=0,
+                target_lang="es",
+                source_blocks=(),
+                translated_blocks=(TranslatedBlockItem(index=0, text="El faro oscuro alumbraba el alba."),),
+                engine="Mock",
+            )
+        )
+
+        win = page.open_book(book.id)
+        assert win is not None
+        win.resize(1120, 720)
+        win.toc_tabs.setCurrentItem("marks")
+        win.toc_stack.setCurrentIndex(1)
+        app.processEvents()
+
+        # Empty state (0 marks when tested cleanly on MarksPanel) and filter empty state
+        win.marks_panel.set_data(bookmarks=[], highlights=[], notes=[], is_pdf=False)
+        assert win.marks_panel.tree_stack.currentWidget() is win.marks_panel.empty_widget
+        assert not win.marks_panel.clear_filters_btn.isVisible()
+
+        # Add mixed marks across units & languages + duplicate chapter titles + book-level note
+        page.store.add_bookmark(ReaderBookmark.create(book.id, 0, scroll_ratio=0.35, label="Dawn walk"))
+        hl_orig = page.store.add_highlight(
+            ReaderHighlight.create(
+                book.id, 0, "obsidian lighthouse", block_index=1, start_offset=20, end_offset=39,
+                color="yellow", target_lang="",
+            )
+        )
+        hl_fr = page.store.add_highlight(
+            ReaderHighlight.create(
+                book.id, 2, "Le phare", block_index=0, start_offset=0, end_offset=8,
+                color="blue", target_lang="fr",
+            )
+        )
+        hl_es_missing = page.store.add_highlight(
+            ReaderHighlight.create(
+                book.id, 0, "passage that no longer exists", block_index=0, start_offset=0, end_offset=29,
+                color="pink", target_lang="es",
+            )
+        )
+        hl_dup = page.store.add_highlight(
+            ReaderHighlight.create(book.id, 3, "duplicate title", color="green", target_lang="")
+        )
+        anchored_note = page.store.save_note(
+            ReaderNote.create(book.id, "Dup Chapter Note", "Notes on Interlude 4", unit_index=3)
+        )
+        unanchored_note = page.store.save_note(
+            ReaderNote.create(book.id, "Overall Theme", "Lighthouse motif summary", unit_index=-1)
+        )
+        win._load_notes()
+        win._refresh_marks_sidebar()
+        app.processEvents()
+
+        # Live category counts & duplicate chapter groups separated cleanly
+        assert "Bookmarks (1)" in win.marks_panel.cat_buttons["bookmarks"].text()
+        assert "Highlights (4)" in win.marks_panel.cat_buttons["highlights"].text()
+        assert win.marks_panel.tree.topLevelItemCount() >= 4
+        top_labels = [
+            win.marks_panel.tree.topLevelItem(i).text(0)
+            for i in range(win.marks_panel.tree.topLevelItemCount())
+        ]
+        assert any("Ch 4 · Interlude" in lbl for lbl in top_labels)
+        assert any("Book Notes" in lbl for lbl in top_labels)
+
+        # Collapse a group, filter/search, edit a mark -> expanded state and filter survive
+        first_group = win.marks_panel.tree.topLevelItem(0)
+        assert first_group is not None
+        first_group.setExpanded(False)
+        first_key = first_group.data(0, Qt.ItemDataRole.UserRole)[1]
+        assert first_key in win.marks_panel._collapsed_groups
+
+        win.marks_panel.set_filter(category="highlights", color="blue")
+        bms, hls, notes = win.marks_panel.filtered_marks()
+        assert not bms and not notes and [h.id for h in hls] == [hl_fr.id]
+        assert "Highlights (" in win.marks_panel.cat_buttons["highlights"].text()
+
+        # Language-specific filter on pane_combo works and clears cleanly
+        win.marks_panel.set_filter(color="", pane="lang:fr")
+        _, hls_fr, _ = win.marks_panel.filtered_marks()
+        assert [h.id for h in hls_fr] == [hl_fr.id]
+
+        win.marks_panel.set_filter(query="nomatch_xyz")
+        assert win.marks_panel.tree_stack.currentWidget() is win.marks_panel.empty_widget
+        assert win.marks_panel.clear_filters_btn.isVisible()
+        win.marks_panel.clear_filters_btn.click()
+        assert win.marks_panel.tree_stack.currentWidget() is win.marks_panel.tree
+        assert any(
+            win.marks_panel.tree.topLevelItem(i).data(0, Qt.ItemDataRole.UserRole)[1] == first_key
+            and not win.marks_panel.tree.topLevelItem(i).isExpanded()
+            for i in range(win.marks_panel.tree.topLevelItemCount())
+        )
+
+        # Clicking translated highlight while in Original Only switches view & sets temporary emphasis layer
+        assert win._view_mode == "original"
+        win._jump_to_highlight(hl_fr)
+        assert win._view_mode == "side_by_side"
+        assert win._current_unit == 2
+        assert len(win.translated_pane._layers.get("emphasis", [])) == 1
+
+        # Relocated / altered highlight text handles gracefully without crash
+        win._jump_to_highlight(hl_es_missing)
+        assert win._current_unit == 0
+
+        # Adding & recoloring & deleting highlight preserves scroll position
+        win._jump_to_highlight(hl_orig)
+        sb = win.original_pane.verticalScrollBar()
+        assert sb is not None
+        if sb.maximum() > 0:
+            sb.setValue(max(1, min(sb.maximum(), sb.maximum() // 2)))
+        scroll_before = sb.value()
+        win._on_highlight_requested("green", 0, 1, 0, 9, "Paragraph")
+        assert sb.value() == scroll_before
+
+        win.marks_panel.set_filter(category="highlights")
+        win._recolor_highlight(hl_orig.id, "pink")
+        assert sb.value() == scroll_before
+        assert win.marks_panel._category == "highlights"
+        assert any(h.color == "pink" for h in page.store.list_highlights(book.id) if h.id == hl_orig.id)
+
+        win._delete_highlight(hl_dup.id)
+        assert all(h.id != hl_dup.id for h in page.store.list_highlights(book.id))
+
+        # Bookmark rename + link note to highlight + note switch preserves unsaved edits
+        bm0 = page.store.list_bookmarks(book.id)[0]
+        win._rename_bookmark(bm0.id, "Renamed Dawn")
+        assert page.store.list_bookmarks(book.id)[0].label == "Renamed Dawn"
+
+        win._open_mark_note(anchored_note)
+        win.note_editor.setPlainText("Unsaved draft before switching")
+        win._open_mark_note(unanchored_note)
+        flushed = page.store.get_note(anchored_note.id)
+        assert flushed is not None and flushed.content_md == "Unsaved draft before switching"
+        assert win._active_note_id == unanchored_note.id
+
+        # Linking note to highlight creates note and clears note_id cleanly if note deleted
+        win._link_note_for_highlight(hl_fr)
+        hl_linked = next(h for h in page.store.list_highlights(book.id) if h.id == hl_fr.id)
+        assert hl_linked.note_id is not None
+        win._delete_mark_note(hl_linked.note_id)
+        hl_cleared = next(h for h in page.store.list_highlights(book.id) if h.id == hl_fr.id)
+        assert hl_cleared.note_id is None
+    finally:
+        page.shutdown()
+        page.close()
+        ctrl.shutdown()
+        app.processEvents()
+        setTheme(old_theme, save=False, lazy=False)

@@ -818,6 +818,38 @@ class ReaderStore:
             with conn:
                 conn.execute("DELETE FROM reader_highlights WHERE id = ?", (highlight_id,))
 
+    def update_highlight(
+        self,
+        highlight_id: str,
+        *,
+        color: str | None = None,
+        note_id: str | None = None,
+        clear_note: bool = False,
+    ) -> ReaderHighlight | None:
+        clauses: list[str] = []
+        params: list[str] = []
+        if color is not None:
+            clauses.append("color = ?")
+            params.append(normalize_highlight_color(color))
+        if clear_note:
+            clauses.append("note_id = NULL")
+        elif note_id is not None:
+            clauses.append("note_id = ?")
+            params.append(str(note_id))
+        if not clauses:
+            with closing(self._connect()) as conn:
+                row = conn.execute("SELECT * FROM reader_highlights WHERE id = ?", (highlight_id,)).fetchone()
+            return self._row_to_highlight(row) if row else None
+        params.append(highlight_id)
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute(
+                    f"UPDATE reader_highlights SET {', '.join(clauses)} WHERE id = ?",
+                    tuple(params),
+                )
+            row = conn.execute("SELECT * FROM reader_highlights WHERE id = ?", (highlight_id,)).fetchone()
+        return self._row_to_highlight(row) if row else None
+
     # ------------------------------------------------------------------
     # Bookmarks
     # ------------------------------------------------------------------
@@ -857,6 +889,26 @@ class ReaderStore:
         with closing(self._connect()) as conn:
             with conn:
                 conn.execute("DELETE FROM reader_bookmarks WHERE id = ?", (bookmark_id,))
+
+    def update_bookmark_label(self, bookmark_id: str, label: str) -> ReaderBookmark | None:
+        cleaned = str(label or "").strip()
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute(
+                    "UPDATE reader_bookmarks SET label = ? WHERE id = ?",
+                    (cleaned, bookmark_id),
+                )
+            row = conn.execute("SELECT * FROM reader_bookmarks WHERE id = ?", (bookmark_id,)).fetchone()
+        if row is None:
+            return None
+        return ReaderBookmark(
+            id=str(row["id"]),
+            book_id=str(row["book_id"]),
+            unit_index=int(row["unit_index"] or 0),
+            scroll_ratio=float(row["scroll_ratio"] or 0.0),
+            label=str(row["label"] or ""),
+            created_at=str(row["created_at"] or ""),
+        )
 
     # ------------------------------------------------------------------
     # Per-Book Glossary

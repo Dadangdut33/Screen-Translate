@@ -22,6 +22,7 @@ from screen_translate.core.reader import (
     GlossaryEntry,
     ReaderBlock,
     ReaderBook,
+    ReaderBookmark,
     ReaderHighlight,
     ReaderNote,
     ReaderStore,
@@ -332,3 +333,55 @@ def test_reader_migrates_existing_books_and_preserves_pending_tasks(tmp_path: Pa
     assert ReaderStore(path).get_book(book.id) == replace(book, needs_translation=True)
     migrated.complete_processing(book.id, "translate_book")
     assert migrated.get_book(book.id) == book
+
+
+def test_store_update_bookmark_highlight_and_export_with_bookmarks(tmp_path: Path) -> None:
+    store = ReaderStore(tmp_path / "reader_marks.db")
+    book = store.upsert_book(ReaderBook(id="b1", title="Atlas", format="epub", total_units=4))
+    bm = store.add_bookmark(ReaderBookmark.create(book.id, 1, scroll_ratio=0.45, label="Initial"))
+    note = store.save_note(ReaderNote.create(book.id, "Chapter 2 Note", "Body text", unit_index=1))
+    hl = store.add_highlight(
+        ReaderHighlight.create(book.id, 1, "obsidian gate", color="yellow", target_lang="fr")
+    )
+
+    renamed = store.update_bookmark_label(bm.id, "After gate")
+    assert renamed is not None and renamed.label == "After gate"
+    assert store.update_bookmark_label("missing-id", "x") is None
+
+    recolored = store.update_highlight(hl.id, color="pink", note_id=note.id)
+    assert recolored is not None and recolored.color == "pink" and recolored.note_id == note.id
+    unlinked = store.update_highlight(hl.id, clear_note=True)
+    assert unlinked is not None and unlinked.note_id is None
+
+    md_path = export_notes_document(
+        tmp_path / "marks.md",
+        books={book.id: book},
+        notes=[note],
+        highlights=[unlinked],
+        bookmarks=[renamed],
+        fmt="md",
+    )
+    md_text = md_path.read_text(encoding="utf-8")
+    assert "BOOKMARK" in md_text and "After gate" in md_text and "obsidian gate" in md_text
+
+    txt_path = export_notes_document(
+        tmp_path / "marks.txt",
+        books={book.id: book},
+        notes=[note],
+        highlights=[unlinked],
+        bookmarks=[renamed],
+        fmt="txt",
+    )
+    assert "Bookmarks:" in txt_path.read_text(encoding="utf-8")
+
+    json_path = export_notes_document(
+        tmp_path / "marks.json",
+        books={book.id: book},
+        notes=[note],
+        highlights=[unlinked],
+        bookmarks=[renamed],
+        fmt="json",
+    )
+    parsed = json.loads(json_path.read_text(encoding="utf-8"))
+    assert parsed["bookmarks"][0]["label"] == "After gate"
+    assert parsed["highlights"][0]["color"] == "pink"

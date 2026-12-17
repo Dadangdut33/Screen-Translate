@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -12,6 +13,7 @@ from screen_translate.core.reader.documents import DocumentReader
 from screen_translate.core.reader.models import (
     BOOK_STATUS_LABELS,
     ReaderBook,
+    ReaderBookmark,
     ReaderHighlight,
     ReaderNote,
 )
@@ -239,9 +241,10 @@ def export_notes_document(
     books: dict[str, ReaderBook],
     notes: list[ReaderNote],
     highlights: list[ReaderHighlight],
+    bookmarks: Sequence[ReaderBookmark] = (),
     fmt: str = "md",
 ) -> Path:
-    """Export notes and color highlights grouped by book to ``.md``, ``.txt``, or ``.json``."""
+    """Export notes, bookmarks, and color highlights grouped by book to ``.md``, ``.txt``, or ``.json``."""
     fmt_clean = fmt.strip().lower().lstrip(".")
 
     if fmt_clean == "json":
@@ -274,9 +277,22 @@ def export_notes_document(
                     "unit_index": h.unit_index,
                     "color": h.color,
                     "selected_text": h.selected_text,
+                    "target_lang": h.target_lang,
+                    "note_id": h.note_id,
                     "created_at": h.created_at,
                 }
                 for h in highlights
+            ],
+            "bookmarks": [
+                {
+                    "id": b.id,
+                    "book_id": b.book_id,
+                    "unit_index": b.unit_index,
+                    "scroll_ratio": b.scroll_ratio,
+                    "label": b.label,
+                    "created_at": b.created_at,
+                }
+                for b in bookmarks
             ],
         }
         return _atomic_write_text(output_path, json.dumps(payload, indent=2, ensure_ascii=False))
@@ -287,8 +303,11 @@ def export_notes_document(
     hl_by_book: dict[str, list[ReaderHighlight]] = {}
     for h in highlights:
         hl_by_book.setdefault(h.book_id, []).append(h)
+    bm_by_book: dict[str, list[ReaderBookmark]] = {}
+    for bm in bookmarks:
+        bm_by_book.setdefault(bm.book_id, []).append(bm)
 
-    book_ids = list(dict.fromkeys([*notes_by_book.keys(), *hl_by_book.keys()]))
+    book_ids = list(dict.fromkeys([*notes_by_book.keys(), *hl_by_book.keys(), *bm_by_book.keys()]))
     lines: list[str] = []
     is_md = fmt_clean != "txt"
     for bid in book_ids:
@@ -303,6 +322,19 @@ def export_notes_document(
             lines.append("")
         else:
             lines.append(f"=== {title} ===")
+            lines.append("")
+
+        book_bms = bm_by_book.get(bid, [])
+        if book_bms:
+            lines.append("## Bookmarks" if is_md else "Bookmarks:")
+            for bm in book_bms:
+                loc = f"{unit_prefix} {bm.unit_index + 1}"
+                pct = f" ({round(max(0.0, min(1.0, bm.scroll_ratio)) * 100)}%)" if bm.scroll_ratio > 0 else ""
+                lbl = f" — {bm.label}" if bm.label else ""
+                if is_md:
+                    lines.append(f"- **[BOOKMARK · {loc}{pct}]**{lbl}")
+                else:
+                    lines.append(f"  * [BOOKMARK | {loc}{pct}]{lbl}")
             lines.append("")
 
         for note in notes_by_book.get(bid, []):
