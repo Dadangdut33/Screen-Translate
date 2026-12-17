@@ -376,6 +376,7 @@ def translate_book_units(
     cross_page_merge: bool = False,
     use_glossary: bool = True,
     skip_cached: bool = True,
+    protect_edits: bool = True,
     cancel_event: threading.Event | None = None,
     on_progress: Callable[[int, int, str], None] | None = None,
     on_unit_saved: Callable[[int], None] | None = None,
@@ -418,8 +419,10 @@ def translate_book_units(
                 strip_headers_footers=strip_headers_footers,
                 cross_page_merge=cross_page_merge,
             )
+            previous = store.load_translation(book.id, unit_idx, target_lang) if protect_edits else None
+            locked = {b.index: b for b in previous.translated_blocks if b.edited} if previous else {}
             items = translate_unit_blocks(
-                blocks,
+                [block for block in blocks if block.index not in locked],
                 translate_fn=translate_fn,
                 source_lang=source_lang,
                 target_lang=target_lang,
@@ -427,6 +430,10 @@ def translate_book_units(
                 engine_name=engine_name,
                 cancel_event=cancel_event,
             )
+            if locked:
+                by_index = {item.index: item for item in items}
+                by_index.update(locked)
+                items = [by_index[b.index] for b in blocks]
             store.save_translation(
                 TranslatedUnit(
                     book_id=book.id,
@@ -436,7 +443,8 @@ def translate_book_units(
                     source_blocks=tuple(blocks),
                     translated_blocks=tuple(items),
                     updated_at=utc_now_iso(),
-                )
+                ),
+                protect_edits=protect_edits,
             )
             translated_count += 1
             if on_unit_saved is not None:

@@ -412,6 +412,8 @@ class ProcessingOptions(QStackedWidget):
         )
         self.use_glossary_chk = CheckBox("Use book glossary", tr_page)
         self.use_glossary_chk.setChecked(True)
+        self.protect_chk = CheckBox("Protect manually edited paragraphs", tr_page)
+        self.protect_chk.setChecked(True)
         self.skip_cached_chk = CheckBox("Keep previously translated sections", tr_page)
         self.skip_cached_chk.setChecked(True)
         self.translate_meta_chk = CheckBox(
@@ -450,7 +452,8 @@ class ProcessingOptions(QStackedWidget):
                 ("Target language", self.tr_dst_combo), ("Line breaks", self.reflow_combo),
                 ("Output format", self.export_fmt_combo),
             ],
-            [self.strip_hf_chk, self.cross_page_chk, self.use_glossary_chk, self.skip_cached_chk, self.translate_meta_chk],
+            [self.strip_hf_chk, self.cross_page_chk, self.use_glossary_chk,
+             self.skip_cached_chk, self.protect_chk, self.translate_meta_chk],
         )
         self.setSizePolicy(
             QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum
@@ -558,6 +561,7 @@ class ProcessingOptions(QStackedWidget):
             strip_headers_footers=self.strip_hf_chk.isChecked(),
             cross_page_merge=self.cross_page_chk.isChecked(),
             use_glossary=self.use_glossary_chk.isChecked(),
+            protect_edits=self.protect_chk.isChecked(),
             skip_cached=self.skip_cached_chk.isChecked(),
             translate_metadata=self.translate_meta_chk.isChecked(),
             export_format=str(self.export_fmt_combo.currentData() or "auto_translated"),
@@ -602,6 +606,7 @@ class ReprocessDialog(ReaderActionDialog):
         self.content.addWidget(self.options)
         self.content.addStretch()
         self.options.currentChanged.connect(self._update_summary)
+        self.options.protect_chk.toggled.connect(self._update_summary)
         self.options.skip_cached_chk.toggled.connect(self._update_summary)
         self.options.ocr_attach_chk.toggled.connect(self._update_summary)
         for combo in (self.options.export_fmt_combo, self.options.tr_dst_combo, self.options.tr_src_combo):
@@ -624,6 +629,8 @@ class ReprocessDialog(ReaderActionDialog):
         self.output.setText(f"{kind} {extension.upper()}<br>{pair}")
         if self.options.skip_cached_chk.isChecked():
             self.note.setText("Saved translations and edits will be kept. The output file may be replaced.")
+        elif self.options.protect_chk.isChecked():
+            self.note.setText("Only paragraphs without manual edits will be replaced.")
         else:
             self.note.setText("Re-translating replaces saved translations and manual edits for this language.")
 
@@ -1227,6 +1234,7 @@ class ReaderBatchTab(QWidget):
             cross_page_merge=spec.cross_page_merge,
             use_glossary=spec.use_glossary,
             skip_cached=spec.skip_cached,
+            protect_edits=spec.protect_edits,
             cancel_event=cancel,
             on_progress=on_progress,
             on_unit_saved=(lambda _u: on_unit_saved(book.id, spec.target_lang)) if on_unit_saved is not None else None,

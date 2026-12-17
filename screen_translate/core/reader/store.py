@@ -481,7 +481,7 @@ class ReaderStore:
             )
             return [self._row_to_translation(row) for row in rows]
 
-    def save_translation(self, unit: TranslatedUnit) -> None:
+    def save_translation(self, unit: TranslatedUnit, *, protect_edits: bool = False) -> None:
         src_payload = [
             {
                 "index": b.index,
@@ -504,6 +504,23 @@ class ReaderStore:
         with closing(self._connect()) as conn:
             with conn:
                 key = (unit.book_id, unit.unit_index, unit.target_lang)
+                if protect_edits:
+                    # Serialize the read/merge with any edits made while the translator was running.
+                    conn.execute("BEGIN IMMEDIATE")
+                    row = conn.execute(
+                        "SELECT * FROM reader_translations WHERE book_id=? AND unit_index=? AND target_lang=?", key,
+                    ).fetchone()
+                    if row:
+                        previous = self._row_to_translation(row)
+                        edits = {block.index: block for block in previous.translated_blocks if block.edited}
+                        before = {b.index: b.text for b in previous.source_blocks}
+                        after = {b.index: b.text for b in unit.source_blocks}
+                        available = {b.index for b in unit.translated_blocks}
+                        if any(i not in available or i not in before or before[i] != after.get(i) for i in edits):
+                            raise ValueError("Source layout changed. Review protected edits before reprocessing.")
+                        for block, item in zip(unit.translated_blocks, dst_payload, strict=True):
+                            if (edit := edits.get(block.index)) is not None:
+                                item.update(text=edit.text, engine=edit.engine, edited=True)
                 source = json.dumps(src_payload, ensure_ascii=False)
                 translated = json.dumps(dst_payload, ensure_ascii=False)
                 conn.execute(

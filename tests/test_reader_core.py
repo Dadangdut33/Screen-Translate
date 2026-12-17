@@ -264,6 +264,20 @@ def test_glossary_lock_incremental_cache_resume_and_exports(monkeypatch, tmp_pat
     assert resume_summary["skipped_units"] >= 1
     assert len(store.list_translated_unit_indices(book.id, "fr")) == book.total_units
 
+    # A forced refresh leaves a corrected paragraph intact and out of provider requests.
+    page = store.load_translation(book.id, 0, "fr")
+    assert page and page.source_blocks
+    block = page.source_blocks[0]
+    assert store.update_single_translated_block(book.id, 0, "fr", block.index, "Edited")
+    requests = []
+    translate_book_units(
+        book, store, translate_fn=lambda text, *_: requests.append(text) or text,
+        source_lang="en", target_lang="fr", skip_cached=False,
+    )
+    refreshed = store.load_translation(book.id, 0, "fr")
+    assert refreshed and refreshed.translated_blocks[0].text == "Edited"
+    assert requests and all(block.text not in request for request in requests)
+
     # Export bilingual EPUB + translated PDF + notes MD/JSON
     bi_epub = export_translated_epub(book, store, tmp_path / "out_bi.epub", target_lang="fr", bilingual=True)
     assert bi_epub.is_file() and bi_epub.stat().st_size > 0

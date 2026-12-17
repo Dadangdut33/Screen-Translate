@@ -350,6 +350,7 @@ class BatchJobSpec:
     cross_page_merge: bool = False
     use_glossary: bool = True
     skip_cached: bool = True
+    protect_edits: bool = True
     translate_metadata: bool = True
     export_format: str = "auto_translated"  # "auto_translated"|"auto_bilingual"|"translated_epub"|"bilingual_epub"|"translated_pdf"|"bilingual_pdf"
 
