@@ -702,6 +702,8 @@ class _ReaderTextPane(DictionaryTextEdit):
     """Read-only dictionary-enabled continuous text pane with centered max width, highlights, and edit hooks."""
 
     highlight_requested = pyqtSignal(str, int, int, int, int, str)  # color, unit_idx, block_idx, start, end, text
+    vocabulary_requested = pyqtSignal(str, str)
+    blocks_changed = pyqtSignal(object)
     card_requested = pyqtSignal(str, int)
     quote_note_requested = pyqtSignal(str, int)
     edit_paragraph_requested = pyqtSignal(int, int)  # unit_idx, block_idx
@@ -968,6 +970,7 @@ class _ReaderTextPane(DictionaryTextEdit):
         self._block_spans.extend(new_spans)
         self._add_unit_highlights(unit_start, highlights)
 
+        self.blocks_changed.emit(new_spans)
         self.setExtraSelections([])
         if sb is not None and len(self._loaded_units) > 1:
             sb.setValue(prev_scroll)
@@ -1032,6 +1035,7 @@ class _ReaderTextPane(DictionaryTextEdit):
             *((u, b, s + delta_chars, e + delta_chars) for u, b, s, e in self._block_spans),
         ]
         self._add_unit_highlights(unit_start, highlights)
+        self.blocks_changed.emit(new_spans)
         self.setExtraSelections([])
 
         if sb is not None:
@@ -1069,6 +1073,41 @@ class _ReaderTextPane(DictionaryTextEdit):
                 pos, offset = right, end
             self._sentences[key] = spans
         return [(start + a, start + b, text) for a, b, text in self._sentences[key]]
+
+    def highlight_words(
+        self, words: dict[str, str], added: list[tuple[int, int, int, int]] | None = None,
+    ) -> None:
+        marks = list(self._layers.get("words", [])) if added is not None else []
+        if words:
+            colors = {"unknown": "#ee8357", "learning": "#579ff2", "mastered": "#40bb88"}
+            # Require word boundaries only for scripts that normally separate words.
+            terms = []
+            for term in sorted(words, key=len, reverse=True):
+                escaped = re.escape(term)
+                if re.search(r"[\u3040-\u30ff\u3400-\u9fff\u0e00-\u0e7f]", term):
+                    terms.append(escaped)
+                else:
+                    terms.append(r"(?<!\w)" + escaped + r"(?!\w)")
+            pattern = re.compile("|".join(terms), re.IGNORECASE)
+            for unit, block, start, _ in (self._block_spans if added is None else added):
+                text = self._block_texts[unit, block]
+                offset = start
+                last = 0
+                for match in pattern.finditer(text):
+                    state = words.get(match.group().lower())
+                    if not state:
+                        continue
+                    offset += len(text[last:match.start()].encode("utf-16-le")) // 2
+                    mark = QTextEdit.ExtraSelection()
+                    mark.cursor = QTextCursor(self.document())
+                    mark.cursor.setPosition(offset)
+                    offset += len(match.group().encode("utf-16-le")) // 2
+                    last = match.end()
+                    mark.cursor.setPosition(offset, QTextCursor.MoveMode.KeepAnchor)
+                    mark.format.setUnderlineStyle(QTextCharFormat.UnderlineStyle.SingleUnderline)
+                    mark.format.setUnderlineColor(QColor(colors[state]))
+                    marks.append(mark)
+        self.set_layer("words", marks)
 
     def match_sentence(self, pos: int, other: _ReaderTextPane) -> None:
         other.set_layer("match", [])
@@ -1268,6 +1307,16 @@ class _ReaderTextPane(DictionaryTextEdit):
             selected = cur.selectedText().replace("\u2029", "\n").strip()
             if selected:
                 menu.addSeparator()
+                if len(selected) <= 100 and "\n" not in selected:
+                    vocab = menu.addMenu("Vocabulary")
+                    if vocab:
+                        for label in ("Unknown", "Learning", "Mastered", "Remove"):
+                            action = vocab.addAction(label)
+                            if action:
+                                state = "" if label == "Remove" else label.lower()
+                                action.triggered.connect(
+                                    lambda _c=False, s=state: self.vocabulary_requested.emit(selected, s)
+                                )
                 card = menu.addAction("Make Anki card…")
                 if card:
                     card.triggered.connect(lambda: self.card_requested.emit(selected, cur.selectionStart()))
@@ -1626,6 +1675,11 @@ class ReaderWindow(QWidget):
         self.bookmark_btn.clicked.connect(lambda _c=False: self._toggle_bookmark())
         tools_lay.addWidget(self.bookmark_btn)
 
+        self.words_btn = ToolButton(load_qta_icon("mdi6.format-list-bulleted"), tools_grp)
+        self.words_btn.setToolTip("Vocabulary across books")
+        self.words_btn.clicked.connect(self._show_words)
+        tools_lay.addWidget(self.words_btn)
+
         self.history_btn = ToolButton(load_qta_icon("mdi6.history"), tools_grp)
         self.history_btn.setToolTip("Translation history for this page or chapter")
         self.history_btn.clicked.connect(self._show_history)
@@ -1871,6 +1925,8 @@ class ReaderWindow(QWidget):
         )
         self.translated_pane.highlight_requested.connect(self._on_highlight_requested)
         for pane in (self.original_pane, self.translated_pane):
+            pane.vocabulary_requested.connect(lambda term, state, p=pane: self._track_word(p, term, state))
+            pane.blocks_changed.connect(lambda spans, p=pane: self._refresh_words(p, spans))
             pane.viewport().installEventFilter(self)
             pane.card_requested.connect(lambda text, pos, p=pane: self._make_card(p, text, pos))
         self.translated_pane.quote_note_requested.connect(self._add_note_with_quote)
@@ -3478,6 +3534,36 @@ class ReaderWindow(QWidget):
         self._load_toc_and_sidebar()
         self._sync_unit_controls()
         self.book_data_changed.emit(self.book_id)
+
+    def _pane_language(self, pane: _ReaderTextPane) -> str:
+        if pane is self.original_pane:
+            return (self._book.source_lang if self._book else "") or "auto"
+        return self._target_lang
+
+    def _refresh_words(
+        self, pane: _ReaderTextPane, added: list[tuple[int, int, int, int]] | None = None,
+    ) -> None:
+        pane.highlight_words(self.store.vocabulary(self._pane_language(pane)), added)
+
+    def _track_word(self, pane: _ReaderTextPane, term: str, state: str) -> None:
+        self.store.track_word(self._pane_language(pane), term, state)
+        for view in (self.original_pane, self.translated_pane):
+            self._refresh_words(view)
+
+    def _show_words(self) -> None:
+        from .reader_tools import VocabularyDialog
+
+        languages = list(dict.fromkeys(self._pane_language(p) for p in (self.original_pane, self.translated_pane)))
+        VocabularyDialog(self.store, languages, self).exec()
+        for pane in (self.original_pane, self.translated_pane):
+            self._refresh_words(pane)
+
+    def changeEvent(self, event: QEvent | None) -> None:
+        super().changeEvent(event)
+        if (event and event.type() == QEvent.Type.ActivationChange and self.isActiveWindow()
+                and hasattr(self, "translated_pane")):
+            for pane in (self.original_pane, self.translated_pane):
+                self._refresh_words(pane)
 
     def _show_history(self) -> None:
         from .reader_tools import RevisionDialog

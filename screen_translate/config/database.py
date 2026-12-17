@@ -297,6 +297,14 @@ READER_SCHEMA_STATEMENTS: tuple[str, ...] = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS reader_vocabulary (
+        language TEXT NOT NULL,
+        term TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('unknown', 'learning', 'mastered')),
+        PRIMARY KEY(language, term)
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS reader_sessions (
         id TEXT PRIMARY KEY,
         book_id TEXT NOT NULL REFERENCES reader_books(id) ON DELETE CASCADE,

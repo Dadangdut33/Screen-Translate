@@ -888,6 +888,22 @@ class ReaderStore:
     # Reading Sessions
     # ------------------------------------------------------------------
 
+    def vocabulary(self, language: str) -> dict[str, str]:
+        with closing(self._connect()) as conn:
+            return dict(conn.execute(
+                "SELECT term, state FROM reader_vocabulary WHERE language=? ORDER BY term", (language.lower(),),
+            ))
+
+    def track_word(self, language: str, term: str, state: str) -> None:
+        key = (language.lower(), term.strip().lower())
+        if not key[1]:
+            return
+        with closing(self._connect()) as conn, conn:
+            if state:
+                conn.execute("INSERT OR REPLACE INTO reader_vocabulary VALUES (?, ?, ?)", (*key, state))
+            else:
+                conn.execute("DELETE FROM reader_vocabulary WHERE language=? AND term=?", key)
+
     def record_session(self, session: ReaderSession) -> None:
         if session.duration_seconds <= 0 and session.units_read <= 0:
             return

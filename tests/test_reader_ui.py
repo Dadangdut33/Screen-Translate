@@ -160,13 +160,20 @@ def test_reader_window_split_sync_on_demand_translate_edit_notes_and_dict(app, m
         assert win.translated_stack.currentWidget() is win.translated_pane
         assert "[TR]" in win.translated_pane.toPlainText()
 
+        win._toggle_pdf_canvas(False)
         main = Mock()
         monkeypatch.setattr(ctrl, "main_window", main)
         win.original_pane.card_requested.emit("swords", 0)
         _finish_qt_jobs(app)
         draft = main.save_translation_for_review.call_args
         assert draft.args[1:] == ("swords", "[TR] swords")
-        assert "page_1" in draft.kwargs["tags"]
+        assert "page_1" in draft.kwargs["tags"] and "swords" in draft.kwargs["sentence"]
+
+        win.original_pane.vocabulary_requested.emit("swords", "learning")
+        assert page.store.vocabulary(win._pane_language(win.original_pane)) == {"swords": "learning"}
+        assert win.original_pane._layers["words"]
+        win.original_pane.vocabulary_requested.emit("Swords", "")
+        assert not win.original_pane._layers["words"]
 
         # Inline edit / store update persists
         assert page.store.update_single_translated_block(book.id, 0, win._target_lang, 0, "Custom edited line")
@@ -797,3 +804,33 @@ def test_sentence_matching(app) -> None:
     assert right.extraSelections()[0].cursor.selectedText() == "Olas y un barco."
     left.close()
     right.close()
+
+
+@pytest.mark.parametrize("theme", [Theme.LIGHT, Theme.DARK])
+def test_reader_tools(app, tmp_path: Path, theme: Theme) -> None:
+    from PyQt6.QtWidgets import QWidget
+
+    from screen_translate.core.reader import ReaderBook, TranslatedBlockItem, TranslatedUnit
+    from screen_translate.ui.windows.reader_tools import RevisionDialog, VocabularyDialog
+
+    old_theme = qconfig.theme
+    setTheme(theme, save=False, lazy=False)
+    parent = QWidget()
+    store = ReaderStore(tmp_path / "reader.db")
+    store.upsert_book(ReaderBook("demo", "Demo"))
+    store.track_word("es", "Faro", "learning")
+    assert store.vocabulary("en") == {}
+    assert store.vocabulary("es") == {"faro": "learning"}
+    current = TranslatedUnit("demo", 0, "en", "Test", (), (TranslatedBlockItem(0, "New"),))
+    previous = replace(current, translated_blocks=(TranslatedBlockItem(0, "Old"),))
+    try:
+        history = RevisionDialog(current, [previous], parent)
+        assert history.preview.toPlainText() == "Old"
+        for dialog in (history, VocabularyDialog(store, ["es", "en"], parent)):
+            dialog.show()
+            app.processEvents()
+            assert not dialog.grab().isNull()
+            dialog.close()
+    finally:
+        parent.close()
+        setTheme(old_theme, save=False, lazy=False)
