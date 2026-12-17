@@ -2246,10 +2246,12 @@ class MainWindow(FluentWindow):
         """Exit the application cleanly."""
         from PyQt6.QtWidgets import QApplication
 
+        if self._is_quitting:
+            return
         self._is_quitting = True
         self._tray.hide()
         self._close_auxiliary_windows_for_quit()
-        self.controller.shutdown()
+        # The application runs controller.shutdown once via aboutToQuit.
         self.close()
         QApplication.quit()
 

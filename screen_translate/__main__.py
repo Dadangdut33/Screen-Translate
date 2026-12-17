@@ -7,9 +7,10 @@ import json
 import logging
 import os
 import signal
-import socket
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 # Enable CPython's experimental JIT when running on a JIT-enabled build (and propagate to child workers).
@@ -18,9 +19,6 @@ os.environ.setdefault("PYTHON_JIT", "1")
 from PyQt6.QtCore import (
     QCoreApplication,
     QEventLoop,
-    QMetaObject,
-    QSocketNotifier,
-    Qt,
     QThreadPool,
     QTimer,
     QUrl,
@@ -225,8 +223,6 @@ def main() -> None:
             _pump_ui("Building main window…", 25)
             main_win = MainWindow(controller)
             controller.main_window = main_win
-            app._main_window = main_win  # type: ignore[attr-defined]
-            _configure_unix_signal_handling(app, main_win)
 
             _pump_ui("Preparing capture tools…", 42)
             capture_win = CaptureWindow(controller)
@@ -334,14 +330,18 @@ def main() -> None:
                     1200,
                     lambda: _check_for_updates_on_startup(app, main_win),
                 )
+            # Startup pumps Qt events while creating windows. Only allow a pending
+            # terminal quit to run once all shutdown hooks are connected.
+            app._main_window = main_win  # type: ignore[attr-defined]
         except Exception:
             if splash is not None:
                 splash.close()
             logger.exception("Failed during application bootstrap")
-            raise
+            app.exit(1)
 
-    QTimer.singleShot(50, _bootstrap)
-    sys.exit(app.exec())
+    with _terminal_signals(app):
+        QTimer.singleShot(50, _bootstrap)
+        sys.exit(app.exec())
 
 
 def _watch_elevated_windows(window: MainWindow, settings: SettingsManager) -> None:
@@ -491,47 +491,49 @@ def _check_for_updates_on_startup(app: QApplication, main_win: MainWindow) -> No
     QThreadPool.globalInstance().start(worker)
 
 
-def _configure_unix_signal_handling(app: QApplication, main_win: MainWindow) -> None:
-    """Bridge POSIX signals into Qt and route them through the real app quit path."""
-    read_sock, write_sock = socket.socketpair()
-    read_sock.setblocking(False)
-    write_sock.setblocking(False)
+@contextmanager
+def _terminal_signals(app: QApplication) -> Iterator[None]:
+    """Let Qt dispatch terminal interrupts through the tray Exit action."""
+    pending: int | None = None
 
-    previous_wakeup_fd = signal.set_wakeup_fd(write_sock.fileno())
+    def _request_quit(signum: int, _frame: object) -> None:
+        # Python can interrupt any code here, including Qt and logging callbacks.
+        nonlocal pending
+        pending = signum
 
-    def _handle_signal(sig: int, _frame: object) -> None:
-        logger.info("Received signal %s", sig)
+    previous = {sig: signal.signal(sig, _request_quit) for sig in (signal.SIGINT, signal.SIGTERM)}
 
-    signal.signal(signal.SIGINT, _handle_signal)
-    if hasattr(signal, "SIGTERM"):
-        signal.signal(signal.SIGTERM, _handle_signal)
+    if sys.platform == "win32":
+        import ctypes
 
-    notifier = QSocketNotifier(read_sock.fileno(), QSocketNotifier.Type.Read, app)
+        # A launcher can pass its "ignore Ctrl+C" flag to child processes.
+        # Re-enable console interrupts for this process only.
+        kernel32 = ctypes.windll.kernel32
+        if kernel32.GetConsoleCP() and not kernel32.SetConsoleCtrlHandler(None, False):
+            logger.warning("Could not enable console Ctrl+C delivery")
 
-    def _drain_signal_socket() -> None:
-        try:
-            while read_sock.recv(1024):
-                pass
-        except BlockingIOError:
-            pass
-        logger.info("Routing terminal signal through main window quit handler")
-        QMetaObject.invokeMethod(
-            main_win,
-            "_quit_app",
-            Qt.ConnectionType.QueuedConnection,
-        )
+    # An idle Qt event loop can stay in native code indefinitely. Re-enter
+    # Python periodically so Ctrl+C also works when only the tray is visible.
+    timer = QTimer(app)
 
-    def _cleanup_signal_bridge() -> None:
-        notifier.setEnabled(False)
-        signal.set_wakeup_fd(previous_wakeup_fd)
-        read_sock.close()
-        write_sock.close()
+    def _dispatch_quit() -> None:
+        if pending is None:
+            return
+        window = getattr(app, "_main_window", None)
+        if window is None:
+            return
+        timer.stop()
+        logger.info("Received terminal signal %s, quitting", pending)
+        window._quit_app()
 
-    notifier.activated.connect(_drain_signal_socket)
-    app.aboutToQuit.connect(_cleanup_signal_bridge)
-    app.setProperty("_signal_notifier", notifier)
-    app.setProperty("_signal_read_socket_fd", read_sock.fileno())
-    app.setProperty("_signal_write_socket_fd", write_sock.fileno())
+    timer.timeout.connect(_dispatch_quit)
+    timer.start(150)
+    try:
+        yield
+    finally:
+        timer.stop()
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def _schedule_cold_start_ipc(
