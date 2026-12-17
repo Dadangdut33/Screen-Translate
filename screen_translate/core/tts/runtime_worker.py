@@ -32,6 +32,14 @@ def _onnx_providers() -> list[str]:
         return []
 
 
+def _prepare_cuda() -> None:
+    """Load the runtime's NVIDIA libraries before creating the first ONNX session."""
+    import onnxruntime as ort  # type: ignore[import-not-found]
+
+    if hasattr(ort, "preload_dlls"):
+        ort.preload_dlls(directory="")
+
+
 def _pkg_version(name: str) -> str:
     try:
         return importlib.metadata.version(name)
@@ -105,7 +113,8 @@ class _TTSWorkerSession:
         key = (model_path, voices_path, device)
         if self._kokoro is not None and self._kokoro_key == key:
             return self._kokoro
-        if device.lower().startswith("cuda"):
+        if device.lower().startswith(("cuda", "gpu")):
+            _prepare_cuda()
             os.environ["ONNX_PROVIDER"] = "CUDAExecutionProvider"
         else:
             os.environ["ONNX_PROVIDER"] = "CPUExecutionProvider"
@@ -120,7 +129,9 @@ class _TTSWorkerSession:
         voice_cls, syn_cfg = _import_piper()
         if self._piper is not None and self._piper_key == key:
             return self._piper, syn_cfg
-        use_cuda = device.lower().startswith("cuda")
+        use_cuda = device.lower().startswith(("cuda", "gpu"))
+        if use_cuda:
+            _prepare_cuda()
         self._piper = voice_cls.load(model_path, use_cuda=use_cuda)
         self._piper_key = key
         return self._piper, syn_cfg
@@ -169,7 +180,14 @@ class _TTSWorkerSession:
                 sf.write(str(tmp), samples, int(sample_rate), format="WAV", subtype="PCM_16")
                 os.replace(tmp, out)
                 duration_ms = round((len(samples) / max(1, int(sample_rate))) * 1000)
-                return {"ok": True, "path": str(out), "sample_rate": int(sample_rate), "duration_ms": duration_ms}
+                session = getattr(kokoro, "sess", None)
+                return {
+                    "ok": True,
+                    "path": str(out),
+                    "sample_rate": int(sample_rate),
+                    "duration_ms": duration_ms,
+                    "provider": session.get_providers()[0] if session is not None else "",
+                }
 
             if engine == "piper":
                 model_path = str(req.get("model_path") or "")

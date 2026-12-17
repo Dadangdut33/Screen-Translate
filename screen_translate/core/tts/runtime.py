@@ -201,7 +201,7 @@ def install_tts_runtime(
     extra_pkgs = list(TTS_RUNTIME_PACKAGES[engine][1:])
     install_specs = [f"{primary_pkg}=={resolved_ver}", *extra_pkgs]
     if is_tts_gpu_device(device):
-        install_specs.append("onnxruntime-gpu")
+        install_specs.append("onnxruntime-gpu[cuda,cudnn]")
 
     rdir = tts_runtime_directory(engine, custom_directory, device=device)
     if rdir.exists() and any(rdir.iterdir()) and _read_runtime_marker(rdir).get("engine") != tts_engine_key(engine):
@@ -261,6 +261,7 @@ def install_tts_runtime(
     verified_info: dict[str, Any] = {}
     try:
         for line in check.receive(cancel_ev, 60):
+            line = line.lstrip("\x00")
             if line.startswith(_PROTOCOL_PREFIX):
                 verified_info = json.loads(line[len(_PROTOCOL_PREFIX) :])
                 break
@@ -731,9 +732,14 @@ class NeuralTTSService:
             try:
                 proc.send(json.dumps(payload))
                 for line in proc.receive(cancel_ev, max(5.0, req_timeout)):
+                    # ONNX writes UTF-16 warnings to merged stderr on Windows. Its
+                    # newline can leave a trailing NUL before our UTF-8 reply.
+                    line = line.lstrip("\x00")
                     if line.startswith(_PROTOCOL_PREFIX):
                         resp = json.loads(line[len(_PROTOCOL_PREFIX) :])
                         if resp.get("ok"):
+                            if provider := resp.get("provider"):
+                                logger.debug("%s synthesized audio using %s", engine, provider)
                             return Path(str(resp.get("path") or out_path))
                         raise TTSError(str(resp.get("error") or f"{engine} synthesis failed."))
                 raise TTSError(f"{engine} worker exited without returning audio.")

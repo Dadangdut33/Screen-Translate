@@ -592,7 +592,7 @@ class NeuralTTSSettings(QWidget):
     def _update_device_hint(self) -> None:
         if self._selected_device == "cuda":
             self.device_hint.setText(
-                "Requires an NVIDIA GPU and compatible CUDA libraries. Install the GPU runtime separately."
+                "Requires an NVIDIA GPU and driver. Setup includes CUDA and cuDNN libraries (several GB)."
             )
         else:
             self.device_hint.setText("Uses ONNX Runtime on the CPU. No GPU is required.")

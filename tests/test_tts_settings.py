@@ -206,7 +206,7 @@ def test_tts_synthesis_uses_selected_options_and_cache(tmp_path, monkeypatch):
 
         def receive(self, cancel, timeout):
             yield "loading model"
-            yield 'SCREEN_TRANSLATE_TTS:{"ok":true}'
+            yield '\x00SCREEN_TRANSLATE_TTS:{"ok":true}'
 
     service = NeuralTTSService()
     monkeypatch.setattr(service, "_ensure_worker", lambda *args: Worker())
