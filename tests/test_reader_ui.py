@@ -170,6 +170,15 @@ def test_reader_window_split_sync_on_demand_translate_edit_notes_and_dict(app, m
         assert draft.args[1:] == ("swords", "[TR] swords")
         assert "page_1" in draft.kwargs["tags"] and "swords" in draft.kwargs["sentence"]
 
+        toc = win.toc_list
+        assert toc.count() >= 2
+        with monkeypatch.context() as patch:
+            edit = Mock()
+            patch.setattr(win, "_edit_toc", edit)
+            patch.setattr("PyQt6.QtWidgets.QMenu.exec", lambda menu, pos: menu.actions()[0])
+            win._edit_toc_at(toc.visualItemRect(toc.item(1)).center())
+            edit.assert_called_once_with(1)
+
         win.stats_btn.click()
         assert win.stats_panel.isVisible()
         win.stats_btn.click()

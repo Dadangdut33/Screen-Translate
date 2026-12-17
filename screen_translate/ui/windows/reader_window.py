@@ -55,6 +55,7 @@ from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QListWidgetItem,
+    QMenu,
     QSplitter,
     QStackedWidget,
     QTextBrowser,
@@ -1803,7 +1804,8 @@ class ReaderWindow(QWidget):
         toc_layout.addWidget(self.toc_tabs)
 
         self.toc_list = ListWidget(self.toc_panel)
-        self.toc_list.setStyleSheet("background: transparent;")
+        self.toc_list.setStyleSheet("QListWidget { background: transparent; }")
+        self.toc_list.setToolTip("Right-click a chapter to edit or translate the table of contents.")
         self.toc_list.setWordWrap(True)
         self.toc_list.setTextElideMode(Qt.TextElideMode.ElideNone)
         self.toc_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -1822,12 +1824,6 @@ class ReaderWindow(QWidget):
         self.marks_list.itemClicked.connect(self._on_mark_clicked)
         self.toc_stack.addWidget(self.marks_list)
         toc_layout.addWidget(self.toc_stack, 1)
-        self.edit_toc_btn = PushButton(load_qta_icon("mdi6.playlist-edit"), "Edit contents…", self.toc_panel)
-        self.edit_toc_btn.setToolTip("Edit or re-translate table of contents headings")
-        self.edit_toc_btn.clicked.connect(lambda: self._edit_toc(self.toc_list.currentRow()))
-        self.toc_stack.currentChanged.connect(lambda index: self.edit_toc_btn.setVisible(index == 0))
-        toc_layout.addWidget(self.edit_toc_btn)
-
         from .reader_tools import ReadingStats
 
         self.anki_btn = PushButton(load_qta_icon("mdi6.cards-outline"), "Make Anki card…", self.toc_panel)
@@ -2214,7 +2210,6 @@ class ReaderWindow(QWidget):
         self._toc_entries = self._doc.toc()
         self.toc_list.blockSignals(True)
         self.toc_list.clear()
-        self.edit_toc_btn.setEnabled(bool(self._toc_entries))
         for key, entry in zip(toc_title_keys(self._toc_entries), self._toc_entries, strict=True):
             indent = "  " * min(3, entry.level)
             display_title = toc_map.get(key, toc_map.get(entry.title, "")).strip() or entry.title
@@ -2240,7 +2235,11 @@ class ReaderWindow(QWidget):
 
     def _edit_toc_at(self, pos: QPoint) -> None:
         if item := self.toc_list.itemAt(pos):
-            self._edit_toc(self.toc_list.row(item))
+            menu = QMenu(self.toc_list)
+            edit = menu.addAction(load_qta_icon("mdi6.playlist-edit"), "Edit contents…")
+            if menu.exec(self.toc_list.viewport().mapToGlobal(pos)) is edit:
+                self._edit_toc(self.toc_list.row(item))
+            menu.deleteLater()
 
     def _edit_toc(self, row: int) -> None:
         if self._book is not None and edit_toc_titles(
