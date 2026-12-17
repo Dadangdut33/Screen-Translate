@@ -21,9 +21,9 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import QColor, QEnterEvent, QMouseEvent, QPainter, QPaintEvent
 from PyQt6.QtWidgets import (
-    QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPlainTextEdit,
@@ -58,12 +58,12 @@ from screen_translate.core.reader import (
     ReaderStore,
     export_translated_epub,
     export_translated_pdf,
-    import_document,
     make_pdf_searchable,
     resolve_reader_root,
     translate_book_units,
     translate_toc_titles,
 )
+from screen_translate.ui.pages.reader_action_dialog import ReaderActionDialog, section_heading
 from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
 
 
@@ -332,6 +332,332 @@ class _BatchJobCard(SimpleCardWidget):
             self.log_view.appendPlainText(message)
 
 
+class ProcessingOptions(QStackedWidget):
+    """Shared OCR and translation settings for the queue and single-book reprocessing."""
+
+    def __init__(self, controller: Any, parent: QWidget, *, grouped: bool = False) -> None:
+        super().__init__(parent)
+        self.controller = controller
+        # Stack page 0: OCR PDF options
+        ocr_page = QWidget(self)
+        self.ocr_engine_combo = ComboBox(ocr_page)
+        self.ocr_lang_combo = ComboBox(ocr_page)
+        self.ocr_lang_combo.addItem("Use document language", userData="")
+        for code in (
+            "auto",
+            "en",
+            "ja",
+            "zh",
+            "ko",
+            "fr",
+            "de",
+            "es",
+            "ru",
+            "ar",
+            "id",
+        ):
+            self.ocr_lang_combo.addItem(code, userData=code)
+        self.ocr_dpi_combo = ComboBox(ocr_page)
+        for dpi in (150, 200, 300):
+            self.ocr_dpi_combo.addItem(f"{dpi} DPI", userData=dpi)
+        default_dpi = int(self.controller.settings.get("reader_ocr_dpi", 200))
+        self.ocr_dpi_combo.setCurrentIndex(
+            max(0, self.ocr_dpi_combo.findData(default_dpi))
+        )
+        self.skip_selectable_chk = CheckBox(
+            "Skip pages that already have selectable text", ocr_page
+        )
+        self.skip_selectable_chk.setChecked(
+            bool(self.controller.settings.get("reader_ocr_skip_selectable", True))
+        )
+        self.tess_native_chk = CheckBox(
+            "Use native Tesseract PDF layer", ocr_page
+        )
+        self.tess_native_chk.setChecked(True)
+        self.ocr_attach_chk = CheckBox(
+            "Use searchable PDF in Reader", ocr_page
+        )
+        self.ocr_attach_chk.setChecked(True)
+
+        # Stack page 1: Translation options
+        tr_page = QWidget(self)
+        self.tr_engine_combo = ComboBox(tr_page)
+        self.tr_src_combo = ComboBox(tr_page)
+        self.tr_dst_combo = ComboBox(tr_page)
+        self.tr_src_combo.addItem("Use document language", userData="")
+        for combo in (self.tr_src_combo, self.tr_dst_combo):
+            for code in (
+                "auto",
+                "en",
+                "ja",
+                "zh-CN",
+                "zh-TW",
+                "ko",
+                "fr",
+                "de",
+                "es",
+                "id",
+                "ru",
+                "ar",
+            ):
+                if combo is self.tr_dst_combo and code == "auto":
+                    continue
+                combo.addItem(code, userData=code)
+        self.tr_dst_combo.setCurrentIndex(
+            max(
+                0,
+                self.tr_dst_combo.findData(
+                    str(self.controller.settings.get("targetLang", "en"))
+                ),
+            )
+        )
+
+        self.reflow_combo = ComboBox(tr_page)
+        self.reflow_combo.addItem(
+            "Auto reflow", userData="auto"
+        )
+        self.reflow_combo.addItem(
+            "Preserve line breaks", userData="preserve"
+        )
+        self.reflow_combo.addItem("Merge per Layout Block", userData="block")
+        self.reflow_combo.setCurrentIndex(
+            max(
+                0,
+                self.reflow_combo.findData(
+                    str(self.controller.settings.get("reader_reflow_mode", "auto"))
+                ),
+            )
+        )
+
+        self.strip_hf_chk = CheckBox(
+            "Remove repeating headers and footers", tr_page
+        )
+        self.strip_hf_chk.setChecked(
+            bool(self.controller.settings.get("reader_strip_headers_footers", True))
+        )
+        self.cross_page_chk = CheckBox(
+            "Join sentences split across page breaks", tr_page
+        )
+        self.cross_page_chk.setChecked(
+            bool(self.controller.settings.get("reader_cross_page_merge", False))
+        )
+        self.use_glossary_chk = CheckBox("Use book glossary", tr_page)
+        self.use_glossary_chk.setChecked(True)
+        self.skip_cached_chk = CheckBox("Keep previously translated sections", tr_page)
+        self.skip_cached_chk.setChecked(True)
+        self.translate_meta_chk = CheckBox(
+            "Translate title, author and contents", tr_page
+        )
+        self.translate_meta_chk.setChecked(True)
+
+        self.export_fmt_combo = ComboBox(tr_page)
+        self.export_fmt_combo.addItem(
+            "Translated (original format)", userData="auto_translated"
+        )
+        self.export_fmt_combo.addItem(
+            "Bilingual (original format)", userData="auto_bilingual"
+        )
+        self.export_fmt_combo.addItem(
+            "Standalone Translated EPUB", userData="translated_epub"
+        )
+        self.export_fmt_combo.addItem(
+            "Standalone Bilingual EPUB", userData="bilingual_epub"
+        )
+        self.export_fmt_combo.addItem(
+            "Standalone Translated PDF", userData="translated_pdf"
+        )
+        self.export_fmt_combo.addItem(
+            "Standalone Bilingual PDF", userData="bilingual_pdf"
+        )
+        self._add_page(
+            ocr_page, grouped, "OCR settings", "mdi6.text-recognition",
+            [("OCR engine", self.ocr_engine_combo), ("Language", self.ocr_lang_combo), ("Resolution", self.ocr_dpi_combo)],
+            [self.skip_selectable_chk, self.tess_native_chk, self.ocr_attach_chk],
+        )
+        self._add_page(
+            tr_page, grouped, "Translation settings", "mdi6.translate",
+            [
+                ("Translation engine", self.tr_engine_combo), ("Source language", self.tr_src_combo),
+                ("Target language", self.tr_dst_combo), ("Line breaks", self.reflow_combo),
+                ("Output format", self.export_fmt_combo),
+            ],
+            [self.strip_hf_chk, self.cross_page_chk, self.use_glossary_chk, self.skip_cached_chk, self.translate_meta_chk],
+        )
+        self.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum
+        )
+
+    def _add_page(
+        self, page: QWidget, grouped: bool, heading: str, icon: str,
+        fields: list[tuple[str, ComboBox]], checks: list[CheckBox],
+    ) -> None:
+        self.addWidget(page)
+        for name, control in fields:
+            control.setAccessibleName(name)
+        if not grouped:
+            form = QFormLayout(page)
+            form.setContentsMargins(0, 4, 0, 0)
+            form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+            form.setSpacing(8)
+            for name, control in fields:
+                form.addRow(name, control)
+            for check in checks:
+                form.addRow(check)
+            return
+        stack = QVBoxLayout(page)
+        stack.setContentsMargins(0, 0, 0, 0)
+        stack.setSpacing(12)
+        settings = SimpleCardWidget(page)
+        grid = QGridLayout(settings)
+        grid.setContentsMargins(16, 12, 16, 16)
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(6)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        grid.addLayout(section_heading(heading, icon, settings), 0, 0, 1, 2)
+        for i, (name, control) in enumerate(fields):
+            row, col = 1 + 2 * ((i + 1) // 2), (i + 1) % 2
+            span = 2 if i == 0 else 1
+            label = CaptionLabel(name, settings)
+            label.setBuddy(control)
+            grid.addWidget(label, row, 0 if i == 0 else col, 1, span)
+            grid.addWidget(control, row + 1, 0 if i == 0 else col, 1, span)
+        stack.addWidget(settings)
+        options = SimpleCardWidget(page)
+        choices = QVBoxLayout(options)
+        choices.setContentsMargins(16, 12, 16, 14)
+        choices.setSpacing(8)
+        choices.addLayout(section_heading("Options", "mdi6.tune-variant", options))
+        for check in checks:
+            choices.addWidget(check)
+        stack.addWidget(options)
+        stack.addStretch()
+
+    def refresh_engines(self) -> None:
+        current_ocr = self.ocr_engine_combo.currentText() or str(
+            self.controller.settings.get("ocr_backend", "Tesseract")
+        )
+        self.ocr_engine_combo.clear()
+        for eng in self.controller.available_ocr_backend_names():
+            self.ocr_engine_combo.addItem(eng, userData=eng)
+        if idx := max(0, self.ocr_engine_combo.findText(current_ocr)):
+            self.ocr_engine_combo.setCurrentIndex(idx)
+
+        current_tr = (
+            self.tr_engine_combo.currentText()
+            or self.controller.preferred_translation_backend_name()
+        )
+        self.tr_engine_combo.clear()
+        for name in self.controller.available_backend_names():
+            if name != "None":
+                self.tr_engine_combo.addItem(name, userData=name)
+        idx_tr = self.tr_engine_combo.findText(current_tr)
+        if idx_tr >= 0:
+            self.tr_engine_combo.setCurrentIndex(idx_tr)
+
+    def build_spec(self, book: ReaderBook) -> BatchJobSpec:
+        mode = "ocr_pdf" if self.currentIndex() == 0 else "translate_book"
+        if mode == "ocr_pdf":
+            out_path = ""
+            if not self.ocr_attach_chk.isChecked():
+                src = Path(book.file_path)
+                out_path = str(src.with_name(f"{src.stem}_searchable.pdf"))
+            return BatchJobSpec(
+                id=uuid4().hex,
+                mode="ocr_pdf",
+                book_id=book.id,
+                title=book.title,
+                ocr_engine=self.ocr_engine_combo.currentText() or "Tesseract",
+                ocr_lang=str(self.ocr_lang_combo.currentData() or book.source_lang or "auto"),
+                dpi=int(self.ocr_dpi_combo.currentData() or 200),
+                skip_selectable=self.skip_selectable_chk.isChecked(),
+                use_tesseract_native=self.tess_native_chk.isChecked(),
+                attach_to_book=self.ocr_attach_chk.isChecked(),
+                output_path=out_path,
+            )
+
+        return BatchJobSpec(
+            id=uuid4().hex,
+            mode="translate_book",
+            book_id=book.id,
+            title=book.title,
+            source_lang=str(self.tr_src_combo.currentData() or book.source_lang or "auto"),
+            target_lang=str(self.tr_dst_combo.currentData() or "en"),
+            translation_engine=self.tr_engine_combo.currentText()
+            or self.controller.preferred_translation_backend_name(),
+            reflow_mode=str(self.reflow_combo.currentData() or "auto"),
+            strip_headers_footers=self.strip_hf_chk.isChecked(),
+            cross_page_merge=self.cross_page_chk.isChecked(),
+            use_glossary=self.use_glossary_chk.isChecked(),
+            skip_cached=self.skip_cached_chk.isChecked(),
+            translate_metadata=self.translate_meta_chk.isChecked(),
+            export_format=str(self.export_fmt_combo.currentData() or "auto_translated"),
+        )
+
+
+class ReprocessDialog(ReaderActionDialog):
+    def __init__(self, book: ReaderBook, controller: Any, parent: QWidget) -> None:
+        super().__init__(
+            "Reprocess document", "Choose how to process the entire book and save the result.",
+            "Add to queue", "mdi6.playlist-plus", parent,
+        )
+        self.preview_book(book)
+        if book.display_author:
+            author = CaptionLabel(book.display_author, self)
+            author.setTextFormat(Qt.TextFormat.PlainText)
+            author.setWordWrap(True)
+            author.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.sidebar.addWidget(author)
+        self.sidebar.addStretch()
+        self.sidebar.addLayout(section_heading("Output", "mdi6.file-check-outline", self))
+        self.output = CaptionLabel("", self)
+        self.output.setWordWrap(True)
+        self.sidebar.addWidget(self.output)
+        self.options = ProcessingOptions(controller, self, grouped=True)
+        self.options.refresh_engines()
+        self.options.skip_cached_chk.setChecked(False)
+        self.options.translate_meta_chk.setChecked(False)
+        if book.target_langs:
+            code = book.target_langs[0]
+            combo = self.options.tr_dst_combo
+            if combo.findData(code) < 0:
+                combo.addItem(code, userData=code)
+            combo.setCurrentIndex(combo.findData(code))
+        if book.format == "pdf":
+            tabs = SegmentedWidget(self)
+            tabs.addItem("ocr", "Searchable PDF", lambda: self.options.setCurrentIndex(0))
+            tabs.addItem("translate", "Translation", lambda: self.options.setCurrentIndex(1))
+            tabs.setCurrentItem("ocr" if book.needs_ocr else "translate")
+            self.content.addWidget(tabs)
+        self.options.setCurrentIndex(0 if book.format == "pdf" and book.needs_ocr else 1)
+        self.content.addWidget(self.options)
+        self.content.addStretch()
+        self.options.currentChanged.connect(self._update_summary)
+        self.options.skip_cached_chk.toggled.connect(self._update_summary)
+        self.options.ocr_attach_chk.toggled.connect(self._update_summary)
+        for combo in (self.options.export_fmt_combo, self.options.tr_dst_combo, self.options.tr_src_combo):
+            combo.currentIndexChanged.connect(self._update_summary)
+        self._book = book
+        self._update_summary()
+
+    def _update_summary(self) -> None:
+        if self.options.currentIndex() == 0:
+            attached = self.options.ocr_attach_chk.isChecked()
+            self.output.setText("Searchable PDF" + (" · Reader library" if attached else " · Beside original"))
+            self.note.setText("OCR starts from the original PDF. An existing searchable copy may be replaced.")
+            return
+        src = self.options.tr_src_combo.currentData() or self._book.source_lang
+        dst = self.options.tr_dst_combo.currentData()
+        fmt = str(self.options.export_fmt_combo.currentData())
+        extension = self._book.format if fmt.startswith("auto") else fmt.split("_")[-1]
+        kind = "Bilingual" if "bilingual" in fmt else "Translated"
+        self.output.setText(f"{kind} {extension.upper()}  ·  {str(src).upper()} → {str(dst).upper()}")
+        if self.options.skip_cached_chk.isChecked():
+            self.note.setText("Saved translations and edits will be kept. The output file may be replaced.")
+        else:
+            self.note.setText("Re-translating replaces saved translations and manual edits for this language.")
+
+
 class ReaderBatchTab(QWidget):
     """Batch processor for creating searchable PDFs and exported translated books."""
 
@@ -339,6 +665,7 @@ class ReaderBatchTab(QWidget):
     book_progress_updated = pyqtSignal(str, str)  # book_id, target_lang
     book_translated = pyqtSignal(str, str, str)  # book_id, target_lang, status
     status_message = pyqtSignal(str)
+    import_requested = pyqtSignal()
 
     def __init__(
         self, controller: Any, store: ReaderStore, parent: QWidget | None = None
@@ -347,7 +674,6 @@ class ReaderBatchTab(QWidget):
         self.controller = controller
         self.store = store
         self._books_by_id: dict[str, ReaderBook] = {}
-        self._external_paths: list[Path] = []
         self._all_doc_entries: list[dict[str, str]] = []
         self._checked_keys: set[str] = set()
         self._doc_rows: list[_SelectableDocRow] = []
@@ -365,13 +691,24 @@ class ReaderBatchTab(QWidget):
         config_card = SimpleCardWidget(self)
         config_card.setMinimumWidth(420)
         config_card.setMaximumWidth(520)
-        cfg_layout = QVBoxLayout(config_card)
-        cfg_layout.setContentsMargins(14, 12, 14, 12)
+        card_layout = QVBoxLayout(config_card)
+        card_layout.setContentsMargins(14, 12, 14, 12)
+        setup_scroll = SmoothScrollArea(config_card)
+        setup_scroll.setWidgetResizable(True)
+        setup_scroll.enableTransparentBackground()
+        setup_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        setup_host = QWidget(setup_scroll)
+        setup_host.setStyleSheet("QWidget#ReaderBatchSetup {background: transparent;}")
+        setup_host.setObjectName("ReaderBatchSetup")
+        cfg_layout = QVBoxLayout(setup_host)
+        cfg_layout.setContentsMargins(0, 0, 6, 0)
+        setup_scroll.setWidget(setup_host)
+        card_layout.addWidget(setup_scroll, 1)
         cfg_layout.setSpacing(8)
 
         cfg_layout.addWidget(SubtitleLabel("Batch Job Setup", config_card))
         self.mode_tabs = SegmentedWidget(config_card)
-        self.mode_stack = QStackedWidget(config_card)
+        self.mode_stack = ProcessingOptions(controller, config_card)
         self.mode_tabs.addItem(
             "ocr_pdf",
             "Make PDF Selectable (OCR)",
@@ -395,9 +732,9 @@ class ReaderBatchTab(QWidget):
         books_hdr.addWidget(self.selected_count_lbl)
         books_hdr.addStretch(1)
         add_ext_btn = PushButton(
-            load_qta_icon("mdi6.file-plus-outline"), "Browse File…", config_card
+            load_qta_icon("mdi6.file-plus-outline"), "Import…", config_card
         )
-        add_ext_btn.clicked.connect(self._browse_external)
+        add_ext_btn.clicked.connect(lambda: self.import_requested.emit())
         books_hdr.addWidget(add_ext_btn)
         cfg_layout.addLayout(books_hdr)
 
@@ -479,165 +816,6 @@ class ReaderBatchTab(QWidget):
         doc_pager_row.addWidget(self.next_doc_page_btn)
         cfg_layout.addLayout(doc_pager_row)
 
-        # Stack page 0: OCR PDF options
-        ocr_page = QWidget(self.mode_stack)
-        ocr_form = QFormLayout(ocr_page)
-        ocr_form.setContentsMargins(0, 4, 0, 0)
-        ocr_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-        ocr_form.setSpacing(8)
-        self.ocr_engine_combo = ComboBox(ocr_page)
-        ocr_form.addRow("OCR Engine", self.ocr_engine_combo)
-        self.ocr_lang_combo = ComboBox(ocr_page)
-        for code in (
-            "auto",
-            "en",
-            "ja",
-            "zh",
-            "ko",
-            "fr",
-            "de",
-            "es",
-            "ru",
-            "ar",
-            "id",
-        ):
-            self.ocr_lang_combo.addItem(code, userData=code)
-        ocr_form.addRow("OCR Language", self.ocr_lang_combo)
-        self.ocr_dpi_combo = ComboBox(ocr_page)
-        for dpi in (150, 200, 300):
-            self.ocr_dpi_combo.addItem(f"{dpi} DPI", userData=dpi)
-        default_dpi = int(self.controller.settings.get("reader_ocr_dpi", 200))
-        self.ocr_dpi_combo.setCurrentIndex(
-            max(0, self.ocr_dpi_combo.findData(default_dpi))
-        )
-        ocr_form.addRow("Render DPI", self.ocr_dpi_combo)
-        self.skip_selectable_chk = CheckBox(
-            "Skip pages that already have selectable text", ocr_page
-        )
-        self.skip_selectable_chk.setChecked(
-            bool(self.controller.settings.get("reader_ocr_skip_selectable", True))
-        )
-        ocr_form.addRow("", self.skip_selectable_chk)
-        self.tess_native_chk = CheckBox(
-            "Use fast native Tesseract PDF layer (when Tesseract)", ocr_page
-        )
-        self.tess_native_chk.setChecked(True)
-        ocr_form.addRow("", self.tess_native_chk)
-        self.ocr_attach_chk = CheckBox(
-            "Attach generated searchable PDF to library book", ocr_page
-        )
-        self.ocr_attach_chk.setChecked(True)
-        ocr_form.addRow("", self.ocr_attach_chk)
-        self.mode_stack.addWidget(ocr_page)
-
-        # Stack page 1: Translation options
-        tr_page = QWidget(self.mode_stack)
-        tr_form = QFormLayout(tr_page)
-        tr_form.setContentsMargins(0, 4, 0, 0)
-        tr_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-        tr_form.setSpacing(8)
-        self.tr_engine_combo = ComboBox(tr_page)
-        tr_form.addRow("Translation Engine", self.tr_engine_combo)
-        self.tr_src_combo = ComboBox(tr_page)
-        self.tr_dst_combo = ComboBox(tr_page)
-        for combo in (self.tr_src_combo, self.tr_dst_combo):
-            for code in (
-                "auto",
-                "en",
-                "ja",
-                "zh-CN",
-                "zh-TW",
-                "ko",
-                "fr",
-                "de",
-                "es",
-                "id",
-                "ru",
-                "ar",
-            ):
-                if combo is self.tr_dst_combo and code == "auto":
-                    continue
-                combo.addItem(code, userData=code)
-        self.tr_dst_combo.setCurrentIndex(
-            max(
-                0,
-                self.tr_dst_combo.findData(
-                    str(self.controller.settings.get("targetLang", "en"))
-                ),
-            )
-        )
-        tr_form.addRow("Source Language", self.tr_src_combo)
-        tr_form.addRow("Target Language", self.tr_dst_combo)
-
-        self.reflow_combo = ComboBox(tr_page)
-        self.reflow_combo.addItem(
-            "Auto Reflow (De-hyphenate & merge wraps)", userData="auto"
-        )
-        self.reflow_combo.addItem(
-            "Preserve Line Breaks (Poetry / Manga)", userData="preserve"
-        )
-        self.reflow_combo.addItem("Merge per Layout Block", userData="block")
-        self.reflow_combo.setCurrentIndex(
-            max(
-                0,
-                self.reflow_combo.findData(
-                    str(self.controller.settings.get("reader_reflow_mode", "auto"))
-                ),
-            )
-        )
-        tr_form.addRow("Newline Handling", self.reflow_combo)
-
-        self.strip_hf_chk = CheckBox(
-            "Strip repeating headers, footers & page numbers", tr_page
-        )
-        self.strip_hf_chk.setChecked(
-            bool(self.controller.settings.get("reader_strip_headers_footers", True))
-        )
-        tr_form.addRow("", self.strip_hf_chk)
-        self.cross_page_chk = CheckBox(
-            "Join sentences split across page breaks", tr_page
-        )
-        self.cross_page_chk.setChecked(
-            bool(self.controller.settings.get("reader_cross_page_merge", False))
-        )
-        tr_form.addRow("", self.cross_page_chk)
-        self.use_glossary_chk = CheckBox("Apply per-book Glossary term locks", tr_page)
-        self.use_glossary_chk.setChecked(True)
-        tr_form.addRow("", self.use_glossary_chk)
-        self.skip_cached_chk = CheckBox("Resume from already-translated pages", tr_page)
-        self.skip_cached_chk.setChecked(True)
-        tr_form.addRow("", self.skip_cached_chk)
-        self.translate_meta_chk = CheckBox(
-            "Also translate book title, author & TOC metadata", tr_page
-        )
-        self.translate_meta_chk.setChecked(True)
-        tr_form.addRow("", self.translate_meta_chk)
-
-        self.export_fmt_combo = ComboBox(tr_page)
-        self.export_fmt_combo.addItem(
-            "Translated Copy (Match Source Format)", userData="auto_translated"
-        )
-        self.export_fmt_combo.addItem(
-            "Bilingual Copy (Match Source Format)", userData="auto_bilingual"
-        )
-        self.export_fmt_combo.addItem(
-            "Standalone Translated EPUB", userData="translated_epub"
-        )
-        self.export_fmt_combo.addItem(
-            "Standalone Bilingual EPUB", userData="bilingual_epub"
-        )
-        self.export_fmt_combo.addItem(
-            "Standalone Translated PDF", userData="translated_pdf"
-        )
-        self.export_fmt_combo.addItem(
-            "Standalone Bilingual PDF", userData="bilingual_pdf"
-        )
-        tr_form.addRow("Output File", self.export_fmt_combo)
-        self.mode_stack.addWidget(tr_page)
-        self.mode_stack.setSizePolicy(
-            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum
-        )
-
         cfg_layout.addWidget(self.mode_stack)
         cfg_layout.addStretch(1)
         self.enqueue_btn = PrimaryPushButton(
@@ -646,8 +824,8 @@ class ReaderBatchTab(QWidget):
             config_card,
         )
         self.enqueue_btn.clicked.connect(self._enqueue_selected)
-        cfg_layout.addWidget(self.enqueue_btn)
-        layout.addWidget(config_card)
+        card_layout.addWidget(self.enqueue_btn)
+        layout.addWidget(config_card, 1)
 
         # Right pane: Queue & progress
         queue_card = SimpleCardWidget(self)
@@ -656,7 +834,7 @@ class ReaderBatchTab(QWidget):
         q_layout.setSpacing(8)
 
         q_hdr = QHBoxLayout()
-        q_hdr.addWidget(SubtitleLabel("Processing Queue", queue_card))
+        q_hdr.addWidget(SubtitleLabel("Queue", queue_card))
         q_hdr.addStretch(1)
         self.cancel_all_btn = PushButton("Cancel All", queue_card)
         self.cancel_all_btn.clicked.connect(self.cancel_all_jobs)
@@ -686,7 +864,13 @@ class ReaderBatchTab(QWidget):
         self.queue_scroll.setWidget(self.queue_host)
         q_layout.addWidget(self.queue_scroll, 1)
         layout.addWidget(queue_card, 1)
+        self.mode_stack.currentChanged.connect(self._change_mode)
 
+        self.refresh_sources()
+
+    def _change_mode(self) -> None:
+        self._checked_keys.clear()
+        self._doc_page = 0
         self.refresh_sources()
 
     def refresh_sources(self) -> None:
@@ -696,7 +880,16 @@ class ReaderBatchTab(QWidget):
 
         entries: list[dict[str, str]] = []
         valid_keys: set[str] = set()
+        ocr = self.mode_stack.currentIndex() == 0
+        mode = "ocr_pdf" if ocr else "translate_book"
+        busy = {
+            card.spec.book_id for card in self._job_cards.values()
+            if card.spec.mode == mode and card._status in {"queued", "running"}
+        }
         for book in books:
+            pending = book.needs_ocr and book.format == "pdf" if ocr else book.needs_translation
+            if not pending or book.id in busy:
+                continue
             valid_keys.add(book.id)
             unit_lbl = "pg" if book.format == "pdf" else "ch"
             src = (book.source_lang or "auto").upper()
@@ -741,45 +934,11 @@ class ReaderBatchTab(QWidget):
                     "search": hay.casefold(),
                 }
             )
-        for ext_path in self._external_paths:
-            key = f"ext:{ext_path}"
-            valid_keys.add(key)
-            ext_fmt = ext_path.suffix.lstrip(".").lower() or "ext"
-            entries.append(
-                {
-                    "key": key,
-                    "fmt": ext_fmt,
-                    "badge": "EXT",
-                    "title": ext_path.name,
-                    "subtitle": str(ext_path.parent),
-                    "tooltip": str(ext_path),
-                    "search": f"{ext_path.name} {ext_path.parent}".casefold(),
-                }
-            )
         self._checked_keys &= valid_keys
         self._all_doc_entries = entries
         self._render_doc_page()
 
-        current_ocr = self.ocr_engine_combo.currentText() or str(
-            self.controller.settings.get("ocr_backend", "Tesseract")
-        )
-        self.ocr_engine_combo.clear()
-        for eng in self.controller.available_ocr_backend_names():
-            self.ocr_engine_combo.addItem(eng, userData=eng)
-        if idx := max(0, self.ocr_engine_combo.findText(current_ocr)):
-            self.ocr_engine_combo.setCurrentIndex(idx)
-
-        current_tr = (
-            self.tr_engine_combo.currentText()
-            or self.controller.preferred_translation_backend_name()
-        )
-        self.tr_engine_combo.clear()
-        for name in self.controller.available_backend_names():
-            if name != "None":
-                self.tr_engine_combo.addItem(name, userData=name)
-        idx_tr = self.tr_engine_combo.findText(current_tr)
-        if idx_tr >= 0:
-            self.tr_engine_combo.setCurrentIndex(idx_tr)
+        self.mode_stack.refresh_engines()
 
     def _filtered_doc_entries(self) -> list[dict[str, str]]:
         query = self.doc_search.text().strip().casefold()
@@ -843,7 +1002,7 @@ class ReaderBatchTab(QWidget):
             msg = (
                 "No documents match your filter."
                 if self._all_doc_entries
-                else "No documents in library yet. Import books or Browse File…"
+                else "No pending documents. Mark books for this task during import or in Edit Details & Tags."
             )
             empty_lbl = CaptionLabel(msg, self.book_list_host)
             empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -871,15 +1030,6 @@ class ReaderBatchTab(QWidget):
         self.prev_doc_page_btn.setEnabled(self._doc_page > 0)
         self.next_doc_page_btn.setEnabled(self._doc_page + 1 < total_pages)
         self._update_selected_count_badge()
-
-    def select_book_and_mode(self, book_id: str, mode: str = "translate_book") -> None:
-        self._checked_keys = {book_id}
-        self.doc_search.clear()
-        self.doc_fmt_combo.setCurrentIndex(0)
-        self._doc_page = 0
-        self.refresh_sources()
-        self.mode_tabs.setCurrentItem(mode)
-        self.mode_stack.setCurrentIndex(0 if mode == "ocr_pdf" else 1)
 
     def queue_translation_for_book(
         self,
@@ -915,114 +1065,26 @@ class ReaderBatchTab(QWidget):
         )
         self._add_job(spec)
 
-    def _browse_external(self) -> None:
-        paths, _ = QFileDialog.getOpenFileNames(
-            self,
-            "Choose PDF / EPUB for Batch Processing",
-            "",
-            "Books (*.pdf *.epub)",
-        )
-        for raw in paths:
-            p = Path(raw)
-            if p.is_file() and p not in self._external_paths:
-                self._external_paths.append(p)
-        if paths:
-            for p in self._external_paths:
-                self._checked_keys.add(f"ext:{p}")
-            self.refresh_sources()
-
     def _enqueue_selected(self) -> None:
-        is_ocr = self.mode_stack.currentIndex() == 0
-        chosen_targets = list(self._checked_keys)
-
-        if not chosen_targets:
-            self.status_message.emit(
-                "Select at least one document before adding to the queue."
-            )
+        self.refresh_sources()
+        selected = [self._books_by_id[key] for key in self._checked_keys]
+        if not selected:
+            self.status_message.emit("Select at least one document before adding to the queue.")
             return
+        for book in selected:
+            self._add_job(self.mode_stack.build_spec(book))
+        self.refresh_sources()
+        self.status_message.emit(f"Queued {len(selected)} batch job(s).")
 
-        added = 0
-        for key in chosen_targets:
-            if key.startswith("ext:"):
-                ext_path = Path(key[4:])
-                if not ext_path.is_file():
-                    continue
-                if is_ocr and ext_path.suffix.casefold() != ".pdf":
-                    self.status_message.emit(
-                        f"Skipped {ext_path.name}: only PDFs support OCR text layers."
-                    )
-                    continue
-                spec = self._build_spec(
-                    mode="ocr_pdf" if is_ocr else "translate_book",
-                    book=None,
-                    ext_path=ext_path,
-                )
-            else:
-                book = self._books_by_id.get(key) or self.store.get_book(key)
-                if book is None:
-                    continue
-                if is_ocr and book.format != "pdf":
-                    self.status_message.emit(
-                        f"Skipped '{book.title}': EPUB files already contain selectable text."
-                    )
-                    continue
-                spec = self._build_spec(
-                    mode="ocr_pdf" if is_ocr else "translate_book",
-                    book=book,
-                    ext_path=None,
-                )
-            self._add_job(spec)
-            added += 1
-
-        if added:
-            self.status_message.emit(f"Queued {added} batch job(s).")
-
-    def _build_spec(
-        self, *, mode: str, book: ReaderBook | None, ext_path: Path | None
-    ) -> BatchJobSpec:
-        title = (
-            book.title
-            if book is not None
-            else (ext_path.stem if ext_path is not None else "Document")
-        )
-        if mode == "ocr_pdf":
-            out_path = ""
-            if not self.ocr_attach_chk.isChecked() or book is None:
-                src = Path(book.file_path) if book is not None else Path(str(ext_path))
-                out_path = str(src.with_name(f"{src.stem}_searchable.pdf"))
-            return BatchJobSpec(
-                id=uuid4().hex,
-                mode="ocr_pdf",
-                book_id=book.id if book is not None else "",
-                external_path=str(ext_path) if ext_path is not None else "",
-                title=title,
-                ocr_engine=self.ocr_engine_combo.currentText() or "Tesseract",
-                ocr_lang=str(self.ocr_lang_combo.currentData() or "auto"),
-                dpi=int(self.ocr_dpi_combo.currentData() or 200),
-                skip_selectable=self.skip_selectable_chk.isChecked(),
-                use_tesseract_native=self.tess_native_chk.isChecked(),
-                attach_to_book=self.ocr_attach_chk.isChecked() and book is not None,
-                output_path=out_path,
-            )
-
-        return BatchJobSpec(
-            id=uuid4().hex,
-            mode="translate_book",
-            book_id=book.id if book is not None else "",
-            external_path=str(ext_path) if ext_path is not None else "",
-            title=title,
-            source_lang=str(self.tr_src_combo.currentData() or "auto"),
-            target_lang=str(self.tr_dst_combo.currentData() or "en"),
-            translation_engine=self.tr_engine_combo.currentText()
-            or self.controller.preferred_translation_backend_name(),
-            reflow_mode=str(self.reflow_combo.currentData() or "auto"),
-            strip_headers_footers=self.strip_hf_chk.isChecked(),
-            cross_page_merge=self.cross_page_chk.isChecked(),
-            use_glossary=self.use_glossary_chk.isChecked(),
-            skip_cached=self.skip_cached_chk.isChecked(),
-            translate_metadata=self.translate_meta_chk.isChecked(),
-            export_format=str(self.export_fmt_combo.currentData() or "auto_translated"),
-        )
+    def reprocess(self, book: ReaderBook) -> bool:
+        dlg = ReprocessDialog(book, self.controller, self.window())
+        try:
+            if not dlg.exec():
+                return False
+            self._add_job(dlg.options.build_spec(book))
+            return True
+        finally:
+            dlg.deleteLater()
 
     def _add_job(self, spec: BatchJobSpec) -> None:
         self.empty_queue_lbl.hide()
@@ -1041,6 +1103,7 @@ class ReaderBatchTab(QWidget):
             return
         resumed = replace(old_spec, id=uuid4().hex, skip_cached=True)
         self._add_job(resumed)
+        self.refresh_sources()
 
     def _pump_queue(self) -> None:
         if self._active_worker is not None or not self._queue:
@@ -1075,13 +1138,6 @@ class ReaderBatchTab(QWidget):
         on_unit_saved: Callable[[str, str], None] | None = None,
     ) -> dict[str, Any]:
         book = self.store.get_book(spec.book_id) if spec.book_id else None
-        if book is None and spec.external_path:
-            book = import_document(
-                Path(spec.external_path),
-                settings=self.controller.settings,
-                storage_mode="link",
-            )
-            book = self.store.upsert_book(book)
         if book is None:
             raise ValueError("Target document is no longer available.")
 
@@ -1121,10 +1177,13 @@ class ReaderBatchTab(QWidget):
                 cancel_event=cancel,
                 on_progress=on_progress,
             )
-            if spec.attach_to_book and out_pdf.is_file():
-                updated = replace(
-                    book, ocr_pdf_path=str(out_pdf), has_selectable_text=True
-                )
+            if not out_pdf.is_file():
+                raise ValueError("No searchable PDF was created.")
+            latest = self.store.get_book(book.id)
+            if latest is not None:
+                updated = replace(latest, ocr_output_path=str(out_pdf))
+                if spec.attach_to_book:
+                    updated = replace(updated, ocr_pdf_path=str(out_pdf), has_selectable_text=True)
                 self.store.upsert_book(updated)
             return {**summary, "book_id": book.id, "output_path": str(out_pdf)}
 
@@ -1296,6 +1355,9 @@ class ReaderBatchTab(QWidget):
         bid = str(summary.get("book_id") or (spec_ref.book_id if spec_ref is not None else ""))
         tlang = str(summary.get("target_lang") or (spec_ref.target_lang if spec_ref is not None else ""))
         if bid:
+            if status == "completed" and spec_ref is not None:
+                self.store.complete_processing(bid, spec_ref.mode)
+            self.refresh_sources()
             self.book_updated.emit(bid)
             if spec_ref is None or spec_ref.mode == "translate_book":
                 self.book_translated.emit(bid, tlang, status)
@@ -1310,6 +1372,7 @@ class ReaderBatchTab(QWidget):
         self._queue = [s for s in self._queue if s.id != job_id]
         if card := self._job_cards.get(job_id):
             card.mark_finished("cancelled", "Removed from queue.")
+        self.refresh_sources()
 
     def cancel_all_jobs(self) -> None:
         for spec in list(self._queue):
@@ -1318,6 +1381,7 @@ class ReaderBatchTab(QWidget):
         self._queue.clear()
         if self._active_worker is not None:
             self._active_worker.cancel_event.set()
+        self.refresh_sources()
 
     def _clear_finished(self) -> None:
         for jid, card in list(self._job_cards.items()):

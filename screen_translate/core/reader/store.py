@@ -86,6 +86,9 @@ class ReaderStore:
                     str(row[1]) for row in conn.execute("PRAGMA table_info(reader_books)").fetchall()
                 }
                 for col_name, col_def in (
+                    ("needs_ocr", "INTEGER NOT NULL DEFAULT 0"),
+                    ("needs_translation", "INTEGER NOT NULL DEFAULT 0"),
+                    ("ocr_output_path", "TEXT NOT NULL DEFAULT ''"),
                     ("translated_title", "TEXT NOT NULL DEFAULT ''"),
                     ("translated_author", "TEXT NOT NULL DEFAULT ''"),
                     ("translated_toc_json", "TEXT NOT NULL DEFAULT '{}'"),
@@ -187,6 +190,9 @@ class ReaderStore:
             translated_author=str(r["translated_author"] or "") if "translated_author" in col_names else "",
             created_at=str(r["created_at"] or ""),
             last_opened_at=str(r["last_opened_at"] or ""),
+            needs_ocr=bool(r["needs_ocr"]),
+            needs_translation=bool(r["needs_translation"]),
+            ocr_output_path=str(r["ocr_output_path"] or ""),
         )
 
     def list_books(self) -> list[ReaderBook]:
@@ -214,9 +220,9 @@ class ReaderStore:
                         source_lang, target_langs_json, total_units, current_unit,
                         scroll_ratio, has_selectable_text, ocr_pdf_path,
                         translated_copy_path, translated_title, translated_author,
-                        created_at, last_opened_at
+                        created_at, last_opened_at, needs_ocr, needs_translation, ocr_output_path
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         title = excluded.title,
                         author = excluded.author,
@@ -239,6 +245,9 @@ class ReaderStore:
                         translated_copy_path = excluded.translated_copy_path,
                         translated_title = excluded.translated_title,
                         translated_author = excluded.translated_author,
+                        needs_ocr = excluded.needs_ocr,
+                        needs_translation = excluded.needs_translation,
+                        ocr_output_path = excluded.ocr_output_path,
                         last_opened_at = excluded.last_opened_at
                     """,
                     (
@@ -266,9 +275,23 @@ class ReaderStore:
                         book.translated_author.strip(),
                         created,
                         book.last_opened_at,
+                        int(book.needs_ocr and book.format == "pdf"),
+                        int(book.needs_translation),
+                        book.ocr_output_path,
                     ),
                 )
         return self.get_book(book.id) or book
+
+    def complete_processing(self, book_id: str, mode: str) -> None:
+        """Clear only the completed request without overwriting other book edits."""
+        if mode not in {"ocr_pdf", "translate_book"}:
+            raise ValueError("Unknown reader job type")
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                "UPDATE reader_books SET needs_ocr = 0 WHERE id = ?" if mode == "ocr_pdf"
+                else "UPDATE reader_books SET needs_translation = 0 WHERE id = ?",
+                (book_id,),
+            )
 
     def update_book_progress(
         self,

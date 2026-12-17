@@ -8,6 +8,7 @@ import posixpath
 import re
 import shutil
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -179,6 +180,7 @@ def import_document(
     storage_mode: str = "link",
     book_id: str | None = None,
     category_id: str | None = None,
+    preview_dir: Path | None = None,
 ) -> ReaderBook:
     """Inspect a PDF or EPUB, optionally copy/move into managed library, and return a ``ReaderBook``."""
     src = Path(source_path).expanduser().resolve()
@@ -190,21 +192,9 @@ def import_document(
 
     mode = normalize_storage_mode(storage_mode)
     ident = (book_id or uuid4().hex).strip()
-    root = resolve_reader_root(settings)
-    cover_dest = root / "covers" / f"{ident}.png"
-
+    cover_dir = preview_dir if preview_dir is not None else resolve_reader_root(settings) / "covers"
+    cover_dest = cover_dir / f"{ident}.png"
     final_path = src
-    if mode in {"copy", "move"}:
-        lib_dir = root / "library" / ident
-        lib_dir.mkdir(parents=True, exist_ok=True)
-        target = lib_dir / src.name
-        if src != target:
-            if mode == "copy":
-                shutil.copy2(src, target)
-            else:
-                shutil.move(str(src), str(target))
-        final_path = target
-
     file_hash = compute_file_sha256(final_path)
     if ext == ".epub":
         title, author, total_units, source_lang, cover_path = _extract_epub_metadata_and_cover(final_path, cover_dest)
@@ -216,7 +206,7 @@ def import_document(
         )
         fmt = "pdf"
 
-    return ReaderBook(
+    book = ReaderBook(
         id=ident,
         title=title,
         author=author,
@@ -232,6 +222,31 @@ def import_document(
         has_selectable_text=has_selectable,
         created_at=utc_now_iso(),
     )
+
+    return book if preview_dir is not None else store_import_file(book, mode, settings)
+
+
+def store_import_file(book: ReaderBook, mode: str, settings: SettingsManager | None) -> ReaderBook:
+    """Apply storage choice only after the user has reviewed the document."""
+    root = resolve_reader_root(settings)
+    src = Path(book.file_path)
+    mode = normalize_storage_mode(mode)
+    if book.cover_path:
+        cover = root / "covers" / f"{book.id}.png"
+        if Path(book.cover_path) != cover:
+            cover.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(book.cover_path, cover)
+            book = replace(book, cover_path=str(cover))
+    if mode in {"copy", "move"}:
+        target = root / "library" / book.id / src.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if src != target:
+            if mode == "copy":
+                shutil.copy2(src, target)
+            else:
+                shutil.move(str(src), str(target))
+        src = target
+    return replace(book, file_path=str(src), storage_mode=mode)
 
 
 def relink_book_file(store: ReaderStore, book_id: str, new_path: Path) -> ReaderBook:
@@ -258,31 +273,13 @@ def relink_book_file(store: ReaderStore, book_id: str, new_path: Path) -> Reader
             selectable_chars = sum(len(doc[i].get_text("text").strip()) for i in range(min(5, total_units)))
             has_selectable = selectable_chars >= 20
 
-    updated = ReaderBook(
-        id=existing.id,
-        title=existing.title,
-        author=existing.author,
-        format=existing.format,
+    updated = replace(
+        existing,
         file_path=str(resolved),
-        storage_mode=existing.storage_mode,
         file_hash=new_hash,
-        cover_path=existing.cover_path,
-        category_id=existing.category_id,
-        tags=existing.tags,
-        status=existing.status,
-        is_favorite=existing.is_favorite,
-        source_lang=existing.source_lang,
-        target_langs=existing.target_langs,
         total_units=total_units,
         current_unit=min(existing.current_unit, max(0, total_units - 1)),
-        scroll_ratio=existing.scroll_ratio,
         has_selectable_text=has_selectable,
-        ocr_pdf_path=existing.ocr_pdf_path,
-        translated_copy_path=existing.translated_copy_path,
-        translated_title=existing.translated_title,
-        translated_author=existing.translated_author,
-        created_at=existing.created_at,
-        last_opened_at=existing.last_opened_at,
     )
     return store.upsert_book(updated)
 

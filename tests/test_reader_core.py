@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
+from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 
 import pymupdf
@@ -18,6 +21,7 @@ from screen_translate.core.reader import (
     DocumentReader,
     GlossaryEntry,
     ReaderBlock,
+    ReaderBook,
     ReaderHighlight,
     ReaderNote,
     ReaderStore,
@@ -297,3 +301,20 @@ def test_retranslate_groups_and_protect_unselected_text() -> None:
     with pytest.raises(ValueError, match="Sentence counts"):
         run("Merged translation.", [1])
     assert len(calls) == 2
+
+
+def test_reader_migrates_existing_books_and_preserves_pending_tasks(tmp_path: Path) -> None:
+    path = tmp_path / "legacy.db"
+    store = ReaderStore(path)
+    book = store.upsert_book(ReaderBook(id="legacy", title="Saved book", tags=("keep",), current_unit=4))
+    with closing(sqlite3.connect(path)) as conn, conn:
+        for column in ("needs_ocr", "needs_translation", "ocr_output_path"):
+            conn.execute(f"ALTER TABLE reader_books DROP COLUMN {column}")
+
+    migrated = ReaderStore(path)
+    assert migrated.get_book(book.id) == book
+    migrated.upsert_book(replace(book, needs_ocr=True, needs_translation=True))
+    migrated.complete_processing(book.id, "ocr_pdf")
+    assert ReaderStore(path).get_book(book.id) == replace(book, needs_translation=True)
+    migrated.complete_processing(book.id, "translate_book")
+    assert migrated.get_book(book.id) == book

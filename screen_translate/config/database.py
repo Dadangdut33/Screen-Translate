@@ -204,6 +204,9 @@ READER_SCHEMA_STATEMENTS: tuple[str, ...] = (
         translated_author TEXT NOT NULL DEFAULT '',
         translated_toc_json TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL DEFAULT '',
+        needs_ocr INTEGER NOT NULL DEFAULT 0,
+        needs_translation INTEGER NOT NULL DEFAULT 0,
+        ocr_output_path TEXT NOT NULL DEFAULT '',
         last_opened_at TEXT NOT NULL DEFAULT ''
     )
     """,

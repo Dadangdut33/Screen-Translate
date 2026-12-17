@@ -89,6 +89,9 @@ class ReaderBook:
     translated_author: str = ""
     created_at: str = ""
     last_opened_at: str = ""
+    needs_ocr: bool = False
+    needs_translation: bool = False
+    ocr_output_path: str = ""
 
     @property
     def display_title(self) -> str:

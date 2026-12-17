@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import csv
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import (
     QAbstractItemView,
-    QButtonGroup,
     QDialog,
     QFileDialog,
     QFormLayout,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QListWidgetItem,
@@ -22,15 +23,14 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 from qfluentwidgets import (
-    BodyLabel,
     CaptionLabel,
     CheckBox,
     ComboBox,
+    EditableComboBox,
     LineEdit,
     ListWidget,
     PrimaryPushButton,
     PushButton,
-    RadioButton,
     SegmentedWidget,
     SimpleCardWidget,
     StrongBodyLabel,
@@ -50,6 +50,7 @@ from screen_translate.core.reader.models import (
 )
 from screen_translate.core.reader.store import ReaderStore
 from screen_translate.core.reader.translator import apply_spacing_mode, split_sentences
+from screen_translate.ui.pages.reader_action_dialog import ReaderActionDialog, section_heading
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
 from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
@@ -76,62 +77,255 @@ class _DialogTask(QRunnable):
             self.signals.finished.emit(res, "")
 
 
-class ImportBooksDialog(QDialog):
-    """Ask the user whether imported files should be linked, copied, or moved."""
+def _source_language_field(parent: QWidget) -> EditableComboBox:
+    field = EditableComboBox(parent)
+    field.setPlaceholderText("Choose or type a language code")
+    field.addItems(["auto", "en", "ja", "zh-CN", "zh-TW", "ko", "fr", "de", "es", "id", "ru", "ar"])
+    return field
 
-    def __init__(self, paths: list[Path], default_mode: str, parent: QWidget) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Import PDF / EPUB")
-        if not (icon := load_icon()).isNull():
-            self.setWindowIcon(icon)
-        self.setMinimumWidth(460)
-        StyleSheet.AUXILIARY_WINDOW.apply(self)
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(20, 18, 20, 18)
-        outer.setSpacing(12)
-        outer.addWidget(SubtitleLabel(f"Import {len(paths)} document(s)", self))
+class ImportBooksDialog(ReaderActionDialog):
+    """Review detected metadata for one or more documents before committing files."""
 
-        names_preview = "\n".join(f"• {p.name}" for p in paths[:6])
-        if len(paths) > 6:
-            names_preview += f"\n• …and {len(paths) - 6} more"
-        preview = CaptionLabel(names_preview, self)
-        preview.setWordWrap(True)
-        outer.addWidget(preview)
+    def __init__(
+        self, books: list[ReaderBook], categories: list[ReaderCategory], default_mode: str, parent: QWidget
+    ) -> None:
+        multiple = len(books) > 1
+        super().__init__(
+            "Import documents" if multiple else "Import document",
+            "Select a file to review its details and choose tasks for Batch Process." if multiple
+            else "Review the book details and choose tasks for Batch Process.",
+            f"Import {len(books)} files" if multiple else "Import",
+            "mdi6.book-plus-outline", parent,
+        )
+        self.books = list(books)
+        self._index = -1
+        self.files = ListWidget(self)
+        self.files.setAccessibleName("Documents to import")
+        self.files.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.files.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        for book in books:
+            item = QListWidgetItem(Path(book.file_path).name)
+            item.setToolTip(book.file_path)
+            self.files.addItem(item)
+        if multiple:
+            self.sidebar.addLayout(section_heading(f"Files ({len(books)})", "mdi6.file-multiple-outline", self))
+            self.files.setMinimumHeight(122)
+            self.sidebar.addWidget(self.files, 1)
+        else:
+            self.files.hide()
+            filename = CaptionLabel(Path(books[0].file_path).name, self)
+            filename.setTextFormat(Qt.TextFormat.PlainText)
+            filename.setToolTip(books[0].file_path)
+            filename.setWordWrap(True)
+            filename.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.sidebar.addWidget(filename)
+            self.sidebar.addStretch()
 
-        prompt = BodyLabel("How should Screen Translate store these files?", self)
-        outer.addWidget(prompt)
+        details = SimpleCardWidget(self)
+        fields = QGridLayout(details)
+        fields.setContentsMargins(16, 14, 16, 16)
+        fields.setHorizontalSpacing(12)
+        fields.setVerticalSpacing(6)
+        fields.setColumnStretch(0, 1)
+        fields.setColumnStretch(1, 1)
+        fields.addLayout(section_heading("Book details", "mdi6.book-edit-outline", details), 0, 0, 1, 2)
+        self.title_edit = LineEdit(details)
+        self.title_edit.textEdited.connect(self.set_preview_title)
+        self.author_edit = LineEdit(details)
+        self.author_edit.setPlaceholderText("Add an author")
+        self.source_lang_edit = _source_language_field(details)
+        self.tags_edit = LineEdit(details)
+        self.tags_edit.setPlaceholderText("Separate tags with commas")
+        self.category_combo = ComboBox(details)
+        self.category_combo.addItem("Uncategorized", userData="")
+        for cat in categories:
+            self.category_combo.addItem(cat.name, userData=cat.id)
+        for row, col, span, name, field in (
+            (1, 0, 2, "Title", self.title_edit),
+            (3, 0, 1, "Author", self.author_edit),
+            (3, 1, 1, "Source language", self.source_lang_edit),
+            (5, 0, 1, "Category", self.category_combo),
+            (5, 1, 1, "Tags", self.tags_edit),
+        ):
+            field.setAccessibleName(name)
+            label = CaptionLabel(name, details)
+            label.setBuddy(field)
+            fields.addWidget(label, row, col, 1, span)
+            fields.addWidget(field, row + 1, col, 1, span)
+        self.content.addWidget(details)
 
-        self._group = QButtonGroup(self)
-        self.rb_link = RadioButton("Link original file only (saves disk space; warns if moved)", self)
-        self.rb_copy = RadioButton("Copy into managed Reader library (keeps original intact)", self)
-        self.rb_move = RadioButton("Move into managed Reader library (organizes inside app folder)", self)
-        for idx, rb in enumerate((self.rb_link, self.rb_copy, self.rb_move)):
-            self._group.addButton(rb, idx)
-            outer.addWidget(rb)
+        tasks = SimpleCardWidget(self)
+        processing = QVBoxLayout(tasks)
+        processing.setContentsMargins(16, 12, 16, 14)
+        processing.setSpacing(10)
+        heading = section_heading("Batch tasks", "mdi6.playlist-check", tasks)
+        if multiple:
+            apply_all = PushButton(load_qta_icon("mdi6.content-copy"), "Apply language and tasks to all", tasks)
+            apply_all.setAutoDefault(False)
+            apply_all.clicked.connect(self._apply_all)
+            heading.addWidget(apply_all)
+        processing.addLayout(heading)
+        checks = QHBoxLayout()
+        self.ocr_chk = CheckBox("Make PDF searchable (OCR)", tasks)
+        self.translation_chk = CheckBox("Translate document", tasks)
+        checks.addWidget(self.ocr_chk, 1)
+        checks.addWidget(self.translation_chk, 1)
+        processing.addLayout(checks)
+        self.content.addWidget(tasks)
 
-        mode_map = {"link": self.rb_link, "copy": self.rb_copy, "move": self.rb_move}
-        mode_map.get(default_mode, self.rb_link).setChecked(True)
+        storage = SimpleCardWidget(self)
+        storage_layout = QVBoxLayout(storage)
+        storage_layout.setContentsMargins(16, 12, 16, 14)
+        storage_layout.addLayout(section_heading("File storage", "mdi6.folder-outline", storage))
+        choices = QHBoxLayout()
+        choices.setSpacing(14)
+        self.mode_combo = ComboBox(storage)
+        self.mode_combo.setAccessibleName("File storage")
+        for mode, label_text in (("link", "Link originals"), ("copy", "Copy into library"),
+                                 ("move", "Move into library")):
+            self.mode_combo.addItem(label_text, userData=mode)
+        self.mode_combo.setCurrentIndex(max(0, self.mode_combo.findData(default_mode)))
+        choices.addWidget(self.mode_combo, 1)
+        self.remember_choice = CheckBox("Remember choice", storage)
+        choices.addWidget(self.remember_choice)
+        storage_layout.addLayout(choices)
+        self.content.addWidget(storage)
+        self.content.addStretch()
+        self.mode_combo.currentIndexChanged.connect(self._describe_storage)
+        self._describe_storage()
+        for index in range(len(self.books)):
+            self._update_file_label(index)
+        self.files.currentRowChanged.connect(self._select)
+        self.files.setCurrentRow(0)
+        self.translation_chk.clicked.connect(self._save)
+        self.ocr_chk.clicked.connect(self._save)
+        self.source_lang_edit.editingFinished.connect(self._save)
+        self.source_lang_edit.activated.connect(self._save)
+        self.resize(self.width(), min(self.height(), 604 if multiple else 582))
+        self.title_edit.setFocus()
 
-        self.remember_choice = CheckBox("Remember my choice (can be changed in Reader Settings)", self)
-        outer.addWidget(self.remember_choice)
-
-        buttons = QHBoxLayout()
-        buttons.addStretch(1)
-        cancel_btn = PushButton("Cancel", self)
-        cancel_btn.clicked.connect(self.reject)
-        buttons.addWidget(cancel_btn)
-        import_btn = PrimaryPushButton("Import", self)
-        import_btn.clicked.connect(self.accept)
-        buttons.addWidget(import_btn)
-        outer.addLayout(buttons)
+    def _describe_storage(self) -> None:
+        self.note.setText({
+            "link": "Linked files stay in their current location.",
+            "copy": "A copy goes into your library. Originals stay where they are.",
+            "move": "Original files will move from their current location into your library.",
+        }[self.selected_mode()])
 
     def selected_mode(self) -> str:
-        if self.rb_copy.isChecked():
-            return "copy"
-        if self.rb_move.isChecked():
-            return "move"
-        return "link"
+        return str(self.mode_combo.currentData())
+
+    def _update_file_label(self, index: int) -> None:
+        book = self.books[index]
+        tasks = [name for name, needed in (("OCR", book.needs_ocr), ("Translate", book.needs_translation)) if needed]
+        item = self.files.item(index)
+        if item is not None:
+            summary = "  ·  ".join([book.source_lang.upper(), *tasks])
+            item.setText(f"{Path(book.file_path).name}\n{summary}")
+
+    def _save(self) -> None:
+        if self._index < 0:
+            return
+        book = self.books[self._index]
+        self.books[self._index] = replace(
+            book, title=self.title_edit.text().strip() or book.title, author=self.author_edit.text().strip(),
+            source_lang=self.source_lang_edit.text().strip() or "auto",
+            tags=tuple(dict.fromkeys(self.tags_edit.text().replace(",", " ").split())),
+            category_id=self.category_combo.currentData() or None,
+            needs_ocr=book.format == "pdf" and self.ocr_chk.isChecked(),
+            needs_translation=self.translation_chk.isChecked(),
+        )
+
+        self._update_file_label(self._index)
+
+    def _select(self, index: int) -> None:
+        self._save()
+        self._index = index
+        if index < 0:
+            return
+        book = self.books[index]
+        self.preview_book(book, compact=len(self.books) > 1)
+        self.title_edit.setText(book.title)
+        self.author_edit.setText(book.author)
+        self.source_lang_edit.setText(book.source_lang)
+        self.category_combo.setCurrentIndex(max(0, self.category_combo.findData(book.category_id or "")))
+        self.tags_edit.setText(", ".join(book.tags))
+        self.ocr_chk.setEnabled(book.format == "pdf")
+        self.ocr_chk.setChecked(book.needs_ocr)
+        self.translation_chk.setChecked(book.needs_translation)
+
+    def _apply_all(self) -> None:
+        self._save()
+        current = self.books[self._index]
+        self.books = [
+            replace(b, source_lang=current.source_lang, needs_translation=current.needs_translation,
+                    needs_ocr=current.needs_ocr if b.format == current.format else b.needs_ocr)
+            for b in self.books
+        ]
+        for index in range(len(self.books)):
+            self._update_file_label(index)
+
+    def accept(self) -> None:
+        self._save()
+        super().accept()
+
+
+class ExportBookDialog(QDialog):
+    """Choose an existing output or render the latest saved translation."""
+
+    def __init__(self, book: ReaderBook, outputs: list[Path], langs: list[str], parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Export copy")
+        StyleSheet.AUXILIARY_WINDOW.apply(self)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
+        heading = SubtitleLabel(book.display_title, self)
+        heading.setTextFormat(Qt.TextFormat.PlainText)
+        heading.setWordWrap(True)
+        layout.addWidget(heading)
+        self.source = ComboBox(self)
+        for path in outputs:
+            self.source.addItem(f"Processed · {path.name}", userData=str(path))
+        for lang in langs:
+            self.source.addItem(f"Latest saved translation · {lang}", userData="")
+        self.source.addItem(f"Original · {Path(book.file_path).name}", userData=book.file_path)
+        layout.addWidget(self.source)
+        self._langs = langs
+        self._output_count = len(outputs)
+        self.format_combo = ComboBox(self)
+        for fmt in ("pdf", "epub"):
+            self.format_combo.addItem(fmt.upper(), userData=fmt)
+        self.format_combo.setCurrentIndex(1 if book.format == "epub" else 0)
+        layout.addWidget(self.format_combo)
+        self.bilingual = CheckBox("Include original text alongside the translation", self)
+        layout.addWidget(self.bilingual)
+        self.hint = CaptionLabel("Uses saved edits. Untranslated sections keep the original text.", self)
+        self.hint.setWordWrap(True)
+        layout.addWidget(self.hint)
+        self.source.currentIndexChanged.connect(self._update_controls)
+        self._update_controls()
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        cancel = PushButton("Cancel", self)
+        cancel.clicked.connect(self.reject)
+        buttons.addWidget(cancel)
+        save = PrimaryPushButton("Choose destination…", self)
+        save.clicked.connect(self.accept)
+        buttons.addWidget(save)
+        layout.addLayout(buttons)
+        self.setMinimumWidth(440)
+
+    def _update_controls(self) -> None:
+        for widget in (self.format_combo, self.bilingual, self.hint):
+            widget.setVisible(not self.source.currentData())
+
+    def selection(self) -> tuple[Path | None, str, str, bool]:
+        if path := self.source.currentData():
+            src = Path(path)
+            return src, "", src.suffix[1:].lower(), False
+        lang = self._langs[self.source.currentIndex() - self._output_count]
+        return None, lang, str(self.format_combo.currentData()), self.bilingual.isChecked()
 
 
 class BookMetadataDialog(QDialog):
@@ -198,10 +392,20 @@ class BookMetadataDialog(QDialog):
             self.status_combo.setCurrentIndex(idx_st)
         form.addRow("Status", self.status_combo)
 
-        self.source_lang_edit = LineEdit(self)
-        self.source_lang_edit.setPlaceholderText("auto, en, ja, zh, ko, fr…")
+        self.source_lang_edit = _source_language_field(self)
         self.source_lang_edit.setText(book.source_lang)
-        form.addRow("Origin Lang", self.source_lang_edit)
+        form.addRow("Source language", self.source_lang_edit)
+        self.ocr_chk = CheckBox("OCR", self)
+        self.ocr_chk.setChecked(book.needs_ocr)
+        self.translation_chk = CheckBox("Translation", self)
+        self.translation_chk.setChecked(book.needs_translation)
+        tasks = QHBoxLayout()
+        if book.format == "pdf":
+            tasks.addWidget(self.ocr_chk)
+        else:
+            self.ocr_chk.hide()
+        tasks.addWidget(self.translation_chk)
+        form.addRow("Batch processing", tasks)
 
         self.tags_edit = LineEdit(self)
         self.tags_edit.setPlaceholderText("Comma or space separated tags (e.g. fantasy, jlpt-n2)")
@@ -271,14 +475,15 @@ class BookMetadataDialog(QDialog):
         else:
             task.run()
 
-    def updated_book(self) -> ReaderBook:
+    def updated_book(self, latest: ReaderBook | None = None) -> ReaderBook:
         raw_tags = self.tags_edit.text().replace(",", " ").split()
         tags = tuple(dict.fromkeys(t.strip() for t in raw_tags if t.strip()))
         cat_data = str(self.category_combo.currentData() or "").strip() or None
         status_val = str(self.status_combo.currentData() or self.book.status)
+        current = latest or self.book
         return ReaderBook(
             **{
-                **self.book.__dict__,
+                **current.__dict__,
                 "title": self.title_edit.text().strip() or self.book.title,
                 "author": self.author_edit.text().strip(),
                 "translated_title": self.translated_title_edit.text().strip(),
@@ -288,6 +493,13 @@ class BookMetadataDialog(QDialog):
                 "status": status_val,
                 "source_lang": self.source_lang_edit.text().strip() or "auto",
                 "is_favorite": self.favorite_chk.isChecked(),
+                "needs_ocr": (
+                    current.needs_ocr if self.ocr_chk.isChecked() == self.book.needs_ocr else self.ocr_chk.isChecked()
+                ),
+                "needs_translation": (
+                    current.needs_translation if self.translation_chk.isChecked() == self.book.needs_translation
+                    else self.translation_chk.isChecked()
+                ),
             }
         )
 

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
 
 import pymupdf
 import pytest
-from PyQt6.QtCore import Qt, QThreadPool, QTimer
+from PyQt6.QtCore import QMimeData, QPoint, QPointF, Qt, QThreadPool, QTimer, QUrl
+from PyQt6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDropEvent
 from qfluentwidgets import Theme, qconfig, setTheme
 
 from screen_translate.config import settings as settings_module
@@ -22,7 +24,13 @@ from screen_translate.core.reader import (
 )
 from screen_translate.ui.controller import AppController
 from screen_translate.ui.pages.main_window import MainWindow
-from screen_translate.ui.pages.reader_dialogs import RefineTranslationDialog
+from screen_translate.ui.pages.reader_batch_tab import ReprocessDialog
+from screen_translate.ui.pages.reader_dialogs import (
+    BookMetadataDialog,
+    ExportBookDialog,
+    ImportBooksDialog,
+    RefineTranslationDialog,
+)
 from screen_translate.ui.pages.reader_page import ReaderPage, _BookCardWidget
 
 
@@ -432,3 +440,184 @@ def test_retranslate_epub_scope_and_preview(app) -> None:
     finally:
         dlg.close()
         parent.close()
+
+
+@pytest.mark.parametrize("theme", [Theme.LIGHT, Theme.DARK])
+def test_reader_import_pending_jobs_reprocess_and_export(app, monkeypatch, tmp_path: Path, theme: Theme) -> None:
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.refresh_all", lambda _s: None)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.warmup_active_engine", lambda _s: None)
+    old_theme = qconfig.theme
+    setTheme(theme, save=False, lazy=False)
+    settings = SettingsManager()
+    settings.set("reader_library_dir", str(tmp_path / "library"))
+    settings.set("reader_default_import_mode", "move")
+    controller = AppController(settings)
+    backend = Mock()
+    backend.name = "MockTranslator"
+    backend.translate.side_effect = lambda text, _src, _dst: text
+    controller._backends = {backend.name: backend}
+    controller._active_backend_name = backend.name
+    page = ReaderPage(controller)
+    paths = [_make_sample_pdf(tmp_path / f"item-{i}.pdf") for i in range(2)]
+    try:
+        def cancel(dlg):
+            assert dlg.selected_mode() == "move"
+            assert dlg.title_edit.text()
+            return 0
+
+        monkeypatch.setattr(ImportBooksDialog, "exec", cancel)
+        assert page.import_paths(paths[:1]) == []
+        assert paths[0].exists() and not page.store.list_books()
+
+        def review(dlg):
+            assert all(path.exists() for path in paths)
+            dlg.title_edit.setText("Edited title")
+            dlg.source_lang_edit.setText("ja")
+            dlg.ocr_chk.setChecked(True)
+            dlg.translation_chk.setChecked(True)
+            dlg._apply_all()
+            dlg.files.setCurrentRow(1)
+            assert dlg.source_lang_edit.text() == "ja"
+            dlg.ocr_chk.setChecked(False)
+            dlg.translation_chk.setChecked(False)
+            dlg.mode_combo.setCurrentIndex(dlg.mode_combo.findData("link"))
+            assert not dlg.grab().isNull()
+            dlg.accept()
+            return dlg.result()
+
+        monkeypatch.setattr(ImportBooksDialog, "exec", review)
+        book, other = page.import_paths(paths)
+        assert book.title == "Edited title" and book.needs_ocr and book.needs_translation
+        assert not other.needs_ocr and not other.needs_translation
+        tab = page.batch_tab
+        assert [row.key for row in tab._doc_rows] == [book.id]
+        assert tab.mode_stack.build_spec(book).ocr_lang == "ja"
+        tab.mode_stack.skip_selectable_chk.setChecked(True)
+        tab.mode_stack.ocr_attach_chk.setChecked(False)
+        tab._checked_keys = {book.id}
+        tab._enqueue_selected()
+        _finish_qt_jobs(app)
+        latest = page.store.get_book(book.id)
+        assert latest and latest.needs_translation and not latest.needs_ocr
+        assert not tab._doc_rows
+        assert not latest.ocr_pdf_path and Path(latest.ocr_output_path).is_file()
+        tab.mode_tabs.items["translate_book"].click()
+        assert [row.key for row in tab._doc_rows] == [book.id]
+        assert tab.mode_stack.build_spec(latest).source_lang == "ja"
+        tab._checked_keys = {book.id}
+        tab._enqueue_selected()
+        _finish_qt_jobs(app)
+        latest = page.store.get_book(book.id)
+        assert latest and not latest.needs_translation
+        assert not tab._doc_rows
+        outputs = page._processed_files(latest)
+        assert len(outputs) == 2
+        assert Path(latest.translated_copy_path) in outputs
+
+        dlg = ReprocessDialog(latest, controller, page)
+        assert not dlg.options.build_spec(latest).skip_cached
+        assert "manual edits" in dlg.note.text()
+        dlg.options.skip_cached_chk.setChecked(True)
+        assert "will be kept" in dlg.note.text()
+        dlg.options.setCurrentIndex(0)
+        assert "Searchable PDF" in dlg.output.text()
+        assert not dlg.grab().isNull()
+        dlg.close()
+        details = BookMetadataDialog(latest, [], page)
+        details.translation_chk.setChecked(True)
+        assert details.updated_book().needs_translation
+        details.close()
+
+        target = tmp_path / "export.pdf"
+        monkeypatch.setattr(ExportBookDialog, "exec", lambda self: 1)
+        monkeypatch.setattr("screen_translate.ui.pages.reader_page.QFileDialog.getSaveFileName",
+                            lambda *_: (str(target), ""))
+        card = next(c for c in page.books_host.findChildren(_BookCardWidget) if c.book.id == book.id)
+        action = "Export copy…"
+
+        def choose(menu, _pos):
+            return next(item for item in menu.actions() if item.text() == action)
+
+        monkeypatch.setattr("screen_translate.ui.pages.reader_page.QMenu.exec", choose)
+        card.customContextMenuRequested.emit(QPoint(10, 10))
+        assert target.read_bytes() == Path(latest.translated_copy_path).read_bytes()
+
+        action = "Open processed file folder"
+        launch = Mock(return_value=True)
+        monkeypatch.setattr("screen_translate.ui.pages.reader_page.QDesktopServices.openUrl", launch)
+        monkeypatch.setattr("screen_translate.ui.pages.reader_page.QInputDialog.getItem",
+                            lambda *_: (str(outputs[0].parent), True))
+        card.customContextMenuRequested.emit(QPoint(10, 10))
+        assert Path(launch.call_args.args[0].toLocalFile()) == outputs[0].parent
+        action = "Reprocess document…"
+        monkeypatch.setattr(ReprocessDialog, "exec", lambda self: 1)
+        with monkeypatch.context() as patch:
+            add = Mock()
+            patch.setattr(tab, "_add_job", add)
+            card.customContextMenuRequested.emit(QPoint(10, 10))
+            assert add.call_args.args[0].book_id == book.id
+            assert not add.call_args.args[0].skip_cached
+
+        page.store.upsert_book(replace(latest, needs_translation=True))
+        tab.refresh_sources()
+        backend.translate.side_effect = RuntimeError("Offline")
+        tab.mode_stack.skip_cached_chk.setChecked(False)
+        tab._checked_keys = {book.id}
+        tab._enqueue_selected()
+        _finish_qt_jobs(app)
+        assert [row.key for row in tab._doc_rows] == [book.id]
+    finally:
+        page.shutdown()
+        page.close()
+        controller.shutdown()
+        app.processEvents()
+        setTheme(old_theme, save=False, lazy=False)
+
+
+@pytest.mark.parametrize("theme", [Theme.LIGHT, Theme.DARK])
+def test_reader_drop_indicator(app, monkeypatch, tmp_path: Path, theme: Theme) -> None:
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.refresh_all", lambda _s: None)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.warmup_active_engine", lambda _s: None)
+    old_theme = qconfig.theme
+    setTheme(theme, save=False, lazy=False)
+    controller = AppController(SettingsManager())
+    page = ReaderPage(controller)
+    imported = Mock()
+    monkeypatch.setattr(page, "import_paths", imported)
+    paths = [tmp_path / name for name in ("book.PDF", "novel.epub", "notes.txt")]
+    for path in paths:
+        path.touch()
+    mime = QMimeData()
+    args = (Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    try:
+        page.show()
+        app.processEvents()
+        mime.setUrls([QUrl.fromLocalFile(str(paths[2]))])
+        invalid = QDragEnterEvent(QPoint(20, 20), *args)
+        page.dragEnterEvent(invalid)
+        assert not invalid.isAccepted()
+        assert not page.drop_indicator.isVisible()
+
+        mime.setUrls([QUrl.fromLocalFile(str(path)) for path in paths])
+        enter = QDragEnterEvent(QPoint(20, 20), *args)
+        page.dragEnterEvent(enter)
+        assert enter.isAccepted() and page.drop_indicator.isVisible()
+        assert "1 PDF" in page.drop_indicator.detail.text() and "1 EPUB" in page.drop_indicator.detail.text()
+        assert not page.drop_indicator.grab().isNull()
+        page.dragLeaveEvent(QDragLeaveEvent())
+        assert not page.drop_indicator.isVisible()
+        imported.assert_not_called()
+
+        page.dragEnterEvent(QDragEnterEvent(QPoint(20, 20), *args))
+        drop = QDropEvent(QPointF(20, 20), *args)
+        page.dropEvent(drop)
+        assert drop.isAccepted() and not page.drop_indicator.isVisible()
+        imported.assert_called_once_with(paths[:2])
+    finally:
+        page.shutdown()
+        page.close()
+        controller.shutdown()
+        app.processEvents()
+        setTheme(old_theme, save=False, lazy=False)

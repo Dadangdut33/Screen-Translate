@@ -6,6 +6,7 @@ import shutil
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from PyQt6.QtCore import QEvent, QObject, QPoint, QRunnable, QSize, Qt, QThreadPool, QUrl, pyqtSignal, pyqtSlot
@@ -13,6 +14,7 @@ from PyQt6.QtGui import (
     QColor,
     QDesktopServices,
     QDragEnterEvent,
+    QDragLeaveEvent,
     QDropEvent,
     QEnterEvent,
     QFont,
@@ -20,11 +22,14 @@ from PyQt6.QtGui import (
     QMouseEvent,
     QPainter,
     QPaintEvent,
+    QPen,
     QPixmap,
+    QResizeEvent,
     QTextLayout,
     QTextOption,
 )
 from PyQt6.QtWidgets import (
+    QDialog,
     QFileDialog,
     QFontComboBox,
     QFrame,
@@ -45,6 +50,7 @@ from qfluentwidgets import (
     CompactDoubleSpinBox,
     CompactSpinBox,
     FlowLayout,
+    IndeterminateProgressBar,
     InfoBar,
     InfoBarPosition,
     LineEdit,
@@ -78,6 +84,8 @@ from screen_translate.core.reader import (
     ReaderNote,
     ReaderStore,
     export_notes_document,
+    export_translated_epub,
+    export_translated_pdf,
     import_document,
     is_book_missing,
     relink_book_file,
@@ -85,9 +93,11 @@ from screen_translate.core.reader import (
     translate_toc_titles,
     utc_now_iso,
 )
+from screen_translate.core.reader.documents import store_import_file
 from screen_translate.ui.pages.reader_batch_tab import ReaderBatchTab
 from screen_translate.ui.pages.reader_dialogs import (
     BookMetadataDialog,
+    ExportBookDialog,
     GlossaryDialog,
     ImportBooksDialog,
 )
@@ -141,6 +151,12 @@ def _elide_multiline(text: str, font: QFont, max_width: int, max_lines: int = 2)
     tail_raw = cleaned[last_start:].strip()
     elided_tail = fm.elidedText(tail_raw, Qt.TextElideMode.ElideRight, max(40, int(max_width) - 4))
     return "\n".join([*prefix_lines, elided_tail])
+
+
+class _FileProgressDialog(QDialog):
+    def reject(self) -> None:
+        # A copy or move must finish before its temporary directory can be released.
+        pass
 
 
 class _PageTaskSignals(QObject):
@@ -405,6 +421,9 @@ class _BookCardWidget(SimpleCardWidget):
         self.book = book
         self.missing = missing
         self.page = page
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(lambda pos: page.show_book_menu(book, self, self.mapToGlobal(pos)))
+        pending = [name for name, needed in (("OCR", book.needs_ocr), ("Translation", book.needs_translation)) if needed]
 
         src = (book.source_lang or "auto").upper()
         dsts = ", ".join(t.upper() for t in book.target_langs) if book.target_langs else "Untranslated"
@@ -477,6 +496,8 @@ class _BookCardWidget(SimpleCardWidget):
             lang_lbl = CaptionLabel(" · ".join(lang_parts), self)
             lang_lbl.setTextFormat(Qt.TextFormat.PlainText)
             col.addWidget(lang_lbl)
+            if pending:
+                col.addWidget(StrongBodyLabel("Pending · " + " + ".join(pending), self))
 
             prog_bar = ProgressBar(self)
             prog_bar.setRange(0, 100)
@@ -560,6 +581,8 @@ class _BookCardWidget(SimpleCardWidget):
             else ("Selectable" if book.has_selectable_text else "Scanned (Needs OCR)")
         )
         badges = [status_txt, f"{src} → {dsts}", ocr_txt]
+        if pending:
+            badges.append("Pending · " + " + ".join(pending))
         if note_count > 0:
             badges.append(f"{note_count} note(s)")
         if time_str:
@@ -616,6 +639,58 @@ class _BookCardWidget(SimpleCardWidget):
         layout.addLayout(info, 1)
 
 
+class _ReaderDropIndicator(QWidget):
+    """Show the accepted files without taking ownership of the drag."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.hide()
+        layout = QVBoxLayout(self)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.setSpacing(10)
+        self.icon = QLabel(self)
+        self.icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.icon)
+        self.title = SubtitleLabel("", self)
+        self.title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.title)
+        self.detail = BodyLabel("", self)
+        self.detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.detail.setTextFormat(Qt.TextFormat.PlainText)
+        self.detail.setWordWrap(True)
+        layout.addWidget(self.detail)
+
+    def show_files(self, paths: list[Path]) -> None:
+        self.icon.setPixmap(load_colored_qta_icon("mdi6.tray-arrow-down", themeColor().name()).pixmap(54, 54))
+        count = len(paths)
+        self.title.setText("Drop to import" if count == 1 else f"Drop to import {count} documents")
+        if count == 1:
+            self.detail.setText(self.detail.fontMetrics().elidedText(
+                paths[0].name, Qt.TextElideMode.ElideMiddle, max(120, self.width() - 96)
+            ))
+        else:
+            pdfs = sum(p.suffix.lower() == ".pdf" for p in paths)
+            self.detail.setText("  ·  ".join(
+                f"{n} {kind}{'s' if n != 1 else ''}" for n, kind in ((pdfs, "PDF"), (count - pdfs, "EPUB")) if n
+            ))
+        self.raise_()
+        self.show()
+
+    def paintEvent(self, event: QPaintEvent | None) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        background = QColor("#202020" if isDarkTheme() else "#fafafa")
+        background.setAlpha(236)
+        painter.fillRect(self.rect(), background)
+        accent = themeColor()
+        painter.setPen(QPen(accent, 2, Qt.PenStyle.DashLine, Qt.PenCapStyle.RoundCap))
+        accent.setAlpha(14)
+        painter.setBrush(accent)
+        painter.drawRoundedRect(self.rect().adjusted(14, 14, -14, -14), 14, 14)
+        painter.end()
+
+
 class ReaderPage(QWidget):
     """Three-tab Reader experience inside MainWindow: Hub, Batch Process, and Settings."""
 
@@ -639,6 +714,7 @@ class ReaderPage(QWidget):
         self._tasks: set[_PageTask] = set()
 
         self.setAcceptDrops(True)
+        self.drop_indicator = _ReaderDropIndicator(self)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 14, 20, 16)
@@ -672,6 +748,7 @@ class ReaderPage(QWidget):
         self.hub_tab = self._build_hub_tab()
         # Tab 2: Batch Processing
         self.batch_tab = ReaderBatchTab(self.controller, self.store, self.pages)
+        self.batch_tab.import_requested.connect(self._prompt_import_files)
         self.batch_tab.book_updated.connect(self._on_batch_book_updated)
         self.batch_tab.book_progress_updated.connect(self._on_batch_progress_updated)
         self.batch_tab.book_translated.connect(self._on_batch_book_translated)
@@ -1206,25 +1283,37 @@ class ReaderPage(QWidget):
     # Import & Drag/Drop
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _dropped_books(event: QDropEvent) -> list[Path]:
+        mime = event.mimeData()
+        if mime is None or not mime.hasUrls():
+            return []
+        paths = dict.fromkeys(Path(url.toLocalFile()) for url in mime.urls() if url.isLocalFile())
+        return [path for path in paths if path.suffix.casefold() in SUPPORTED_BOOK_EXTENSIONS and path.is_file()]
+
+    def resizeEvent(self, event: QResizeEvent | None) -> None:
+        super().resizeEvent(event)
+        self.drop_indicator.setGeometry(self.rect())
+
     def dragEnterEvent(self, event: QDragEnterEvent | None) -> None:
-        if event is not None and event.mimeData() and event.mimeData().hasUrls():
-            urls = [Path(u.toLocalFile()) for u in event.mimeData().urls() if u.isLocalFile()]
-            if any(p.suffix.casefold() in SUPPORTED_BOOK_EXTENSIONS for p in urls):
-                event.acceptProposedAction()
-                return
+        if event is not None and (paths := self._dropped_books(event)):
+            self.drop_indicator.setGeometry(self.rect())
+            self.drop_indicator.show_files(paths)
+            event.acceptProposedAction()
+            return
+        self.drop_indicator.hide()
         super().dragEnterEvent(event)
 
+    def dragLeaveEvent(self, event: QDragLeaveEvent | None) -> None:
+        self.drop_indicator.hide()
+        super().dragLeaveEvent(event)
+
     def dropEvent(self, event: QDropEvent | None) -> None:
-        if event is not None and event.mimeData() and event.mimeData().hasUrls():
-            paths = [
-                Path(u.toLocalFile())
-                for u in event.mimeData().urls()
-                if u.isLocalFile() and Path(u.toLocalFile()).suffix.casefold() in SUPPORTED_BOOK_EXTENSIONS
-            ]
-            if paths:
-                self.import_paths(paths)
-                event.acceptProposedAction()
-                return
+        self.drop_indicator.hide()
+        if event is not None and (paths := self._dropped_books(event)):
+            event.acceptProposedAction()
+            self.import_paths(paths)
+            return
         super().dropEvent(event)
 
     def _prompt_import_files(self) -> None:
@@ -1242,36 +1331,84 @@ class ReaderPage(QWidget):
         if not valid:
             return []
 
-        chosen_mode = storage_mode
-        if chosen_mode is None:
-            pref = str(self.settings.get("reader_default_import_mode", "ask") or "ask")
-            if pref in {"link", "copy", "move"}:
-                chosen_mode = pref
-            else:
-                dlg = ImportBooksDialog(valid, "link", self.window())
-                if not dlg.exec():
-                    return []
-                chosen_mode = dlg.selected_mode()
-                if dlg.remember_choice.isChecked():
-                    self.settings.set("reader_default_import_mode", chosen_mode)
-
         active_cat = self._active_filter[1] if self._active_filter[0] == "category" else None
         imported: list[ReaderBook] = []
-        for path in valid:
-            book = import_document(
-                path,
-                settings=self.settings,
-                storage_mode=chosen_mode,
-                category_id=active_cat,
-            )
-            saved = self.store.upsert_book(book)
-            imported.append(saved)
+        errors: list[str] = []
+        with TemporaryDirectory(prefix="reader-review-") as tmp:
+            previews: list[ReaderBook] = []
+
+            def inspect() -> None:
+                for path in dict.fromkeys(valid):
+                    try:
+                        book = import_document(path, category_id=active_cat, preview_dir=Path(tmp))
+                        previews.append(replace(book, needs_ocr=book.format == "pdf" and not book.has_selectable_text))
+                    except Exception as exc:
+                        errors.append(f"{path.name}: {exc}")
+
+            self._run_file_task("Reading document details…", inspect)
+            if not previews:
+                self._set_status(errors[0] if errors else "No readable documents.", level="warning")
+                return []
+            if storage_mode is None:
+                pref = str(self.settings.get("reader_default_import_mode", "ask"))
+                dlg = ImportBooksDialog(previews, self._categories, pref, self.window())
+                try:
+                    if not dlg.exec():
+                        return []
+                    storage_mode = dlg.selected_mode()
+                    previews = dlg.books
+                    if dlg.remember_choice.isChecked():
+                        self.settings.set("reader_default_import_mode", storage_mode)
+                finally:
+                    dlg.deleteLater()
+
+            def commit() -> None:
+                for book in previews:
+                    try:
+                        stored = store_import_file(book, storage_mode, self.settings)
+                        imported.append(self.store.upsert_book(stored))
+                    except Exception as exc:
+                        errors.append(f"{Path(book.file_path).name}: {exc}")
+
+            self._run_file_task("Adding documents to the library…", commit)
 
         self.refresh_library()
         self.batch_tab.refresh_sources()
-        if imported:
-            self._set_status(f"Imported {len(imported)} document(s) ({chosen_mode}).", level="success")
+        if errors:
+            self._set_status(f"Imported {len(imported)}. Skipped {len(errors)}. {errors[0]}", level="warning")
+        elif imported:
+            self._set_status(f"Imported {len(imported)} document(s).", level="success")
         return imported
+
+    def _run_file_task(self, label: str, work: Callable[[], None]) -> bool:
+        """Keep the GUI responsive while a file operation owns its temporary files."""
+        progress = _FileProgressDialog(self.window())
+        progress.setWindowTitle("Reader")
+        progress.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
+        layout = QVBoxLayout(progress)
+        layout.addWidget(BodyLabel(label, progress))
+        bar = IndeterminateProgressBar(progress)
+        layout.addWidget(bar)
+        bar.start()
+        task = _PageTask(work)
+        errors: list[str] = []
+
+        def finished(_result: object, error: str) -> None:
+            if error:
+                errors.append(error)
+            progress.accept()
+
+        task.signals.finished.connect(finished)
+        pool = QThreadPool.globalInstance()
+        if pool is None:
+            task.run()
+        else:
+            pool.start(task)
+            progress.exec()
+        progress.deleteLater()
+        if errors:
+            self._set_status(errors[0], level="warning")
+        return not errors
 
     # ------------------------------------------------------------------
     # Library Refresh & Filtering
@@ -1532,7 +1669,8 @@ class ReaderPage(QWidget):
         self.refresh_library()
         self._set_status(f'Relinked "{book.title}".', level="success")
 
-    def show_book_menu(self, book: ReaderBook, anchor: QWidget) -> None:
+    def show_book_menu(self, book: ReaderBook, anchor: QWidget, pos: QPoint | None = None) -> None:
+        book = self.store.get_book(book.id) or book
         menu = QMenu(self)
         read_act = menu.addAction("Read")
         edit_act = menu.addAction("Edit Details & Tags…")
@@ -1562,24 +1700,33 @@ class ReaderPage(QWidget):
                     cat_actions[act] = cat.id
 
         menu.addSeparator()
-        batch_tr_act = menu.addAction("Translate Copy in Batch…")
-        batch_ocr_act = menu.addAction("Make PDF Selectable (OCR)…") if book.format == "pdf" else None
+        reprocess_act = menu.addAction("Reprocess document…")
+        outputs = self._processed_files(book)
+        folders = list(dict.fromkeys(path.parent for path in outputs))
+        folder_act = menu.addAction("Open processed file folder")
+        if folder_act is not None:
+            folder_act.setEnabled(bool(folders))
+        export_act = menu.addAction("Export copy…")
         locate_act = menu.addAction("Locate File…")
         menu.addSeparator()
         del_act = menu.addAction("Remove from Library")
 
-        chosen = menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+        chosen = menu.exec(pos if pos is not None else anchor.mapToGlobal(anchor.rect().bottomLeft()))
+        menu.deleteLater()
         if chosen is None:
             return
+        book = self.store.get_book(book.id) or book
         if chosen is read_act:
             self.open_book(book.id)
         elif chosen is edit_act:
             dlg = BookMetadataDialog(book, self._categories, self.window(), controller=self.controller)
             if dlg.exec():
-                self.store.upsert_book(dlg.updated_book())
+                self.store.upsert_book(dlg.updated_book(self.store.get_book(book.id)))
                 self.refresh_library()
+                self.batch_tab.refresh_sources()
                 if win := self._open_windows.get(book.id):
                     win.reload_from_store()
+            dlg.deleteLater()
         elif chosen is tr_meta_act:
             self._translate_book_metadata(book)
         elif chosen is gloss_act:
@@ -1592,12 +1739,20 @@ class ReaderPage(QWidget):
         elif chosen in cat_actions:
             self.store.upsert_book(replace(book, category_id=cat_actions[chosen]))
             self.refresh_library()
-        elif chosen is batch_tr_act:
-            self.batch_tab.select_book_and_mode(book.id, "translate_book")
-            self._show_section("batch")
-        elif batch_ocr_act is not None and chosen is batch_ocr_act:
-            self.batch_tab.select_book_and_mode(book.id, "ocr_pdf")
-            self._show_section("batch")
+        elif chosen is reprocess_act:
+            if self.batch_tab.reprocess(book):
+                self._show_section("batch")
+        elif chosen is folder_act and folders:
+            folder = folders[0]
+            if len(folders) > 1:
+                selected, ok = QInputDialog.getItem(self, "Processed files", "Folder", [str(f) for f in folders], 0, False)
+                if not ok:
+                    return
+                folder = Path(selected)
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+                self._set_status("Could not open the output folder.", level="warning")
+        elif chosen is export_act:
+            self._export_book(book, outputs)
         elif chosen is locate_act:
             self.locate_missing_book(book.id)
         elif chosen is del_act:
@@ -1610,6 +1765,45 @@ class ReaderPage(QWidget):
                     win.close()
                 self.store.delete_book(book.id)
                 self.refresh_library()
+
+    def _processed_files(self, book: ReaderBook) -> list[Path]:
+        paths = [Path(p) for p in (book.translated_copy_path, book.ocr_output_path, book.ocr_pdf_path) if p]
+        directory = resolve_reader_root(self.settings) / "outputs" / book.id
+        if directory.is_dir():
+            paths.extend(sorted(p for p in directory.iterdir() if p.suffix.lower() in {".pdf", ".epub"}))
+        return list(dict.fromkeys(p for p in paths if p.is_file()))
+
+    def _export_book(self, book: ReaderBook, outputs: list[Path]) -> None:
+        langs = self.store.list_book_target_langs(book.id)
+        dlg = ExportBookDialog(book, outputs, langs, self.window())
+        try:
+            if not dlg.exec():
+                return
+            src, lang, fmt, bilingual = dlg.selection()
+        finally:
+            dlg.deleteLater()
+        suggested = src.name if src else f"{Path(book.file_path).stem}_{lang}{'_bilingual' if bilingual else ''}.{fmt}"
+        filename, _ = QFileDialog.getSaveFileName(self, "Export copy", suggested, f"{fmt.upper()} (*.{fmt})")
+        if not filename:
+            return
+        dest = Path(filename)
+        if dest.resolve() in {p.resolve() for p in [Path(book.file_path), *outputs]}:
+            self._set_status("Choose a separate file to keep the original and processed copies intact.", level="warning")
+            return
+
+        def export() -> None:
+            # Write beside the destination so a failed export leaves existing files untouched.
+            with TemporaryDirectory(dir=dest.parent) as tmp:
+                staged = Path(tmp) / f"export.{fmt}"
+                if src:
+                    shutil.copyfile(src, staged)
+                else:
+                    writer = export_translated_pdf if fmt == "pdf" else export_translated_epub
+                    writer(book, self.store, staged, target_lang=lang, bilingual=bilingual)
+                staged.replace(dest)
+
+        if self._run_file_task("Exporting document…", export):
+            self._set_status(f"Exported {dest.name}", level="success")
 
     def _translate_book_metadata(self, book: ReaderBook) -> None:
         engine_name = self.controller.preferred_translation_backend_name()
@@ -1923,7 +2117,7 @@ class ReaderPage(QWidget):
         old_prefix = str(old_root.resolve())
         for book in self.store.list_books():
             updates: dict[str, Any] = {}
-            for attr in ("file_path", "cover_path", "ocr_pdf_path", "translated_copy_path"):
+            for attr in ("file_path", "cover_path", "ocr_pdf_path", "ocr_output_path", "translated_copy_path"):
                 val = str(getattr(book, attr) or "")
                 if val and val.startswith(old_prefix):
                     rel = Path(val).resolve().relative_to(old_root.resolve())
