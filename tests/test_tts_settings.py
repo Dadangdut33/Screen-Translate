@@ -464,6 +464,7 @@ def test_book_voice_and_speed_follow_metadata_and_stay_separate(app, theme):
 
     from screen_translate.core.tts import PIPER_ENGINE
     from screen_translate.ui.tts_controller import TTSEngineStatus
+    from screen_translate.ui.widgets.book_speech import BookSpeechDialog
     from screen_translate.ui.windows.reader_tools import ReadAloudBar
 
     previous = qconfig.theme
@@ -478,7 +479,8 @@ def test_book_voice_and_speed_follow_metadata_and_stay_separate(app, theme):
             KOKORO_ENGINE, runtime_ready=True, kokoro_ready=True, kokoro_voices=["af_heart", "jf_alpha"]
         ),
         PIPER_ENGINE: TTSEngineStatus(
-            PIPER_ENGINE, runtime_ready=True, piper_ready=True, piper_voices=[Mock(language="ja_JP", key="ja_JP-demo")]
+            PIPER_ENGINE, runtime_ready=True, piper_ready=True,
+            piper_voices=[Mock(language="ja_JP", key="ja_JP-demo", num_speakers=3)]
         ),
     }
     parent.controller.tts.status.side_effect = statuses.__getitem__
@@ -488,14 +490,48 @@ def test_book_voice_and_speed_follow_metadata_and_stay_separate(app, theme):
         bar.sync_book()
         picker = bar.picker
         assert bar._prefs["reader_speech_kokoro_voice"] == "jf_alpha"
+        parent.resize(540, 440)
+        bar.resize(530, bar.sizeHint().height())
+        parent.show()
+        app.processEvents()
+        assert bar.height() <= 40 and bar.minimumSizeHint().width() <= 530
+        dialog = BookSpeechDialog(picker, parent)
+        dialog.fields["reader_speech_kokoro_speed"].setValue(1.35)
+        dialog.fields["reader_speech_kokoro_lang"].setCurrentIndex(3)
+        dialog.apply()
+        assert bar._prefs["reader_speech_kokoro_speed"] == 1.35
+        assert settings.get("reader_speech_kokoro_speed") == 1.0
+        dialog.deleteLater()
         picker.choice.setCurrentIndex(picker.choice.findData("piper:ja_JP-demo"))
+        dialog = BookSpeechDialog(picker, parent)
+        dialog.show()
+        app.processEvents()
+        assert dialog.widget.height() <= parent.height()
+        assert not dialog.widget.grab().isNull()
+        dialog.fields["reader_speech_piper_speaker_id"].setValue(2)
+        dialog.fields["reader_speech_piper_noise_scale"].setValue(0)
+        dialog.fields["reader_speech_cache_enabled"].setChecked(False)
+        dialog.apply()
+        dialog.close()
+        dialog.deleteLater()
+        assert bar._prefs["reader_speech_piper_speaker_id"] == 2
+        assert not bar._prefs["reader_speech_cache_enabled"]
+        assert bar._prefs["reader_speech_piper_noise_scale"] == 0
+        bar.volume.setValue(38)
+        bar.mute.click()
+        assert bar.volume.value() == 0
         bar.speed.setCurrentIndex(4)
         assert bar.service == "piper" and bar._prefs["reader_speech_piper_voice"] == "ja_JP-demo"
         assert not bar.grab().isNull()
         bar.side.setCurrentIndex(1)
         assert bar.service == "kokoro" and bar._prefs["reader_speech_kokoro_voice"] == "af_heart"
-        assert bar.speed.currentIndex() == 2
+        assert bar.speed.currentIndex() == 2 and bar.volume.value() == 100
+        assert bar._prefs["reader_speech_kokoro_speed"] == 1.0
         bar.side.setCurrentIndex(0)
+        assert bar.volume.value() == 0
+        bar.mute.click()
+        assert bar.volume.value() == 38
+        assert bar._prefs["reader_speech_piper_speaker_id"] == 2
         assert bar.service == "piper" and bar.speed.currentIndex() == 4
         picker.bind("book-two", False, "ja")
         assert bar.service == "kokoro" and bar.speed.currentIndex() == 2
@@ -505,8 +541,8 @@ def test_book_voice_and_speed_follow_metadata_and_stay_separate(app, theme):
         picker.refresh()
         assert bar.service == "kokoro"
         assert "unavailable" in picker.choice.toolTip()
-        picker.reset.click()
-        assert bar.speed.currentIndex() == 2
+        picker.reset()
+        assert bar.speed.currentIndex() == 2 and bar.volume.value() == 100
         assert settings.get("reader_speech_service") == "kokoro"
         assert settings.get("reader_speech_speed") == 2
     finally:

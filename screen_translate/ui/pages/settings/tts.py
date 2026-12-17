@@ -1181,6 +1181,20 @@ class TTSSettingsPage(QWidget):
         )
 
         if not onboarding_mode:
+            self.volume_spin = SpinBox(top_grp)
+            self.volume_spin.setRange(0, 100)
+            self.volume_spin.setSuffix("%")
+            self.volume_spin.setValue(int(self.s.get("reader_speech_volume", 100)))
+            self.volume_spin.valueChanged.connect(lambda value: self.s.set("reader_speech_volume", value))
+            top_grp.addSettingCard(
+                WidgetSettingCard(
+                    load_qta_icon("mdi6.volume-high"),
+                    "Default playback volume",
+                    "Applies to previews and books without a saved volume.",
+                    self.volume_spin,
+                    top_grp,
+                )
+            )
             self.cache_chk = make_switch_setting_card(
                 icon=load_qta_icon("mdi6.cached"),
                 title="Cache neural speech locally",

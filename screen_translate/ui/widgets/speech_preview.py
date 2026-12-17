@@ -295,6 +295,7 @@ class SpeechPreview(QGroupBox):
             self._player.mediaStatusChanged.connect(self._media_status)
             self._player.playbackStateChanged.connect(self._playback_state)
             self._player.errorOccurred.connect(self._playback_error)
+        self._audio.setVolume(int(self.settings.get("reader_speech_volume", 100)) / 100)
         self._player.setSource(QUrl.fromLocalFile(str(path)))
         self._player.setPlaybackRate(0.5 + 0.25 * int(self.settings.get("reader_speech_speed", 2)))
         self._player.play()
@@ -336,6 +337,7 @@ class SpeechPreview(QGroupBox):
                 self._error("The selected system voice is unavailable.")
                 return
             speaker.setVoice(voice)
+        speaker.setVolume(int(prefs["reader_speech_volume"]) / 100)
         speaker.setPitch((int(prefs["reader_speech_pitch"]) - 1) * 0.3)
         speaker.setRate((int(prefs["reader_speech_speed"]) - 2) * 0.25)
         speaker.stateChanged.connect(self._speech_state)

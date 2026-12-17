@@ -225,6 +225,7 @@ DEFAULTS: dict[str, Any] = {
     "reader_speech_voice": "",
     "reader_speech_pitch": 1,
     "reader_speech_speed": 2,
+    "reader_speech_volume": 100,
     "reader_speech_cache_enabled": True,
     "reader_speech_timeout": 60,
     "reader_speech_kokoro_voice": "af_heart",

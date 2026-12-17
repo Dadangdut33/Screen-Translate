@@ -7,16 +7,20 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import QLocale, Qt, QThreadPool, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QShowEvent, QTextCursor
+from PyQt6.QtGui import QResizeEvent, QShowEvent, QTextCursor
 from PyQt6.QtWidgets import QDialog, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     CaptionLabel,
     ComboBox,
     IndeterminateProgressRing,
     PrimaryPushButton,
+    PrimaryToolButton,
     PushButton,
+    Slider,
     SubtitleLabel,
     TextEdit,
+    ToolButton,
+    TransparentToolButton,
 )
 
 from screen_translate.config.settings import SettingsManager
@@ -24,7 +28,8 @@ from screen_translate.core.reader import ReaderLogger, TranslatedUnit, resolve_r
 from screen_translate.core.reader.speech import audio_usage, local_voices, render_audio
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
-from screen_translate.ui.widgets.book_speech import BookSpeechPicker
+from screen_translate.ui.widgets.book_speech import BookSpeechDialog, BookSpeechPicker
+from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
 
 if TYPE_CHECKING:
     from PyQt6.QtMultimedia import QMediaPlayer
@@ -360,47 +365,121 @@ class ReadAloudBar(QWidget):
         self.advance = QTimer(self)
         self.advance.setSingleShot(True)
         self.advance.timeout.connect(self._speak)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(4, 2, 4, 2)
-        layout.setSpacing(4)
-        row = QHBoxLayout()
-        layout.addLayout(row)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(4, 2, 4, 2)
+        row.setSpacing(4)
         self.side = ComboBox(self)
-        self.side.addItems(["Original", "Translation"])
-        row.addWidget(self.side)
-        self.play = PrimaryPushButton("Read aloud", self)
+        self.side.addItems(["Source", "Target"])
+        self.side.setFixedWidth(102)
+        self.side.setToolTip("Read the original (Source) or translation (Target)")
+        self.play = PrimaryToolButton(load_primary_qta_icon("mdi6.play"), self)
         self.play.clicked.connect(lambda: self.requested.emit(self.side.currentIndex() == 1))
         row.addWidget(self.play)
-        self.stop_btn = PushButton("Stop", self)
+        self.stop_btn = ToolButton(load_qta_icon("mdi6.stop"), self)
+        for button, title in ((self.play, "Read aloud"), (self.stop_btn, "Stop reading")):
+            button.setFixedSize(32, 32)
+            button.setToolTip(title)
+            button.setAccessibleName(title)
         self.stop_btn.clicked.connect(self.stop)
         self.stop_btn.setEnabled(False)
         row.addWidget(self.stop_btn)
+        row.addWidget(self.side)
         self.speed = ComboBox(self)
-        for name, rate in (("Slower", -0.5), ("Slow", -0.25), ("Normal", 0.0), ("Fast", 0.25), ("Faster", 0.5)):
+        self.speed.setFixedWidth(88)
+        for name, rate in (("0.5x", -0.5), ("0.75x", -0.25), ("1x", 0.0), ("1.25x", 0.25), ("1.5x", 0.5)):
             self.speed.addItem(name, userData=rate)
         self.speed.setCurrentIndex(int(settings.get("reader_speech_speed", 2)) if settings else 2)
         if settings:
             self.speed.currentIndexChanged.connect(self._save_speed)
         self.speed.setToolTip("Reading speed from the next sentence")
-        row.addWidget(self.speed)
-        self.configure = PushButton("Voice settings…", self)
+        self.speed.setAccessibleName("Playback speed")
+        self.configure = ToolButton(load_qta_icon("mdi6.tune-variant"), self)
+        self.configure.setFixedSize(32, 32)
+        self.configure.setAccessibleName("Voice settings")
+        self.configure.setToolTip("Voice settings for this book")
         self.configure.clicked.connect(self._settings)
-        row.addWidget(self.configure)
         self.activity = IndeterminateProgressRing(self, start=False)
         self.activity.setFixedSize(18, 18)
         self.activity.setStrokeWidth(2)
         self.activity.hide()
-        row.addWidget(self.activity)
-        self.status = CaptionLabel("Current page, chapter or selection", self)
-        row.addWidget(self.status, 1)
+        self.status = CaptionLabel("", self)
+        self.status.setMinimumWidth(0)
+        self.status.setMaximumWidth(165)
         self.picker: BookSpeechPicker | None = None
         self.book_id = str(getattr(parent, "book_id", ""))
         if self.book_id and settings:
             tts = getattr(getattr(parent, "controller", None), "tts", None)
             self.picker = BookSpeechPicker(settings, tts, self)
-            layout.addWidget(self.picker)
+            row.addWidget(self.picker, 2)
             self.side.currentIndexChanged.connect(self.sync_book)
             self.picker.changed.connect(self._sync_idle)
+
+        row.addWidget(self.activity)
+        row.addWidget(self.status, 1)
+        row.addWidget(self.speed)
+        self.mute = TransparentToolButton(self)
+        self.mute.setFixedSize(28, 30)
+        self.mute.clicked.connect(self._toggle_mute)
+        row.addWidget(self.mute)
+        self.volume = Slider(Qt.Orientation.Horizontal, self)
+        self.volume.setRange(0, 100)
+        self.volume.setAccessibleName("Playback volume")
+        self.volume.setMinimumWidth(46)
+        self.volume.setMaximumWidth(110)
+        self.volume.setValue(int(settings.get("reader_speech_volume", 100)) if settings else 100)
+        self._syncing_volume = False
+        self._dragging_volume = False
+        self.volume.sliderPressed.connect(self._volume_pressed)
+        self.volume.valueChanged.connect(self._volume_changed)
+        self.volume.sliderReleased.connect(self._save_volume)
+        row.addWidget(self.volume, 1)
+        self.percent = CaptionLabel(self)
+        self.percent.setFixedWidth(38)
+        row.addWidget(self.percent)
+        row.addWidget(self.configure)
+        self._unmuted = 100
+        self._apply_volume()
+
+    def resizeEvent(self, event: QResizeEvent | None) -> None:
+        super().resizeEvent(event)
+        self.percent.setVisible(self.width() >= 660)
+        self.status.setVisible(self.width() >= 810)
+
+    def _toggle_mute(self) -> None:
+        self.volume.setValue(0 if self.volume.value() else self._unmuted)
+
+    def _apply_volume(self) -> None:
+        value = self.volume.value()
+        if value:
+            self._unmuted = value
+        icon = "volume-off" if not value else "volume-medium" if value < 60 else "volume-high"
+        self.mute.setIcon(load_qta_icon(f"mdi6.{icon}"))
+        self.mute.setToolTip("Mute" if value else "Unmute")
+        self.mute.setAccessibleName(self.mute.toolTip())
+        self.percent.setText(f"{value}%")
+        self.volume.setToolTip(f"Playback volume · {value}%")
+        if self.speaker:
+            self.speaker.setVolume(value / 100)
+        if self.audio and (output := self.audio.audioOutput()):
+            output.setVolume(value / 100)
+
+    def _volume_pressed(self) -> None:
+        self._dragging_volume = True
+
+    def _volume_changed(self) -> None:
+        if self._syncing_volume:
+            return
+        self._apply_volume()
+        if not self._dragging_volume:
+            self._save_volume()
+
+    def _save_volume(self) -> None:
+        self._dragging_volume = False
+        if self.picker and self.picker.key:
+            self.picker.profile["unmuted"] = self._unmuted
+            self.picker.save("volume", self.volume.value())
+        elif self.settings:
+            self.settings.set("reader_speech_volume", self.volume.value())
 
     def sync_book(self) -> None:
         if self.picker:
@@ -417,7 +496,7 @@ class ReadAloudBar(QWidget):
 
     def _save_speed(self, index: int) -> None:
         if self.picker and self.picker.key:
-            self.picker.set_speed(index)
+            self.picker.save("speed", index)
         elif self.settings:
             self.settings.set("reader_speech_speed", index)
 
@@ -425,6 +504,16 @@ class ReadAloudBar(QWidget):
         self.rlog = rlog
 
     def _settings(self) -> None:
+        if self.picker:
+            dialog = BookSpeechDialog(self.picker, self.window())
+            approved = dialog.exec()
+            if approved:
+                self.stop()
+                dialog.apply()
+            setup = dialog.open_setup
+            dialog.deleteLater()
+            if not setup:
+                return
         self.stop()
         opener = getattr(self.parent(), "_open_tts_settings", None)
         if callable(opener):
@@ -450,7 +539,13 @@ class ReadAloudBar(QWidget):
             self.speed.blockSignals(True)
             self.speed.setCurrentIndex(int(self._prefs["reader_speech_speed"]))
             self.speed.blockSignals(False)
-        self.status.setText(service_name(self.service))
+            if self.picker:
+                self._unmuted = int(self.picker.profile.get("unmuted", 100))
+            self._syncing_volume = True
+            self.volume.setValue(int(self._prefs["reader_speech_volume"]))
+            self._syncing_volume = False
+            self._apply_volume()
+        self.status.setText("Ready")
 
     def showEvent(self, event: QShowEvent | None) -> None:
         super().showEvent(event)
@@ -531,7 +626,8 @@ class ReadAloudBar(QWidget):
         elif QLocale.system() in engine.availableLocales():
             engine.setLocale(QLocale.system())
         if self.settings:
-            engine.setPitch((int(self.settings.get("reader_speech_pitch", 1)) - 1) * 0.3)
+            engine.setPitch((int(self._prefs["reader_speech_pitch"]) - 1) * 0.3)
+        engine.setVolume(self.volume.value() / 100)
         self._begin(pane)
 
     def _begin(self, pane: _ReaderTextPane) -> None:
@@ -546,7 +642,9 @@ class ReadAloudBar(QWidget):
     def _speech_status(self, stage: str) -> None:
         if self.pane is not None:
             label = service_name(self.speaker.engine() if self.speaker else self.service)
-            self.status.setText(f"{stage} · {self.index + 1} / {len(self.queue)} · {label}")
+            progress = f"{stage} · {self.index + 1}/{len(self.queue)}"
+            self.status.setText(progress)
+            self.activity.setToolTip(f"{progress} · {label}")
 
     def _speak(self) -> None:
         if not self.pane or self.index >= len(self.queue):
@@ -676,6 +774,7 @@ class ReadAloudBar(QWidget):
             self.audio.mediaStatusChanged.connect(self._media_status)
             self.audio.playbackStateChanged.connect(self._audio_state)
             self.audio.errorOccurred.connect(self._playback_error)
+        self._apply_volume()
         self.audio.setSource(QUrl.fromLocalFile(str(path)))
         self.audio.setPlaybackRate(1.0 + float(self.speed.currentData()))
         self.audio.play()
@@ -730,7 +829,7 @@ class ReadAloudBar(QWidget):
             self.audio.setSource(QUrl())
         self.queue.clear()
         self.index = 0
-        self.status.setText(service_name(self.service))
+        self.status.setText("Ready")
         self.stop_btn.setEnabled(False)
         self.play.setEnabled(True)
         self.side.setEnabled(True)
