@@ -208,6 +208,7 @@ DEFAULTS: dict[str, Any] = {
     "reader_line_height": 1.65,
     "reader_max_width": 780,
     "reader_paper_theme": "auto",
+    "reader_mica_effect": False,
     "reader_default_view_mode": "original",
     "reader_hub_view_mode": "grid",
     "reader_sync_scroll": True,

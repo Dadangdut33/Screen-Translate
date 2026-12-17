@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import sys
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -1130,6 +1131,22 @@ class ReaderPage(QWidget):
                 grp_appearance,
             )
         )
+        mica_supported = sys.platform == "win32" and sys.getwindowsversion().build >= 22000
+        mica_desc = (
+            "Use translucent Windows 11 Mica backdrop on the Reader window."
+            if mica_supported
+            else "Available on Windows 11 only."
+        )
+        self.mica_chk = make_switch_setting_card(
+            icon=load_qta_icon("mdi6.blur"),
+            title="Window backdrop (Mica)",
+            content=mica_desc,
+            checked=bool(self.settings.get("reader_mica_effect", False)) and mica_supported,
+            on_changed=self._on_mica_toggled,
+            parent=grp_appearance,
+        )
+        self.mica_chk.switchButton.setEnabled(mica_supported)
+        grp_appearance.addSettingCard(self.mica_chk)
         outer.addWidget(grp_appearance)
 
         # Group 3: Reading, Reflow & OCR Behavior
@@ -1283,6 +1300,12 @@ class ReaderPage(QWidget):
         self.pages.setCurrentWidget(self._section_map[route])
         if route == "batch":
             self.batch_tab.refresh_sources()
+
+    def _on_mica_toggled(self, enabled: bool) -> None:
+        self.settings.set("reader_mica_effect", bool(enabled))
+        for win in list(self._open_windows.values()):
+            win.setMicaEffectEnabled(bool(enabled))
+            win.setBackgroundColor(win._normalBackgroundColor())
 
     def _set_status(self, text: str, *, level: str = "info") -> None:
         cleaned = str(text or "").strip()

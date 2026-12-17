@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sys
 import time
 from bisect import bisect_left
 from collections import OrderedDict
@@ -42,6 +43,7 @@ from PyQt6.QtGui import (
     QPolygonF,
     QResizeEvent,
     QShortcut,
+    QShowEvent,
     QTextCharFormat,
     QTextCursor,
     QTextDocument,
@@ -70,6 +72,8 @@ from qfluentwidgets import (
     ComboBox,
     CompactSpinBox,
     FlowLayout,
+    FluentWidget,
+    FluentWidgetTitleBar,
     InfoBar,
     InfoBarPosition,
     LineEdit,
@@ -83,6 +87,7 @@ from qfluentwidgets import (
     TextEdit,
     ToggleToolButton,
     ToolButton,
+    TransparentToolButton,
     isDarkTheme,
     qconfig,
     themeColor,
@@ -142,6 +147,74 @@ _HIGHLIGHT_RGBA: dict[str, QColor] = {
     "blue": QColor(56, 189, 248, 88),
     "pink": QColor(244, 114, 182, 88),
 }
+
+
+def _apply_fluent_menu_style(menu: QMenu) -> None:
+    """Apply consistent theme-aware Fluent styling to a native QMenu popup."""
+    bg, fg = ("#292929", "#fafafa") if isDarkTheme() else ("#ffffff", "#202020")
+    accent = themeColor()
+    accent.setAlpha(64)
+    menu.setStyleSheet(
+        f"QMenu {{ background: {bg}; color: {fg}; padding: 4px; border: 1px solid #888888; }}"
+        "QMenu::item { padding: 6px 28px 6px 12px; border-radius: 4px; }"
+        f"QMenu::item:selected {{ background: {accent.name(QColor.NameFormat.HexArgb)}; color: {fg}; }}"
+        "QMenu::item:disabled { color: #888888; }"
+        "QMenu::separator { height: 1px; background: #888888; margin: 4px 8px; }"
+    )
+
+
+class _ReaderTitleBar(FluentWidgetTitleBar):
+    """Fluent title bar with elided title and a compact Reader menu button."""
+
+    def __init__(self, parent: QWidget) -> None:
+        self._full_title = ""
+        super().__init__(parent)
+        self.setObjectName("ReaderTitleBar")
+        self.settings_btn = TransparentToolButton(load_qta_icon("mdi6.cog-outline"), self)
+        self.settings_btn.setFixedSize(36, 32)
+        self.settings_btn.setToolTip("Reader menu & diagnostics")
+        self.settings_btn.setAccessibleName("Reader menu")
+        idx = self.hBoxLayout.indexOf(self.vBoxLayout)
+        if idx >= 0:
+            self.hBoxLayout.insertWidget(
+                idx, self.settings_btn, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            )
+        else:
+            self.hBoxLayout.addWidget(
+                self.settings_btn, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            )
+        self._elide_title()
+
+    def setTitle(self, title: str) -> None:
+        self._full_title = str(title or "")
+        self._elide_title()
+
+    def resizeEvent(self, a0: QResizeEvent | None) -> None:
+        super().resizeEvent(a0)
+        self._elide_title()
+
+    def _elide_title(self) -> None:
+        if not hasattr(self, "titleLabel"):
+            return
+        if sys.platform == "darwin":
+            self.titleLabel.setText(self._full_title)
+            return
+        controls_w = self.settings_btn.width() if hasattr(self, "settings_btn") else 0
+        for btn in (self.minBtn, self.maxBtn, self.closeBtn):
+            if btn.isVisible():
+                controls_w += btn.width()
+        avail = max(60, self.width() - controls_w - 54)
+        elided = self.titleLabel.fontMetrics().elidedText(
+            self._full_title, Qt.TextElideMode.ElideRight, avail
+        )
+        self.titleLabel.setText(elided)
+        self.titleLabel.adjustSize()
+
+    def _isDragRegion(self, pos: QPoint) -> bool:
+        if not super()._isDragRegion(pos):
+            return False
+        child = self.childAt(pos)
+        return child in (None, self.iconLabel, self.titleLabel)
 
 
 class _AutoScrollAnchorOverlay(QWidget):
@@ -1434,21 +1507,12 @@ class _ReaderTextPane(DictionaryTextEdit):
                                     )
                                 )
 
-        bg, fg = ("#292929", "#fafafa") if isDarkTheme() else ("#ffffff", "#202020")
-        accent = themeColor()
-        accent.setAlpha(64)
-        menu.setStyleSheet(
-            f"QMenu {{ background: {bg}; color: {fg}; padding: 4px; border: 1px solid #888888; }}"
-            "QMenu::item { padding: 6px 28px 6px 12px; border-radius: 4px; }"
-            f"QMenu::item:selected {{ background: {accent.name(QColor.NameFormat.HexArgb)}; color: {fg}; }}"
-            "QMenu::item:disabled { color: #888888; }"
-            "QMenu::separator { height: 1px; background: #888888; margin: 4px 8px; }"
-        )
+        _apply_fluent_menu_style(menu)
         menu.exec(event.globalPos())
         menu.deleteLater()
 
 
-class ReaderWindow(QWidget):
+class ReaderWindow(FluentWidget):
     """Dedicated fluent PDF/EPUB reading window with Continuous Scroll, Split Sync, Lens Overlay, Notes, and Dictionary."""
 
     progress_saved = pyqtSignal(str)
@@ -1464,10 +1528,17 @@ class ReaderWindow(QWidget):
         store: ReaderStore,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent, Qt.WindowType.Window)
+        del parent
+        super().__init__(parent=None)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.setObjectName("ReaderWindow")
+        self._reader_title_bar = _ReaderTitleBar(self)
+        self.setTitleBar(self._reader_title_bar)
+        self._reader_title_bar.settings_btn.clicked.connect(self._show_title_menu)
+        self.setCustomBackgroundColor(QColor(249, 249, 249), QColor(32, 32, 32))
         self.book_id = book_id
         self.controller = controller
+        self.setMicaEffectEnabled(bool(controller.settings.get("reader_mica_effect", False)))
         self.store = store
         self._book = store.get_book(book_id)
         if self._book is None:
@@ -1553,6 +1624,7 @@ class ReaderWindow(QWidget):
         except ValueError:
             width, height = 1160, 780
         fit_window(self, QSize(width, height))
+        self._last_normal_size = QSize(self.size())
         restore_state(self, str(controller.settings.get("reader_window_state", "normal")))
         self.setMinimumSize(540, 440)
         StyleSheet.AUXILIARY_WINDOW.apply(self)
@@ -1560,6 +1632,7 @@ class ReaderWindow(QWidget):
         self.toc_panel: SimpleCardWidget
         self.notes_panel: SimpleCardWidget
         self._build_ui()
+        self._sync_title_bar_margins()
         qconfig.themeChanged.connect(self._apply_reader_styles)
         self.destroyed.connect(self._disconnect_theme)
         self._load_toc_and_sidebar()
@@ -1628,6 +1701,7 @@ class ReaderWindow(QWidget):
     def _build_ui(self) -> None:
         assert self._book is not None and self._doc is not None
         outer = QVBoxLayout(self)
+        self._outer_layout = outer
         outer.setContentsMargins(10, 8, 10, 8)
         outer.setSpacing(6)
 
@@ -2214,21 +2288,84 @@ class ReaderWindow(QWidget):
         self.tools_stack.show()
         self._restore_widths()
 
+    def _sync_title_bar_margins(self) -> None:
+        if not hasattr(self, "_outer_layout"):
+            return
+        tb_h = self.titleBar.height() if self.titleBar.isVisible() else 0
+        self._outer_layout.setContentsMargins(10, tb_h + 4 if tb_h else 6, 10, 8)
+        if self.titleBar.isVisible():
+            self.titleBar.raise_()
+
+    def _open_reader_settings(self) -> None:
+        main = getattr(self.controller, "main_window", None)
+        if main is None:
+            return
+        if hasattr(main, "open_reader") and hasattr(main, "_reader_content"):
+            main.open_reader()
+            page = main._reader_content()
+            if hasattr(page, "_show_section"):
+                page._show_section("settings")
+            main.show()
+            main.raise_()
+            main.activateWindow()
+
+    def _show_title_menu(self) -> None:
+        menu = QMenu(self)
+        diag_act = menu.addAction(load_qta_icon("mdi6.clipboard-text-outline"), "Copy Reader Diagnostics")
+        settings_act = menu.addAction(load_qta_icon("mdi6.cog-outline"), "Open Reader Settings…")
+        settings_act.setEnabled(getattr(self.controller, "main_window", None) is not None)
+        _apply_fluent_menu_style(menu)
+        btn = self._reader_title_bar.settings_btn
+        chosen = menu.exec(btn.mapToGlobal(QPoint(0, btn.height())))
+        menu.deleteLater()
+        if chosen is diag_act:
+            self.copy_diagnostics_to_clipboard()
+        elif chosen is settings_act:
+            self._open_reader_settings()
+
     def _disconnect_theme(self) -> None:
-        try:
-            qconfig.themeChanged.disconnect(self._apply_reader_styles)
-        except (RuntimeError, TypeError):
-            pass
+        for sig, slot in (
+            (qconfig.themeChanged, self._apply_reader_styles),
+            (qconfig.themeChanged, getattr(self, "_updateBackgroundColor", None)),
+            (qconfig.themeChangedFinished, getattr(self, "_onThemeChangedFinished", None)),
+        ):
+            if slot is None:
+                continue
+            try:
+                sig.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
+
+    def event(self, a0: QEvent | None) -> bool:
+        if (
+            a0 is not None
+            and a0.type() == QEvent.Type.WindowStateChange
+            and QApplication.platformName() == "offscreen"
+        ):
+            return QWidget.event(self, a0)
+        return super().event(a0)
+
+    def showEvent(self, a0: QShowEvent | None) -> None:
+        super().showEvent(a0)
+        if not hasattr(self, "controller"):
+            return
+        self._sync_title_bar_margins()
 
     def resizeEvent(self, a0: QResizeEvent | None) -> None:
         super().resizeEvent(a0)
+        if not hasattr(self, "controller"):
+            return
+        if self.titleBar.isVisible():
+            self.titleBar.raise_()
+        if self.isVisible() and not self.isMaximized() and not self.isFullScreen():
+            self._last_normal_size = QSize(self.size())
         if hasattr(self, "toolbar_host"):
             self.toolbar_host.updateGeometry()
         if hasattr(self, "_rlog") and self.isVisible():
             self._rlog.log_throttled("resize", 1.0, "DEBUG", "Reader.UI", f"resize w={self.width()} h={self.height()}")
 
     def closeEvent(self, event: QCloseEvent | None) -> None:
-        save_window(self, self.controller.settings, "reader_window")
+        save_window(self, self.controller.settings, "reader_window", normal_size=self._last_normal_size)
         self.controller.settings.set("reader_left_width", self._left_width)
         self.controller.settings.set("reader_right_width", self._right_width)
         elapsed = max(0, int(time.monotonic() - self._session_started))
@@ -2253,7 +2390,7 @@ class ReaderWindow(QWidget):
             self._doc = None
         self._disconnect_theme()
         self.window_closed.emit(self.book_id)
-        super().closeEvent(event)
+        QWidget.closeEvent(self, event)
 
     def _persist_current_progress(self) -> None:
         if self._book is None:
@@ -3123,6 +3260,8 @@ class ReaderWindow(QWidget):
         self._apply_reader_styles()
 
     def _apply_reader_styles(self) -> None:
+        if hasattr(self, "_isMicaEnabled"):
+            self.setBackgroundColor(self._normalBackgroundColor())
         mode = self._paper_theme
         dark = isDarkTheme() if mode == "auto" else (mode == "dark")
         if hasattr(self, "_rlog"):
@@ -3137,6 +3276,8 @@ class ReaderWindow(QWidget):
         self.original_pane.setStyleSheet(qss)
         self.translated_pane.setStyleSheet(qss)
         self._sync_unit_controls()
+        if hasattr(self, "_reader_title_bar"):
+            self._reader_title_bar._elide_title()
 
     def _on_dict_toggled(self, enabled: bool) -> None:
         self.original_pane.set_dictionary_hover_mode(enabled)

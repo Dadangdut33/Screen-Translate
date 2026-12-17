@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
@@ -1057,3 +1058,125 @@ def test_reader_saved_card_id_including_duplicates(app, tmp_path: Path, monkeypa
     card, = load_collection_cards(settings)
     assert saved == [card.id, card.id]
     parent.close()
+
+
+@pytest.mark.parametrize("theme", [Theme.LIGHT, Theme.DARK])
+def test_fluent_reader_window_geometry_states_titlebar_and_themes(
+    app, monkeypatch, tmp_path: Path, theme: Theme
+) -> None:
+    import time as time_mod
+
+    from PyQt6.QtCore import QCoreApplication, QRect, QSize
+    from PyQt6.QtGui import QResizeEvent
+    from qfluentwidgets import FluentWidget
+
+    from screen_translate.ui.window_geometry import fit_window
+    from screen_translate.ui.windows.reader_window import ReaderWindow
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.refresh_all", lambda _s: None)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.is_ready", lambda *_a: True)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.warmup_active_engine", lambda _s: None)
+
+    old_theme = qconfig.theme
+    setTheme(theme, save=False, lazy=False)
+
+    s = SettingsManager()
+    s.set("reader_window_size", "720x500")
+    s.set("reader_window_state", "normal")
+    ctrl = AppController(s)
+    page = ReaderPage(ctrl)
+    pdf_a = _make_sample_pdf(tmp_path / "Very Long Book Title That Should Be Elided On Narrow Windows.pdf")
+    pdf_b = _make_sample_pdf(tmp_path / "Second Book.pdf")
+    book_a, book_b = page.import_paths([pdf_a, pdf_b], storage_mode="copy")
+
+    # Simulate early resizeEvent during FluentWidget.__init__ before ReaderWindow attributes exist
+    errors: list[tuple[object, ...]] = []
+    monkeypatch.setattr(sys, "excepthook", lambda *exc: errors.append(exc))
+    orig_fw_init = FluentWidget.__init__
+
+    def init_with_early_resize(self_w, parent=None) -> None:
+        orig_fw_init(self_w, parent=parent)
+        QCoreApplication.sendEvent(self_w, QResizeEvent(self_w.size(), QSize()))
+
+    monkeypatch.setattr(FluentWidget, "__init__", init_with_early_resize)
+
+    try:
+        # 1. Normal restoration + title bar drag region & elision + offscreen fit_window fallback
+        win_a = page.open_book(book_a.id)
+        win_b = page.open_book(book_b.id)
+        assert isinstance(win_a, ReaderWindow) and isinstance(win_b, ReaderWindow)
+        assert not errors
+        win_a.show()
+        win_b.show()
+        app.processEvents()
+        assert win_a.size() == QSize(720, 500)
+        assert win_a.titleBar is win_a._reader_title_bar
+        assert not win_a.grab().isNull()
+
+        # Check title bar drag region and title elision at narrow width
+        win_a.resize(560, 480)
+        app.processEvents()
+        btn_center = win_a._reader_title_bar.settings_btn.geometry().center()
+        assert not win_a._reader_title_bar._isDragRegion(btn_center)
+        assert win_a._reader_title_bar._isDragRegion(QPoint(win_a._reader_title_bar.width() // 2, 10))
+        assert "…" in win_a._reader_title_bar.titleLabel.text() or (
+            win_a._reader_title_bar.titleLabel.width() < win_a._reader_title_bar.settings_btn.x()
+        )
+
+        # Monitor removal / screen() is None fallback in fit_window
+        monkeypatch.setattr(win_b, "screen", lambda: None)
+        fit_window(win_b, QSize(1200, 900))
+        assert win_b.width() <= 768 and win_b.height() <= 736
+        win_b.move(QRect(9000, 9000, 400, 400).topLeft())
+        fit_window(win_b, QSize(700, 520))
+
+        # Live theme switch updates Fluent background immediately
+        other_theme = Theme.LIGHT if theme == Theme.DARK else Theme.DARK
+        setTheme(other_theme, save=False, lazy=False)
+        app.processEvents()
+        expected_bg = "#f9f9f9" if other_theme == Theme.LIGHT else "#202020"
+        assert win_a.backgroundColor.name().lower() == expected_bg
+
+        # Resize normal to 680x480 then close -> persisted as normal 680x480
+        win_b.close()
+        app.processEvents()
+        win_a.resize(680, 480)
+        app.processEvents()
+        win_a.close()
+        app.processEvents()
+        assert s.get("reader_window_state") == "normal"
+        assert s.get("reader_window_size") == "680x480"
+
+        # 2. Maximized restoration preserves normal size (does not overwrite 680x480)
+        s.set("reader_window_state", "maximized")
+        win_max = page.open_book(book_a.id)
+        assert win_max is not None
+        win_max.show()
+        app.processEvents()
+        assert win_max.isMaximized()
+        win_max.close()
+        app.processEvents()
+        assert s.get("reader_window_state") == "maximized"
+        assert s.get("reader_window_size") == "680x480"
+
+        # 3. Fullscreen restoration + close mid-background-render
+        s.set("reader_window_state", "fullscreen")
+        win_fs = page.open_book(book_a.id)
+        assert win_fs is not None
+        win_fs.pdf_canvas_scroll._render_worker_fn = lambda *_a: (time_mod.sleep(0.05), None)[1]
+        win_fs.show()
+        app.processEvents()
+        assert win_fs.isFullScreen()
+        win_fs.pdf_canvas_scroll._schedule_page_render(0, 400)
+        win_fs.close()
+        app.processEvents()
+        _finish_qt_jobs(app)
+        assert s.get("reader_window_state") == "fullscreen"
+        assert s.get("reader_window_size") == "680x480"
+    finally:
+        page.shutdown()
+        page.close()
+        ctrl.shutdown()
+        app.processEvents()
+        setTheme(old_theme, save=False, lazy=False)
