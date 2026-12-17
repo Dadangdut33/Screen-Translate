@@ -215,6 +215,14 @@ def test_reader_window_split_sync_on_demand_translate_edit_notes_and_dict(app, m
         win.original_pane.vocabulary_requested.emit("swords", "learning")
         assert page.store.vocabulary(win._pane_language(win.original_pane)) == {"swords": "learning"}
         assert win.original_pane._layers["words"]
+        win.vocab_btn.click()
+        assert win.vocab_panel.isVisible()
+        assert win.vocab_panel.words.count() == 1
+        win.vocab_panel.status.setCurrentIndex(2)
+        assert page.store.vocabulary(win._pane_language(win.original_pane)) == {"swords": "mastered"}
+        win.notes_btn.click()
+        assert not win.vocab_btn.isChecked() and win.notes_panel.isVisible()
+        win.notes_btn.click()
         win.original_pane.vocabulary_requested.emit("Swords", "")
         assert not win.original_pane._layers["words"]
 
@@ -864,7 +872,8 @@ def test_reader_tools(app, tmp_path: Path, theme: Theme) -> None:
     from PyQt6.QtWidgets import QWidget
 
     from screen_translate.core.reader import ReaderBook, TranslatedBlockItem, TranslatedUnit
-    from screen_translate.ui.windows.reader_tools import ReadingStats, RevisionDialog, VocabularyDialog
+    from screen_translate.ui.widgets.reader_panels import VocabularyPanel
+    from screen_translate.ui.windows.reader_tools import ReadingStats, RevisionDialog
 
     old_theme = qconfig.theme
     setTheme(theme, save=False, lazy=False)
@@ -882,7 +891,10 @@ def test_reader_tools(app, tmp_path: Path, theme: Theme) -> None:
         stats = ReadingStats(parent)
         stats.refresh(300, 2, 0.25, 900, 3, 4, 8, store.reading_week("demo", 300))
         assert stats.days[-1][0].height() == 46
-        for dialog in (history, stats, VocabularyDialog(store, ["es", "en"], parent)):
+        vocab = VocabularyPanel(store, {}, parent)
+        vocab.refresh(["es", "en"])
+        assert not vocab.status.itemIcon(0).isNull()
+        for dialog in (history, stats, vocab):
             dialog.show()
             app.processEvents()
             assert not dialog.grab().isNull()

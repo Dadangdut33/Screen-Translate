@@ -125,6 +125,7 @@ from screen_translate.ui.widgets import (
     load_qta_icon,
 )
 from screen_translate.ui.widgets.dictionary_text_edit import DictionaryTextEdit
+from screen_translate.ui.widgets.reader_panels import WORD_COLORS, VocabularyPanel, dot_icon
 from screen_translate.ui.window_geometry import fit_window, restore_state, save_window
 from screen_translate.ui.windows.lens_overlay import (
     LensStyle,
@@ -1094,7 +1095,6 @@ class _ReaderTextPane(DictionaryTextEdit):
     ) -> None:
         marks = list(self._layers.get("words", [])) if added is not None else []
         if words:
-            colors = {"unknown": "#ee8357", "learning": "#579ff2", "mastered": "#40bb88"}
             # Require word boundaries only for scripts that normally separate words.
             terms = []
             for term in sorted(words, key=len, reverse=True):
@@ -1120,7 +1120,7 @@ class _ReaderTextPane(DictionaryTextEdit):
                     last = match.end()
                     mark.cursor.setPosition(offset, QTextCursor.MoveMode.KeepAnchor)
                     mark.format.setUnderlineStyle(QTextCharFormat.UnderlineStyle.SingleUnderline)
-                    mark.format.setUnderlineColor(QColor(colors[state]))
+                    mark.format.setUnderlineColor(QColor(WORD_COLORS[state]))
                     marks.append(mark)
         self.set_layer("words", marks)
 
@@ -1326,7 +1326,8 @@ class _ReaderTextPane(DictionaryTextEdit):
                     vocab = menu.addMenu("Vocabulary")
                     if vocab:
                         for label in ("Unknown", "Learning", "Mastered", "Remove"):
-                            action = vocab.addAction(label)
+                            icon = dot_icon(WORD_COLORS[label.lower()]) if label != "Remove" else load_qta_icon("mdi6.close")
+                            action = vocab.addAction(icon, label)
                             if action:
                                 state = "" if label == "Remove" else label.lower()
                                 action.triggered.connect(
@@ -1345,7 +1346,7 @@ class _ReaderTextPane(DictionaryTextEdit):
                     hl_menu.setEnabled(start_u == self.unit_and_block_at_pos(cur.selectionEnd() - 1)[0])
                     rel_start, rel_end = self.unit_local_offsets(start_u, cur.selectionStart(), cur.selectionEnd())
                     for color in HIGHLIGHT_COLORS:
-                        act = hl_menu.addAction(color.title())
+                        act = hl_menu.addAction(dot_icon(_HIGHLIGHT_RGBA[color].name()), color.title())
                         if act is not None:
                             act.triggered.connect(
                                 lambda _c=False, col=color, ui=start_u, bi=start_block, so=rel_start, eo=rel_end, st=selected: (
@@ -1723,6 +1724,11 @@ class ReaderWindow(QWidget):
         self.history_btn.clicked.connect(self._show_history)
         tools_lay.addWidget(self.history_btn)
 
+        self.vocab_btn = ToggleToolButton(tools_grp)
+        bind_toggle_qta_icon(self.vocab_btn, "mdi6.format-list-bulleted-square")
+        self.vocab_btn.setToolTip("Vocabulary across books")
+        tools_lay.addWidget(self.vocab_btn)
+
         self.glossary_btn = ToolButton(load_qta_icon("mdi6.book-alphabet"), tools_grp)
         self.glossary_btn.setToolTip("Per-book Glossary")
         self.glossary_btn.clicked.connect(lambda _c=False: self._open_glossary())
@@ -1831,9 +1837,6 @@ class ReaderWindow(QWidget):
         self.anki_btn.setToolTip("Select text in either pane. For PDFs, turn off Page View first.")
         self.anki_btn.clicked.connect(self._card_from_selection)
         toc_layout.addWidget(self.anki_btn)
-        self.vocab_btn = PushButton(load_qta_icon("mdi6.format-list-bulleted"), "Vocabulary", self.toc_panel)
-        self.vocab_btn.clicked.connect(self._show_words)
-        toc_layout.addWidget(self.vocab_btn)
         self.stats_btn = PushButton(load_qta_icon("mdi6.chart-bar"), "Reading stats  ⌄", self.toc_panel)
         self.stats_btn.setCheckable(True)
         self.stats_btn.toggled.connect(self._show_stats)
@@ -2083,6 +2086,11 @@ class ReaderWindow(QWidget):
         self.tools_stack = QStackedWidget(self)
         self.side_tools: dict[ToggleToolButton, QWidget] = {}
         self._register_side_tool(self.notes_btn, self.notes_panel)
+        self.vocab_panel = VocabularyPanel(self.store, self.controller.settings, self)
+        self._register_side_tool(self.vocab_btn, self.vocab_panel)
+        self.vocab_btn.toggled.connect(lambda on: self._show_words() if on else None)
+        self.vocab_panel.close_requested.connect(self.vocab_btn.click)
+        self.vocab_panel.changed.connect(self._words_changed)
         body.addWidget(self.tools_stack)
         body.setStretchFactor(1, 1)
         self.tools_stack.hide()
@@ -3714,6 +3722,10 @@ class ReaderWindow(QWidget):
 
     def _track_word(self, pane: _ReaderTextPane, term: str, state: str) -> None:
         self.store.track_word(self._pane_language(pane), term, state)
+        self._show_words(self._pane_language(pane))
+        self._words_changed()
+
+    def _words_changed(self) -> None:
         for view in (self.original_pane, self.translated_pane):
             self._refresh_words(view)
         if self.stats_btn.isChecked():
@@ -3745,24 +3757,17 @@ class ReaderWindow(QWidget):
             self.store.reading_week(self.book_id, elapsed),
         )
 
-    def _show_words(self) -> None:
-        from .reader_tools import VocabularyDialog
-
-        languages = list(dict.fromkeys(self._pane_language(p) for p in (self.original_pane, self.translated_pane)))
-        languages.extend(code for code in self.store.vocabulary_languages() if code not in languages)
-        dialog = VocabularyDialog(self.store, languages, self)
-        dialog.exec()
-        dialog.deleteLater()
-        if self.stats_btn.isChecked():
-            self._refresh_stats()
-        for pane in (self.original_pane, self.translated_pane):
-            self._refresh_words(pane)
+    def _show_words(self, preferred: str = "") -> None:
+        if self.vocab_btn.isChecked():
+            languages = [self._pane_language(p) for p in (self.original_pane, self.translated_pane)]
+            self.vocab_panel.refresh(languages, preferred)
 
     def changeEvent(self, event: QEvent | None) -> None:
         super().changeEvent(event)
         if (event and event.type() == QEvent.Type.ActivationChange and self.isActiveWindow()
                 and hasattr(self, "translated_pane")):
             self.match_btn.setChecked(bool(self.controller.settings.get("reader_sentence_hover", True)))
+            self._show_words()
             for pane in (self.original_pane, self.translated_pane):
                 self._refresh_words(pane)
 
