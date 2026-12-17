@@ -132,6 +132,12 @@ def test_tts_settings_page_tabs_and_controls(app, tmp_path, monkeypatch, theme) 
         assert not kokoro_tab.grab().isNull()
         kokoro_tab.version_combo.setCurrentIndex(kokoro_tab.version_combo.findData("0.4.9"))
         assert settings.get("reader_speech_kokoro_runtime_version") == "0.4.9"
+        combo = kokoro_tab.kokoro_voice_combo
+        combo.setCurrentIndex(combo.findData("jf_alpha"))
+        assert page.preview.preset.currentData() == "ja-JP"
+        page.preview.text.setText("A custom sentence.")
+        combo.setCurrentIndex(combo.findData("zf_xiaobei"))
+        assert page.preview.text.text() == "A custom sentence."
         kokoro_tab.kokoro_speed_spin.setValue(1.25)
         assert settings.get("reader_speech_kokoro_speed") == 1.25
         from screen_translate.core.ocr.download_progress import DownloadProgress

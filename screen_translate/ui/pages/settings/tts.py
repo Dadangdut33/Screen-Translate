@@ -771,7 +771,7 @@ class NeuralTTSSettings(QWidget):
         self.piper_delete_btn.setEnabled(bool(checked & installed) and not self.tts.busy)
         self.piper_dl_btn.setEnabled(bool(missing) and not self.tts.busy)
         self.piper_summary_lbl.setText(
-            f"{len(checked)} of {len(visible)} shown selected · {len(checked & installed)} installed selected"
+            f"Selected {len(checked)} of {len(visible)} shown · {len(checked & installed)} installed"
             f" · {len(missing)} to download (~{size:,.0f} MB)"
         )
 
@@ -1272,6 +1272,7 @@ class TTSSettingsPage(QWidget):
                 real: QWidget = SystemSpeechSettings(self.s, self.preview, self.engine_stack)
             elif route == "kokoro":
                 real = NeuralTTSSettings(self.s, self.tts, KOKORO_ENGINE, self.engine_stack)
+                real.kokoro_voice_combo.currentIndexChanged.connect(self.preview.match_kokoro_sample)
             else:
                 real = NeuralTTSSettings(self.s, self.tts, PIPER_ENGINE, self.engine_stack)
             self.engine_stack.removeWidget(current_w)

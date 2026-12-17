@@ -107,6 +107,8 @@ def _check_engine(engine: str) -> int:
         import soundfile  # type: ignore[import-not-found]
 
         _ = (kokoro_onnx, soundfile)
+        for lang in ("ja", "cmn"):
+            _pronouncer(lang)
         _emit(
             {
                 "ok": True,

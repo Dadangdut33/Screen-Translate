@@ -13,7 +13,7 @@ from PyQt6.QtWidgets import QGroupBox, QHBoxLayout, QToolTip, QVBoxLayout, QWidg
 from qfluentwidgets import CaptionLabel, ComboBox, IndeterminateProgressRing, InfoBar, LineEdit, PushButton
 
 from screen_translate.core.reader.speech import local_service, local_voices, render_audio
-from screen_translate.core.tts import SERVICE_TO_TTS_ENGINE
+from screen_translate.core.tts import SERVICE_TO_TTS_ENGINE, kokoro_lang_for_voice, kokoro_lang_from_reader_code
 from screen_translate.ui.tts_controller import TTSController, speech_preferences
 from screen_translate.ui.widgets.icons import load_qta_icon
 
@@ -118,6 +118,16 @@ class SpeechPreview(QGroupBox):
         self.stop()
         self.text.setText(_PRESETS[index][2])
         self.text.setCursorPosition(0)
+
+    def match_kokoro_sample(self) -> None:
+        """Follow the selected voice without replacing a custom sentence."""
+        if self.route != "kokoro" or self.text.text() != _PRESETS[self.preset.currentIndex()][2]:
+            return
+        lang = kokoro_lang_for_voice(self.settings.get("reader_speech_kokoro_voice", "af_heart"))
+        for index, (_, code, _) in enumerate(_PRESETS):
+            if kokoro_lang_from_reader_code(code, fallback="") == lang:
+                self.preset.setCurrentIndex(index)
+                break
 
     def set_system_voices(self, voices: list[tuple[str, str]]) -> None:
         self._system_voices = voices

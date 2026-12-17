@@ -34,6 +34,7 @@ class BookSpeechPicker(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         self.label = CaptionLabel(self)
         self.choice = ComboBox(self)
+        self.choice.setMaxVisibleItems(12)
         self.choice.setMinimumWidth(180)
         self.choice.setMaximumWidth(400)
         self.choice.currentIndexChanged.connect(self._select)
