@@ -93,15 +93,24 @@ def test_onboarding_card_click_goes_directly_to_setup_and_keybinds_step(
         assert hasattr(onboarding, "shortcut_editor")
         assert onboarding.stepper._current_step == 4
 
-        # Next: Review opens Ready & Appearance summary page (Step 6)
+        # Next: Reader TTS (Optional) (Step 6) -> Next: Review (Step 7)
+        onboarding.next_tts_button.click()
+        app.processEvents()
+        assert onboarding._tts_page is not None
+        assert onboarding.pages.currentWidget() is onboarding._tts_page
+        assert onboarding.stepper._current_step == 5
+
         onboarding.next_ready_button.click()
         app.processEvents()
         assert onboarding._ready_page is not None
         assert onboarding.pages.currentWidget() is onboarding._ready_page
-        assert onboarding.stepper._current_step == 5
+        assert onboarding.stepper._current_step == 6
         assert "EasyOCR" in onboarding._summary_ocr_lbl.text()
 
-        # Back steps cleanly: Ready (5) -> Keybinds (4) -> OS & Capture (3) -> Setup (2) -> Choose OCR (1) -> Welcome (0)
+        # Back steps cleanly: Ready (6) -> Reader TTS (5) -> Keybinds (4) -> OS & Capture (3) -> Setup (2) -> Choose OCR (1) -> Welcome (0)
+        onboarding.back_button.click()
+        app.processEvents()
+        assert onboarding.pages.currentWidget() is onboarding._tts_page
         onboarding.back_button.click()
         app.processEvents()
         assert onboarding.pages.currentWidget() is onboarding._shortcuts_page
@@ -341,9 +350,10 @@ def test_text_only_skips_ocr_setup_and_os_page_mentions_monitor_debug(controller
         app.processEvents()
         assert onboarding.pages.currentWidget() is onboarding._choose_ocr_page
 
-        # Complete text-only flow through Ready -> Finish
+        # Complete text-only flow through Reader TTS (Optional) -> Ready -> Finish
         onboarding.text_only_button.click()
         onboarding.next_keybinds_button.click()
+        onboarding.next_tts_button.click()
         onboarding.next_ready_button.click()
         app.processEvents()
         assert onboarding.finish_button.isEnabled()

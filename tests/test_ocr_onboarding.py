@@ -96,6 +96,7 @@ def test_first_launch_and_completion_persist_across_windows(controller, create_m
     next_launch._ocr_onboarding.text_only_button.click()
     assert next_launch._ocr_onboarding._current_step == 3
     next_launch._ocr_onboarding.next_keybinds_button.click()
+    next_launch._ocr_onboarding.next_tts_button.click()
     next_launch._ocr_onboarding.next_ready_button.click()
     next_launch._ocr_onboarding.finish_button.click()
     assert SettingsManager().get("ocr_onboarding_completed") is True

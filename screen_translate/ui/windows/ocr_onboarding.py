@@ -77,6 +77,11 @@ _STEP_META: tuple[tuple[str, str, str], ...] = (
         "Record or edit global shortcuts for Snip, Area Translate Overlay (Lens), and Capture Window.",
     ),
     (
+        "Reader TTS",
+        "Reader Text-to-Speech (Optional)",
+        "Optional — for the Reader feature only. Set up local neural voices (Kokoro-ONNX or Piper-TTS), or skip to use built-in system voices.",
+    ),
+    (
         "Ready",
         "Appearance & review",
         "Pick your preferred theme, sound preference, and review your setup before finishing.",
@@ -303,6 +308,8 @@ class OCROnboardingWindow(QDialog):
         self._choose_ocr_page: QWidget | None = None
         self._os_capture_page: QWidget | None = None
         self._shortcuts_page: QWidget | None = None
+        self._tts_page: QWidget | None = None
+        self._tts_settings_widget: object | None = None
         self._ready_page: QWidget | None = None
         self._sw_sound_feedback: SwitchButton | None = None
         self._current_step: int = 0
@@ -348,7 +355,7 @@ class OCROnboardingWindow(QDialog):
         header_col.addWidget(header_sub)
         header_row.addLayout(header_col, 1)
 
-        self._step_badge = QLabel("Step 1 of 6", self)
+        self._step_badge = QLabel(f"Step 1 of {len(_STEP_META)}", self)
         self._step_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         header_row.addWidget(self._step_badge, 0, Qt.AlignmentFlag.AlignTop)
         layout.addLayout(header_row)
@@ -631,6 +638,10 @@ class OCROnboardingWindow(QDialog):
         self.next_keybinds_button.setIcon(load_primary_qta_icon("mdi6.keyboard-outline"))
         self.next_keybinds_button.clicked.connect(self._open_shortcuts_guide)
 
+        self.next_tts_button = PrimaryPushButton("Next: Reader TTS (Optional) →", self)
+        self.next_tts_button.setIcon(load_primary_qta_icon("mdi6.volume-high"))
+        self.next_tts_button.clicked.connect(self._open_tts_page)
+
         self.next_ready_button = PrimaryPushButton("Next: Review →", self)
         self.next_ready_button.clicked.connect(self._open_ready_page)
 
@@ -644,6 +655,7 @@ class OCROnboardingWindow(QDialog):
         buttons.addWidget(self.setup_button)
         buttons.addWidget(self.next_capture_button)
         buttons.addWidget(self.next_keybinds_button)
+        buttons.addWidget(self.next_tts_button)
         buttons.addWidget(self.next_ready_button)
         buttons.addWidget(self.finish_button)
         layout.addLayout(buttons)
@@ -651,6 +663,9 @@ class OCROnboardingWindow(QDialog):
         self.engine.currentTextChanged.connect(self._update_instructions)
         self.controller.ocr.changed.connect(self.refresh_status)
         self.controller.ocr.busy_changed.connect(self.refresh_status)
+        if hasattr(self.controller, "tts"):
+            self.controller.tts.changed.connect(self.refresh_status)
+            self.controller.tts.busy_changed.connect(self.refresh_status)
         self._apply_surface_theme()
         self._show_welcome()
         self._update_instructions(self.engine.currentText())
@@ -777,18 +792,20 @@ class OCROnboardingWindow(QDialog):
         self._open_setup()
 
     def _on_text_only_clicked(self) -> None:
-        """Skip OCR setup and advance to Step 4 (OS & Capture), or finish if already on Step 6."""
+        """Skip OCR setup and advance to Step 4 (OS & Capture), or finish if already on Step 7."""
         if self.controller.ocr.busy:
             return
         self._text_only_mode = True
-        if self._current_step == 5:
+        if self._current_step == 6:
             self._finish_text_only()
             return
         self._open_os_capture_page()
 
     def _go_back(self) -> None:
         """Navigate back one step in the guided onboarding flow."""
-        if self._current_step == 5:
+        if self._current_step == 6:
+            self._open_tts_page()
+        elif self._current_step == 5:
             self._open_shortcuts_guide()
         elif self._current_step == 4:
             if self._shortcuts_return_step == 0:
@@ -874,6 +891,7 @@ class OCROnboardingWindow(QDialog):
         self.setup_button.hide()
         self.next_capture_button.show()
         self.next_keybinds_button.hide()
+        self.next_tts_button.hide()
         self.next_ready_button.hide()
         self.finish_button.hide()
         self.controller.ocr.refresh(engine)
@@ -1031,6 +1049,7 @@ class OCROnboardingWindow(QDialog):
         self.setup_button.hide()
         self.next_capture_button.hide()
         self.next_keybinds_button.show()
+        self.next_tts_button.hide()
         self.next_ready_button.hide()
         self.finish_button.hide()
 
@@ -1103,7 +1122,7 @@ class OCROnboardingWindow(QDialog):
             self._shortcuts_page = self._scroll_page(content)
             self.pages.addWidget(self._shortcuts_page)
 
-        if self._current_step != 5:
+        if self._current_step not in (5, 6):
             self._shortcuts_return_step = self._current_step if self._current_step in (0, 1) else 3
         self._refresh_shortcut_notice()
         self.pages.setCurrentWidget(self._shortcuts_page)
@@ -1114,6 +1133,38 @@ class OCROnboardingWindow(QDialog):
         self.setup_button.hide()
         self.next_capture_button.hide()
         self.next_keybinds_button.hide()
+        self.next_tts_button.show()
+        self.next_ready_button.hide()
+        self.finish_button.hide()
+
+    def _open_tts_page(self) -> None:
+        if self._tts_page is None:
+            from screen_translate.ui.pages.settings.tts import TTSSettingsPage
+
+            content = QWidget(self)
+            vl = QVBoxLayout(content)
+            vl.setContentsMargins(0, 4, 8, 4)
+            vl.setSpacing(12)
+            tts_ctrl = getattr(self.controller, "tts", None)
+            if tts_ctrl is None:
+                from screen_translate.ui.tts_controller import TTSController
+
+                tts_ctrl = TTSController(self.s, self)
+            self._tts_settings_widget = TTSSettingsPage(self.s, tts_ctrl, content, onboarding_mode=True)
+            vl.addWidget(self._tts_settings_widget)
+            self._tts_page = self._scroll_page(content)
+            self.pages.addWidget(self._tts_page)
+
+        self.pages.setCurrentWidget(self._tts_page)
+        self._set_step_header(5)
+        self.back_button.show()
+        self.text_only_button.hide()
+        self.get_started_button.hide()
+        self.setup_button.hide()
+        self.next_capture_button.hide()
+        self.next_keybinds_button.hide()
+        self.next_tts_button.hide()
+        self.next_ready_button.setText("Skip / Next: Review →")
         self.next_ready_button.show()
         self.finish_button.hide()
 
@@ -1189,9 +1240,13 @@ class OCROnboardingWindow(QDialog):
             self._summary_keys_lbl = BodyLabel("", summary_card)
             self._summary_keys_lbl.setTextFormat(Qt.TextFormat.RichText)
             self._summary_keys_lbl.setWordWrap(True)
+            self._summary_tts_lbl = BodyLabel("", summary_card)
+            self._summary_tts_lbl.setTextFormat(Qt.TextFormat.RichText)
+            self._summary_tts_lbl.setWordWrap(True)
             sc_vl.addWidget(self._summary_ocr_lbl)
             sc_vl.addWidget(self._summary_capture_lbl)
             sc_vl.addWidget(self._summary_keys_lbl)
+            sc_vl.addWidget(self._summary_tts_lbl)
             vl.addWidget(summary_card)
 
             tips_card = CardWidget(content)
@@ -1216,13 +1271,14 @@ class OCROnboardingWindow(QDialog):
             self._sw_sound_feedback.blockSignals(False)
         self._refresh_ready_summary()
         self.pages.setCurrentWidget(self._ready_page)
-        self._set_step_header(5)
+        self._set_step_header(6)
         self.back_button.show()
         self.text_only_button.show()
         self.get_started_button.hide()
         self.setup_button.hide()
         self.next_capture_button.hide()
         self.next_keybinds_button.hide()
+        self.next_tts_button.hide()
         self.next_ready_button.hide()
         self.finish_button.show()
 
@@ -1293,6 +1349,22 @@ class OCROnboardingWindow(QDialog):
             f"<span style='color:{label_fg}; font-weight:600;'>Keybinds:</span> "
             f"<span style='color:{value_fg};'>{keys_html}</span>"
         )
+        tts_srv = str(self.s.get("reader_speech_service", "") or "")
+        if tts_srv in ("kokoro", "piper"):
+            from screen_translate.core.tts import SERVICE_TO_TTS_ENGINE
+
+            engine_name = SERVICE_TO_TTS_ENGINE[tts_srv]
+            ready = self.controller.tts.is_ready(engine_name)
+            state = "Ready" if ready else "Setup incomplete"
+            tts_txt = f"{engine_name} ({state} · Reader only)"
+        elif tts_srv == "local":
+            tts_txt = "OS Local WAV (Reader only)"
+        else:
+            tts_txt = "Built-in system speech (Optional · Reader only)"
+        self._summary_tts_lbl.setText(
+            f"<span style='color:{label_fg}; font-weight:600;'>Reader TTS:</span> "
+            f"<span style='color:{value_fg};'>{html.escape(tts_txt)}</span>"
+        )
 
     @staticmethod
     def _copy_cli_command(command: str) -> None:
@@ -1309,6 +1381,7 @@ class OCROnboardingWindow(QDialog):
         self.setup_button.hide()
         self.next_capture_button.hide()
         self.next_keybinds_button.hide()
+        self.next_tts_button.hide()
         self.next_ready_button.hide()
         self.finish_button.hide()
         self._refresh_shortcut_notice()
@@ -1323,6 +1396,7 @@ class OCROnboardingWindow(QDialog):
         self.setup_button.show()
         self.next_capture_button.hide()
         self.next_keybinds_button.hide()
+        self.next_tts_button.hide()
         self.next_ready_button.hide()
         self.finish_button.hide()
         self._refresh_shortcut_notice()
@@ -1365,7 +1439,8 @@ class OCROnboardingWindow(QDialog):
     def refresh_status(self, *_args: object) -> None:
         engine = self.engine.currentText()
         reason = self.controller.ocr.readiness_reason(engine)
-        busy = self.controller.ocr.busy
+        tts_busy = bool(getattr(getattr(self.controller, "tts", None), "busy", False))
+        busy = self.controller.ocr.busy or tts_busy
         ready_list = self.controller.ocr.ready_engines()
         ready_set = set(ready_list)
         for eng in OCR_ENGINES:
@@ -1380,7 +1455,7 @@ class OCROnboardingWindow(QDialog):
         else:
             self.status.show()
             if busy:
-                self.status.setText("OCR setup is running…")
+                self.status.setText("Reader speech setup is running…" if tts_busy else "OCR setup is running…")
             elif self._text_only_mode:
                 self.status.setText("Text translation only selected (OCR skipped).")
             elif self._current_step >= 3 and effective_ready is not None:
