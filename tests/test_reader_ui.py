@@ -169,6 +169,22 @@ def test_reader_window_split_sync_on_demand_translate_edit_notes_and_dict(app, m
         assert draft.args[1:] == ("swords", "[TR] swords")
         assert "page_1" in draft.kwargs["tags"] and "swords" in draft.kwargs["sentence"]
 
+        translated = win.translated_pane
+        cursor = translated.document().find("swords")
+        translated.setTextCursor(cursor)
+        unit, block = translated.unit_and_block_at_pos(cursor.selectionStart())
+        offsets = translated.unit_local_offsets(unit, cursor.selectionStart(), cursor.selectionEnd())
+        with monkeypatch.context() as patch:
+            render = Mock()
+            patch.setattr(win, "_render_stream_from", render)
+            translated.highlight_requested.emit("yellow", unit, block, *offsets, "swords")
+            render.assert_not_called()
+        assert translated._custom_highlights[0].cursor.selectedText() == "swords"
+        assert page.store.list_highlights(book.id)[0].target_lang == win._target_lang
+        win._render_stream_from(0)
+        assert translated._custom_highlights[0].cursor.selectedText() == "swords"
+        assert not win.original_pane._custom_highlights
+
         win.original_pane.vocabulary_requested.emit("swords", "learning")
         assert page.store.vocabulary(win._pane_language(win.original_pane)) == {"swords": "learning"}
         assert win.original_pane._layers["words"]

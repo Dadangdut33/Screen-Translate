@@ -200,6 +200,7 @@ class ReaderHighlight:
     color: str = "yellow"
     note_id: str | None = None
     created_at: str = ""
+    target_lang: str = ""
 
     @classmethod
     def create(
@@ -213,6 +214,7 @@ class ReaderHighlight:
         end_offset: int = 0,
         color: str = "yellow",
         note_id: str | None = None,
+        target_lang: str = "",
     ) -> ReaderHighlight:
         return cls(
             id=uuid4().hex,
@@ -224,6 +226,7 @@ class ReaderHighlight:
             selected_text=selected_text.strip(),
             color=normalize_highlight_color(color),
             note_id=note_id,
+            target_lang=target_lang,
             created_at=utc_now_iso(),
         )
 

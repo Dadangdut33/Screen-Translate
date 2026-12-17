@@ -83,6 +83,9 @@ class ReaderStore:
             with conn:
                 for stmt in READER_SCHEMA_STATEMENTS:
                     conn.execute(stmt)
+                if not any(r[1] == "target_lang" for r in conn.execute("PRAGMA table_info(reader_highlights)")):
+                    # Legacy rows did not distinguish original and translated selections.
+                    conn.execute("ALTER TABLE reader_highlights ADD COLUMN target_lang TEXT NOT NULL DEFAULT '*'")
                 existing_cols = {
                     str(row[1]) for row in conn.execute("PRAGMA table_info(reader_books)").fetchall()
                 }
@@ -740,6 +743,7 @@ class ReaderStore:
             start_offset=int(r["start_offset"] or 0),
             end_offset=int(r["end_offset"] or 0),
             selected_text=str(r["selected_text"] or ""),
+            target_lang=str(r["target_lang"]),
             color=normalize_highlight_color(r["color"]),
             note_id=str(r["note_id"]) if r["note_id"] else None,
             created_at=str(r["created_at"] or ""),
@@ -769,9 +773,9 @@ class ReaderStore:
                     """
                     INSERT OR REPLACE INTO reader_highlights (
                         id, book_id, unit_index, block_index, start_offset, end_offset,
-                        selected_text, color, note_id, created_at
+                        selected_text, color, note_id, created_at, target_lang
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         hl.id,
@@ -784,6 +788,7 @@ class ReaderStore:
                         normalize_highlight_color(hl.color),
                         hl.note_id,
                         created,
+                        hl.target_lang,
                     ),
                 )
         return hl

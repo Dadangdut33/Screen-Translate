@@ -723,6 +723,7 @@ class _ReaderTextPane(DictionaryTextEdit):
     ) -> None:
         super().__init__(parent)
         self._is_translated_pane = is_translated_pane
+        self.highlight_language = ""
         self._engine_names_fn = engine_names_fn
         self._max_col_width = 780
         self._loaded_units: list[int] = []
@@ -907,6 +908,8 @@ class _ReaderTextPane(DictionaryTextEdit):
         if doc is None or not highlights:
             return
         for hl in highlights:
+            if hl.target_lang not in ("*", self.highlight_language):
+                continue
             abs_start = unit_start + hl.start_offset
             abs_end = unit_start + hl.end_offset
             if hl.start_offset >= 0 and abs_end > abs_start and abs_end <= doc.characterCount():
@@ -914,6 +917,16 @@ class _ReaderTextPane(DictionaryTextEdit):
                 sel.cursor = QTextCursor(doc)
                 sel.cursor.setPosition(abs_start)
                 sel.cursor.setPosition(abs_end, QTextCursor.MoveMode.KeepAnchor)
+                if sel.cursor.selectedText().replace("\u2029", "\n").strip() != hl.selected_text:
+                    # A revised translation can move the quote. Only relocate an unambiguous match.
+                    text = self._block_texts.get((hl.unit_index, hl.block_index), "")
+                    if not hl.selected_text or text.count(hl.selected_text) != 1:
+                        continue
+                    start = next(s for u, b, s, _ in self._block_spans if (u, b) == (hl.unit_index, hl.block_index))
+                    start += len(text[:text.index(hl.selected_text)].encode("utf-16-le")) // 2
+                    sel.cursor.setPosition(start)
+                    sel.cursor.setPosition(start + len(hl.selected_text.encode("utf-16-le")) // 2,
+                                           QTextCursor.MoveMode.KeepAnchor)
                 sel.format.setBackground(_HIGHLIGHT_RGBA.get(hl.color, _HIGHLIGHT_RGBA["yellow"]))
                 self._custom_highlights.append(sel)
 
@@ -1327,13 +1340,14 @@ class _ReaderTextPane(DictionaryTextEdit):
                 sel_info = self.selected_unit_and_blocks()
                 hl_menu = menu.addMenu("Highlight")
                 if hl_menu is not None:
-                    start_u, _ = self.unit_and_block_at_pos(cur.selectionStart())
+                    start_u, start_block = self.unit_and_block_at_pos(cur.selectionStart())
+                    hl_menu.setEnabled(start_u == self.unit_and_block_at_pos(cur.selectionEnd() - 1)[0])
                     rel_start, rel_end = self.unit_local_offsets(start_u, cur.selectionStart(), cur.selectionEnd())
                     for color in HIGHLIGHT_COLORS:
                         act = hl_menu.addAction(color.title())
                         if act is not None:
                             act.triggered.connect(
-                                lambda _c=False, col=color, ui=start_u, bi=block_idx, so=rel_start, eo=rel_end, st=selected: (
+                                lambda _c=False, col=color, ui=start_u, bi=start_block, so=rel_start, eo=rel_end, st=selected: (
                                     self.highlight_requested.emit(col, ui, bi, so, eo, st)
                                 )
                             )
@@ -2352,6 +2366,7 @@ class ReaderWindow(QWidget):
         self.speech_bar.stop()
         if self._doc is None or self._book is None:
             return
+        self.translated_pane.highlight_language = self._target_lang
         self._sync_unit_controls()
         self._source_blocks = self._extract_unit_blocks(start_unit)
 
@@ -2422,6 +2437,7 @@ class ReaderWindow(QWidget):
                 self.translated_pane.set_blocks(
                     start_unit,
                     tr_tuples,
+                    highlights=highlights,
                     images=images,
                     font_family=font_family,
                     font_size=eff_font_size,
@@ -2472,6 +2488,7 @@ class ReaderWindow(QWidget):
             self.translated_pane.set_blocks(
                 page_idx,
                 tr_tuples,
+                highlights=self.store.list_highlights(self.book_id, page_idx),
                 images=[],
                 font_family=font_family,
                 font_size=eff_font_size,
@@ -2546,6 +2563,7 @@ class ReaderWindow(QWidget):
                 self.translated_pane.append_unit(
                     next_unit,
                     tr_tuples,
+                    highlights=hls,
                     images=images,
                     separator_label=sep,
                     font_size=font_size,
@@ -2599,6 +2617,7 @@ class ReaderWindow(QWidget):
                 self.translated_pane.prepend_unit(
                     prev_unit,
                     tr_tuples,
+                    highlights=hls,
                     images=images,
                     separator_label=sep,
                     font_size=font_size,
@@ -3544,6 +3563,7 @@ class ReaderWindow(QWidget):
     def _on_highlight_requested(
         self, color: str, unit_idx: int, block_idx: int, start_off: int, end_off: int, selected: str
     ) -> None:
+        pane = self.translated_pane if self.sender() is self.translated_pane else self.original_pane
         hl = ReaderHighlight.create(
             self.book_id,
             unit_idx,
@@ -3552,10 +3572,20 @@ class ReaderWindow(QWidget):
             start_offset=start_off,
             end_offset=end_off,
             color=color,
+            target_lang=pane.highlight_language,
         )
         self.store.add_highlight(hl)
+        for unit, start, _ in pane._unit_spans:
+            if unit == unit_idx:
+                pane._add_unit_highlights(start, [hl])
+                pane.set_layer("dictionary", [])
+                cursor = pane.textCursor()
+                position = pane.verticalScrollBar().value()
+                cursor.clearSelection()
+                pane.setTextCursor(cursor)
+                pane.verticalScrollBar().setValue(position)
+                break
         self._load_toc_and_sidebar()
-        self._render_stream_from(self._current_unit)
         self.book_data_changed.emit(self.book_id)
 
     def _toggle_bookmark(self) -> None:

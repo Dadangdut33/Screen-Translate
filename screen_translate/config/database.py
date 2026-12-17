@@ -266,6 +266,7 @@ READER_SCHEMA_STATEMENTS: tuple[str, ...] = (
         start_offset INTEGER NOT NULL DEFAULT 0,
         end_offset INTEGER NOT NULL DEFAULT 0,
         selected_text TEXT NOT NULL,
+        target_lang TEXT NOT NULL DEFAULT '',
         color TEXT NOT NULL DEFAULT 'yellow',
         note_id TEXT REFERENCES reader_notes(id) ON DELETE SET NULL,
         created_at TEXT NOT NULL DEFAULT ''
