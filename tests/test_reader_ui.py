@@ -164,6 +164,16 @@ def test_reader_window_split_sync_on_demand_translate_edit_notes_and_dict(app, m
         main = Mock()
         monkeypatch.setattr(ctrl, "main_window", main)
         win.original_pane.setTextCursor(win.original_pane.document().find("swords"))
+        from PyQt6.QtGui import QContextMenuEvent
+
+        def check_menu(menu, _pos):
+            for name in ("Vocabulary", "Highlight"):
+                sub = next(action.menu() for action in menu.actions() if action.text() == name)
+                assert all(not a.icon().isNull() and a.isIconVisibleInMenu() for a in sub.actions())
+
+        with monkeypatch.context() as patch:
+            patch.setattr("PyQt6.QtWidgets.QMenu.exec", check_menu)
+            win.original_pane.contextMenuEvent(QContextMenuEvent(QContextMenuEvent.Reason.Mouse, QPoint(1, 1)))
         win.anki_btn.click()
         _finish_qt_jobs(app)
         draft = main.save_translation_for_review.call_args

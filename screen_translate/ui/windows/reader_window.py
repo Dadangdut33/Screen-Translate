@@ -1328,6 +1328,7 @@ class _ReaderTextPane(DictionaryTextEdit):
                             icon = dot_icon(WORD_COLORS[label.lower()]) if label != "Remove" else load_qta_icon("mdi6.close")
                             action = vocab.addAction(icon, label)
                             if action:
+                                action.setIconVisibleInMenu(True)
                                 state = "" if label == "Remove" else label.lower()
                                 action.triggered.connect(
                                     lambda _c=False, s=state: self.vocabulary_requested.emit(selected, s)
@@ -1347,6 +1348,7 @@ class _ReaderTextPane(DictionaryTextEdit):
                     for color in HIGHLIGHT_COLORS:
                         act = hl_menu.addAction(dot_icon(_HIGHLIGHT_RGBA[color].name()), color.title())
                         if act is not None:
+                            act.setIconVisibleInMenu(True)
                             act.triggered.connect(
                                 lambda _c=False, col=color, ui=start_u, bi=start_block, so=rel_start, eo=rel_end, st=selected: (
                                     self.highlight_requested.emit(col, ui, bi, so, eo, st)
