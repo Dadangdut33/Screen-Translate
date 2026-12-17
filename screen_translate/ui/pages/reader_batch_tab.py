@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import replace
+from html import escape
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -64,6 +65,15 @@ from screen_translate.core.reader import (
     translate_toc_titles,
 )
 from screen_translate.ui.pages.reader_action_dialog import ReaderActionDialog, section_heading
+from screen_translate.ui.pages.reader_languages import (
+    OCR_CODES,
+    SOURCE_CODES,
+    TARGET_CODES,
+    ReaderLanguageCombo,
+    language_name,
+    language_pair,
+    reader_flag,
+)
 from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
 
 
@@ -131,7 +141,7 @@ class _SelectableDocRow(QWidget):
 
         if subtitle_text:
             sub_lbl = CaptionLabel(subtitle_text, self)
-            sub_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            sub_lbl.setTextFormat(Qt.TextFormat.RichText)
             sub_lbl.setWordWrap(True)
             text_col.addWidget(sub_lbl)
         row.addLayout(text_col, 1)
@@ -341,22 +351,7 @@ class ProcessingOptions(QStackedWidget):
         # Stack page 0: OCR PDF options
         ocr_page = QWidget(self)
         self.ocr_engine_combo = ComboBox(ocr_page)
-        self.ocr_lang_combo = ComboBox(ocr_page)
-        self.ocr_lang_combo.addItem("Use document language", userData="")
-        for code in (
-            "auto",
-            "en",
-            "ja",
-            "zh",
-            "ko",
-            "fr",
-            "de",
-            "es",
-            "ru",
-            "ar",
-            "id",
-        ):
-            self.ocr_lang_combo.addItem(code, userData=code)
+        self.ocr_lang_combo = ReaderLanguageCombo(ocr_page, controller.settings, OCR_CODES, document_default=True)
         self.ocr_dpi_combo = ComboBox(ocr_page)
         for dpi in (150, 200, 300):
             self.ocr_dpi_combo.addItem(f"{dpi} DPI", userData=dpi)
@@ -382,35 +377,9 @@ class ProcessingOptions(QStackedWidget):
         # Stack page 1: Translation options
         tr_page = QWidget(self)
         self.tr_engine_combo = ComboBox(tr_page)
-        self.tr_src_combo = ComboBox(tr_page)
-        self.tr_dst_combo = ComboBox(tr_page)
-        self.tr_src_combo.addItem("Use document language", userData="")
-        for combo in (self.tr_src_combo, self.tr_dst_combo):
-            for code in (
-                "auto",
-                "en",
-                "ja",
-                "zh-CN",
-                "zh-TW",
-                "ko",
-                "fr",
-                "de",
-                "es",
-                "id",
-                "ru",
-                "ar",
-            ):
-                if combo is self.tr_dst_combo and code == "auto":
-                    continue
-                combo.addItem(code, userData=code)
-        self.tr_dst_combo.setCurrentIndex(
-            max(
-                0,
-                self.tr_dst_combo.findData(
-                    str(self.controller.settings.get("targetLang", "en"))
-                ),
-            )
-        )
+        self.tr_src_combo = ReaderLanguageCombo(tr_page, controller.settings, SOURCE_CODES, document_default=True)
+        self.tr_dst_combo = ReaderLanguageCombo(tr_page, controller.settings, TARGET_CODES)
+        self.tr_dst_combo.select_code(str(controller.settings.get("targetLang", "en") or "en"))
 
         self.reflow_combo = ComboBox(tr_page)
         self.reflow_combo.addItem(
@@ -615,14 +584,14 @@ class ReprocessDialog(ReaderActionDialog):
         self.sidebar.addWidget(self.output)
         self.options = ProcessingOptions(controller, self, grouped=True)
         self.options.refresh_engines()
+        for source in (self.options.tr_src_combo, self.options.ocr_lang_combo):
+            source.setItemText(0, f"{language_name(book.source_lang)} (book)")
+            source.setItemIcon(0, reader_flag(book.source_lang, controller.settings))
+            source.setCurrentIndex(0)
         self.options.skip_cached_chk.setChecked(False)
         self.options.translate_meta_chk.setChecked(False)
         if book.target_langs:
-            code = book.target_langs[0]
-            combo = self.options.tr_dst_combo
-            if combo.findData(code) < 0:
-                combo.addItem(code, userData=code)
-            combo.setCurrentIndex(combo.findData(code))
+            self.options.tr_dst_combo.select_code(book.target_langs[0])
         if book.format == "pdf":
             tabs = SegmentedWidget(self)
             tabs.addItem("ocr", "Searchable PDF", lambda: self.options.setCurrentIndex(0))
@@ -651,7 +620,8 @@ class ReprocessDialog(ReaderActionDialog):
         fmt = str(self.options.export_fmt_combo.currentData())
         extension = self._book.format if fmt.startswith("auto") else fmt.split("_")[-1]
         kind = "Bilingual" if "bilingual" in fmt else "Translated"
-        self.output.setText(f"{kind} {extension.upper()}  ·  {str(src).upper()} → {str(dst).upper()}")
+        pair = language_pair(str(src), (str(dst),), self.options.controller.settings)
+        self.output.setText(f"{kind} {extension.upper()}<br>{pair}")
         if self.options.skip_cached_chk.isChecked():
             self.note.setText("Saved translations and edits will be kept. The output file may be replaced.")
         else:
@@ -892,18 +862,13 @@ class ReaderBatchTab(QWidget):
                 continue
             valid_keys.add(book.id)
             unit_lbl = "pg" if book.format == "pdf" else "ch"
-            src = (book.source_lang or "auto").upper()
-            dsts = (
-                ", ".join(t.upper() for t in book.target_langs)
-                if book.target_langs
-                else "Untranslated"
-            )
+            pair = language_pair(book.source_lang, book.target_langs, self.controller.settings)
             sub_parts = [
                 p
                 for p in (
-                    book.display_author or "",
+                    escape(book.display_author or ""),
                     f"{book.total_units} {unit_lbl}",
-                    f"{src} → {dsts}",
+                    pair,
                 )
                 if p
             ]
@@ -918,8 +883,10 @@ class ReaderBatchTab(QWidget):
                     book.translated_title,
                     book.author,
                     book.translated_author,
-                    src,
-                    dsts,
+                    book.source_lang,
+                    *book.target_langs,
+                    language_name(book.source_lang),
+                    *(language_name(code) for code in book.target_langs),
                     *book.tags,
                 )
             )

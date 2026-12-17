@@ -103,6 +103,7 @@ from screen_translate.ui.pages.reader_dialogs import (
     ImportBooksDialog,
     edit_toc_titles,
 )
+from screen_translate.ui.pages.reader_languages import language_name, language_pair
 from screen_translate.ui.widgets import (
     SettingsCardGroup,
     WidgetSettingCard,
@@ -427,8 +428,7 @@ class _BookCardWidget(SimpleCardWidget):
         self.customContextMenuRequested.connect(lambda pos: page.show_book_menu(book, self, self.mapToGlobal(pos)))
         pending = [name for name, needed in (("OCR", book.needs_ocr), ("Translation", book.needs_translation)) if needed]
 
-        src = (book.source_lang or "auto").upper()
-        dsts = ", ".join(t.upper() for t in book.target_langs) if book.target_langs else "Untranslated"
+        pair = language_pair(book.source_lang, book.target_langs, page.settings)
         status_txt = BOOK_STATUS_LABELS.get(book.status, book.status.title())
         time_str = _format_duration(read_seconds)
         unit_name = "Pg" if book.format == "pdf" else "Ch"
@@ -492,11 +492,12 @@ class _BookCardWidget(SimpleCardWidget):
             self.meta_lbl.setToolTip(raw_meta)
             col.addWidget(self.meta_lbl)
 
-            lang_parts = [status_txt, f"{src} → {dsts}"]
+            lang_parts = [status_txt]
             if time_str:
                 lang_parts.append(time_str)
-            lang_lbl = CaptionLabel(" · ".join(lang_parts), self)
-            lang_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            lang_lbl = CaptionLabel(" · ".join(lang_parts) + "<br>" + pair, self)
+            lang_lbl.setTextFormat(Qt.TextFormat.RichText)
+            lang_lbl.setWordWrap(True)
             col.addWidget(lang_lbl)
             if pending:
                 col.addWidget(StrongBodyLabel("Pending · " + " + ".join(pending), self))
@@ -582,7 +583,7 @@ class _BookCardWidget(SimpleCardWidget):
             if (book.format == "pdf" and book.ocr_pdf_path and Path(book.ocr_pdf_path).is_file())
             else ("Selectable" if book.has_selectable_text else "Scanned (Needs OCR)")
         )
-        badges = [status_txt, f"{src} → {dsts}", ocr_txt]
+        badges = [status_txt, pair, ocr_txt]
         if pending:
             badges.append("Pending · " + " + ".join(pending))
         if note_count > 0:
@@ -592,6 +593,7 @@ class _BookCardWidget(SimpleCardWidget):
         if book.translated_copy_path and Path(book.translated_copy_path).is_file():
             badges.append("Local Copy Ready")
         badge_lbl = CaptionLabel("  ·  ".join(badges), self)
+        badge_lbl.setTextFormat(Qt.TextFormat.RichText)
         badge_lbl.setWordWrap(True)
         info.addWidget(badge_lbl)
 
@@ -1353,7 +1355,7 @@ class ReaderPage(QWidget):
                 return []
             if storage_mode is None:
                 pref = str(self.settings.get("reader_default_import_mode", "ask"))
-                dlg = ImportBooksDialog(previews, self._categories, pref, self.window())
+                dlg = ImportBooksDialog(previews, self._categories, pref, self.window(), settings=self.settings)
                 try:
                     if not dlg.exec():
                         return []
@@ -1415,6 +1417,15 @@ class ReaderPage(QWidget):
     # ------------------------------------------------------------------
     # Library Refresh & Filtering
     # ------------------------------------------------------------------
+
+    def refresh_language_display(self) -> None:
+        self._render_books()
+        options = self.batch_tab.mode_stack
+        for combo in (options.ocr_lang_combo, options.tr_src_combo, options.tr_dst_combo):
+            combo.refresh_labels()
+        self.batch_tab.refresh_sources()
+        for window in self._open_windows.values():
+            window.prompt_target_combo.refresh_labels()
 
     def refresh_library(self) -> None:
         self._books = self.store.list_books()
@@ -1528,6 +1539,8 @@ class ReaderPage(QWidget):
                         book.format,
                         book.source_lang,
                         *book.target_langs,
+                        language_name(book.source_lang),
+                        *(language_name(code) for code in book.target_langs),
                         *book.tags,
                     )
                 ).casefold()
@@ -1783,7 +1796,7 @@ class ReaderPage(QWidget):
 
     def _export_book(self, book: ReaderBook, outputs: list[Path]) -> None:
         langs = self.store.list_book_target_langs(book.id)
-        dlg = ExportBookDialog(book, outputs, langs, self.window())
+        dlg = ExportBookDialog(book, outputs, langs, self.window(), settings=self.settings)
         try:
             if not dlg.exec():
                 return

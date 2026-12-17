@@ -171,6 +171,8 @@ def build_general_page(dialog: Any) -> QWidget:
         mw = getattr(dialog.controller, "main_window", None)
         if mw is not None and hasattr(mw, "_refresh_lang_combos"):
             mw._refresh_lang_combos()
+        if mw is not None and hasattr(mw, "refresh_reader_languages"):
+            mw.refresh_reader_languages()
         cap_win = getattr(dialog.controller, "capture_window", None)
         if cap_win is not None and hasattr(cap_win, "_populate_languages_for_current_engine"):
             cap_win._populate_languages_for_current_engine()

@@ -55,8 +55,9 @@ class SuggestionComboBox(EditableComboBox):
 
     committed = pyqtSignal(int)
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, show_leading_icon: bool = False) -> None:
         super().__init__(parent)
+        self._show_leading_icon = show_leading_icon
         self._last_valid_index = -1
         self._last_committed_index = -1
         self._editing = False
@@ -111,7 +112,7 @@ class SuggestionComboBox(EditableComboBox):
             else self.itemText(index)
         )
         icon = self.itemIcon(index)
-        if self._compact_mode and not icon.isNull():
+        if (self._compact_mode or self._show_leading_icon) and not icon.isNull():
             self._leading_icon_label.setPixmap(icon.pixmap(QSize(16, 12)))
             self._position_leading_icon()
             self._leading_icon_label.show()

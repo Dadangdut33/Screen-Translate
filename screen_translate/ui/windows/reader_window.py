@@ -114,6 +114,7 @@ from screen_translate.ui.pages.reader_dialogs import (
     RefineTranslationDialog,
     edit_toc_titles,
 )
+from screen_translate.ui.pages.reader_languages import TARGET_CODES, ReaderLanguageCombo
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
 from screen_translate.ui.widgets import (
@@ -1761,13 +1762,8 @@ class ReaderWindow(QWidget):
 
         opt_row = QHBoxLayout()
         opt_row.addStretch(1)
-        self.prompt_target_combo = ComboBox(self.untranslated_panel)
-        prompt_codes = ["en", "ja", "zh-CN", "zh-TW", "ko", "fr", "de", "es", "id", "ru", "ar"]
-        if self._target_lang and self._target_lang not in prompt_codes:
-            prompt_codes.append(self._target_lang)
-        for code in prompt_codes:
-            self.prompt_target_combo.addItem(code, userData=code)
-        self.prompt_target_combo.setCurrentIndex(max(0, self.prompt_target_combo.findData(self._target_lang)))
+        self.prompt_target_combo = ReaderLanguageCombo(self.untranslated_panel, self.controller.settings, TARGET_CODES)
+        self.prompt_target_combo.select_code(self._target_lang)
         self.prompt_target_combo.currentIndexChanged.connect(self._on_target_lang_changed)
         opt_row.addWidget(self.prompt_target_combo)
 
@@ -1998,12 +1994,7 @@ class ReaderWindow(QWidget):
         if lang_cleaned and lang_cleaned != self._target_lang and (completed or self._translated_unit is None):
             self._target_lang = lang_cleaned
             self.prompt_target_combo.blockSignals(True)
-            idx = self.prompt_target_combo.findData(lang_cleaned)
-            if idx < 0:
-                self.prompt_target_combo.addItem(lang_cleaned, userData=lang_cleaned)
-                idx = self.prompt_target_combo.findData(lang_cleaned)
-            if idx >= 0:
-                self.prompt_target_combo.setCurrentIndex(idx)
+            self.prompt_target_combo.select_code(lang_cleaned)
             self.prompt_target_combo.blockSignals(False)
             lang_switched = True
 
@@ -2917,11 +2908,7 @@ class ReaderWindow(QWidget):
         if dst_lang and dst_lang != self._target_lang:
             self._target_lang = dst_lang
             self.prompt_target_combo.blockSignals(True)
-            if (idx_t := self.prompt_target_combo.findData(dst_lang)) < 0:
-                self.prompt_target_combo.addItem(dst_lang, userData=dst_lang)
-                idx_t = self.prompt_target_combo.findData(dst_lang)
-            if idx_t >= 0:
-                self.prompt_target_combo.setCurrentIndex(idx_t)
+            self.prompt_target_combo.select_code(dst_lang)
             self.prompt_target_combo.blockSignals(False)
             self._load_toc_and_sidebar()
 

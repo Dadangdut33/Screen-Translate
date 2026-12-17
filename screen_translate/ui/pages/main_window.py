@@ -926,6 +926,12 @@ class MainWindow(FluentWindow):
         self._show_stack_page(self._reader_page, "reader")
         self._reader_content().refresh_library()
 
+    def refresh_reader_languages(self) -> None:
+        """Refresh an existing Reader without constructing it from the Settings page."""
+        item = self._reader_host.itemAt(0)
+        if item is not None and (page := item.widget()) is not None:
+            page.refresh_language_display()
+
     def _reader_content(self) -> Any:
         from screen_translate.ui.pages.reader_page import ReaderPage
 

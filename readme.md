@@ -129,6 +129,24 @@ Inspired by software such as Visual Novel Reader (VNR), [Visual Novel OCR](https
     <img src="user_manual/4_tray_app.png" width="420" alt="System Tray Menu">
   </p>
   </details>
+- **PDF &amp; EPUB Reader** — Read the original and translation side by side. If a sentence sounds off, edit it yourself or translate it again without changing the rest of the chapter.
+  <details open>
+  <summary>Preview — Bilingual reading and sentence editing</summary>
+  <p align="center">
+    <img src="user_manual/5_1_reader_hub.png" width="700" alt="Reader hub preview"><br>
+    <img src="user_manual/5_2_side_by_side.png" width="700" alt="Reading mtl translation side by side with original text"><br>
+    <img src="user_manual/5_3_refine_translation.png" width="700" alt="Refine translation with one sentence selected for manual editing or re-translation">
+    <img src="user_manual/5_4_batch_process.png" width="700" alt="Preview menu for batch processing multiple PDFs or EPUBs with OCR and translation tasks">
+  </p>
+  </details>
+- **Anki Flashcards** — Save vocabulary with example sentences, organize cards into local decks, and study offline or connect to Anki Desktop.
+  <details open>
+  <summary>Preview — Anki Collection and Study</summary>
+  <p align="center">
+    <img src="user_manual/6_1_anki_collection.png" width="700" alt="Anki Collection listing Spanish vocabulary, English meanings, decks, and tags"><br>
+    <img src="user_manual/6_2_anki_study.png" width="700" alt="Study card for el faro with a Spanish example sentence, the answer lighthouse, and Again and Good buttons">
+  </p>
+  </details>
 - **Cross-Platform**: Designed to work on **Windows**, **macOS**, and **Linux** (*extensively tested on Windows. Tested some on Linux Wayland/X11. MacOS usage not tested personally, you can let me know if any issues arise by creating an issue on GitHub*).
 
 ---
@@ -170,6 +188,13 @@ Screen Translate is built around a few simple workflows depending on what you ar
    - For your live Anki Desktop profile, install [AnkiConnect](https://ankiweb.net/shared/info/2055492159) using add-on code `2055492159`, restart Anki Desktop, then use the **Anki Desktop** tab to connect. **Study in Viewer** loads cards into the in-app viewer. Anki Desktop handles full templates, media, spaced repetition, and native package import and export. Map your deck's fields to send selected local cards to it.
 
    For example, while playing a Japanese game, make a card for a word you want to remember, such as `焚き火 → bonfire`, and quiz yourself in the Study tab or Card Window. A capture preset saves where the game's dialogue appears so you can return to it after using a different capture region.
+
+8. **PDF & EPUB Reader**
+   - Drag one or more PDFs or EPUBs onto **Reader**. Review the title, author, and source language, then mark which documents need OCR or translation.
+   - Open **Batch Process** to run jobs for marked documents. For scanned PDFs, run OCR first so the translator has text to work with. Once a job succeeds, the document drops out of the list for that task.
+   - Open a book in **Library Hub** and choose **Side by Side** to compare the original with the translation. You can also use **Translate This Page** to try a single page before translating the whole book.
+   - Choose **Re-translate…** to review a page, chapter, paragraph, or individual sentences. Check the source text, then choose **Edit manually…** or **Re-translate selection**. To change chapter titles, open **TOC → Edit contents…**.
+   - Right-click a book in **Library Hub** to find the processed file, **Export copy…**, or **Reprocess document…**.
 
 ---
 

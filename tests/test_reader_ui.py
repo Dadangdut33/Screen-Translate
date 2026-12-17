@@ -545,7 +545,9 @@ def test_reader_import_pending_jobs_reprocess_and_export(app, monkeypatch, tmp_p
             dlg.translation_chk.setChecked(True)
             dlg._apply_all()
             dlg.files.setCurrentRow(1)
-            assert dlg.source_lang_edit.text() == "ja"
+            assert "Japanese" in dlg.source_lang_edit.text()
+            assert dlg.source_lang_edit.currentData() == "ja"
+            assert not dlg.source_lang_edit.itemIcon(dlg.source_lang_edit.currentIndex()).isNull()
             dlg.ocr_chk.setChecked(False)
             dlg.translation_chk.setChecked(False)
             dlg.mode_combo.setCurrentIndex(dlg.mode_combo.findData("link"))
@@ -560,6 +562,25 @@ def test_reader_import_pending_jobs_reprocess_and_export(app, monkeypatch, tmp_p
         tab = page.batch_tab
         assert [row.key for row in tab._doc_rows] == [book.id]
         assert tab.mode_stack.build_spec(book).ocr_lang == "ja"
+        tab.doc_search.setText("Japanese")
+        assert [row.key for row in tab._doc_rows] == [book.id]
+        tab.doc_search.clear()
+        combo = tab.mode_stack.tr_dst_combo
+        combo.select_code("zh-TW")
+        assert "Chinese (Traditional)" in combo.currentText()
+        assert not combo.icon().isNull()
+        settings.set("show_language_flags", False)
+        settings.set("show_source_language_codes", False)
+        page.refresh_language_display()
+        assert combo.currentData() == "zh-TW"
+        assert combo.currentText() == "Chinese (Traditional)"
+        assert combo.icon().isNull() and combo.itemIcon(combo.currentIndex()).isNull()
+        settings.set("show_language_flags", True)
+        settings.set("show_source_language_codes", True)
+        page.refresh_language_display()
+        assert combo.currentText() == "[ZH-TW] Chinese (Traditional)"
+        assert not combo.icon().isNull()
+        combo.select_code("en")
         tab.mode_stack.skip_selectable_chk.setChecked(True)
         tab.mode_stack.ocr_attach_chk.setChecked(False)
         tab._checked_keys = {book.id}
@@ -592,6 +613,10 @@ def test_reader_import_pending_jobs_reprocess_and_export(app, monkeypatch, tmp_p
         assert not dlg.grab().isNull()
         dlg.close()
         details = BookMetadataDialog(latest, [], page)
+        assert details.updated_book().source_lang == "ja"
+        details.source_lang_edit.select_code("pt-BR")
+        assert "Portuguese" in details.source_lang_edit.text()
+        assert details.updated_book().source_lang == "pt-BR"
         details.translation_chk.setChecked(True)
         assert details.updated_book().needs_translation
         details.close()

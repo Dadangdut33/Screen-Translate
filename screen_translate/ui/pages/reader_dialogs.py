@@ -27,7 +27,6 @@ from qfluentwidgets import (
     CaptionLabel,
     CheckBox,
     ComboBox,
-    EditableComboBox,
     InfoBar,
     InfoBarPosition,
     LineEdit,
@@ -60,6 +59,14 @@ from screen_translate.core.reader.translator import (
     translate_unit_blocks,
 )
 from screen_translate.ui.pages.reader_action_dialog import ReaderActionDialog, section_heading
+from screen_translate.ui.pages.reader_languages import (
+    SOURCE_CODES,
+    TARGET_CODES,
+    ReaderLanguageCombo,
+    SourceLanguageField,
+    language_name,
+    reader_flag,
+)
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
 from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
@@ -86,18 +93,12 @@ class _DialogTask(QRunnable):
             self.signals.finished.emit(res, "")
 
 
-def _source_language_field(parent: QWidget) -> EditableComboBox:
-    field = EditableComboBox(parent)
-    field.setPlaceholderText("Choose or type a language code")
-    field.addItems(["auto", "en", "ja", "zh-CN", "zh-TW", "ko", "fr", "de", "es", "id", "ru", "ar"])
-    return field
-
-
 class ImportBooksDialog(ReaderActionDialog):
     """Review detected metadata for one or more documents before committing files."""
 
     def __init__(
-        self, books: list[ReaderBook], categories: list[ReaderCategory], default_mode: str, parent: QWidget
+        self, books: list[ReaderBook], categories: list[ReaderCategory], default_mode: str, parent: QWidget,
+        *, settings: Any = None,
     ) -> None:
         multiple = len(books) > 1
         super().__init__(
@@ -143,7 +144,7 @@ class ImportBooksDialog(ReaderActionDialog):
         self.title_edit.textEdited.connect(self.set_preview_title)
         self.author_edit = LineEdit(details)
         self.author_edit.setPlaceholderText("Add an author")
-        self.source_lang_edit = _source_language_field(details)
+        self.source_lang_edit = SourceLanguageField(details, settings or {})
         self.tags_edit = LineEdit(details)
         self.tags_edit.setPlaceholderText("Separate tags with commas")
         self.category_combo = ComboBox(details)
@@ -229,7 +230,8 @@ class ImportBooksDialog(ReaderActionDialog):
         tasks = [name for name, needed in (("OCR", book.needs_ocr), ("Translate", book.needs_translation)) if needed]
         item = self.files.item(index)
         if item is not None:
-            summary = "  ·  ".join([book.source_lang.upper(), *tasks])
+            item.setIcon(reader_flag(book.source_lang, self.source_lang_edit.settings))
+            summary = "  ·  ".join([language_name(book.source_lang), *tasks])
             item.setText(f"{Path(book.file_path).name}\n{summary}")
 
     def _save(self) -> None:
@@ -238,7 +240,7 @@ class ImportBooksDialog(ReaderActionDialog):
         book = self.books[self._index]
         self.books[self._index] = replace(
             book, title=self.title_edit.text().strip() or book.title, author=self.author_edit.text().strip(),
-            source_lang=self.source_lang_edit.text().strip() or "auto",
+            source_lang=self.source_lang_edit.code(),
             tags=tuple(dict.fromkeys(self.tags_edit.text().replace(",", " ").split())),
             category_id=self.category_combo.currentData() or None,
             needs_ocr=book.format == "pdf" and self.ocr_chk.isChecked(),
@@ -256,7 +258,7 @@ class ImportBooksDialog(ReaderActionDialog):
         self.preview_book(book, compact=len(self.books) > 1)
         self.title_edit.setText(book.title)
         self.author_edit.setText(book.author)
-        self.source_lang_edit.setText(book.source_lang)
+        self.source_lang_edit.select_code(book.source_lang)
         self.category_combo.setCurrentIndex(max(0, self.category_combo.findData(book.category_id or "")))
         self.tags_edit.setText(", ".join(book.tags))
         self.ocr_chk.setEnabled(book.format == "pdf")
@@ -282,7 +284,7 @@ class ImportBooksDialog(ReaderActionDialog):
 class ExportBookDialog(QDialog):
     """Choose an existing output or render the latest saved translation."""
 
-    def __init__(self, book: ReaderBook, outputs: list[Path], langs: list[str], parent: QWidget) -> None:
+    def __init__(self, book: ReaderBook, outputs: list[Path], langs: list[str], parent: QWidget, *, settings: Any = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Export copy")
         StyleSheet.AUXILIARY_WINDOW.apply(self)
@@ -297,7 +299,9 @@ class ExportBookDialog(QDialog):
         for path in outputs:
             self.source.addItem(f"Processed · {path.name}", userData=str(path))
         for lang in langs:
-            self.source.addItem(f"Latest saved translation · {lang}", userData="")
+            self.source.addItem(
+                f"Latest saved translation · {language_name(lang)}", icon=reader_flag(lang, settings or {}), userData=""
+            )
         self.source.addItem(f"Original · {Path(book.file_path).name}", userData=book.file_path)
         layout.addWidget(self.source)
         self._langs = langs
@@ -326,6 +330,7 @@ class ExportBookDialog(QDialog):
         self.setMinimumWidth(440)
 
     def _update_controls(self) -> None:
+        self.source.setIcon(self.source.itemIcon(self.source.currentIndex()))
         for widget in (self.format_combo, self.bilingual, self.hint):
             widget.setVisible(not self.source.currentData())
 
@@ -401,8 +406,8 @@ class BookMetadataDialog(QDialog):
             self.status_combo.setCurrentIndex(idx_st)
         form.addRow("Status", self.status_combo)
 
-        self.source_lang_edit = _source_language_field(self)
-        self.source_lang_edit.setText(book.source_lang)
+        self.source_lang_edit = SourceLanguageField(self, controller.settings if controller is not None else {})
+        self.source_lang_edit.select_code(book.source_lang)
         form.addRow("Source language", self.source_lang_edit)
         self.ocr_chk = CheckBox("OCR", self)
         self.ocr_chk.setChecked(book.needs_ocr)
@@ -452,7 +457,7 @@ class BookMetadataDialog(QDialog):
         if backend is None:
             return
         self.controller.ensure_backend_ready(backend.name)
-        src_lang = self.source_lang_edit.text().strip() or "auto"
+        src_lang = self.source_lang_edit.code()
         dst_lang = str(self.controller.settings.get("targetLang", "en") or "en")
 
         self.translate_meta_btn.setEnabled(False)
@@ -500,7 +505,7 @@ class BookMetadataDialog(QDialog):
                 "category_id": cat_data,
                 "tags": tags,
                 "status": status_val,
-                "source_lang": self.source_lang_edit.text().strip() or "auto",
+                "source_lang": self.source_lang_edit.code(),
                 "is_favorite": self.favorite_chk.isChecked(),
                 "needs_ocr": (
                     current.needs_ocr if self.ocr_chk.isChecked() == self.book.needs_ocr else self.ocr_chk.isChecked()
@@ -743,7 +748,8 @@ class TranslationReviewDialog(ReaderActionDialog):
         top = QVBoxLayout(original)
         top.setContentsMargins(16, 12, 16, 14)
         self.position = CaptionLabel("", original)
-        heading = section_heading(f"Original · {source_lang.upper()}", "mdi6.text-box-outline", original)
+        heading = section_heading(f"Original · {language_name(source_lang)}", "mdi6.text-box-outline", original)
+        self._add_flag(heading, source_lang)
         heading.addWidget(self.position)
         top.addLayout(heading)
         self.source = TextEdit(original)
@@ -757,7 +763,8 @@ class TranslationReviewDialog(ReaderActionDialog):
         target = SimpleCardWidget(self)
         bottom = QVBoxLayout(target)
         bottom.setContentsMargins(16, 12, 16, 14)
-        heading = section_heading(f"Translation · {target_lang.upper()}", "mdi6.pencil-outline", target)
+        heading = section_heading(f"Translation · {language_name(target_lang)}", "mdi6.pencil-outline", target)
+        self._add_flag(heading, target_lang)
         self.reset_btn = PushButton(load_qta_icon("mdi6.restore"), "Revert", target)
         self.reset_btn.clicked.connect(self._revert)
         heading.addWidget(self.reset_btn)
@@ -797,6 +804,13 @@ class TranslationReviewDialog(ReaderActionDialog):
         self.items.currentRowChanged.connect(self._select)
         self.items.setCurrentRow(max(0, min(initial_row, len(entries) - 1)))
         self.editor.setFocus()
+
+    def _add_flag(self, heading: QHBoxLayout, code: str) -> None:
+        icon = reader_flag(code, self._controller.settings)
+        if not icon.isNull():
+            flag = CaptionLabel("", self)
+            flag.setPixmap(icon.pixmap(16, 12))
+            heading.insertWidget(2, flag)
 
     def _update_item(self, row: int) -> None:
         entry = self.entries[row]
@@ -1089,7 +1103,7 @@ class RefineTranslationDialog(ReaderActionDialog):
 
         # Right column: Engine, languages, spacing/reflow, glossary & options
         opts_card = SimpleCardWidget(self)
-        opts_card.setMinimumWidth(274)
+        opts_card.setMinimumWidth(300)
         opts_card.setMaximumWidth(326)
         opts_lay = QVBoxLayout(opts_card)
         opts_lay.setContentsMargins(16, 14, 16, 14)
@@ -1108,26 +1122,15 @@ class RefineTranslationDialog(ReaderActionDialog):
             self.engine_combo.setCurrentIndex(idx_e)
         form.addRow("Engine", self.engine_combo)
 
-        self.source_lang_combo = ComboBox(opts_card)
-        src_codes = ["auto", "en", "ja", "zh-CN", "zh-TW", "ko", "fr", "de", "es", "id", "ru", "ar"]
-        src_val = (book.source_lang or "auto").strip() or "auto"
-        if src_val not in src_codes:
-            src_codes.append(src_val)
-        for code in src_codes:
-            self.source_lang_combo.addItem(code, userData=code)
-        self.source_lang_combo.setCurrentIndex(max(0, self.source_lang_combo.findData(src_val)))
-        form.addRow("Source Language", self.source_lang_combo)
-
-        self.target_lang_combo = ComboBox(opts_card)
-        dst_codes = ["en", "ja", "zh-CN", "zh-TW", "ko", "fr", "de", "es", "id", "ru", "ar"]
-        dst_val = (current_target_lang or "en").strip() or "en"
-        if dst_val not in dst_codes:
-            dst_codes.append(dst_val)
-        for code in dst_codes:
-            self.target_lang_combo.addItem(code, userData=code)
-        self._current_target = dst_val
-        self.target_lang_combo.setCurrentIndex(max(0, self.target_lang_combo.findData(dst_val)))
-        form.addRow("Target Language", self.target_lang_combo)
+        self.source_lang_combo = ReaderLanguageCombo(opts_card, controller.settings, SOURCE_CODES)
+        self.source_lang_combo.select_code(book.source_lang.strip() or "auto")
+        self.source_lang_combo.setAccessibleName("Source language")
+        form.addRow("From", self.source_lang_combo)
+        self.target_lang_combo = ReaderLanguageCombo(opts_card, controller.settings, TARGET_CODES)
+        self._current_target = current_target_lang.strip() or "en"
+        self.target_lang_combo.select_code(self._current_target)
+        self.target_lang_combo.setAccessibleName("Target language")
+        form.addRow("To", self.target_lang_combo)
 
         self.reflow_combo = ComboBox(opts_card)
         self.reflow_combo.addItem("Auto reflow", userData="auto")
@@ -1137,7 +1140,7 @@ class RefineTranslationDialog(ReaderActionDialog):
         def_reflow = str(controller.settings.get("reader_reflow_mode", "auto") or "auto")
         self.reflow_combo.setCurrentIndex(max(0, self.reflow_combo.findData(def_reflow)))
         self.reflow_combo.currentIndexChanged.connect(lambda _i: self._refresh_selection_summary_and_preview())
-        form.addRow("Line breaks", self.reflow_combo)
+        form.addRow("Reflow", self.reflow_combo)
         opts_lay.addLayout(form)
         opts_lay.addSpacing(6)
         opts_lay.addLayout(section_heading("Options", "mdi6.tune-variant", opts_card))
@@ -1463,7 +1466,7 @@ class RefineTranslationDialog(ReaderActionDialog):
             self.go_btn.setToolTip("Select a translation engine in Settings or edit manually.")
         self.manual_btn.setToolTip(
             "Review and edit the saved translation, including previous manual edits." if same_language
-            else f"Choose {self._current_target} to edit the displayed translation."
+            else f"Choose {language_name(self._current_target)} to edit the displayed translation."
         )
 
     def _manual_edit(self) -> None:
