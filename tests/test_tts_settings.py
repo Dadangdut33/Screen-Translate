@@ -236,3 +236,69 @@ def test_tts_synthesis_uses_selected_options_and_cache(tmp_path, monkeypatch):
     finally:
         service.shutdown()
     assert not temporary.exists()
+
+
+@pytest.mark.parametrize("route", ["system", "local", "kokoro", "piper"])
+def test_tts_preview_uses_edited_preset_and_stops(app, monkeypatch, route):
+    from unittest.mock import Mock
+
+    from PyQt6.QtCore import QLocale, QThreadPool
+    from PyQt6.QtWidgets import QWidget
+
+    from screen_translate.core.tts import SERVICE_TO_TTS_ENGINE
+    from screen_translate.ui.widgets import speech_preview
+
+    settings = _MemSettings({"reader_speech_service": "local" if route == "local" else ""})
+    ctrl = TTSController(settings)
+    monkeypatch.setattr(ctrl, "is_ready", lambda engine: True)
+    parent = QWidget()
+    preview = speech_preview.SpeechPreview(settings, ctrl, parent)
+    parent.show()
+    app.processEvents()
+    try:
+        preview.select_method("system" if route == "local" else route)
+        preview.preset.setCurrentIndex(preview.preset.findData("ja-JP"))
+        assert "物語" in preview.text.text()
+        preview.text.clear()
+        assert not preview.test_btn.isEnabled()
+        text = "今日はいい天気ですね。"
+        preview.text.setText(text)
+        assert preview.test_btn.isEnabled()
+        if route == "system":
+            qt = pytest.importorskip("PyQt6.QtTextToSpeech")
+            speaker = Mock()
+            speaker.availableLocales.return_value = [QLocale("ja-JP")]
+            monkeypatch.setattr(qt, "QTextToSpeech", Mock(return_value=speaker))
+        elif route == "local":
+            monkeypatch.setattr(speech_preview, "local_voices", lambda: [("ja-JP", "Demo")])
+            local = Mock(return_value=Path("demo.wav"))
+            monkeypatch.setattr(speech_preview, "render_audio", local)
+        else:
+            neural = Mock(return_value=Path("demo.wav"))
+            monkeypatch.setattr(ctrl.service, "synthesize_to_cache", neural)
+
+        preview.test_btn.click()
+        assert preview.test_btn.text() == "Stop"
+        assert QThreadPool.globalInstance().waitForDone(3000)
+        if route == "system":
+            speaker.say.assert_called_once_with(text)
+            speaker.setLocale.assert_called_once_with(QLocale("ja-JP"))
+        elif route == "local":
+            assert local.call_args.args[1:] == (text, "Demo")
+        else:
+            kwargs = neural.call_args.kwargs
+            assert kwargs["engine"] == SERVICE_TO_TTS_ENGINE[route]
+            assert kwargs["text"] == text and kwargs["language_hint"] == "ja-JP"
+            assert settings.get("reader_speech_service") == ""
+        # A late render result must not play after the user has stopped it.
+        preview.test_btn.click()
+        app.processEvents()
+        assert preview.test_btn.text() == "Test voice"
+        assert preview._player is None
+        preview.select_method("piper")
+        assert preview.text.text() == text
+    finally:
+        parent.close()
+        parent.deleteLater()
+        ctrl.shutdown()
+        app.processEvents()

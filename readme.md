@@ -114,7 +114,7 @@ Inspired by software such as Visual Novel Reader (VNR), [Visual Novel OCR](https
   </p>
   </details>
 - **PDF &amp; EPUB Reader** — Read the original and translation side by side in a Fluent Reader window with `F11` Focus Mode, categorized Marks (bookmarks, highlights, notes), scoped document search (`Ctrl+F` / `Ctrl+Shift+F`), inline sentence editing/re-translation, and an integrated Anki study sidebar.
-  - **Read Aloud** uses system voices by default. In **Reader → Settings → Text-to-Speech**, you can optionally install Kokoro-ONNX or Piper-TTS. Choose a device, runtime folder and version, install with uv, then download a Kokoro model and voice pack or select Piper voices. Test a voice and choose the active speech service. Each engine runs in a separate Python environment. Changing folders leaves existing files in place.
+  - **Read Aloud** uses system voices by default. In **Reader → Settings → Text-to-Speech**, you can optionally install Kokoro-ONNX or Piper-TTS. Choose a device, runtime folder and version, install with uv, then download a Kokoro model and voice pack or select Piper voices. Under **Voice preview**, pick a language preset or type a sentence, then select **Test voice**. Switch tabs to compare voices with the same text. Set **Active speech service** to choose the one Reader uses. Each engine runs in a separate Python environment. Changing folders leaves existing files in place.
   - Speech setup is optional during onboarding and only affects the Reader. Runtime installation and voice downloads require internet access. Speech synthesis runs locally.
   <details open>
   <summary>Preview — Bilingual reading and sentence editing</summary>

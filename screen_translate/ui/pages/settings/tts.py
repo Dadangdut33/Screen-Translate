@@ -74,6 +74,7 @@ from screen_translate.ui.widgets import (
     load_qta_icon,
     make_switch_setting_card,
 )
+from screen_translate.ui.widgets.speech_preview import SpeechPreview
 from screen_translate.ui.widgets.update_dialog import DownloadProgressCard
 
 try:
@@ -126,10 +127,6 @@ class NeuralTTSSettings(QWidget):
         self.controls: list[QWidget] = []
         self._piper_catalog: list[PiperVoiceSpec] = list(CURATED_PIPER_VOICES)
         self._piper_checked: set[str] = set()
-        self._preview_pending = False
-        self._preview_player: Any = None
-        self._preview_audio: Any = None
-
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
@@ -353,15 +350,12 @@ class NeuralTTSSettings(QWidget):
         test_row = QWidget(synth_group)
         test_lay = QHBoxLayout(test_row)
         test_lay.setContentsMargins(0, 0, 0, 0)
-        self.test_btn = PushButton(load_qta_icon("mdi6.play-circle-outline"), "Test voice sample", test_row)
-        self.test_btn.clicked.connect(self._test_voice)
         self.reset_btn = PushButton("Reset defaults", test_row)
         self.reset_btn.clicked.connect(self._reset_defaults)
-        test_lay.addWidget(self.test_btn)
         test_lay.addWidget(self.reset_btn)
         test_lay.addStretch(1)
         s_form.addRow(test_row)
-        self.controls.extend([self.test_btn, self.reset_btn])
+        self.controls.append(self.reset_btn)
         layout.addWidget(synth_group)
 
         # Connect TTS controller signals
@@ -372,7 +366,6 @@ class NeuralTTSSettings(QWidget):
         self.tts.operation_finished.connect(self._on_operation_finished)
         self.tts.update_checked.connect(self._on_update_checked)
         self.tts.versions_loaded.connect(self._on_versions_loaded)
-        self.tts.sample_ready.connect(self._on_sample_ready)
         if engine == PIPER_ENGINE:
             self.tts.piper_catalog_loaded.connect(self._on_piper_catalog_loaded)
 
@@ -771,37 +764,6 @@ class NeuralTTSSettings(QWidget):
         if box.exec():
             self.tts.delete_piper_voice(voice_key)
 
-    def _test_voice(self) -> None:
-        cache_dir = resolve_reader_root(self.s) / "speech"
-        sample = "Hello! This is a local neural text-to-speech preview for the Screen Translate Reader."
-        self.test_btn.setEnabled(False)
-        self.status_lbl.setText(f"Synthesizing preview with {self.engine}…")
-        self._preview_pending = True
-        self.tts.synthesize_sample(self.engine, sample, cache_dir)
-
-    def _on_sample_ready(self, engine: str, wav_path: str, error: str) -> None:
-        if engine != self.engine or not self._preview_pending:
-            return
-        self._preview_pending = False
-        self.test_btn.setEnabled(not self.tts.busy)
-        if error:
-            self.status_lbl.setText(f"Preview failed: {error}")
-            InfoBar.error(f"{self.engine} preview", error, parent=self.window(), position=InfoBarPosition.TOP)
-            return
-        self.status_lbl.setText(f"Playing preview ({Path(wav_path).name})…")
-        try:
-            from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
-        except ImportError:
-            self.status_lbl.setText("Qt audio playback is unavailable.")
-            return
-        if self._preview_player is None:
-            self._preview_audio = QAudioOutput(self)
-            self._preview_player = QMediaPlayer(self)
-            self._preview_player.setAudioOutput(self._preview_audio)
-        self._preview_player.stop()
-        self._preview_player.setSource(QUrl.fromLocalFile(wav_path))
-        self._preview_player.play()
-
     def _reset_defaults(self) -> None:
         if not confirm_reset_defaults(self, f"{self.engine} synthesis settings"):
             return
@@ -967,8 +929,6 @@ class NeuralTTSSettings(QWidget):
                 self._piper_voice_changed()
             else:
                 self.piper_speaker_spin.setEnabled(False)
-
-        self.test_btn.setEnabled(st.fully_ready and not self.tts.busy and not self._preview_pending)
 
 
 class SystemSpeechSettings(QWidget):
@@ -1199,6 +1159,8 @@ class TTSSettingsPage(QWidget):
             self.engine_tabs.addItem(route, label, lambda _c=False, r=route: self.select_tab(r))
 
         root.addWidget(self.engine_tabs)
+        self.preview = SpeechPreview(self.s, self.tts, self)
+        root.addWidget(self.preview)
         root.addWidget(self.engine_stack)
         root.addStretch(1)
 
@@ -1228,6 +1190,7 @@ class TTSSettingsPage(QWidget):
             current_w.deleteLater()
             self.engine_stack.insertWidget(idx, real)
             self._tabs_built[route] = real
+        self.preview.select_method(route)
         self.engine_stack.setCurrentIndex(idx)
         self.engine_tabs.setCurrentItem(route)
 

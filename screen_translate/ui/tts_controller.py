@@ -6,7 +6,6 @@ import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 from PyQt6.QtCore import QObject, QRunnable, QThreadPool, pyqtSignal
@@ -109,7 +108,6 @@ class TTSController(QObject):
     update_checked = pyqtSignal(str, dict)  # engine, update_info
     versions_loaded = pyqtSignal(str, list, str)  # engine, versions, latest
     piper_catalog_loaded = pyqtSignal(list)  # list[PiperVoiceSpec]
-    sample_ready = pyqtSignal(str, str, str)  # engine, wav_path, error
 
     def __init__(self, settings: Any, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -363,28 +361,6 @@ class TTSController(QObject):
             self.progress.emit(PIPER_ENGINE, f"Deleted Piper voice {voice_key}.")
 
         return self._run_exclusive(PIPER_ENGINE, "delete_voice", _do)
-
-    def synthesize_sample(self, engine: str, text: str, cache_dir: Path, language_hint: str = "") -> None:
-        """Generate a short preview WAV off-thread and emit ``sample_ready``."""
-
-        preferences = speech_preferences(self.settings)
-
-        def _work() -> None:
-            try:
-                wav = self.service.synthesize_to_cache(
-                    engine=engine,
-                    text=text,
-                    cache_dir=cache_dir,
-                    settings=preferences,
-                    language_hint=language_hint,
-                )
-                if not self._shutting_down:
-                    self.sample_ready.emit(engine, str(wav), "")
-            except Exception as exc:
-                if not self._shutting_down:
-                    self.sample_ready.emit(engine, "", str(exc))
-
-        QThreadPool.globalInstance().start(_TTSJob(_work))
 
     def shutdown(self) -> None:
         self._shutting_down = True
