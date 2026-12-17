@@ -110,7 +110,6 @@ from screen_translate.core.reader import (
 )
 from screen_translate.core.reader.models import toc_title_keys
 from screen_translate.ui.pages.reader_dialogs import (
-    GlossaryDialog,
     ParagraphEditDialog,
     RefineTranslationDialog,
     edit_toc_titles,
@@ -125,7 +124,7 @@ from screen_translate.ui.widgets import (
     load_qta_icon,
 )
 from screen_translate.ui.widgets.dictionary_text_edit import DictionaryTextEdit
-from screen_translate.ui.widgets.reader_panels import WORD_COLORS, VocabularyPanel, dot_icon
+from screen_translate.ui.widgets.reader_panels import WORD_COLORS, GlossaryPanel, VocabularyPanel, dot_icon
 from screen_translate.ui.window_geometry import fit_window, restore_state, save_window
 from screen_translate.ui.windows.lens_overlay import (
     LensStyle,
@@ -1729,9 +1728,9 @@ class ReaderWindow(QWidget):
         self.vocab_btn.setToolTip("Vocabulary across books")
         tools_lay.addWidget(self.vocab_btn)
 
-        self.glossary_btn = ToolButton(load_qta_icon("mdi6.book-alphabet"), tools_grp)
+        self.glossary_btn = ToggleToolButton(tools_grp)
+        bind_toggle_qta_icon(self.glossary_btn, "mdi6.book-alphabet")
         self.glossary_btn.setToolTip("Per-book Glossary")
-        self.glossary_btn.clicked.connect(lambda _c=False: self._open_glossary())
         tools_lay.addWidget(self.glossary_btn)
 
         self.notes_btn = ToggleToolButton(load_qta_icon("mdi6.note-text-outline"), tools_grp)
@@ -2091,6 +2090,9 @@ class ReaderWindow(QWidget):
         self.vocab_btn.toggled.connect(lambda on: self._show_words() if on else None)
         self.vocab_panel.close_requested.connect(self.vocab_btn.click)
         self.vocab_panel.changed.connect(self._words_changed)
+        self.glossary_panel = GlossaryPanel(self.book_id, self.store, self)
+        self._register_side_tool(self.glossary_btn, self.glossary_panel)
+        self.glossary_panel.close_requested.connect(self.glossary_btn.click)
         body.addWidget(self.tools_stack)
         body.setStretchFactor(1, 1)
         self.tools_stack.hide()
@@ -3789,11 +3791,6 @@ class ReaderWindow(QWidget):
             self.pdf_canvas_scroll.invalidate_page(key[1])
             self._render_stream_from(self._current_unit)
             self.book_data_changed.emit(self.book_id)
-
-    def _open_glossary(self) -> None:
-        if self._book is None:
-            return
-        GlossaryDialog(self._book, self.store, self).exec()
 
     # ------------------------------------------------------------------
     # Search (Ctrl+F) — Background Worker

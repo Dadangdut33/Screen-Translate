@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import csv
+from pathlib import Path
 from typing import Any
 
 from PyQt6.QtCore import QModelIndex, QRect, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFontMetrics, QIcon, QPainter, QPaintEvent, QPixmap
-from PyQt6.QtWidgets import QHBoxLayout, QListWidgetItem, QStyleOptionViewItem, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QFileDialog, QHBoxLayout, QListWidgetItem, QStyleOptionViewItem, QVBoxLayout, QWidget
 from qfluentwidgets import (
     CaptionLabel,
+    CheckBox,
     ComboBox,
+    InfoBar,
     LineEdit,
     ListWidget,
+    PrimaryPushButton,
     PushButton,
     SimpleCardWidget,
     StrongBodyLabel,
@@ -22,7 +27,7 @@ from qfluentwidgets import (
 )
 from qfluentwidgets.components.widgets.list_view import ListItemDelegate
 
-from screen_translate.core.reader import ReaderStore
+from screen_translate.core.reader import GlossaryEntry, ReaderStore
 from screen_translate.ui.pages.reader_languages import language_name, reader_flag
 from screen_translate.ui.widgets.icons import load_qta_icon
 
@@ -258,3 +263,142 @@ class VocabularyPanel(ToolPanel):
             self.store.track_word(self.language.currentData(), item.text(), self.status.currentData() if index >= 0 else "")
             self.reload()
             self.changed.emit()
+
+
+class GlossaryPanel(ToolPanel):
+    def __init__(self, book_id: str, store: ReaderStore, parent: QWidget) -> None:
+        super().__init__("Glossary", parent)
+        self.book_id = book_id
+        self.store = store
+        self.entries: list[GlossaryEntry] = []
+        hint = CaptionLabel("Keep names and recurring terms consistent when translating this book.", self)
+        hint.setWordWrap(True)
+        self.body.addWidget(hint)
+        header = QHBoxLayout()
+        self.search = LineEdit(self)
+        self.search.setPlaceholderText("Find a term")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self.reload)
+        header.addWidget(self.search, 1)
+        for icon, label, callback in (
+            ("mdi6.import", "Import CSV or TSV", self._import_csv),
+            ("mdi6.export-variant", "Export CSV", self._export_csv),
+        ):
+            button = TransparentToolButton(load_qta_icon(icon), self)
+            button.setToolTip(label)
+            button.clicked.connect(lambda _checked=False, action=callback: self._transfer(action))
+            header.addWidget(button)
+        self.body.addLayout(header)
+        self.terms = EntryList(self)
+        self.body.addWidget(self.terms, 1)
+        self.empty = CaptionLabel("No terms yet. Add a term below.", self)
+        self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.body.addWidget(self.empty, 1)
+        self.terms.currentRowChanged.connect(self._select)
+        heading = QHBoxLayout()
+        self.heading = StrongBodyLabel("New term", self)
+        heading.addWidget(self.heading, 1)
+        new = TransparentToolButton(load_qta_icon("mdi6.plus"), self)
+        new.setToolTip("New term")
+        new.clicked.connect(self.reset)
+        heading.addWidget(new)
+        self.remove = TransparentToolButton(load_qta_icon("mdi6.trash-can-outline"), self)
+        self.remove.setToolTip("Delete selected term")
+        self.remove.clicked.connect(self._delete)
+        heading.addWidget(self.remove)
+        self.body.addLayout(heading)
+        self.source_edit = LineEdit(self)
+        self.source_edit.setPlaceholderText("Source term")
+        self.target_edit = LineEdit(self)
+        self.target_edit.setPlaceholderText("Preferred translation")
+        self.body.addWidget(self.source_edit)
+        self.body.addWidget(self.target_edit)
+        footer = QHBoxLayout()
+        self.case_chk = CheckBox("Case-sensitive", self)
+        footer.addWidget(self.case_chk)
+        self.save = PrimaryPushButton("Add term", self)
+        self.save.clicked.connect(self._save)
+        self.source_edit.textChanged.connect(self._validate)
+        self.target_edit.textChanged.connect(self._validate)
+        footer.addWidget(self.save)
+        self.body.addLayout(footer)
+        self.reload()
+
+    def _validate(self) -> None:
+        self.save.setEnabled(bool(self.source_edit.text().strip() and self.target_edit.text().strip()))
+
+    def reset(self) -> None:
+        self.terms.setCurrentRow(-1)
+        self._select(-1)
+        self.source_edit.setFocus()
+
+    def reload(self) -> None:
+        query = self.search.text().strip().casefold()
+        self.terms.clear()
+        self.entries = [
+            entry for entry in self.store.list_glossary(self.book_id)
+            if query in entry.source_term.casefold() or query in entry.target_term.casefold()
+        ]
+        for entry in self.entries:
+            self.terms.add_entry(entry.source_term, entry.target_term + ("  ·  Aa" if entry.case_sensitive else ""))
+        self.terms.setVisible(bool(self.entries))
+        self.empty.setVisible(not self.entries)
+        self.empty.setText("No matching terms" if query else "No terms yet. Add a term below.")
+        self._select(-1)
+
+    def _select(self, row: int) -> None:
+        entry = self.entries[row] if 0 <= row < len(self.entries) else None
+        self.heading.setText("Edit term" if entry else "New term")
+        self.source_edit.setText(entry.source_term if entry else "")
+        self.source_edit.setReadOnly(bool(entry))
+        self.target_edit.setText(entry.target_term if entry else "")
+        self.case_chk.setChecked(bool(entry and entry.case_sensitive))
+        self.remove.setEnabled(bool(entry))
+        self.save.setText("Save" if entry else "Add term")
+        self._validate()
+
+    def _save(self) -> None:
+        self.store.upsert_glossary_entry(GlossaryEntry.create(
+            self.book_id, self.source_edit.text(), self.target_edit.text(), case_sensitive=self.case_chk.isChecked(),
+        ))
+        self.reload()
+
+    def _delete(self) -> None:
+        row = self.terms.currentRow()
+        if row >= 0:
+            self.store.delete_glossary_entry(self.entries[row].id)
+            self.reload()
+
+    def _transfer(self, action: Any) -> None:
+        try:
+            action()
+        except (OSError, UnicodeError, csv.Error):
+            self.reload()
+            InfoBar.warning("Glossary", "Check the file permissions and CSV encoding.", parent=self.window())
+
+    def _import_csv(self) -> None:
+        filename, _ = QFileDialog.getOpenFileName(self, "Import Glossary CSV", "", "CSV/TSV (*.csv *.tsv *.txt)")
+        if not filename:
+            return
+        path = Path(filename)
+        delim = "\t" if path.suffix.lower() == ".tsv" else ","
+        with path.open(encoding="utf-8-sig", newline="") as handle:
+            for row in csv.reader(handle, delimiter=delim):
+                if len(row) >= 2 and row[0].strip() and row[1].strip():
+                    if row[0].strip().casefold() == "source" and row[1].strip().casefold() in {"target", "translation"}:
+                        continue
+                    self.store.upsert_glossary_entry(
+                        GlossaryEntry.create(self.book_id, row[0].strip(), row[1].strip(),
+                            case_sensitive=len(row) >= 3 and row[2].strip().lower() in {"1", "yes", "true"},)
+                    )
+        self.reload()
+
+    def _export_csv(self) -> None:
+        filename, _ = QFileDialog.getSaveFileName(self, "Export Glossary CSV", "glossary.csv", "CSV (*.csv)")
+        if not filename:
+            return
+        with Path(filename).open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["source", "target", "case_sensitive"])
+            for entry in self.store.list_glossary(self.book_id):
+                writer.writerow([entry.source_term, entry.target_term, "1" if entry.case_sensitive else "0"])

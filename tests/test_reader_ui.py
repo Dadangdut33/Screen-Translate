@@ -223,6 +223,21 @@ def test_reader_window_split_sync_on_demand_translate_edit_notes_and_dict(app, m
         win.notes_btn.click()
         assert not win.vocab_btn.isChecked() and win.notes_panel.isVisible()
         win.notes_btn.click()
+        page.open_glossary(book.id)
+        glossary = win.glossary_panel
+        assert glossary.isVisible() and win.glossary_btn.isChecked()
+        glossary.source_edit.setText("Sword")
+        glossary.target_edit.setText("Espada")
+        glossary.save.click()
+        assert glossary.terms.count() == 1
+        glossary.terms.setCurrentRow(0)
+        glossary.case_chk.setChecked(True)
+        glossary.save.click()
+        assert page.store.list_glossary(book.id)[0].case_sensitive
+        glossary.terms.setCurrentRow(0)
+        glossary.remove.click()
+        assert not page.store.list_glossary(book.id)
+        win.glossary_btn.click()
         win.original_pane.vocabulary_requested.emit("Swords", "")
         assert not win.original_pane._layers["words"]
 

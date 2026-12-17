@@ -1,8 +1,7 @@
-"""Dialogs for importing books, editing metadata, managing per-book glossaries, and paragraph fixes."""
+"""Dialogs for importing books, editing metadata, and paragraph fixes."""
 
 from __future__ import annotations
 
-import csv
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -11,15 +10,11 @@ from typing import Any
 
 from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import (
-    QAbstractItemView,
     QDialog,
-    QFileDialog,
     QFormLayout,
     QGridLayout,
     QHBoxLayout,
-    QHeaderView,
     QListWidgetItem,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -36,14 +31,12 @@ from qfluentwidgets import (
     SegmentedWidget,
     SimpleCardWidget,
     SubtitleLabel,
-    TableWidget,
     TextEdit,
 )
 
 from screen_translate.core.reader.models import (
     BOOK_STATUS_LABELS,
     BOOK_STATUSES,
-    GlossaryEntry,
     ReaderBlock,
     ReaderBook,
     ReaderCategory,
@@ -69,7 +62,7 @@ from screen_translate.ui.pages.reader_languages import (
 )
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
-from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
+from screen_translate.ui.widgets.icons import load_qta_icon
 
 
 class _DialogTaskSignals(QObject):
@@ -516,137 +509,6 @@ class BookMetadataDialog(QDialog):
                 ),
             }
         )
-
-
-class GlossaryDialog(QDialog):
-    """Per-book character & terminology lock manager."""
-
-    def __init__(self, book: ReaderBook, store: ReaderStore, parent: QWidget) -> None:
-        super().__init__(parent)
-        self.book = book
-        self.store = store
-        self._entries: list[GlossaryEntry] = []
-
-        self.setWindowTitle(f"Glossary — {book.title}")
-        if not (icon := load_icon()).isNull():
-            self.setWindowIcon(icon)
-        self.setMinimumSize(620, 440)
-        StyleSheet.AUXILIARY_WINDOW.apply(self)
-
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(18, 16, 18, 16)
-        outer.setSpacing(10)
-        outer.addWidget(SubtitleLabel(f"Per-Book Glossary ({book.title})", self))
-        hint = CaptionLabel(
-            "Lock character names and recurring terms so translations stay consistent across chapters.",
-            self,
-        )
-        hint.setWordWrap(True)
-        outer.addWidget(hint)
-
-        add_row = QHBoxLayout()
-        add_row.setSpacing(6)
-        self.source_edit = LineEdit(self)
-        self.source_edit.setPlaceholderText("Source term (e.g. 黒騎士)")
-        add_row.addWidget(self.source_edit, 1)
-        self.target_edit = LineEdit(self)
-        self.target_edit.setPlaceholderText("Preferred translation (e.g. Black Knight)")
-        add_row.addWidget(self.target_edit, 1)
-        self.case_chk = CheckBox("Case-sensitive", self)
-        add_row.addWidget(self.case_chk)
-        self.add_btn = PrimaryPushButton(load_primary_qta_icon("mdi6.plus"), "Add / Update", self)
-        self.add_btn.clicked.connect(self._add_term)
-        add_row.addWidget(self.add_btn)
-        outer.addLayout(add_row)
-
-        self.table = TableWidget(self)
-        self.table.setColumnCount(3)
-        self.table.setHorizontalHeaderLabels(["Source Term", "Preferred Translation", "Case Sensitive"])
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        if header := self.table.horizontalHeader():
-            header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-            header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-            header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        if vheader := self.table.verticalHeader():
-            vheader.hide()
-        outer.addWidget(self.table, 1)
-
-        footer = QHBoxLayout()
-        self.delete_btn = PushButton("Delete Selected", self)
-        self.delete_btn.clicked.connect(self._delete_selected)
-        footer.addWidget(self.delete_btn)
-        import_csv_btn = PushButton("Import CSV…", self)
-        import_csv_btn.clicked.connect(self._import_csv)
-        footer.addWidget(import_csv_btn)
-        export_csv_btn = PushButton("Export CSV…", self)
-        export_csv_btn.clicked.connect(self._export_csv)
-        footer.addWidget(export_csv_btn)
-        footer.addStretch(1)
-        close_btn = PrimaryPushButton("Done", self)
-        close_btn.clicked.connect(self.accept)
-        footer.addWidget(close_btn)
-        outer.addLayout(footer)
-
-        self._reload()
-
-    def _reload(self) -> None:
-        self._entries = self.store.list_glossary(self.book.id)
-        self.table.setRowCount(len(self._entries))
-        for row, entry in enumerate(self._entries):
-            self.table.setItem(row, 0, QTableWidgetItem(entry.source_term))
-            self.table.setItem(row, 1, QTableWidgetItem(entry.target_term))
-            self.table.setItem(row, 2, QTableWidgetItem("Yes" if entry.case_sensitive else "No"))
-
-    def _add_term(self) -> None:
-        src = self.source_edit.text().strip()
-        dst = self.target_edit.text().strip()
-        if not src or not dst:
-            return
-        self.store.upsert_glossary_entry(
-            GlossaryEntry.create(
-                self.book.id,
-                src,
-                dst,
-                case_sensitive=self.case_chk.isChecked(),
-            )
-        )
-        self.source_edit.clear()
-        self.target_edit.clear()
-        self._reload()
-
-    def _delete_selected(self) -> None:
-        row = self.table.currentRow()
-        if 0 <= row < len(self._entries):
-            self.store.delete_glossary_entry(self._entries[row].id)
-            self._reload()
-
-    def _import_csv(self) -> None:
-        filename, _ = QFileDialog.getOpenFileName(self, "Import Glossary CSV", "", "CSV/TSV (*.csv *.tsv *.txt)")
-        if not filename:
-            return
-        path = Path(filename)
-        delim = "\t" if path.suffix.lower() == ".tsv" else ","
-        with path.open(encoding="utf-8-sig", newline="") as handle:
-            for row in csv.reader(handle, delimiter=delim):
-                if len(row) >= 2 and row[0].strip() and row[1].strip():
-                    if row[0].strip().casefold() == "source" and row[1].strip().casefold() in {"target", "translation"}:
-                        continue
-                    self.store.upsert_glossary_entry(
-                        GlossaryEntry.create(self.book.id, row[0].strip(), row[1].strip())
-                    )
-        self._reload()
-
-    def _export_csv(self) -> None:
-        filename, _ = QFileDialog.getSaveFileName(self, "Export Glossary CSV", "glossary.csv", "CSV (*.csv)")
-        if not filename:
-            return
-        with Path(filename).open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.writer(handle)
-            writer.writerow(["source", "target", "case_sensitive"])
-            for entry in self._entries:
-                writer.writerow([entry.source_term, entry.target_term, "1" if entry.case_sensitive else "0"])
 
 
 class ParagraphEditDialog(QDialog):

@@ -99,7 +99,6 @@ from screen_translate.ui.pages.reader_batch_tab import ReaderBatchTab
 from screen_translate.ui.pages.reader_dialogs import (
     BookMetadataDialog,
     ExportBookDialog,
-    GlossaryDialog,
     ImportBooksDialog,
     edit_toc_titles,
 )
@@ -1928,8 +1927,8 @@ class ReaderPage(QWidget):
             task.run()
 
     def open_glossary(self, book_id: str) -> None:
-        if book := self.store.get_book(book_id):
-            GlossaryDialog(book, self.store, self.window()).exec()
+        if window := self.open_book(book_id):
+            window.glossary_btn.setChecked(True)
 
     def open_book(self, book_id: str, *, unit_index: int | None = None) -> ReaderWindow | None:
         book = self.store.get_book(book_id)
