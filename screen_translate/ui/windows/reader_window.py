@@ -113,6 +113,7 @@ from screen_translate.core.reader import (
     apply_spacing_mode,
     export_notes_document,
     retranslate_block_sentences,
+    sanitize_error,
     search_book,
     split_sentences,
     translate_unit_blocks,
@@ -696,11 +697,7 @@ class _VirtualPdfView(QAbstractScrollArea):
         self._in_flight.add(cache_key)
         gen = self._generation
         worker_fn = self._render_worker_fn
-        job_id = (
-            self._rlog.start_op("Reader.Render", f"unit={page_idx} w={width_px} lens={lens_flag} cache=miss")
-            if self._rlog is not None
-            else 0
-        )
+        started_at = time.monotonic()
 
         task = _ReaderTask(lambda: worker_fn(page_idx, width_px, lens_flag))
 
@@ -708,22 +705,19 @@ class _VirtualPdfView(QAbstractScrollArea):
             self._active_tasks.discard(task)
             self._in_flight.discard(cache_key)
             if self._disposed or gen != self._generation:
-                if self._rlog is not None and job_id:
-                    self._rlog.cancel_op("Reader.Render", job_id, f"unit={page_idx}")
                 return
             if err or not isinstance(res, tuple) or len(res) != 3:
-                if self._rlog is not None and job_id:
-                    self._rlog.fail_op(
+                if self._rlog is not None:
+                    self._rlog.error(
                         "Reader.Render",
-                        job_id,
-                        task.error_exc or err or "RenderError",
-                        f"unit={page_idx}",
+                        f"failed unit={page_idx} error={sanitize_error(task.error_exc or err or 'RenderError')}",
+                        exc=task.error_exc,
                     )
                 return
             qimg, pil_img, lens_blocks = res
             if not isinstance(qimg, QImage) or qimg.isNull():
-                if self._rlog is not None and job_id:
-                    self._rlog.fail_op("Reader.Render", job_id, "NullImageError", f"unit={page_idx}")
+                if self._rlog is not None:
+                    self._rlog.error("Reader.Render", f"failed unit={page_idx} error=NullImageError")
                 return
             if lens_flag and lens_blocks and pil_img is not None:
                 pm = render_lens_pixmap(
@@ -734,16 +728,17 @@ class _VirtualPdfView(QAbstractScrollArea):
             else:
                 pm = QPixmap.fromImage(qimg)
             if pm.isNull():
-                if self._rlog is not None and job_id:
-                    self._rlog.fail_op("Reader.Render", job_id, "NullPixmapError", f"unit={page_idx}")
+                if self._rlog is not None:
+                    self._rlog.error("Reader.Render", f"failed unit={page_idx} error=NullPixmapError")
                 return
             if pm.width() != width_px:
                 pm = pm.scaledToWidth(width_px, Qt.TransformationMode.SmoothTransformation)
             self._cache[cache_key] = pm
             while len(self._cache) > 12:
                 self._cache.popitem(last=False)
-            if self._rlog is not None and job_id:
-                self._rlog.complete_op("Reader.Render", job_id, f"unit={page_idx} cache=miss", slow_ms=1500)
+            elapsed_ms = int((time.monotonic() - started_at) * 1000)
+            if self._rlog is not None and elapsed_ms >= 1500:
+                self._rlog.warning("Reader.Render", f"slow pdf_page unit={page_idx} elapsed_ms={elapsed_ms}")
             self.viewport().update()
 
         task.signals.finished.connect(done)
@@ -787,14 +782,6 @@ class _VirtualPdfView(QAbstractScrollArea):
             cache_key = (idx, self._lens_mode, w)
             if pm := self._cache.get(cache_key):
                 self._cache.move_to_end(cache_key)
-                if self._rlog is not None:
-                    self._rlog.log_throttled(
-                        f"pdf_cache_hit_{idx}",
-                        2.0,
-                        "DEBUG",
-                        "Reader.Render",
-                        f"unit={idx} cache=hit w={w} lens={self._lens_mode}",
-                    )
                 painter.drawPixmap(draw_rect.topLeft(), pm)
             else:
                 painter.fillRect(draw_rect, card_bg)
@@ -2844,8 +2831,6 @@ class ReaderWindow(FluentWidget):
                 self._status_timer.start()
             else:
                 self._status_timer.stop()
-        if hasattr(self, "_rlog"):
-            self._rlog.debug("Reader.UI", f"status_bar={self._status_bar_visible}")
         if changed:
             self.status_bar_changed.emit(self._status_bar_visible)
 
@@ -2857,8 +2842,6 @@ class ReaderWindow(FluentWidget):
         self._row2_collapse_timer.stop()
         self._row2_expanded = not self._collapsible_row2
         self._sync_row2_visibility()
-        if hasattr(self, "_rlog"):
-            self._rlog.debug("Reader.UI", f"collapsible_row2={self._collapsible_row2}")
         if changed:
             self.collapsible_row2_changed.emit(self._collapsible_row2)
 
@@ -2997,14 +2980,6 @@ class ReaderWindow(FluentWidget):
         button.toggled.connect(lambda checked: self._toggle_side_tool(button, checked))
 
     def _toggle_side_tool(self, button: ToggleToolButton, checked: bool) -> None:
-        tool_names = {
-            getattr(self, "notes_btn", None): "notes",
-            getattr(self, "vocab_btn", None): "vocabulary",
-            getattr(self, "glossary_btn", None): "glossary",
-            getattr(self, "cards_btn", None): "anki",
-        }
-        tool_name = tool_names.get(button, "tool")
-        self._rlog.debug("Reader.UI", f"sidebar_tool action={'open' if checked else 'close'} tool={tool_name}")
         if not checked:
             if self.tools_stack.currentWidget() is self.side_tools[button]:
                 self.tools_stack.hide()
@@ -3134,8 +3109,6 @@ class ReaderWindow(FluentWidget):
             self._update_status_bar()
         if hasattr(self, "focus_top_bar") and self._focus_mode:
             self._reposition_focus_chrome()
-        if hasattr(self, "_rlog") and self.isVisible():
-            self._rlog.log_throttled("resize", 1.0, "DEBUG", "Reader.UI", f"resize w={self.width()} h={self.height()}")
 
     def closeEvent(self, event: QCloseEvent | None) -> None:
         if self._focus_mode and self._focus_snapshot is not None:
@@ -3589,7 +3562,6 @@ class ReaderWindow(FluentWidget):
             or self.original_stack.currentWidget() is self.pdf_canvas_scroll
         ):
             return
-        self._rlog.debug("Reader", f"navigate unit={self._current_unit} -> {clamped}")
         self._current_unit = clamped
         self._current_unit_ratio = 0.0
         self._current_vpage = self._epub_virtual_page_for(clamped, 0.0) if self._is_epub else clamped
@@ -3669,7 +3641,7 @@ class ReaderWindow(FluentWidget):
         self.speech_bar.stop()
         if self._doc is None or self._book is None:
             return
-        job_id = self._rlog.start_op("Reader.Render", f"stream unit={start_unit} mode={self._view_mode}")
+        started_at = time.monotonic()
         self.translated_pane.highlight_language = self._target_lang
         self._sync_unit_controls()
         self._source_blocks = self._extract_unit_blocks(start_unit)
@@ -3699,7 +3671,9 @@ class ReaderWindow(FluentWidget):
                 self.pdf_canvas_scroll.scroll_to_page(start_unit)
             self._sync_pdf_translated_pane(start_unit)
             self._update_lens_banner()
-            self._rlog.complete_op("Reader.Render", job_id, f"stream unit={start_unit} surface=virtual_pdf", slow_ms=1200)
+            elapsed_ms = int((time.monotonic() - started_at) * 1000)
+            if elapsed_ms >= 1200:
+                self._rlog.warning("Reader.Render", f"slow stream unit={start_unit} surface=virtual_pdf elapsed_ms={elapsed_ms}")
             return
 
         self._translated_unit = self.store.load_translation(self.book_id, start_unit, self._target_lang)
@@ -3771,13 +3745,12 @@ class ReaderWindow(FluentWidget):
         self._relayout_toolbar()
         self._update_status_bar()
         self._apply_search_highlights()
-        tr_cache = "hit" if (self._translated_unit is not None and self._translated_unit.translated_blocks) else "miss"
-        self._rlog.complete_op(
-            "Reader.Render",
-            job_id,
-            f"stream unit={start_unit} blocks={len(self._source_blocks)} tr_cache={tr_cache}",
-            slow_ms=1200,
-        )
+        elapsed_ms = int((time.monotonic() - started_at) * 1000)
+        if elapsed_ms >= 1200:
+            self._rlog.warning(
+                "Reader.Render",
+                f"slow stream unit={start_unit} blocks={len(self._source_blocks)} elapsed_ms={elapsed_ms}",
+            )
         QTimer.singleShot(0, self._ensure_scrollable_fill)
 
     def _sync_pdf_translated_pane(self, page_idx: int) -> None:
@@ -3847,7 +3820,7 @@ class ReaderWindow(FluentWidget):
 
         self._loading_next_unit = True
         self._syncing_scroll = True
-        job_id = self._rlog.start_op("Reader.Render", f"append unit={next_unit}")
+        started_at = time.monotonic()
         try:
             font_size = max(4, round(self._font_size * self._zoom))
             line_h = float(self.controller.settings.get("reader_line_height", 1.65))
@@ -3887,7 +3860,9 @@ class ReaderWindow(FluentWidget):
             self._syncing_scroll = False
             self._loading_next_unit = False
         self._apply_search_highlights()
-        self._rlog.complete_op("Reader.Render", job_id, f"append unit={next_unit}", slow_ms=1200)
+        elapsed_ms = int((time.monotonic() - started_at) * 1000)
+        if elapsed_ms >= 1200:
+            self._rlog.warning("Reader.Render", f"slow append unit={next_unit} elapsed_ms={elapsed_ms}")
 
     def _maybe_load_prev_unit(self) -> None:
         """Prepend the previous page/chapter smoothly when scrolling up to the top."""
@@ -3901,7 +3876,7 @@ class ReaderWindow(FluentWidget):
 
         self._loading_prev_unit = True
         self._syncing_scroll = True
-        job_id = self._rlog.start_op("Reader.Render", f"prepend unit={prev_unit}")
+        started_at = time.monotonic()
         try:
             font_size = max(4, round(self._font_size * self._zoom))
             line_h = float(self.controller.settings.get("reader_line_height", 1.65))
@@ -3944,7 +3919,9 @@ class ReaderWindow(FluentWidget):
             self._syncing_scroll = False
             self._loading_prev_unit = False
         self._apply_search_highlights()
-        self._rlog.complete_op("Reader.Render", job_id, f"prepend unit={prev_unit}", slow_ms=1200)
+        elapsed_ms = int((time.monotonic() - started_at) * 1000)
+        if elapsed_ms >= 1200:
+            self._rlog.warning("Reader.Render", f"slow prepend unit={prev_unit} elapsed_ms={elapsed_ms}")
 
     def _on_pane_scrolled(self, *, source_is_orig: bool) -> None:
         if self._syncing_scroll or self._pending_initial_ratio > 0.0:
@@ -3984,13 +3961,6 @@ class ReaderWindow(FluentWidget):
                 )
             self._sync_unit_controls()
             self._progress_save_timer.start()
-            self._rlog.log_throttled(
-                "scroll",
-                1.0,
-                "DEBUG",
-                "Reader",
-                f"scroll unit={self._current_unit} ratio={self._current_unit_ratio:.2f} pane={'orig' if source_is_orig else 'tr'}",
-            )
 
         if self._view_mode != "side_by_side" or not self.sync_scroll_btn.isChecked():
             return
@@ -4005,13 +3975,6 @@ class ReaderWindow(FluentWidget):
                     dst_sb.setValue(round((src_sb.value() / src_sb.maximum()) * dst_sb.maximum()))
         finally:
             self._syncing_scroll = False
-        self._rlog.log_throttled(
-            "scroll_sync",
-            1.5,
-            "DEBUG",
-            "Reader",
-            f"scroll_sync unit={top_u} block={blk_idx}",
-        )
 
     def _on_virtual_pdf_page_changed(self, page_idx: int) -> None:
         if (
@@ -4022,7 +3985,6 @@ class ReaderWindow(FluentWidget):
         self._current_unit = page_idx
         self._current_vpage = page_idx
         self._units_visited.add(page_idx)
-        self._rlog.log_throttled("pdf_scroll", 0.5, "DEBUG", "Reader", f"pdf_page unit={page_idx}")
         self._source_blocks = self._extract_unit_blocks(page_idx)
         self._sync_unit_controls()
         self._sync_pdf_translated_pane(page_idx)
@@ -4256,13 +4218,11 @@ class ReaderWindow(FluentWidget):
 
     def _toggle_pdf_canvas(self, checked: bool) -> None:
         self._pdf_show_page_image = checked
-        self._rlog.debug("Reader.UI", f"pdf_page_view={checked}")
         self._render_stream_from(self._current_unit)
 
     def _adjust_font_size(self, delta: int) -> None:
         self._font_size = max(10, min(28, self._font_size + delta))
         self.controller.settings.set("reader_font_size", self._font_size)
-        self._rlog.debug("Reader.UI", f"font_size={self._font_size}")
         if self.original_stack.currentWidget() is self.original_pane or self.translated_card.isVisible():
             self._render_stream_from(self._current_unit)
 
@@ -4275,7 +4235,6 @@ class ReaderWindow(FluentWidget):
         if abs(clamped - self._zoom) < 0.01:
             return
         self._zoom = clamped
-        self._rlog.log_throttled("zoom", 0.5, "DEBUG", "Reader.UI", f"zoom={round(self._zoom * 100)}%")
         self.zoom_reset_btn.setText(f"{round(self._zoom * 100)}%")
         if self.original_stack.currentWidget() is self.pdf_canvas_scroll:
             self.pdf_canvas_scroll.set_zoom(self._zoom)
@@ -4288,7 +4247,6 @@ class ReaderWindow(FluentWidget):
     def _on_paper_changed(self) -> None:
         self._paper_theme = str(self.paper_combo.currentData() or "auto")
         self.controller.settings.set("reader_paper_theme", self._paper_theme)
-        self._rlog.debug("Reader.UI", f"paper_theme={self._paper_theme}")
         self._apply_reader_styles()
 
     def _apply_reader_styles(self) -> None:
@@ -4296,8 +4254,6 @@ class ReaderWindow(FluentWidget):
             self.setBackgroundColor(self._normalBackgroundColor())
         mode = self._paper_theme
         dark = isDarkTheme() if mode == "auto" else (mode == "dark")
-        if hasattr(self, "_rlog"):
-            self._rlog.log_throttled("style", 0.5, "DEBUG", "Reader.UI", f"apply_styles paper={mode} dark={dark}")
         if mode == "sepia":
             bg, fg = "#f6eed9", "#3b2f1e"
         elif dark:
@@ -4508,7 +4464,6 @@ class ReaderWindow(FluentWidget):
         if self._book is not None and self._book.title.strip():
             book_tag = re.sub(r"[^\w-]+", "_", self._book.title.strip()).strip("_")[:40]
         if hasattr(self.controller, "lookup_dictionary_word"):
-            self._rlog.debug("Reader.UI", f"word_lookup is_orig={is_orig} unit={unit_idx}")
             self.controller.lookup_dictionary_word(
                 word,
                 language=lang or "auto",
@@ -5140,10 +5095,6 @@ class ReaderWindow(FluentWidget):
         self, color: str, unit_idx: int, block_idx: int, start_off: int, end_off: int, selected: str
     ) -> None:
         pane = self.translated_pane if self.sender() is self.translated_pane else self.original_pane
-        self._rlog.debug(
-            "Reader.UI",
-            f"highlight add unit={unit_idx} block={block_idx} color={color} pane={'tr' if pane is self.translated_pane else 'orig'}",
-        )
         hl = ReaderHighlight.create(
             self.book_id,
             unit_idx,
@@ -5170,7 +5121,6 @@ class ReaderWindow(FluentWidget):
 
     def _toggle_bookmark(self) -> None:
         existing = [bm for bm in self.store.list_bookmarks(self.book_id) if bm.unit_index == self._current_unit]
-        self._rlog.debug("Reader.UI", f"bookmark {'remove' if existing else 'add'} unit={self._current_unit}")
         if existing:
             for bm in existing:
                 self.store.delete_bookmark(bm.id)
@@ -5226,7 +5176,6 @@ class ReaderWindow(FluentWidget):
 
     def _track_word(self, pane: _ReaderTextPane, term: str, state: str) -> None:
         lang = self._pane_language(pane)
-        self._rlog.debug("Reader.UI", f"vocab state={state or 'remove'} lang={lang}")
         self.store.track_word(lang, term, state)
         self._show_words(lang)
         self._words_changed()
@@ -5393,7 +5342,6 @@ class ReaderWindow(FluentWidget):
             "scroll_ratio": float(scroll_ratio),
         }
         self._focus_mode = True
-        self._rlog.debug("Reader.UI", f"focus_mode=enter unit={self._current_unit}")
 
         self.titleBar.hide()
         self.toolbar_host.hide()
@@ -5430,7 +5378,6 @@ class ReaderWindow(FluentWidget):
         snap = self._focus_snapshot or {}
         self._focus_mode = False
         self._focus_snapshot = None
-        self._rlog.debug("Reader.UI", f"focus_mode=exit unit={cur_unit}")
 
         self.focus_top_bar.hide()
         self.focus_progress_pill.hide()
@@ -5812,7 +5759,6 @@ class ReaderWindow(FluentWidget):
         saved = self.store.save_note(
             replace(note, title=new_title, content_md=new_md, updated_at=utc_now_iso())
         )
-        self._rlog.debug("Reader.UI", f"note saved unit={note.unit_index}")
         self._notes = [saved if n.id == saved.id else n for n in self._notes]
         idx = self.note_combo.findData(saved.id)
         if idx >= 0:
@@ -5845,7 +5791,6 @@ class ReaderWindow(FluentWidget):
             )
         )
         self._load_notes(select_id=note.id)
-        self._rlog.debug("Reader.UI", f"note created unit={self._current_unit}")
         self._refresh_marks_sidebar()
         self.book_data_changed.emit(self.book_id)
 
@@ -5857,7 +5802,6 @@ class ReaderWindow(FluentWidget):
             if hl.note_id == deleted_id:
                 self.store.update_highlight(hl.id, clear_note=True)
         self.store.delete_note(deleted_id)
-        self._rlog.debug("Reader.UI", "note deleted")
         self._active_note_id = ""
         self._load_notes()
         self._refresh_marks_sidebar()
@@ -5877,7 +5821,6 @@ class ReaderWindow(FluentWidget):
             )
         )
         self._load_notes(select_id=note.id)
-        self._rlog.debug("Reader.UI", f"note created_with_quote unit={resolved_unit}")
         self.notes_btn.setChecked(True)
         self.note_editor.setFocus()
         self._refresh_marks_sidebar()
@@ -5942,8 +5885,6 @@ class ReaderWindow(FluentWidget):
                     if (isinstance(event, QMouseEvent) and not event.buttons() and peer.isVisible()
                             and self.controller.settings.get("reader_sentence_hover", True)):
                         pane.match_sentence(pane.cursorForPosition(event.pos()).position(), peer)
-                        if hasattr(self, "_rlog"):
-                            self._rlog.log_throttled("hover_match", 2.0, "DEBUG", "Reader.UI", "sentence_hover_match")
                     elif peer._layers.get("match"):
                         peer.set_layer("match", [])
                     break
