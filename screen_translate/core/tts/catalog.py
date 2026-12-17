@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Any
 
 import requests
-from platformdirs import user_data_dir
+
+from screen_translate.config.settings import resolve_settings_directory
 
 KOKORO_ENGINE = "Kokoro-ONNX"
 PIPER_ENGINE = "Piper-TTS"
@@ -282,7 +283,7 @@ def tts_engine_key(engine: str) -> str:
 
 
 def default_tts_directory() -> Path:
-    return Path(user_data_dir("ScreenTranslate", appauthor=False)) / "tts"
+    return resolve_settings_directory() / "tts"
 
 
 def _version_sort_key(ver: str) -> tuple[int, ...]:

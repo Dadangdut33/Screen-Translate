@@ -1135,10 +1135,10 @@ def build_ocr_page(dialog: Any) -> QWidget:
 
     uv_mode_combo = ComboBox()
     uv_mode_combo.setObjectName("ocr_uv_mode")
-    uv_mode_combo.addItem("Auto (App-managed or System)", userData="auto")
-    uv_mode_combo.addItem("App-managed only (isolated)", userData="app_only")
+    uv_mode_combo.addItem("App-managed only (default)", userData="app_only")
+    uv_mode_combo.addItem("Prefer app-managed, then system PATH", userData="auto")
     uv_mode_combo.addItem("System PATH only", userData="system")
-    saved_uv_mode = str(dialog.s.get("uv_mode", "auto"))
+    saved_uv_mode = str(dialog.s.get("uv_mode", "app_only"))
     uv_mode_combo.setCurrentIndex(max(0, uv_mode_combo.findData(saved_uv_mode)))
 
     uv_dir_edit = LineEdit()
@@ -1195,8 +1195,10 @@ def build_ocr_page(dialog: Any) -> QWidget:
         app_uv = find_app_uv()
         sys_uv = find_system_uv()
         active_uv = find_uv()
-        mode = str(dialog.s.get("uv_mode", "auto"))
-        if app_uv:
+        mode = str(dialog.s.get("uv_mode", "app_only"))
+        if mode == "system":
+            detail = f"Using system uv: {sys_uv}" if sys_uv else "System uv not found on PATH."
+        elif app_uv:
             detail = f"App-managed uv installed at: {app_uv}"
         elif active_uv and mode != "app_only":
             detail = f"Using system uv: {sys_uv} (no app-only copy installed)"
@@ -1264,7 +1266,7 @@ def build_ocr_page(dialog: Any) -> QWidget:
             uv_progress_label.setText("Another OCR operation is currently running. Wait or cancel it first.")
 
     def _on_uv_mode_changed(_idx: int) -> None:
-        dialog.s.set("uv_mode", str(uv_mode_combo.currentData() or "auto"))
+        dialog.s.set("uv_mode", str(uv_mode_combo.currentData() or "app_only"))
         dialog.controller.ocr.sync_uv_settings()
         dialog.controller.ocr.changed.emit()
 
@@ -1312,7 +1314,7 @@ def build_ocr_page(dialog: Any) -> QWidget:
             WidgetSettingCard(
                 load_qta_icon("mdi6.cog-transfer-outline"),
                 "uv source mode",
-                "Choose whether PaddleOCR, EasyOCR, and Unlimited OCR use an isolated app-only uv or system PATH.",
+                "Choose the uv manager for OCR, Argos Translate and Reader speech.",
                 uv_mode_combo,
                 grp_uv,
             ),

@@ -11,7 +11,7 @@ from typing import Any
 from PyQt6.QtCore import QObject, QRunnable, QThreadPool, pyqtSignal
 
 from screen_translate.config.settings import DEFAULTS
-from screen_translate.core.ocr.uv_runtime import find_uv
+from screen_translate.core.ocr.uv_runtime import configure_uv_runtime, find_uv
 from screen_translate.core.tts import (
     KOKORO_ENGINE,
     NEURAL_TTS_ENGINES,
@@ -112,6 +112,7 @@ class TTSController(QObject):
     def __init__(self, settings: Any, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.settings = settings
+        configure_uv_runtime(mode=settings.get("uv_mode", "app_only"), custom_directory=settings.get("uv_directory", ""))
         self.service = NeuralTTSService()
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(1)
@@ -268,6 +269,8 @@ class TTSController(QObject):
     ) -> bool:
         rdir_cfg, _mdir_cfg, saved_ver, dev = self._engine_settings(engine)
         target_ver = version if version is not None else saved_ver
+        uv_mode = str(self.settings.get("uv_mode", "app_only"))
+        uv_dir = str(self.settings.get("uv_directory", ""))
 
         def _do(token: threading.Event) -> None:
             self.service.stop_engine(engine)
@@ -277,6 +280,8 @@ class TTSController(QObject):
                 version=target_ver,
                 device=dev,
                 allow_uv_install=allow_uv_install,
+                uv_mode=uv_mode,
+                uv_dir=uv_dir,
                 cancel=token,
                 progress=lambda line: self.progress.emit(engine, line),
             )

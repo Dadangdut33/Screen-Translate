@@ -168,7 +168,7 @@ DEFAULTS: dict[str, Any] = {
     "start_in_background": False,
     "ocr_onboarding_completed": False,
     "last_seen_changelog_version": "",
-    "uv_mode": "auto",
+    "uv_mode": "app_only",
     "uv_directory": "",
     "saved_images_directory": "",
     "use_fusion_base_style": False,

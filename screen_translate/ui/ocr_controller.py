@@ -262,7 +262,7 @@ class OCRController(QObject):
     def sync_uv_settings(self) -> None:
         """Apply persisted uv_mode and uv_directory settings to uv_runtime."""
         configure_uv_runtime(
-            mode=str(self.settings.get("uv_mode", "auto")),
+            mode=str(self.settings.get("uv_mode", "app_only")),
             custom_directory=str(self.settings.get("uv_directory", "")),
         )
 

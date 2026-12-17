@@ -27,9 +27,12 @@ from screen_translate.core.ocr.process import (
     venv_worker_command,
 )
 from screen_translate.core.ocr.uv_runtime import (
+    configured_uv_directory,
+    find_app_uv,
     find_uv,
     install_uv,
     resolve_compatible_python_version,
+    uv_directory,
 )
 
 from .catalog import (
@@ -68,11 +71,11 @@ def _device_bucket(device: str | None) -> str:
 
 
 def default_tts_runtime_base() -> Path:
-    return default_tts_directory() / "runtimes"
+    return (configured_uv_directory() or default_tts_directory()) / "runtimes"
 
 
 def default_tts_model_base() -> Path:
-    return default_tts_directory() / "models"
+    return (configured_uv_directory() or default_tts_directory()) / "models"
 
 
 def tts_runtime_directory(
@@ -177,6 +180,8 @@ def install_tts_runtime(
     version: str = "latest",
     device: str = "cpu",
     allow_uv_install: bool = False,
+    uv_mode: str | None = None,
+    uv_dir: str | None = None,
     cancel: threading.Event | None = None,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
@@ -186,23 +191,29 @@ def install_tts_runtime(
     cancel_ev = cancel if cancel is not None else threading.Event()
 
     progress = progress or (lambda _: None)
-    uv_path = find_uv()
+    uv_path = find_uv(mode=uv_mode, custom_directory=uv_dir)
     if uv_path is None:
+        if uv_mode == "system":
+            raise TTSError("System uv was not found on PATH. Check Settings → OCR → uv manager.")
         if not allow_uv_install:
             raise TTSError("uv is not installed. Approve uv installation or install uv first.")
         _emit_progress(progress, "Installing app-managed uv runtime manager…")
         try:
-            uv_path = install_uv(cancel=cancel_ev, progress=progress)
+            uv_path = install_uv(cancel=cancel_ev, progress=progress, custom_directory=uv_dir, force_app_only=True)
         except OCRError as exc:
             raise TTSError(str(exc)) from exc
 
     resolved_ver = _resolve_requested_version(engine, version)
     primary_pkg = TTS_PRIMARY_PYPI_PACKAGE[engine]
     extra_pkgs = list(TTS_RUNTIME_PACKAGES[engine][1:])
-    install_specs = [f"{primary_pkg}=={resolved_ver}", *extra_pkgs]
+    # Newer Japanese Piper voices require the OpenJTalk phonemizer.
+    package = f"{primary_pkg}[ja]" if engine == PIPER_ENGINE else primary_pkg
+    install_specs = [f"{package}=={resolved_ver}", *extra_pkgs]
     if is_tts_gpu_device(device):
         install_specs.append("onnxruntime-gpu[cuda,cudnn]")
 
+    if uv_dir and not custom_directory.strip():
+        custom_directory = str(uv_directory(uv_dir) / "runtimes")
     rdir = tts_runtime_directory(engine, custom_directory, device=device)
     if rdir.exists() and any(rdir.iterdir()) and _read_runtime_marker(rdir).get("engine") != tts_engine_key(engine):
         raise TTSError(f"Choose an empty runtime folder. This directory is already in use: {rdir}")
@@ -221,6 +232,10 @@ def install_tts_runtime(
         raise TTSError("Installation cancelled.")
     (rdir / _RUNTIME_MARKER).write_text(json.dumps({"engine": tts_engine_key(engine)}), encoding="utf-8")
     env = clean_worker_env()
+    progress(f"Using uv: {uv_path}")
+    if uv_path == find_app_uv(uv_dir):
+        root = uv_directory(uv_dir)
+        env.update(UV_CACHE_DIR=str(root / "cache"), UV_PYTHON_INSTALL_DIR=str(root / "python"), UV_MANAGED_PYTHON="1")
     try:
         if not py_path.is_file():
             _emit_progress(progress, f"Creating isolated uv virtual environment in {rdir}…")

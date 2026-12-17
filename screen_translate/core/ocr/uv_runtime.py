@@ -20,7 +20,7 @@ from .base import OCRError
 from .catalog import default_ocr_directory
 from .process import run_command
 
-_UV_MODE: str = "auto"  # "auto" | "app_only" | "system"
+_UV_MODE: str = "app_only"  # "auto" | "app_only" | "system"
 _UV_CUSTOM_DIR: str = ""
 logger = logging.getLogger(__name__)
 
@@ -30,7 +30,7 @@ def configure_uv_runtime(*, mode: str | None = None, custom_directory: str | Non
     global _UV_MODE, _UV_CUSTOM_DIR
     if mode is not None:
         cleaned_mode = str(mode).strip().lower()
-        _UV_MODE = cleaned_mode if cleaned_mode in {"auto", "app_only", "system"} else "auto"
+        _UV_MODE = cleaned_mode if cleaned_mode in {"auto", "app_only", "system"} else "app_only"
     if custom_directory is not None:
         _UV_CUSTOM_DIR = str(custom_directory).strip()
 
@@ -40,6 +40,11 @@ def uv_directory(custom_directory: str | None = None) -> Path:
     if raw:
         return Path(raw).expanduser()
     return default_ocr_directory() / "tools" / "uv"
+
+
+def configured_uv_directory() -> Path | None:
+    """Custom root shared by app-managed runtimes and models, if configured."""
+    return Path(_UV_CUSTOM_DIR).expanduser() if _UV_CUSTOM_DIR else None
 
 
 def default_runtime_base_directory() -> Path:

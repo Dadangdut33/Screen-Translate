@@ -325,7 +325,7 @@ def install_argos_runtime(
     custom_directory: str = "",
     *,
     version: str = "latest",
-    uv_mode: str = "auto",
+    uv_mode: str = "app_only",
     uv_directory: str = "",
 ) -> None:
     """Install Argos and CPU-only PyTorch in a private uv environment."""

@@ -720,7 +720,7 @@ def _start_argos_runtime_operation(
     worker = _ArgosRuntimeWorker(
         action,
         _argos_runtime_custom_dir(dialog),
-        str(dialog.s.get("uv_mode", "auto")),
+        str(dialog.s.get("uv_mode", "app_only")),
         str(dialog.s.get("uv_directory", "")),
         version=_selected_argos_version(dialog),
         package_dir=_argos_package_dir(dialog),
@@ -767,7 +767,7 @@ def cancel_argos_runtime_operation(dialog: SettingsPage) -> None:
 
 def install_argos_runtime_from_settings(dialog: SettingsPage) -> None:
     """Install or repair the app-managed Argos runtime."""
-    uv_mode = str(dialog.s.get("uv_mode", "auto"))
+    uv_mode = str(dialog.s.get("uv_mode", "app_only"))
     uv_dir = str(dialog.s.get("uv_directory", ""))
     if find_uv(mode=uv_mode, custom_directory=uv_dir) is None:
         if uv_mode.strip().lower() == "system":

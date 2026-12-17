@@ -239,7 +239,11 @@ class _TTSWorkerSession:
                             synth_kwargs["speaker_id"] = int(speaker_id)
                         voice_obj.synthesize(text, wav_file, **synth_kwargs)
                 os.replace(tmp, out)
-                return {"ok": True, "path": str(out)}
+                session = getattr(voice_obj, "session", None)
+                return {
+                    "ok": True, "path": str(out),
+                    "provider": session.get_providers()[0] if session is not None else "",
+                }
 
             return {"ok": False, "error": f"Unknown TTS engine: {engine}"}
 
