@@ -6,7 +6,7 @@ import sys
 from unittest.mock import Mock
 
 import pytest
-from PyQt6.QtCore import QCoreApplication, QPoint, QSize
+from PyQt6.QtCore import QCoreApplication, QPoint, QRect, QSize
 from PyQt6.QtGui import QResizeEvent
 from qfluentwidgets import FluentWindow, Theme, setTheme
 
@@ -95,6 +95,9 @@ def test_sidebar_places_pages_above_capture_actions(app, monkeypatch):
 @pytest.mark.parametrize("saved_size", ["", "1100,700"])
 def test_resize_during_construction_preserves_settings(app, monkeypatch, saved_size):
     setTheme(Theme.DARK, save=False)
+    screen = Mock()
+    screen.availableGeometry.return_value = QRect(0, 0, 1920, 1080)
+    monkeypatch.setattr(MainWindow, "screen", lambda self: screen)
     values = {"main_window_size": saved_size, "ocr_onboarding_completed": True}
     settings = Mock()
     settings.get.side_effect = lambda key, default=None: values.get(key, default)
@@ -351,4 +354,58 @@ def test_tray_menu_layout_and_ocr_readiness(app, monkeypatch):
         window._tray.hide()
         window.close()
         window.deleteLater()
+        app.processEvents()
+
+
+@pytest.mark.parametrize("state", ["maximized", "fullscreen"])
+def test_window_state_keeps_normal_geometry_and_fits_smaller_screen(app, monkeypatch, state):
+    for method in ("_build_tray", "_connect_signals", "_restore_state"):
+        monkeypatch.setattr(MainWindow, method, lambda self: None)
+    if sys.platform == "win32" and app.platformName() == "offscreen":
+        # Qt has no native HWND for the frameless library's blur-effect check.
+        monkeypatch.setattr("qframelesswindow.windows.win_utils.isMaximized", lambda _handle: False)
+    values = {"ocr_onboarding_completed": True, "main_window_size": "3840x2160"}
+    settings = Mock()
+    settings.get.side_effect = values.get
+    settings.set.side_effect = values.__setitem__
+    controller = Mock(settings=settings)
+    window = MainWindow(controller)
+    try:
+        window.show_and_raise()
+        app.processEvents()
+        assert window.screen().availableGeometry().contains(window.frameGeometry())
+        window.resize(710, 480)
+        app.processEvents()
+        normal = values["main_window_size"]
+        assert normal == "710x480"
+        if state == "maximized":
+            window.showMaximized()
+        else:
+            window.showFullScreen()
+        app.processEvents()
+        assert values["main_window_state"] == state
+        assert values["main_window_size"] == normal
+        window.hide()
+        window.show_and_raise()
+        app.processEvents()
+        assert window.isMaximized() if state == "maximized" else window.isFullScreen()
+    finally:
+        window._is_quitting = True
+        window.close()
+        window.deleteLater()
+        app.processEvents()
+
+    restored = MainWindow(controller)
+    try:
+        restored.show_and_raise()
+        app.processEvents()
+        assert restored.isMaximized() if state == "maximized" else restored.isFullScreen()
+        restored.showNormal()
+        app.processEvents()
+        assert values["main_window_state"] == "normal"
+        assert restored.size() == QSize(710, 480)
+    finally:
+        restored._is_quitting = True
+        restored.close()
+        restored.deleteLater()
         app.processEvents()

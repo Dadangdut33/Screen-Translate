@@ -18,6 +18,7 @@ from PyQt6.QtCore import (
     QPointF,
     QRect,
     QRunnable,
+    QSize,
     Qt,
     QThreadPool,
     QTimer,
@@ -120,6 +121,7 @@ from screen_translate.ui.widgets import (
     load_qta_icon,
 )
 from screen_translate.ui.widgets.dictionary_text_edit import DictionaryTextEdit
+from screen_translate.ui.window_geometry import fit_window, restore_state, save_window
 from screen_translate.ui.windows.lens_overlay import (
     LensStyle,
     TranslatedBlock,
@@ -1348,7 +1350,13 @@ class ReaderWindow(QWidget):
         self.setWindowTitle(f"{self._book.display_title} — Screen Translate Reader")
         if not (icon := load_icon()).isNull():
             self.setWindowIcon(icon)
-        self.resize(1160, 780)
+        saved_size = str(controller.settings.get("reader_window_size", ""))
+        try:
+            width, height = map(int, saved_size.split("x"))
+        except ValueError:
+            width, height = 1160, 780
+        fit_window(self, QSize(width, height))
+        restore_state(self, str(controller.settings.get("reader_window_state", "normal")))
         self.setMinimumSize(540, 440)
         StyleSheet.AUXILIARY_WINDOW.apply(self)
 
@@ -1906,6 +1914,7 @@ class ReaderWindow(QWidget):
             self.toolbar_host.updateGeometry()
 
     def closeEvent(self, event: QCloseEvent | None) -> None:
+        save_window(self, self.controller.settings, "reader_window")
         self._orig_autoscroll.stop()
         self._pdf_autoscroll.stop()
         self._tr_autoscroll.stop()

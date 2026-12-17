@@ -129,6 +129,7 @@ def build_general_page(dialog: Any) -> QWidget:
         if window is not None:
             window.showNormal()
         dialog.s.set("main_window_size", "")
+        dialog.s.set("main_window_state", "normal")
         if window is not None:
             window._apply_initial_size()
 
@@ -160,7 +161,7 @@ def build_general_page(dialog: Any) -> QWidget:
         make_switch_setting_card(
             icon=load_qta_icon("mdi6.content-save-cog-outline"),
             title="Save main window size",
-            content="Remember the last main window size and restore it on next launch.",
+            content="Restore the main window size and its maximized or full-screen state on launch.",
             checked=bool(dialog.s.get("save_main_window_size", True)),
             on_changed=lambda value: dialog.s.set("save_main_window_size", value),
             parent=grp_app,

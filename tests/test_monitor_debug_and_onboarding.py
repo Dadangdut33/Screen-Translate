@@ -877,6 +877,12 @@ def test_main_window_saved_size_round_trips_through_qsettings_ini(
     for method in ("_build_tray", "_connect_signals", "_restore_state"):
         monkeypatch.setattr(MainWindow, method, lambda self: None)
 
+    from types import SimpleNamespace
+
+    from PyQt6.QtCore import QRect
+
+    screen = SimpleNamespace(availableGeometry=lambda: QRect(0, 0, 1920, 1080))
+    monkeypatch.setattr(MainWindow, "screen", lambda self: screen)
     controller.settings.set("save_main_window_size", True)
     controller.settings.set("ocr_onboarding_completed", True)
 

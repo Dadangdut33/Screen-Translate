@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import pycountry
 from PyQt6.QtCore import (
+    QEvent,
     QObject,
     QPoint,
     QRectF,
@@ -69,6 +70,7 @@ from screen_translate.ui.widgets.icons import (
     load_primary_qta_icon,
     load_qta_icon,
 )
+from screen_translate.ui.window_geometry import fit_window, restore_state, save_window
 
 if TYPE_CHECKING:
     from screen_translate.core.translation.base import TranslationBackend
@@ -460,27 +462,20 @@ class MainWindow(FluentWindow):
         was_applying_saved_size = self._applying_saved_size
         self._applying_saved_size = True
         try:
-            self.resize(width, height)
+            fit_window(self, QSize(width, height))
         finally:
             self._applying_saved_size = was_applying_saved_size
 
     def _persist_window_size(self) -> None:
         """Persist the current main window size when enabled."""
-        if (
-            self._applying_saved_size
-            or not self.isVisible()
-            or self.isMaximized()
-            or self.isMinimized()
-            or self.isFullScreen()
-        ):
+        if self._applying_saved_size or not self.controller.settings.get("save_main_window_size", True):
             return
-        if not bool(self.controller.settings.get("save_main_window_size", True)):
-            return
-        size = self.size()
-        # Use 'x' separator instead of ',' so QSettings INI format never parses it as a list.
-        self.controller.settings.set(
-            "main_window_size", f"{size.width()}x{size.height()}"
-        )
+        save_window(self, self.controller.settings, "main_window")
+
+    def changeEvent(self, event: QEvent | None) -> None:
+        super().changeEvent(event)
+        if event is not None and event.type() == QEvent.Type.WindowStateChange:
+            self._persist_window_size()
 
     # ------------------------------------------------------------------
     # UI construction
@@ -2192,7 +2187,9 @@ class MainWindow(FluentWindow):
 
     def show_and_raise(self) -> None:
         """Show the window and bring it to the foreground."""
-        self.showNormal()
+        if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
         self.raise_()
         self.activateWindow()
 
@@ -2299,6 +2296,9 @@ class MainWindow(FluentWindow):
 
     def _finish_initial_size(self) -> None:
         """Restore geometry after FluentWindow/native Windows show-time sizing."""
-        self._apply_initial_size()
+        if not self.isMaximized() and not self.isFullScreen():
+            self._apply_initial_size()
+            if self.controller.settings.get("save_main_window_size", True):
+                restore_state(self, str(self.controller.settings.get("main_window_state", "normal")))
         self._applying_saved_size = False
         self._maybe_show_ocr_onboarding()
