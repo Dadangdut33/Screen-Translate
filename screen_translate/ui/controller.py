@@ -103,6 +103,7 @@ from screen_translate.ui.screen_capture import (
     preferred_interactive_snip_backend,
     save_cropped_image,
 )
+from screen_translate.ui.tts_controller import TTSController
 
 if TYPE_CHECKING:
     from screen_translate.ui.overlays.capture_region_overlay import (
@@ -418,6 +419,7 @@ class AppController(QObject):
         self.about_page: AboutPage | None = None
 
         self.ocr = OCRController(settings, self)
+        self.tts = TTSController(settings, self)
         self.ocr.recognized.connect(self._on_ocr_done)
         self.ocr.blocks_recognized.connect(self._on_lens_blocks_recognized)
         self.ocr.image_translated.connect(self._on_image_translated)
@@ -3871,4 +3873,5 @@ class AppController(QObject):
         if hotkey_mgr is not None and hasattr(hotkey_mgr, "stop"):
             hotkey_mgr.stop()
         self.ocr.shutdown()
+        self.tts.shutdown()
         self.stop_local_libretranslate_server()

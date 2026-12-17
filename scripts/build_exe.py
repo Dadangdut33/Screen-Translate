@@ -123,6 +123,8 @@ def main() -> int:
                 "--add-data",
                 "screen_translate/core/ocr/runtime_worker.py:screen_translate/core/ocr",
                 "--add-data",
+                "screen_translate/core/tts/runtime_worker.py:screen_translate/core/tts",
+                "--add-data",
                 "screen_translate/core/translation/argos_worker.py:screen_translate/core/translation",
                 "screen_translate/__main__.py",
             ]
