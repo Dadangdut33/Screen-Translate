@@ -427,61 +427,62 @@ class DocumentReader:
         max_bytes: int = 12 * 1024 * 1024,
     ) -> list[tuple[str, bytes]]:
         """Extract inline chapter images referenced by ``<img>`` or SVG ``<image>`` tags."""
-        if self._epub_book is None or not (0 <= unit_index < len(self._epub_chapters)):
-            return []
-        try:
-            from bs4 import BeautifulSoup
-        except Exception:
-            return []
+        with self._lock:
+            if self._epub_book is None or not (0 <= unit_index < len(self._epub_chapters)):
+                return []
+            try:
+                from bs4 import BeautifulSoup
+            except Exception:
+                return []
 
-        chapter = self._epub_chapters[unit_index]
-        raw_content = chapter.get_content()
-        html_bytes = raw_content.encode("utf-8") if isinstance(raw_content, str) else bytes(raw_content)
-        soup = BeautifulSoup(html_bytes, "html.parser")
+            chapter = self._epub_chapters[unit_index]
+            raw_content = chapter.get_content()
+            html_bytes = raw_content.encode("utf-8") if isinstance(raw_content, str) else bytes(raw_content)
+            soup = BeautifulSoup(html_bytes, "html.parser")
 
-        raw_srcs: list[str] = []
-        for img_tag in soup.find_all("img"):
-            if src := str(img_tag.get("src") or "").strip():
-                raw_srcs.append(src)
-        for svg_img in soup.find_all("image"):
-            src = str(svg_img.get("xlink:href") or svg_img.get("href") or "").strip()
-            if src:
-                raw_srcs.append(src)
-        if not raw_srcs:
-            return []
+            raw_srcs: list[str] = []
+            for img_tag in soup.find_all("img"):
+                if src := str(img_tag.get("src") or "").strip():
+                    raw_srcs.append(src)
+            for svg_img in soup.find_all("image"):
+                src = str(svg_img.get("xlink:href") or svg_img.get("href") or "").strip()
+                if src:
+                    raw_srcs.append(src)
+            if not raw_srcs:
+                return []
 
-        chapter_href = str(chapter.get_name() or "").replace("\\", "/")
-        base_dir = posixpath.dirname(chapter_href)
-        items_by_name: dict[str, Any] = {}
-        items_by_basename: dict[str, Any] = {}
-        for item in self._epub_book.get_items():
-            name = str(item.get_name() or "").replace("\\", "/")
-            if name:
-                items_by_name[name.casefold()] = item
-                items_by_basename.setdefault(posixpath.basename(name).casefold(), item)
+            chapter_href = str(chapter.get_name() or "").replace("\\", "/")
+            base_dir = posixpath.dirname(chapter_href)
+            items_by_name: dict[str, Any] = {}
+            items_by_basename: dict[str, Any] = {}
+            for item in self._epub_book.get_items():
+                name = str(item.get_name() or "").replace("\\", "/")
+                if name:
+                    items_by_name[name.casefold()] = item
+                    items_by_basename.setdefault(posixpath.basename(name).casefold(), item)
 
-        results: list[tuple[str, bytes]] = []
-        seen_keys: set[str] = set()
-        for src in raw_srcs:
-            if len(results) >= max_images:
-                break
-            rel = unquote(src.split("#", 1)[0].split("?", 1)[0]).replace("\\", "/")
-            if not rel or rel.startswith("data:") or rel.startswith("http"):
-                continue
-            joined = posixpath.normpath(posixpath.join(base_dir, rel) if base_dir else rel).lstrip("./")
-            item = items_by_name.get(joined.casefold()) or items_by_basename.get(posixpath.basename(rel).casefold())
-            if item is None:
-                continue
-            key = f"epub://{unit_index}/{item.get_name()}"
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            raw_img = item.get_content()
-            img_bytes = raw_img.encode("utf-8") if isinstance(raw_img, str) else bytes(raw_img)
-            if not img_bytes or len(img_bytes) > max_bytes:
-                continue
-            results.append((key, img_bytes))
-        return results
+            results: list[tuple[str, bytes]] = []
+            seen_keys: set[str] = set()
+            for src in raw_srcs:
+                if len(results) >= max_images:
+                    break
+                rel = unquote(src.split("#", 1)[0].split("?", 1)[0]).replace("\\", "/")
+                if not rel or rel.startswith("data:") or rel.startswith("http"):
+                    continue
+                joined = posixpath.normpath(posixpath.join(base_dir, rel) if base_dir else rel).lstrip("./")
+                item = items_by_name.get(joined.casefold()) or items_by_basename.get(posixpath.basename(rel).casefold())
+                if item is None:
+                    continue
+                key = f"epub://{unit_index}/{item.get_name()}"
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                raw_img = item.get_content()
+                img_bytes = raw_img.encode("utf-8") if isinstance(raw_img, str) else bytes(raw_img)
+                if not img_bytes or len(img_bytes) > max_bytes:
+                    continue
+                results.append((key, img_bytes))
+            return results
 
     def render_pdf_page(self, unit_index: int, *, dpi: int = 150) -> Any:
         """Render a PDF page as a PIL RGB Image (returns ``None`` for EPUB)."""

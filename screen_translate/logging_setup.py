@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import faulthandler
 import logging
 import sys
+import threading
+import traceback
 from datetime import timedelta
 from pathlib import Path
-from types import FrameType
-from typing import Any
+from types import FrameType, TracebackType
+from typing import Any, TextIO
 
 from loguru import logger
 
@@ -26,7 +29,14 @@ _THIRD_PARTY_LOGGERS = (
 
 _current_level_no: int = logging.INFO
 _file_sink_id: int | None = None
+_crash_file_handle: TextIO | None = None
+_crash_file_path: Path | None = None
+_hooks_installed: bool = False
+_prev_sys_excepthook: Any = None
+_prev_threading_excepthook: Any = None
 LOG_FILE_TEMPLATE = "screen_translate_{time:YYYY-MM-DD}.log"
+CRASH_LOG_NAME = "crash_dump.log"
+_MAX_CRASH_LOG_BYTES = 256 * 1024
 
 
 class _InterceptHandler(logging.Handler):
@@ -92,9 +102,15 @@ def reconfigure_file_logging(
         _file_sink_id = None
 
     if not keep_log:
+        if _crash_file_handle is not None:
+            disable_crash_handler()
         return None
 
     path = get_log_path() if log_directory is None else get_log_path(log_directory)
+    if _crash_file_handle is not None:
+        target_crash = get_log_dir(log_directory) / CRASH_LOG_NAME
+        if target_crash != _crash_file_path:
+            enable_crash_handler(log_directory)
     _file_sink_id = logger.add(
         str(path),
         level="DEBUG",
@@ -110,12 +126,97 @@ def reconfigure_file_logging(
     return path
 
 
+def enable_crash_handler(log_directory: str | None = None) -> Path | None:
+    """Enable ``faulthandler`` against a dedicated file that stays open across log rotation."""
+    global _crash_file_handle, _crash_file_path
+    disable_crash_handler()
+    handle: TextIO | None = None
+    try:
+        crash_path = get_log_dir(log_directory) / CRASH_LOG_NAME
+        if crash_path.is_file() and crash_path.stat().st_size > _MAX_CRASH_LOG_BYTES:
+            data = crash_path.read_bytes()[-65536:]
+            crash_path.write_bytes(data)
+        handle = crash_path.open("a", encoding="utf-8")
+        faulthandler.enable(file=handle, all_threads=True)
+    except (OSError, RuntimeError, ValueError, AttributeError):
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                pass
+        return None
+    _crash_file_handle = handle
+    _crash_file_path = crash_path
+    return crash_path
+
+
+def disable_crash_handler() -> None:
+    """Disable ``faulthandler`` and close any dedicated crash-dump file handle."""
+    global _crash_file_handle, _crash_file_path
+    try:
+        if faulthandler.is_enabled():
+            faulthandler.disable()
+    except (RuntimeError, ValueError, OSError):
+        pass
+    if _crash_file_handle is not None:
+        try:
+            _crash_file_handle.close()
+        except OSError:
+            pass
+        _crash_file_handle = None
+    _crash_file_path = None
+
+
+def _format_hook_trace(exc_type: type[BaseException], tb: TracebackType | None) -> str:
+    frames = traceback.extract_tb(tb)[-15:] if tb is not None else []
+    locs = " -> ".join(f"{Path(f.filename).name}:{f.lineno} in {f.name}" for f in frames)
+    return f"{exc_type.__name__} ({locs})" if locs else exc_type.__name__
+
+
+def install_exception_hooks() -> None:
+    """Install sanitized global uncaught-exception hooks without losing previous handlers."""
+    global _hooks_installed, _prev_sys_excepthook, _prev_threading_excepthook
+    if _hooks_installed:
+        return
+    _hooks_installed = True
+    _prev_sys_excepthook = sys.excepthook
+    _prev_threading_excepthook = threading.excepthook
+
+    def _sys_hook(
+        exc_type: type[BaseException],
+        exc_value: BaseException,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        if not issubclass(exc_type, KeyboardInterrupt):
+            logger.bind(logger_name="Crash").error(
+                "Uncaught exception: {}",
+                _format_hook_trace(exc_type, exc_tb),
+            )
+        if _prev_sys_excepthook is not None:
+            _prev_sys_excepthook(exc_type, exc_value, exc_tb)
+
+    def _thread_hook(args: threading.ExceptHookArgs) -> None:
+        thread_name = args.thread.name if args.thread is not None else "unknown"
+        logger.bind(logger_name="Crash").error(
+            "Uncaught thread exception (thread={}): {}",
+            thread_name,
+            _format_hook_trace(args.exc_type, args.exc_traceback),
+        )
+        if _prev_threading_excepthook is not None:
+            _prev_threading_excepthook(args)
+
+    sys.excepthook = _sys_hook
+    threading.excepthook = _thread_hook
+
+
 def setup_logging(
     level: str = "INFO",
     keep_log: bool = False,
     suppress_third_party: bool = True,
     max_log_rotation: int = 5,
     log_directory: str | None = None,
+    *,
+    enable_faulthandler: bool = False,
 ) -> None:
     """Initialise application logging through loguru."""
     global _file_sink_id
@@ -141,6 +242,11 @@ def setup_logging(
         max_log_rotation=max_log_rotation,
         log_directory=log_directory,
     )
+
+    if enable_faulthandler and keep_log:
+        enable_crash_handler(log_directory)
+    else:
+        disable_crash_handler()
 
     set_suppress_third_party(suppress_third_party)
 
@@ -183,8 +289,12 @@ def _quiet_third_party_loggers() -> None:
 
 
 __all__ = [
+    "CRASH_LOG_NAME",
+    "disable_crash_handler",
+    "enable_crash_handler",
     "get_log_dir",
     "get_log_path",
+    "install_exception_hooks",
     "level_filter",
     "logger",
     "reconfigure_file_logging",

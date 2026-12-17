@@ -51,6 +51,7 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QAbstractScrollArea,
+    QApplication,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -95,6 +96,7 @@ from screen_translate.core.reader import (
     ReaderBlock,
     ReaderBookmark,
     ReaderHighlight,
+    ReaderLogger,
     ReaderNote,
     ReaderSession,
     ReaderStore,
@@ -103,6 +105,7 @@ from screen_translate.core.reader import (
     TranslatedUnit,
     apply_spacing_mode,
     export_notes_document,
+    format_diagnostics_summary,
     retranslate_block_sentences,
     split_sentences,
     translate_unit_blocks,
@@ -394,6 +397,7 @@ class _ReaderTask(QRunnable):
         super().__init__()
         self.work = work
         self.signals = _ReaderTaskSignals()
+        self.error_exc: BaseException | None = None
         self.setAutoDelete(False)
 
     @pyqtSlot()
@@ -401,6 +405,7 @@ class _ReaderTask(QRunnable):
         try:
             res = self.work()
         except Exception as exc:
+            self.error_exc = exc
             self.signals.finished.emit(None, str(exc) or type(exc).__name__)
         else:
             self.signals.finished.emit(res, "")
@@ -430,6 +435,7 @@ class _VirtualPdfView(QAbstractScrollArea):
         self._cache: OrderedDict[tuple[int, bool, int], QPixmap] = OrderedDict()
         self._in_flight: set[tuple[int, bool, int]] = set()
         self._active_tasks: set[_ReaderTask] = set()
+        self._rlog: ReaderLogger | None = None
 
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -437,6 +443,9 @@ class _VirtualPdfView(QAbstractScrollArea):
         self.viewport().setStyleSheet("background: transparent;")
         if vsb := self.verticalScrollBar():
             vsb.valueChanged.connect(self._on_scroll_value_changed)
+
+    def set_logger(self, rlog: ReaderLogger | None) -> None:
+        self._rlog = rlog
 
     def dispose(self) -> None:
         self._disposed = True
@@ -610,16 +619,34 @@ class _VirtualPdfView(QAbstractScrollArea):
         self._in_flight.add(cache_key)
         gen = self._generation
         worker_fn = self._render_worker_fn
+        job_id = (
+            self._rlog.start_op("Reader.Render", f"unit={page_idx} w={width_px} lens={lens_flag} cache=miss")
+            if self._rlog is not None
+            else 0
+        )
 
         task = _ReaderTask(lambda: worker_fn(page_idx, width_px, lens_flag))
 
         def done(res: object, err: str) -> None:
             self._active_tasks.discard(task)
             self._in_flight.discard(cache_key)
-            if self._disposed or gen != self._generation or err or not isinstance(res, tuple) or len(res) != 3:
+            if self._disposed or gen != self._generation:
+                if self._rlog is not None and job_id:
+                    self._rlog.cancel_op("Reader.Render", job_id, f"unit={page_idx}")
+                return
+            if err or not isinstance(res, tuple) or len(res) != 3:
+                if self._rlog is not None and job_id:
+                    self._rlog.fail_op(
+                        "Reader.Render",
+                        job_id,
+                        task.error_exc or err or "RenderError",
+                        f"unit={page_idx}",
+                    )
                 return
             qimg, pil_img, lens_blocks = res
             if not isinstance(qimg, QImage) or qimg.isNull():
+                if self._rlog is not None and job_id:
+                    self._rlog.fail_op("Reader.Render", job_id, "NullImageError", f"unit={page_idx}")
                 return
             if lens_flag and lens_blocks and pil_img is not None:
                 pm = render_lens_pixmap(
@@ -630,12 +657,16 @@ class _VirtualPdfView(QAbstractScrollArea):
             else:
                 pm = QPixmap.fromImage(qimg)
             if pm.isNull():
+                if self._rlog is not None and job_id:
+                    self._rlog.fail_op("Reader.Render", job_id, "NullPixmapError", f"unit={page_idx}")
                 return
             if pm.width() != width_px:
                 pm = pm.scaledToWidth(width_px, Qt.TransformationMode.SmoothTransformation)
             self._cache[cache_key] = pm
             while len(self._cache) > 12:
                 self._cache.popitem(last=False)
+            if self._rlog is not None and job_id:
+                self._rlog.complete_op("Reader.Render", job_id, f"unit={page_idx} cache=miss", slow_ms=1500)
             self.viewport().update()
 
         task.signals.finished.connect(done)
@@ -679,6 +710,14 @@ class _VirtualPdfView(QAbstractScrollArea):
             cache_key = (idx, self._lens_mode, w)
             if pm := self._cache.get(cache_key):
                 self._cache.move_to_end(cache_key)
+                if self._rlog is not None:
+                    self._rlog.log_throttled(
+                        f"pdf_cache_hit_{idx}",
+                        2.0,
+                        "DEBUG",
+                        "Reader.Render",
+                        f"unit={idx} cache=hit w={w} lens={self._lens_mode}",
+                    )
                 painter.drawPixmap(draw_rect.topLeft(), pm)
             else:
                 painter.fillRect(draw_rect, card_bg)
@@ -1433,8 +1472,13 @@ class ReaderWindow(QWidget):
         self._book = store.get_book(book_id)
         if self._book is None:
             raise ValueError(f"Book not found: {book_id}")
+        self._rlog = ReaderLogger()
 
-        self._doc: DocumentReader | None = DocumentReader(self._book)
+        try:
+            self._doc: DocumentReader | None = DocumentReader(self._book)
+        except Exception as exc:
+            self._rlog.error("Reader", f"open failed format={self._book.format}", exc=exc)
+            raise
         self._is_epub = self._book.format == "epub"
         self._epub_page_offsets, self._epub_total_pages = (
             self._doc.epub_virtual_page_map() if self._is_epub else ([], 0)
@@ -1475,10 +1519,20 @@ class ReaderWindow(QWidget):
         self._search_matches: list[BookSearchMatch] = []
         self._search_cursor: int = -1
         self._search_token: int = 0
+        self._search_job_id: int | None = None
         self._session_started = time.monotonic()
         self._units_visited: set[int] = {self._current_unit}
         self._loading_prev_unit = False
         self._loading_next_unit = False
+
+        self._rlog.info("Reader", f"open format={self._book.format} units={self._doc.unit_count()}")
+        self._rlog.debug(
+            "Reader",
+            (
+                f"restore unit={self._current_unit} ratio={self._current_unit_ratio:.2f} "
+                f"view={self._view_mode} target_lang={self._target_lang or 'none'}"
+            ),
+        )
 
         self._note_save_timer = QTimer(self)
         self._note_save_timer.setSingleShot(True)
@@ -1763,6 +1817,7 @@ class ReaderWindow(QWidget):
         from .reader_tools import ReadAloudBar
 
         self.speech_bar = ReadAloudBar(self, self.controller.settings)
+        self.speech_bar.set_logger(self._rlog)
         self.speech_bar.hide()
         self.speech_btn.toggled.connect(self._toggle_speech)
         self.speech_bar.requested.connect(self._read_aloud)
@@ -1913,6 +1968,7 @@ class ReaderWindow(QWidget):
 
         # High-performance Virtualized Multi-Page PDF Viewer (Page View & Lens Overlay)
         self.pdf_canvas_scroll = _VirtualPdfView(self.original_stack)
+        self.pdf_canvas_scroll.set_logger(self._rlog)
         self.pdf_canvas_scroll.current_page_changed.connect(self._on_virtual_pdf_page_changed)
         self.pdf_canvas_scroll.zoom_requested.connect(self._adjust_zoom)
         self.original_stack.addWidget(self.pdf_canvas_scroll)
@@ -2139,6 +2195,14 @@ class ReaderWindow(QWidget):
         button.toggled.connect(lambda checked: self._toggle_side_tool(button, checked))
 
     def _toggle_side_tool(self, button: ToggleToolButton, checked: bool) -> None:
+        tool_names = {
+            getattr(self, "notes_btn", None): "notes",
+            getattr(self, "vocab_btn", None): "vocabulary",
+            getattr(self, "glossary_btn", None): "glossary",
+            getattr(self, "cards_btn", None): "anki",
+        }
+        tool_name = tool_names.get(button, "tool")
+        self._rlog.debug("Reader.UI", f"sidebar_tool action={'open' if checked else 'close'} tool={tool_name}")
         if not checked:
             if self.tools_stack.currentWidget() is self.side_tools[button]:
                 self.tools_stack.hide()
@@ -2160,11 +2224,18 @@ class ReaderWindow(QWidget):
         super().resizeEvent(a0)
         if hasattr(self, "toolbar_host"):
             self.toolbar_host.updateGeometry()
+        if hasattr(self, "_rlog") and self.isVisible():
+            self._rlog.log_throttled("resize", 1.0, "DEBUG", "Reader.UI", f"resize w={self.width()} h={self.height()}")
 
     def closeEvent(self, event: QCloseEvent | None) -> None:
         save_window(self, self.controller.settings, "reader_window")
         self.controller.settings.set("reader_left_width", self._left_width)
         self.controller.settings.set("reader_right_width", self._right_width)
+        elapsed = max(0, int(time.monotonic() - self._session_started))
+        self._rlog.info(
+            "Reader",
+            f"close elapsed_s={elapsed} units_visited={len(self._units_visited)} unit={self._current_unit}",
+        )
         self.speech_bar.stop()
         self._orig_autoscroll.stop()
         self._pdf_autoscroll.stop()
@@ -2176,7 +2247,6 @@ class ReaderWindow(QWidget):
         self._flush_active_note()
         self._persist_current_progress()
         if self._book is not None:
-            elapsed = max(0, int(time.monotonic() - self._session_started))
             self.store.record_session(ReaderSession.create(self.book_id, elapsed, len(self._units_visited)))
         if self._doc is not None:
             self._doc.close()
@@ -2374,6 +2444,7 @@ class ReaderWindow(QWidget):
             or self.original_stack.currentWidget() is self.pdf_canvas_scroll
         ):
             return
+        self._rlog.debug("Reader", f"navigate unit={self._current_unit} -> {clamped}")
         self._current_unit = clamped
         self._current_unit_ratio = 0.0
         self._current_vpage = self._epub_virtual_page_for(clamped, 0.0) if self._is_epub else clamped
@@ -2452,6 +2523,7 @@ class ReaderWindow(QWidget):
         self.speech_bar.stop()
         if self._doc is None or self._book is None:
             return
+        job_id = self._rlog.start_op("Reader.Render", f"stream unit={start_unit} mode={self._view_mode}")
         self.translated_pane.highlight_language = self._target_lang
         self._sync_unit_controls()
         self._source_blocks = self._extract_unit_blocks(start_unit)
@@ -2481,6 +2553,7 @@ class ReaderWindow(QWidget):
                 self.pdf_canvas_scroll.scroll_to_page(start_unit)
             self._sync_pdf_translated_pane(start_unit)
             self._update_lens_banner()
+            self._rlog.complete_op("Reader.Render", job_id, f"stream unit={start_unit} surface=virtual_pdf", slow_ms=1200)
             return
 
         self._translated_unit = self.store.load_translation(self.book_id, start_unit, self._target_lang)
@@ -2551,6 +2624,13 @@ class ReaderWindow(QWidget):
         self.original_stack.setCurrentWidget(self.original_pane)
         if hasattr(self, "toolbar_host"):
             self.toolbar_host.updateGeometry()
+        tr_cache = "hit" if (self._translated_unit is not None and self._translated_unit.translated_blocks) else "miss"
+        self._rlog.complete_op(
+            "Reader.Render",
+            job_id,
+            f"stream unit={start_unit} blocks={len(self._source_blocks)} tr_cache={tr_cache}",
+            slow_ms=1200,
+        )
         QTimer.singleShot(0, self._ensure_scrollable_fill)
 
     def _sync_pdf_translated_pane(self, page_idx: int) -> None:
@@ -2620,6 +2700,7 @@ class ReaderWindow(QWidget):
 
         self._loading_next_unit = True
         self._syncing_scroll = True
+        job_id = self._rlog.start_op("Reader.Render", f"append unit={next_unit}")
         try:
             font_size = max(4, round(self._font_size * self._zoom))
             line_h = float(self.controller.settings.get("reader_line_height", 1.65))
@@ -2658,6 +2739,7 @@ class ReaderWindow(QWidget):
         finally:
             self._syncing_scroll = False
             self._loading_next_unit = False
+        self._rlog.complete_op("Reader.Render", job_id, f"append unit={next_unit}", slow_ms=1200)
 
     def _maybe_load_prev_unit(self) -> None:
         """Prepend the previous page/chapter smoothly when scrolling up to the top."""
@@ -2671,6 +2753,7 @@ class ReaderWindow(QWidget):
 
         self._loading_prev_unit = True
         self._syncing_scroll = True
+        job_id = self._rlog.start_op("Reader.Render", f"prepend unit={prev_unit}")
         try:
             font_size = max(4, round(self._font_size * self._zoom))
             line_h = float(self.controller.settings.get("reader_line_height", 1.65))
@@ -2712,6 +2795,7 @@ class ReaderWindow(QWidget):
         finally:
             self._syncing_scroll = False
             self._loading_prev_unit = False
+        self._rlog.complete_op("Reader.Render", job_id, f"prepend unit={prev_unit}", slow_ms=1200)
 
     def _on_pane_scrolled(self, *, source_is_orig: bool) -> None:
         if self._syncing_scroll or self.original_stack.currentWidget() is self.pdf_canvas_scroll:
@@ -2751,6 +2835,13 @@ class ReaderWindow(QWidget):
                     self.toolbar_host.updateGeometry()
             self._sync_unit_controls()
             self._progress_save_timer.start()
+            self._rlog.log_throttled(
+                "scroll",
+                1.0,
+                "DEBUG",
+                "Reader",
+                f"scroll unit={self._current_unit} ratio={self._current_unit_ratio:.2f} pane={'orig' if source_is_orig else 'tr'}",
+            )
 
         if self._view_mode != "side_by_side" or not self.sync_scroll_btn.isChecked():
             return
@@ -2765,6 +2856,13 @@ class ReaderWindow(QWidget):
                     dst_sb.setValue(round((src_sb.value() / src_sb.maximum()) * dst_sb.maximum()))
         finally:
             self._syncing_scroll = False
+        self._rlog.log_throttled(
+            "scroll_sync",
+            1.5,
+            "DEBUG",
+            "Reader",
+            f"scroll_sync unit={top_u} block={blk_idx}",
+        )
 
     def _on_virtual_pdf_page_changed(self, page_idx: int) -> None:
         if (
@@ -2775,6 +2873,7 @@ class ReaderWindow(QWidget):
         self._current_unit = page_idx
         self._current_vpage = page_idx
         self._units_visited.add(page_idx)
+        self._rlog.log_throttled("pdf_scroll", 0.5, "DEBUG", "Reader", f"pdf_page unit={page_idx}")
         self._source_blocks = self._extract_unit_blocks(page_idx)
         self._sync_unit_controls()
         self._sync_pdf_translated_pane(page_idx)
@@ -2875,6 +2974,10 @@ class ReaderWindow(QWidget):
 
         self.ocr_lens_btn.setEnabled(False)
         self.ocr_lens_btn.setText("Running OCR & Translation…")
+        job_id = self._rlog.start_op(
+            "Reader.OCR",
+            f"lens_ocr unit={unit_idx} lang={dst_lang} engine={backend.name} ocr={ocr_engine} dpi={dpi}",
+        )
 
         def work() -> TranslatedUnit | None:
             if self._doc is None:
@@ -2926,13 +3029,24 @@ class ReaderWindow(QWidget):
             self._tasks.discard(task)
             self.ocr_lens_btn.setEnabled(True)
             self.ocr_lens_btn.setText("Run OCR & Translate Page")
-            if not err and isinstance(res, TranslatedUnit) and res.source_blocks:
+            if err:
+                self._rlog.fail_op("Reader.OCR", job_id, task.error_exc or err, f"lens_ocr unit={unit_idx}")
+                return
+            if isinstance(res, TranslatedUnit) and res.source_blocks:
+                self._rlog.complete_op(
+                    "Reader.OCR",
+                    job_id,
+                    f"lens_ocr unit={unit_idx} blocks={len(res.source_blocks)}",
+                    slow_ms=20000,
+                )
                 self._source_blocks = list(res.source_blocks)
                 self._translated_unit = res
                 self._book = self.store.get_book(self.book_id)
                 self.pdf_canvas_scroll.invalidate_page(unit_idx)
                 self._update_lens_banner()
                 self.book_data_changed.emit(self.book_id)
+            else:
+                self._rlog.complete_op("Reader.OCR", job_id, f"lens_ocr unit={unit_idx} blocks=0", slow_ms=20000)
 
         task.signals.finished.connect(done)
         self._tasks.add(task)
@@ -2945,7 +3059,10 @@ class ReaderWindow(QWidget):
     def _apply_view_mode(self, mode: str) -> None:
         if mode == "lens" and self._book is not None and self._book.format != "pdf":
             mode = "side_by_side"
+        old_mode = self._view_mode
         self._view_mode = mode
+        if old_mode != mode:
+            self._rlog.debug("Reader", f"view {old_mode} -> {mode}")
         self.view_mode_seg.blockSignals(True)
         self.view_mode_seg.setCurrentItem(mode)
         self.view_mode_seg.blockSignals(False)
@@ -2970,11 +3087,13 @@ class ReaderWindow(QWidget):
 
     def _toggle_pdf_canvas(self, checked: bool) -> None:
         self._pdf_show_page_image = checked
+        self._rlog.debug("Reader.UI", f"pdf_page_view={checked}")
         self._render_stream_from(self._current_unit)
 
     def _adjust_font_size(self, delta: int) -> None:
         self._font_size = max(10, min(28, self._font_size + delta))
         self.controller.settings.set("reader_font_size", self._font_size)
+        self._rlog.debug("Reader.UI", f"font_size={self._font_size}")
         if self.original_stack.currentWidget() is self.original_pane or self.translated_card.isVisible():
             self._render_stream_from(self._current_unit)
 
@@ -2987,6 +3106,7 @@ class ReaderWindow(QWidget):
         if abs(clamped - self._zoom) < 0.01:
             return
         self._zoom = clamped
+        self._rlog.log_throttled("zoom", 0.5, "DEBUG", "Reader.UI", f"zoom={round(self._zoom * 100)}%")
         self.zoom_reset_btn.setText(f"{round(self._zoom * 100)}%")
         if self.original_stack.currentWidget() is self.pdf_canvas_scroll:
             self.pdf_canvas_scroll.set_zoom(self._zoom)
@@ -2999,11 +3119,14 @@ class ReaderWindow(QWidget):
     def _on_paper_changed(self) -> None:
         self._paper_theme = str(self.paper_combo.currentData() or "auto")
         self.controller.settings.set("reader_paper_theme", self._paper_theme)
+        self._rlog.debug("Reader.UI", f"paper_theme={self._paper_theme}")
         self._apply_reader_styles()
 
     def _apply_reader_styles(self) -> None:
         mode = self._paper_theme
         dark = isDarkTheme() if mode == "auto" else (mode == "dark")
+        if hasattr(self, "_rlog"):
+            self._rlog.log_throttled("style", 0.5, "DEBUG", "Reader.UI", f"apply_styles paper={mode} dark={dark}")
         if mode == "sepia":
             bg, fg = "#f6eed9", "#3b2f1e"
         elif dark:
@@ -3049,6 +3172,7 @@ class ReaderWindow(QWidget):
         self.cards_panel.search.setFocus()
 
     def _link_saved_card(self, card_id: str, unit: int) -> None:
+        self._rlog.debug("Reader.Anki", f"link_card unit={unit}")
         self.store.link_card(self.book_id, card_id, unit)
         self.cards_btn.setChecked(True)
         self.cards_panel.browse(False)
@@ -3098,10 +3222,15 @@ class ReaderWindow(QWidget):
         if not backend or not dst or dst == "auto" or src == dst:
             review("")
             return
+        job_id = self._rlog.start_op("Reader.Anki", f"card_translate unit={unit} lang={dst} engine={backend.name}")
         task = _ReaderTask(lambda: backend.translate(text, src, dst))
 
         def done(result: object, error: str) -> None:
             self._tasks.discard(task)
+            if error:
+                self._rlog.fail_op("Reader.Anki", job_id, task.error_exc or error, f"card_translate unit={unit}")
+            else:
+                self._rlog.complete_op("Reader.Anki", job_id, f"card_translate unit={unit}", slow_ms=8000)
             review(str(result or "") if not error else "")
 
         task.signals.finished.connect(done)
@@ -3129,6 +3258,7 @@ class ReaderWindow(QWidget):
         if self._book is not None and self._book.title.strip():
             book_tag = re.sub(r"[^\w-]+", "_", self._book.title.strip()).strip("_")[:40]
         if hasattr(self.controller, "lookup_dictionary_word"):
+            self._rlog.debug("Reader.UI", f"word_lookup is_orig={is_orig} unit={unit_idx}")
             self.controller.lookup_dictionary_word(
                 word,
                 language=lang or "auto",
@@ -3140,6 +3270,7 @@ class ReaderWindow(QWidget):
 
     def _on_target_lang_changed(self) -> None:
         self._target_lang = str(self.prompt_target_combo.currentData() or "en")
+        self._rlog.debug("Reader", f"target_lang={self._target_lang}")
         self._load_toc_and_sidebar()
         self.pdf_canvas_scroll.invalidate_page(self._current_unit)
         self._render_stream_from(self._current_unit)
@@ -3242,6 +3373,10 @@ class ReaderWindow(QWidget):
             for item in latest.translated_blocks
         )
         self.store.save_translation(replace(latest, translated_blocks=updated, updated_at=utc_now_iso()))
+        self._rlog.debug(
+            "Reader.Translate",
+            f"manual_edit unit={original.unit_index} blocks={len(changes)} lang={original.target_lang}",
+        )
         self.pdf_canvas_scroll.invalidate_page(original.unit_index)
         ratio = self._current_unit_ratio
         self._render_stream_from(self._current_unit)
@@ -3342,6 +3477,10 @@ class ReaderWindow(QWidget):
             self.translate_page_btn.setText("Translating…")
         self.lens_tr_btn.setEnabled(False)
         self.lens_tr_btn.setText("Translating…")
+        job_id = self._rlog.start_op(
+            "Reader.Translate",
+            f"unit={unit_idx} blocks={len(blocks)} lang={dst_lang} engine={backend.name}",
+        )
 
         def work() -> TranslatedUnit:
             pending = [block for block in blocks if block.index not in existing_edited]
@@ -3384,6 +3523,7 @@ class ReaderWindow(QWidget):
             self.lens_tr_btn.setEnabled(True)
             self.lens_tr_btn.setText("Translate Page (Lens)")
             if err:
+                self._rlog.fail_op("Reader.Translate", job_id, task.error_exc or err, f"unit={unit_idx}")
                 InfoBar.warning(
                     title="Translation failed",
                     content=err,
@@ -3394,6 +3534,12 @@ class ReaderWindow(QWidget):
                     parent=self,
                 )
                 return
+            self._rlog.complete_op(
+                "Reader.Translate",
+                job_id,
+                f"unit={unit_idx} blocks={len(blocks)} lang={dst_lang}",
+                slow_ms=15000,
+            )
             self._apply_successful_target_lang(dst_lang)
             self._book = self.store.get_book(self.book_id)
             self.pdf_canvas_scroll.invalidate_page(unit_idx)
@@ -3484,6 +3630,10 @@ class ReaderWindow(QWidget):
 
         self.retranslate_page_btn.setEnabled(False)
         self.retranslate_page_btn.setText("Re-translating…")
+        job_id = self._rlog.start_op(
+            "Reader.Translate",
+            f"partial scope={scope} unit={unit_idx} lang={dst_lang} engine={backend.name}",
+        )
 
         def work() -> int:
             updated_count = 0
@@ -3569,6 +3719,12 @@ class ReaderWindow(QWidget):
             self.retranslate_page_btn.setEnabled(True)
             self.retranslate_page_btn.setText("Re-translate…")
             if err:
+                self._rlog.fail_op(
+                    "Reader.Translate",
+                    job_id,
+                    task.error_exc or err,
+                    f"partial scope={scope} unit={unit_idx}",
+                )
                 InfoBar.warning(
                     title="Translation failed",
                     content=err,
@@ -3579,6 +3735,13 @@ class ReaderWindow(QWidget):
                     parent=self,
                 )
                 return
+            count = int(res) if isinstance(res, int) else 0
+            self._rlog.complete_op(
+                "Reader.Translate",
+                job_id,
+                f"partial scope={scope} unit={unit_idx} updated={count}",
+                slow_ms=15000,
+            )
             self._apply_successful_target_lang(dst_lang)
             self._book = self.store.get_book(self.book_id)
             self.pdf_canvas_scroll.invalidate_page(unit_idx)
@@ -3587,7 +3750,6 @@ class ReaderWindow(QWidget):
             if self._is_epub and saved_ratio > 0.0:
                 QTimer.singleShot(25, lambda u=self._current_unit, r=saved_ratio: self._apply_unit_ratio(u, r))
             self.book_data_changed.emit(self.book_id)
-            count = int(res) if isinstance(res, int) else 0
             noun = "sentence" if scope == "sentences" else "paragraph"
             if count != 1:
                 noun += "s"
@@ -3643,6 +3805,10 @@ class ReaderWindow(QWidget):
         glossary = self.store.list_glossary(self.book_id)
         src_lang = self._book.source_lang or "auto"
         dst_lang = self._target_lang
+        job_id = self._rlog.start_op(
+            "Reader.Translate",
+            f"paragraph unit={unit_index} block={block_index} lang={dst_lang} engine={backend.name}",
+        )
 
         def work() -> str:
             items = translate_unit_blocks(
@@ -3659,7 +3825,21 @@ class ReaderWindow(QWidget):
 
         def done(res: object, err: str) -> None:
             self._tasks.discard(task)
-            if not err and isinstance(res, str) and res.strip():
+            if err:
+                self._rlog.fail_op(
+                    "Reader.Translate",
+                    job_id,
+                    task.error_exc or err,
+                    f"paragraph unit={unit_index} block={block_index}",
+                )
+                return
+            if isinstance(res, str) and res.strip():
+                self._rlog.complete_op(
+                    "Reader.Translate",
+                    job_id,
+                    f"paragraph unit={unit_index} block={block_index}",
+                    slow_ms=8000,
+                )
                 self.store.update_single_translated_block(
                     self.book_id,
                     unit_index,
@@ -3672,6 +3852,13 @@ class ReaderWindow(QWidget):
                 self.pdf_canvas_scroll.invalidate_page(unit_index)
                 self._render_stream_from(self._current_unit)
                 self.book_data_changed.emit(self.book_id)
+            else:
+                self._rlog.complete_op(
+                    "Reader.Translate",
+                    job_id,
+                    f"paragraph unit={unit_index} block={block_index} empty=true",
+                    slow_ms=8000,
+                )
 
         task.signals.finished.connect(done)
         self._tasks.add(task)
@@ -3685,6 +3872,10 @@ class ReaderWindow(QWidget):
         self, color: str, unit_idx: int, block_idx: int, start_off: int, end_off: int, selected: str
     ) -> None:
         pane = self.translated_pane if self.sender() is self.translated_pane else self.original_pane
+        self._rlog.debug(
+            "Reader.UI",
+            f"highlight add unit={unit_idx} block={block_idx} color={color} pane={'tr' if pane is self.translated_pane else 'orig'}",
+        )
         hl = ReaderHighlight.create(
             self.book_id,
             unit_idx,
@@ -3711,6 +3902,7 @@ class ReaderWindow(QWidget):
 
     def _toggle_bookmark(self) -> None:
         existing = [bm for bm in self.store.list_bookmarks(self.book_id) if bm.unit_index == self._current_unit]
+        self._rlog.debug("Reader.UI", f"bookmark {'remove' if existing else 'add'} unit={self._current_unit}")
         if existing:
             for bm in existing:
                 self.store.delete_bookmark(bm.id)
@@ -3753,8 +3945,10 @@ class ReaderWindow(QWidget):
         pane.highlight_words(self.store.vocabulary(self._pane_language(pane)), added)
 
     def _track_word(self, pane: _ReaderTextPane, term: str, state: str) -> None:
-        self.store.track_word(self._pane_language(pane), term, state)
-        self._show_words(self._pane_language(pane))
+        lang = self._pane_language(pane)
+        self._rlog.debug("Reader.UI", f"vocab state={state or 'remove'} lang={lang}")
+        self.store.track_word(lang, term, state)
+        self._show_words(lang)
         self._words_changed()
 
     def _words_changed(self) -> None:
@@ -3848,9 +4042,14 @@ class ReaderWindow(QWidget):
 
         self._search_token += 1
         token = self._search_token
+        dst_lang = self._target_lang
+        if self._search_job_id is not None:
+            self._rlog.cancel_op("Reader.Search", self._search_job_id, "superseded")
+            self._search_job_id = None
+        job_id = self._rlog.start_op("Reader.Search", f"query_len={len(query)} lang={dst_lang or 'none'}")
+        self._search_job_id = job_id
         self.search_count_lbl.setText("Searching…")
         book = self._book
-        dst_lang = self._target_lang
 
         def work() -> list[BookSearchMatch]:
             with DocumentReader(book) as bg_doc:
@@ -3865,8 +4064,20 @@ class ReaderWindow(QWidget):
         def done(res: object, err: str) -> None:
             self._tasks.discard(task)
             if token != self._search_token:
+                if self._search_job_id == job_id:
+                    self._search_job_id = None
+                self._rlog.cancel_op("Reader.Search", job_id, "stale")
                 return
-            matches = res if (not err and isinstance(res, list)) else []
+            if self._search_job_id == job_id:
+                self._search_job_id = None
+            if err:
+                self._rlog.fail_op("Reader.Search", job_id, task.error_exc or err)
+                self._search_matches = []
+                self._search_cursor = -1
+                self.search_count_lbl.setText("0 matches")
+                return
+            matches = res if isinstance(res, list) else []
+            self._rlog.complete_op("Reader.Search", job_id, f"matches={len(matches)}", slow_ms=2500)
             self._search_matches = matches
             if not matches:
                 self._search_cursor = -1
@@ -3954,6 +4165,7 @@ class ReaderWindow(QWidget):
         saved = self.store.save_note(
             replace(note, title=new_title, content_md=new_md, updated_at=utc_now_iso())
         )
+        self._rlog.debug("Reader.UI", f"note saved unit={note.unit_index}")
         self._notes = [saved if n.id == saved.id else n for n in self._notes]
         idx = self.note_combo.findData(saved.id)
         if idx >= 0:
@@ -3985,12 +4197,14 @@ class ReaderWindow(QWidget):
             )
         )
         self._load_notes(select_id=note.id)
+        self._rlog.debug("Reader.UI", f"note created unit={self._current_unit}")
         self.book_data_changed.emit(self.book_id)
 
     def _delete_active_note(self) -> None:
         if not self._active_note_id:
             return
         self.store.delete_note(self._active_note_id)
+        self._rlog.debug("Reader.UI", "note deleted")
         self._active_note_id = ""
         self._load_notes()
         self.book_data_changed.emit(self.book_id)
@@ -4009,6 +4223,7 @@ class ReaderWindow(QWidget):
             )
         )
         self._load_notes(select_id=note.id)
+        self._rlog.debug("Reader.UI", f"note created_with_quote unit={resolved_unit}")
         self.notes_btn.setChecked(True)
         self.note_editor.setFocus()
         self.book_data_changed.emit(self.book_id)
@@ -4041,6 +4256,56 @@ class ReaderWindow(QWidget):
             fmt=fmt,
         )
 
+    def diagnostics_summary(self) -> str:
+        """Return a sanitized diagnostics report safe to copy or inspect."""
+        tool_names = {
+            getattr(self, "notes_btn", None): "notes",
+            getattr(self, "vocab_btn", None): "vocabulary",
+            getattr(self, "glossary_btn", None): "glossary",
+            getattr(self, "cards_btn", None): "anki",
+        }
+        active_tool = ""
+        if hasattr(self, "tools_stack") and not self.tools_stack.isHidden():
+            for btn, name in tool_names.items():
+                if btn is not None and btn.isChecked():
+                    active_tool = name
+                    break
+        return format_diagnostics_summary(
+            session_id=self._rlog.session_id,
+            book_format=self._book.format if self._book else "unknown",
+            unit_count=self._doc.unit_count() if self._doc else 0,
+            current_unit=self._current_unit,
+            view_mode=self._view_mode,
+            pdf_page_view=self._pdf_show_page_image,
+            zoom=self._zoom,
+            font_size=self._font_size,
+            paper_theme=self._paper_theme,
+            target_lang=self._target_lang,
+            left_open=self.toc_btn.isChecked() if hasattr(self, "toc_btn") else False,
+            active_tool=active_tool,
+            pdf_cache_size=len(self.pdf_canvas_scroll._cache) if hasattr(self, "pdf_canvas_scroll") else 0,
+            logger_snapshot=self._rlog.snapshot(),
+            qt_platform=QApplication.platformName() or "unknown",
+            theme_name=str(qconfig.theme.value),
+        )
+
+    def copy_diagnostics_to_clipboard(self) -> str:
+        """Copy sanitized Reader diagnostics to the system clipboard."""
+        summary = self.diagnostics_summary()
+        if cb := QApplication.clipboard():
+            cb.setText(summary)
+        self._rlog.info("Reader.UI", "diagnostics copied")
+        InfoBar.success(
+            title="Diagnostics copied",
+            content="Sanitized Reader diagnostics were copied to the clipboard.",
+            orient=Qt.Orientation.Horizontal,
+            isClosable=True,
+            position=InfoBarPosition.TOP_RIGHT,
+            duration=3500,
+            parent=self,
+        )
+        return summary
+
     def eventFilter(self, watched: object, event: QEvent | None) -> bool:
         if event and event.type() in (QEvent.Type.MouseMove, QEvent.Type.Leave):
             for pane, peer in ((self.original_pane, self.translated_pane), (self.translated_pane, self.original_pane)):
@@ -4048,6 +4313,8 @@ class ReaderWindow(QWidget):
                     if (isinstance(event, QMouseEvent) and not event.buttons() and peer.isVisible()
                             and self.controller.settings.get("reader_sentence_hover", True)):
                         pane.match_sentence(pane.cursorForPosition(event.pos()).position(), peer)
+                        if hasattr(self, "_rlog"):
+                            self._rlog.log_throttled("hover_match", 2.0, "DEBUG", "Reader.UI", "sentence_hover_match")
                     elif peer._layers.get("match"):
                         peer.set_layer("match", [])
                     break

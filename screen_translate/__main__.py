@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import logging
 import os
@@ -48,7 +49,11 @@ from screen_translate.ipc import (
     resolve_cli_text,
     send_ipc_command,
 )
-from screen_translate.logging_setup import setup_logging
+from screen_translate.logging_setup import (
+    disable_crash_handler,
+    install_exception_hooks,
+    setup_logging,
+)
 from screen_translate.ui.controller import AppController
 from screen_translate.ui.hotkeys import HotkeyManager
 from screen_translate.ui.literal_ampersand import install_literal_ampersand_style
@@ -172,7 +177,10 @@ def main() -> None:
         suppress_third_party=suppress_third_party_loggers,
         max_log_rotation=max_log_rotation_days,
         log_directory=log_directory,
+        enable_faulthandler=keep_log,
     )
+    install_exception_hooks()
+    atexit.register(disable_crash_handler)
     _apply_theme(app, settings)
 
     logger.info("Screen Translate v%s starting", __version__)

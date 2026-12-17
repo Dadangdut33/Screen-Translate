@@ -1,5 +1,11 @@
 """Core pure-Python engines for the PDF & EPUB Reader."""
 
+from screen_translate.core.reader.diagnostics import (
+    ReaderLogger,
+    format_diagnostics_summary,
+    format_sanitized_traceback,
+    sanitize_error,
+)
 from screen_translate.core.reader.documents import (
     DocumentReader,
     compute_file_sha256,
@@ -73,6 +79,7 @@ __all__ = [
     "ReaderBookmark",
     "ReaderCategory",
     "ReaderHighlight",
+    "ReaderLogger",
     "ReaderNote",
     "ReaderSession",
     "ReaderStore",
@@ -88,6 +95,8 @@ __all__ = [
     "export_translated_pdf",
     "extract_epub_chapter_blocks",
     "extract_pdf_page_blocks",
+    "format_diagnostics_summary",
+    "format_sanitized_traceback",
     "import_document",
     "is_book_missing",
     "join_reflow_lines",
@@ -97,6 +106,7 @@ __all__ = [
     "resolve_reader_root",
     "restore_glossary_after",
     "retranslate_block_sentences",
+    "sanitize_error",
     "split_sentences",
     "translate_book_units",
     "translate_toc_titles",

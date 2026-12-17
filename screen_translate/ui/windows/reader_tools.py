@@ -11,7 +11,7 @@ from PyQt6.QtWidgets import QDialog, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import CaptionLabel, ComboBox, PrimaryPushButton, PushButton, SubtitleLabel, TextEdit
 
 from screen_translate.config.settings import SettingsManager
-from screen_translate.core.reader import TranslatedUnit, resolve_reader_root
+from screen_translate.core.reader import ReaderLogger, TranslatedUnit, resolve_reader_root, sanitize_error
 from screen_translate.core.reader.speech import audio_usage, local_voices, render_audio
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
@@ -327,6 +327,7 @@ class ReadAloudBar(QWidget):
     def __init__(self, parent: QWidget, settings: SettingsManager | None = None) -> None:
         super().__init__(parent)
         self.settings = settings
+        self.rlog: ReaderLogger | None = None
         self.service = ""
         self.preference = ""
         self.audio: QMediaPlayer | None = None
@@ -364,6 +365,9 @@ class ReadAloudBar(QWidget):
         row.addWidget(self.configure)
         self.status = CaptionLabel("Current page, chapter or selection", self)
         row.addWidget(self.status, 1)
+
+    def set_logger(self, rlog: ReaderLogger | None) -> None:
+        self.rlog = rlog
 
     def _settings(self) -> None:
         if self.settings:
@@ -426,9 +430,14 @@ class ReadAloudBar(QWidget):
             return
         self._preferences()
         lang, _, voice = self.preference.partition("|")
+        self.language = language
+        if self.rlog is not None:
+            self.rlog.debug(
+                "Reader.Speech",
+                f"start unit={unit} sentences={len(self.queue)} service={self.service or 'qt'} lang={language or 'auto'}",
+            )
         if self.service == "local":
             self.local_voice = voice
-            self.language = language
             self._begin(pane)
             return
         engine = self._engine()
@@ -505,7 +514,9 @@ class ReadAloudBar(QWidget):
         def render() -> tuple[int, str, Path | None]:
             try:
                 return work()
-            except Exception:
+            except Exception as exc:
+                if self.rlog is not None:
+                    self.rlog.error("Reader.Speech", f"render failed error={sanitize_error(exc)}", exc=exc)
                 return generation, "", None
 
         task = _ReaderTask(render)
@@ -561,10 +572,13 @@ class ReadAloudBar(QWidget):
     def _warn(self, message: str) -> None:
         from qfluentwidgets import InfoBar
 
+        if self.rlog is not None:
+            self.rlog.warning("Reader.Speech", "playback warning")
         self.stop()
         InfoBar.warning("Read aloud", message, parent=self.window(), isClosable=True)
 
     def stop(self) -> None:
+        was_active = self.pane is not None
         self.advance.stop()
         self.generation += 1
         if self.pane:
@@ -581,3 +595,5 @@ class ReadAloudBar(QWidget):
         self.stop_btn.setEnabled(False)
         self.play.setEnabled(True)
         self.side.setEnabled(True)
+        if was_active and self.rlog is not None:
+            self.rlog.debug("Reader.Speech", "stop")
