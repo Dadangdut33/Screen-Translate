@@ -30,6 +30,7 @@ from screen_translate.core.reader.models import (
     BatchJobSpec,
     BatchProgress,
     BookSearchMatch,
+    BookSearchResult,
     GlossaryEntry,
     ReaderBlock,
     ReaderBook,
@@ -49,6 +50,11 @@ from screen_translate.core.reader.reflow import (
     extract_epub_chapter_blocks,
     extract_pdf_page_blocks,
     join_reflow_lines,
+)
+from screen_translate.core.reader.search import (
+    compile_search_pattern,
+    search_book,
+    validate_safe_regex,
 )
 from screen_translate.core.reader.store import ReaderStore
 from screen_translate.core.reader.translator import (
@@ -72,6 +78,7 @@ __all__ = [
     "BatchJobSpec",
     "BatchProgress",
     "BookSearchMatch",
+    "BookSearchResult",
     "DocumentReader",
     "GlossaryEntry",
     "ReaderBlock",
@@ -88,6 +95,7 @@ __all__ = [
     "TranslatedUnit",
     "apply_glossary_before",
     "apply_spacing_mode",
+    "compile_search_pattern",
     "compute_file_sha256",
     "detect_repeating_margin_lines",
     "export_notes_document",
@@ -107,9 +115,11 @@ __all__ = [
     "restore_glossary_after",
     "retranslate_block_sentences",
     "sanitize_error",
+    "search_book",
     "split_sentences",
     "translate_book_units",
     "translate_toc_titles",
     "translate_unit_blocks",
     "utc_now_iso",
+    "validate_safe_regex",
 ]

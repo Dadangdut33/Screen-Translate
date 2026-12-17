@@ -26,6 +26,8 @@ from screen_translate.core.reader import (
     ReaderHighlight,
     ReaderNote,
     ReaderStore,
+    TranslatedBlockItem,
+    TranslatedUnit,
     export_notes_document,
     export_translated_epub,
     export_translated_pdf,
@@ -35,8 +37,10 @@ from screen_translate.core.reader import (
     make_pdf_searchable,
     relink_book_file,
     retranslate_block_sentences,
+    search_book,
     translate_book_units,
     translate_unit_blocks,
+    validate_safe_regex,
 )
 
 
@@ -385,3 +389,105 @@ def test_store_update_bookmark_highlight_and_export_with_bookmarks(tmp_path: Pat
     parsed = json.loads(json_path.read_text(encoding="utf-8"))
     assert parsed["bookmarks"][0]["label"] == "After gate"
     assert parsed["highlights"][0]["color"] == "pink"
+
+
+def test_scoped_search_book_options_unicode_regex_and_cancellation(tmp_path: Path) -> None:
+    store = ReaderStore(tmp_path / "reader_search.db")
+
+    ep_path = tmp_path / "search_book.epub"
+    eb = epub.EpubBook()
+    eb.set_identifier("search-book-1")
+    eb.set_title("Search Book")
+    eb.set_language("en")
+    ch0 = epub.EpubHtml(title="Ch 1", file_name="c1.xhtml", lang="en")
+    ch0.content = (
+        "<html><body><p>Cafe 🔥 lighthouse kept another Lighthouse and lightening nearby 日本語テスト.</p></body></html>"
+    )
+    ch1 = epub.EpubHtml(title="Ch 2", file_name="c2.xhtml", lang="en")
+    ch1.content = "<html><body><p>Second chapter untouched lighthouse note.</p></body></html>"
+    ch2 = epub.EpubHtml(title="Ch 3", file_name="c3.xhtml", lang="en")
+    ch2.content = "<html><body><p>Third chapter quiet sea.</p></body></html>"
+    for ch in (ch0, ch1, ch2):
+        eb.add_item(ch)
+    eb.add_item(epub.EpubNcx())
+    eb.add_item(epub.EpubNav())
+    eb.spine = [ch0, ch1, ch2]
+    epub.write_epub(str(ep_path), eb)
+
+    imported = import_document(ep_path)
+    book = store.upsert_book(replace(imported, target_langs=("fr",)))
+    store.save_translation(
+        TranslatedUnit(
+            book_id=book.id,
+            unit_index=0,
+            target_lang="fr",
+            source_blocks=(),
+            translated_blocks=(TranslatedBlockItem(index=0, text="Le phare brillait près du phare."),),
+            engine="Mock",
+        )
+    )
+    store.save_translation(
+        TranslatedUnit(
+            book_id=book.id,
+            unit_index=2,
+            target_lang="fr",
+            source_blocks=(),
+            translated_blocks=(TranslatedBlockItem(index=0, text="La mer calme autour du phare."),),
+            engine="Mock",
+        )
+    )
+
+    # Scopes + repeated occurrences inside a single block
+    both = search_book(book, store, "lighthouse", scope="both", target_lang="fr")
+    assert len(both.matches) == 3  # 2 in ch0 + 1 in ch1
+    assert both.untranslated_units == 1  # ch1 has no French cache
+    ch0_hits = [m for m in both.matches if m.unit_index == 0]
+    assert [m.occurrence_in_block for m in ch0_hits] == [0, 1]
+    assert 0 <= ch0_hits[0].char_start < ch0_hits[0].char_end < ch0_hits[1].char_start
+    for m in ch0_hits:
+        assert m.snippet[m.snippet_match_start : m.snippet_match_end].lower() == "lighthouse"
+
+    tr_only = search_book(book, store, "phare", scope="translated", target_lang="fr")
+    assert len(tr_only.matches) == 3
+    assert all(m.pane == "translated" and m.target_lang == "fr" for m in tr_only.matches)
+    assert tr_only.untranslated_units == 1
+
+    # Range = current chapter
+    cur_only = search_book(book, store, "lighthouse", scope="original", search_range="current", current_unit=1)
+    assert len(cur_only.matches) == 1 and cur_only.matches[0].unit_index == 1
+
+    # Case-sensitive & whole-word (excludes "lightening" and "Lighthouse")
+    cs = search_book(book, store, "lighthouse", scope="original", case_sensitive=True, whole_word=True)
+    assert len(cs.matches) == 2 and all(m.snippet[m.snippet_match_start : m.snippet_match_end] == "lighthouse" for m in cs.matches)
+
+    cjk = search_book(book, store, "日本語", scope="original", whole_word=True)
+    assert len(cjk.matches) == 1 and cjk.matches[0].snippet[cjk.matches[0].snippet_match_start : cjk.matches[0].snippet_match_end] == "日本語"
+
+    # Safe regex validation & search
+    assert validate_safe_regex("(a+)+") is not None
+    bad_re = search_book(book, store, "(a+)+", use_regex=True)
+    assert bad_re.error and not bad_re.matches
+    syn_err = search_book(book, store, "[unclosed", use_regex=True)
+    assert syn_err.error and not syn_err.matches
+    good_re = search_book(book, store, r"light\w+", scope="original", use_regex=True)
+    assert len(good_re.matches) == 4
+
+    # Cancellation
+    cancel = threading.Event()
+    cancel.set()
+    cancelled = search_book(book, store, "lighthouse", cancel_event=cancel)
+    assert cancelled.cancelled is True
+
+    # Scanned PDF reports empty_source_units cleanly without invoking OCR
+    scanned_path = tmp_path / "scanned.pdf"
+    doc = pymupdf.open()
+    page0 = doc.new_page(width=200, height=200)
+    img = Image.new("RGB", (40, 40), color="white")
+    img_path = tmp_path / "blank.png"
+    img.save(img_path)
+    page0.insert_image(pymupdf.Rect(10, 10, 50, 50), filename=str(img_path))
+    doc.save(scanned_path)
+    doc.close()
+    scanned_book = store.upsert_book(import_document(scanned_path))
+    scanned_res = search_book(scanned_book, store, "anything", scope="original")
+    assert scanned_res.matches == [] and scanned_res.empty_source_units == 1

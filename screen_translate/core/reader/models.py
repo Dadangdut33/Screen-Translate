@@ -329,6 +329,23 @@ class BookSearchMatch:
     block_index: int
     pane: str
     snippet: str
+    target_lang: str = ""
+    char_start: int = 0
+    char_end: int = 0
+    snippet_match_start: int = 0
+    snippet_match_end: int = 0
+    occurrence_in_block: int = 0
+
+
+@dataclass(frozen=True)
+class BookSearchResult:
+    matches: list[BookSearchMatch]
+    truncated: bool = False
+    error: str = ""
+    units_scanned: int = 0
+    untranslated_units: int = 0
+    empty_source_units: int = 0
+    cancelled: bool = False
 
 
 @dataclass(frozen=True)

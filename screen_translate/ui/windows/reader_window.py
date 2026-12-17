@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sys
+import threading
 import time
 from bisect import bisect_left
 from collections import OrderedDict
@@ -97,6 +98,7 @@ from screen_translate.core.ocr.base import OCRTextBlock
 from screen_translate.core.reader import (
     HIGHLIGHT_COLORS,
     BookSearchMatch,
+    BookSearchResult,
     DocumentReader,
     ReaderBlock,
     ReaderBookmark,
@@ -112,6 +114,7 @@ from screen_translate.core.reader import (
     export_notes_document,
     format_diagnostics_summary,
     retranslate_block_sentences,
+    search_book,
     split_sentences,
     translate_unit_blocks,
     utc_now_iso,
@@ -134,6 +137,7 @@ from screen_translate.ui.widgets import (
 from screen_translate.ui.widgets.dictionary_text_edit import DictionaryTextEdit
 from screen_translate.ui.widgets.reader_marks_panel import MarksPanel
 from screen_translate.ui.widgets.reader_panels import WORD_COLORS, AnkiPanel, GlossaryPanel, VocabularyPanel, dot_icon
+from screen_translate.ui.widgets.reader_search_panel import ReaderSearchPanel
 from screen_translate.ui.window_geometry import fit_window, restore_state, save_window
 from screen_translate.ui.windows.lens_overlay import (
     LensStyle,
@@ -1663,6 +1667,8 @@ class ReaderWindow(FluentWidget):
         self._search_cursor: int = -1
         self._search_token: int = 0
         self._search_job_id: int | None = None
+        self._search_cancel_event = threading.Event()
+        self._search_dirty: bool = False
         self._session_started = time.monotonic()
         self._units_visited: set[int] = {self._current_unit}
         self._loading_prev_unit = False
@@ -1695,6 +1701,11 @@ class ReaderWindow(FluentWidget):
         self._emphasis_timer.setSingleShot(True)
         self._emphasis_timer.setInterval(1600)
         self._emphasis_timer.timeout.connect(self._clear_emphasis_layers)
+
+        self._search_debounce_timer = QTimer(self)
+        self._search_debounce_timer.setSingleShot(True)
+        self._search_debounce_timer.setInterval(220)
+        self._search_debounce_timer.timeout.connect(self._run_search)
 
         self.setWindowTitle(f"{self._book.display_title} — Screen Translate Reader")
         if not (icon := load_icon()).isNull():
@@ -2030,33 +2041,32 @@ class ReaderWindow(FluentWidget):
         self.speech_btn.toggled.connect(self._toggle_speech)
         self.speech_bar.requested.connect(self._read_aloud)
         outer.addWidget(self.speech_bar)
-        self.search_bar = QWidget(self)
-        s_row = QHBoxLayout(self.search_bar)
-        s_row.setContentsMargins(0, 0, 0, 0)
-        s_row.setSpacing(6)
-        self.search_edit = LineEdit(self.search_bar)
-        self.search_edit.setPlaceholderText("Search inside original & cached translated text…")
-        self.search_edit.returnPressed.connect(self._run_search)
-        s_row.addWidget(self.search_edit, 1)
-        find_btn = PushButton("Find", self.search_bar)
-        find_btn.clicked.connect(self._run_search)
-        s_row.addWidget(find_btn)
-        self.search_count_lbl = CaptionLabel("", self.search_bar)
-        s_row.addWidget(self.search_count_lbl)
-        prev_match = ToolButton(load_qta_icon("mdi6.chevron-up"), self.search_bar)
-        prev_match.clicked.connect(lambda: self._step_search(-1))
-        s_row.addWidget(prev_match)
-        next_match = ToolButton(load_qta_icon("mdi6.chevron-down"), self.search_bar)
-        next_match.clicked.connect(lambda: self._step_search(1))
-        s_row.addWidget(next_match)
-        close_search = ToolButton(load_qta_icon("mdi6.close"), self.search_bar)
-        close_search.clicked.connect(lambda: self.search_btn.setChecked(False))
-        s_row.addWidget(close_search)
-        self.search_bar.hide()
-        outer.addWidget(self.search_bar)
+        self.search_panel = ReaderSearchPanel(self)
+        self.search_panel.configure(
+            is_pdf=not self._is_epub,
+            scope=str(self.controller.settings.get("reader_search_scope", "both") or "both"),
+            search_range=str(self.controller.settings.get("reader_search_range", "document") or "document"),
+            case_sensitive=bool(self.controller.settings.get("reader_search_case", False)),
+            whole_word=bool(self.controller.settings.get("reader_search_whole_word", False)),
+            use_regex=bool(self.controller.settings.get("reader_search_regex", False)),
+        )
+        self.search_edit = self.search_panel.search_edit
+        self.search_count_lbl = self.search_panel.count_lbl
+        self.search_panel.search_changed.connect(self._on_search_query_or_options_changed)
+        self.search_panel.options_changed.connect(self._persist_search_options)
+        self.search_panel.next_requested.connect(lambda: self._on_search_step_or_run(1))
+        self.search_panel.prev_requested.connect(lambda: self._on_search_step_or_run(-1))
+        self.search_panel.match_selected.connect(self._on_search_match_selected)
+        self.search_panel.close_requested.connect(lambda: self.search_btn.setChecked(False))
+        self.search_panel.hide()
+        outer.addWidget(self.search_panel)
 
         self._search_shortcut = QShortcut(QKeySequence("Ctrl+F"), self)
-        self._search_shortcut.activated.connect(self._focus_search)
+        self._search_shortcut.activated.connect(lambda: self._focus_search(expand=False))
+        self._search_expand_shortcut = QShortcut(QKeySequence("Ctrl+Shift+F"), self)
+        self._search_expand_shortcut.activated.connect(lambda: self._focus_search(expand=True))
+        self._escape_shortcut = QShortcut(QKeySequence("Escape"), self)
+        self._escape_shortcut.activated.connect(self._handle_escape_shortcut)
         self._zoom_in_shortcut = QShortcut(QKeySequence("Ctrl+="), self)
         self._zoom_in_shortcut.activated.connect(lambda: self._adjust_zoom(1))
         self._zoom_out_shortcut = QShortcut(QKeySequence("Ctrl+-"), self)
@@ -2874,6 +2884,9 @@ class ReaderWindow(FluentWidget):
         self._note_save_timer.stop()
         self._progress_save_timer.stop()
         self._emphasis_timer.stop()
+        self._search_debounce_timer.stop()
+        self._search_cancel_event.set()
+        self._search_token += 1
         self.pdf_canvas_scroll.dispose()
         self._flush_active_note()
         self._persist_current_progress()
@@ -3460,6 +3473,7 @@ class ReaderWindow(FluentWidget):
         self.original_stack.setCurrentWidget(self.original_pane)
         self._relayout_toolbar()
         self._update_status_bar()
+        self._apply_search_highlights()
         tr_cache = "hit" if (self._translated_unit is not None and self._translated_unit.translated_blocks) else "miss"
         self._rlog.complete_op(
             "Reader.Render",
@@ -3575,6 +3589,7 @@ class ReaderWindow(FluentWidget):
         finally:
             self._syncing_scroll = False
             self._loading_next_unit = False
+        self._apply_search_highlights()
         self._rlog.complete_op("Reader.Render", job_id, f"append unit={next_unit}", slow_ms=1200)
 
     def _maybe_load_prev_unit(self) -> None:
@@ -3631,6 +3646,7 @@ class ReaderWindow(FluentWidget):
         finally:
             self._syncing_scroll = False
             self._loading_prev_unit = False
+        self._apply_search_highlights()
         self._rlog.complete_op("Reader.Render", job_id, f"prepend unit={prev_unit}", slow_ms=1200)
 
     def _on_pane_scrolled(self, *, source_is_orig: bool) -> None:
@@ -4129,6 +4145,9 @@ class ReaderWindow(FluentWidget):
         self._load_toc_and_sidebar()
         self.pdf_canvas_scroll.invalidate_page(self._current_unit)
         self._render_stream_from(self._current_unit)
+        if hasattr(self, "search_panel") and self.search_panel.isVisible():
+            if self.search_panel.scope() in {"translated", "both"} and self.search_edit.text().strip():
+                self._run_search()
 
     def _open_retranslate_dialog(
         self,
@@ -4900,71 +4919,241 @@ class ReaderWindow(FluentWidget):
             self.book_data_changed.emit(self.book_id)
 
     # ------------------------------------------------------------------
-    # Search (Ctrl+F) — Background Worker
+    # Scoped Search (Ctrl+F / Ctrl+Shift+F) — Background Worker
     # ------------------------------------------------------------------
 
-    def _focus_search(self) -> None:
+    def _focus_search(self, *, expand: bool = False) -> None:
         self.search_btn.setChecked(True)
+        if expand:
+            self.search_panel.set_expanded(True)
         self.search_edit.setFocus()
         self.search_edit.selectAll()
 
     def _toggle_search_bar(self, visible: bool) -> None:
-        self.search_bar.setVisible(visible)
+        self.search_panel.setVisible(visible)
         if visible:
             self.search_edit.setFocus()
+        else:
+            self._search_debounce_timer.stop()
+            self._search_cancel_event.set()
+            self._search_token += 1
+            if self._search_job_id is not None:
+                self._rlog.cancel_op("Reader.Search", self._search_job_id, "closed")
+                self._search_job_id = None
+            self._clear_search_layers()
+
+    def _handle_escape_shortcut(self) -> None:
+        if hasattr(self, "search_panel") and self.search_panel.isVisible():
+            self.search_btn.setChecked(False)
+            self._focus_reading_surface()
+
+    def _focus_reading_surface(self) -> None:
+        if self.original_stack.currentWidget() is self.original_pane and self.original_pane.isVisible():
+            self.original_pane.setFocus()
+        elif self.translated_stack.currentWidget() is self.translated_pane and self.translated_pane.isVisible():
+            self.translated_pane.setFocus()
+        else:
+            self.setFocus()
+
+    def _persist_search_options(self) -> None:
+        s = self.controller.settings
+        s.set("reader_search_scope", self.search_panel.scope())
+        s.set("reader_search_range", self.search_panel.search_range())
+        s.set("reader_search_case", self.search_panel.case_sensitive())
+        s.set("reader_search_whole_word", self.search_panel.whole_word())
+        s.set("reader_search_regex", self.search_panel.use_regex())
+
+    def _on_search_query_or_options_changed(self) -> None:
+        self._search_dirty = True
+        raw = self.search_edit.text()
+        if not (raw if self.search_panel.use_regex() else raw.strip()):
+            self._search_debounce_timer.stop()
+            self._run_search()
+            return
+        self._search_debounce_timer.start()
+
+    def _on_search_step_or_run(self, delta: int) -> None:
+        if self._search_debounce_timer.isActive() or self._search_dirty:
+            self._search_debounce_timer.stop()
+            self._run_search()
+            return
+        self._step_search(delta)
+
+    def _clear_search_layers(self) -> None:
+        if hasattr(self, "original_pane"):
+            self.original_pane.set_layer("search", [])
+            self.original_pane.set_layer("search_active", [])
+        if hasattr(self, "translated_pane"):
+            self.translated_pane.set_layer("search", [])
+            self.translated_pane.set_layer("search_active", [])
+
+    @staticmethod
+    def _utf16_match_range(pane: _ReaderTextPane, match: BookSearchMatch) -> tuple[int, int] | None:
+        doc = pane.document()
+        if doc is None:
+            return None
+        b_start = next(
+            (s for u, b, s, _ in pane._block_spans if (u, b) == (match.unit_index, match.block_index)),
+            None,
+        )
+        if b_start is None:
+            return None
+        text = pane._block_texts.get((match.unit_index, match.block_index), "")
+        if not (0 <= match.char_start < match.char_end <= len(text)):
+            return None
+        u16_s = b_start + len(text[: match.char_start].encode("utf-16-le")) // 2
+        u16_e = b_start + len(text[: match.char_end].encode("utf-16-le")) // 2
+        max_pos = max(0, doc.characterCount() - 1)
+        u16_s = max(0, min(max_pos, u16_s))
+        u16_e = max(u16_s, min(max_pos, u16_e))
+        return (u16_s, u16_e) if u16_e > u16_s else None
+
+    def _apply_search_highlights(self) -> None:
+        if not self._search_matches or (hasattr(self, "search_panel") and not self.search_panel.isVisible()):
+            self._clear_search_layers()
+            return
+        dark = isDarkTheme()
+        passive_bg = QColor(250, 204, 21, 58 if dark else 78)
+        active_bg = themeColor()
+        active_bg.setAlpha(145)
+
+        pane_hits: dict[_ReaderTextPane, list[QTextEdit.ExtraSelection]] = {
+            self.original_pane: [],
+            self.translated_pane: [],
+        }
+        pane_active: dict[_ReaderTextPane, list[QTextEdit.ExtraSelection]] = {
+            self.original_pane: [],
+            self.translated_pane: [],
+        }
+        loaded_orig = set(self.original_pane._loaded_units)
+        loaded_tr = set(self.translated_pane._loaded_units)
+
+        for idx, match in enumerate(self._search_matches):
+            if match.pane == "original":
+                if match.unit_index not in loaded_orig:
+                    continue
+                pane = self.original_pane
+            else:
+                if match.unit_index not in loaded_tr:
+                    continue
+                pane = self.translated_pane
+            span = self._utf16_match_range(pane, match)
+            if span is None:
+                continue
+            doc = pane.document()
+            if doc is None:
+                continue
+            sel = QTextEdit.ExtraSelection()
+            sel.cursor = QTextCursor(doc)
+            sel.cursor.setPosition(span[0])
+            sel.cursor.setPosition(span[1], QTextCursor.MoveMode.KeepAnchor)
+            if idx == self._search_cursor:
+                sel.format.setBackground(active_bg)
+                pane_active[pane].append(sel)
+            else:
+                sel.format.setBackground(passive_bg)
+                pane_hits[pane].append(sel)
+
+        for pane in (self.original_pane, self.translated_pane):
+            pane.set_layer("search", pane_hits[pane])
+            pane.set_layer("search_active", pane_active[pane])
 
     def _run_search(self) -> None:
-        query = self.search_edit.text().strip()
+        self._search_dirty = False
+        raw = self.search_edit.text()
+        use_regex = self.search_panel.use_regex()
+        query = raw if use_regex else raw.strip()
         if not query or self._book is None:
+            self._search_cancel_event.set()
+            self._search_token += 1
+            if self._search_job_id is not None:
+                self._rlog.cancel_op("Reader.Search", self._search_job_id, "cleared")
+                self._search_job_id = None
             self._search_matches = []
             self._search_cursor = -1
-            self.search_count_lbl.setText("")
+            self.search_panel.set_results(None)
+            self._clear_search_layers()
             return
 
+        self._search_cancel_event.set()
+        cancel_ev = threading.Event()
+        self._search_cancel_event = cancel_ev
         self._search_token += 1
         token = self._search_token
         dst_lang = self._target_lang
+        scope = self.search_panel.scope()
+        search_range = self.search_panel.search_range()
+        case_sensitive = self.search_panel.case_sensitive()
+        whole_word = self.search_panel.whole_word()
+        cur_unit = self._current_unit
+        reflow_mode = str(self.controller.settings.get("reader_reflow_mode", "auto") or "auto")
+        strip_hf = bool(self.controller.settings.get("reader_strip_headers_footers", True))
+        cross_merge = bool(self.controller.settings.get("reader_cross_page_merge", False))
+
         if self._search_job_id is not None:
             self._rlog.cancel_op("Reader.Search", self._search_job_id, "superseded")
             self._search_job_id = None
-        job_id = self._rlog.start_op("Reader.Search", f"query_len={len(query)} lang={dst_lang or 'none'}")
+        job_id = self._rlog.start_op(
+            "Reader.Search",
+            f"scope={scope} range={search_range} qlen={len(query)} lang={dst_lang or 'none'}",
+        )
         self._search_job_id = job_id
         self.search_count_lbl.setText("Searching…")
         book = self._book
 
-        def work() -> list[BookSearchMatch]:
-            with DocumentReader(book) as bg_doc:
-                orig_hits = bg_doc.search_original(query, max_results=80)
-            trans_hits = self.store.search_book_translations(
-                book.id, query, target_lang=dst_lang, max_results=80
+        def work() -> BookSearchResult:
+            return search_book(
+                book,
+                self.store,
+                query,
+                scope=scope,
+                search_range=search_range,
+                current_unit=cur_unit,
+                target_lang=dst_lang,
+                case_sensitive=case_sensitive,
+                whole_word=whole_word,
+                use_regex=use_regex,
+                reflow_mode=reflow_mode,
+                strip_headers_footers=strip_hf,
+                cross_page_merge=cross_merge,
+                cancel_event=cancel_ev,
             )
-            return sorted([*orig_hits, *trans_hits], key=lambda m: (m.unit_index, m.block_index))
 
         task = _ReaderTask(work)
 
         def done(res: object, err: str) -> None:
             self._tasks.discard(task)
-            if token != self._search_token:
+            if token != self._search_token or cancel_ev.is_set():
                 if self._search_job_id == job_id:
                     self._search_job_id = None
                 self._rlog.cancel_op("Reader.Search", job_id, "stale")
                 return
             if self._search_job_id == job_id:
                 self._search_job_id = None
-            if err:
-                self._rlog.fail_op("Reader.Search", job_id, task.error_exc or err)
+            if err or not isinstance(res, BookSearchResult):
+                self._rlog.fail_op("Reader.Search", job_id, task.error_exc or err or "invalid_result")
                 self._search_matches = []
                 self._search_cursor = -1
-                self.search_count_lbl.setText("0 matches")
+                self.search_panel.set_results(BookSearchResult(matches=[], error=err or "Search failed."))
+                self._clear_search_layers()
                 return
-            matches = res if isinstance(res, list) else []
-            self._rlog.complete_op("Reader.Search", job_id, f"matches={len(matches)}", slow_ms=2500)
-            self._search_matches = matches
-            if not matches:
+            if res.cancelled:
+                self._rlog.cancel_op("Reader.Search", job_id, "cancelled")
+                return
+            self._rlog.complete_op(
+                "Reader.Search",
+                job_id,
+                f"matches={len(res.matches)} units={res.units_scanned}",
+                slow_ms=2500,
+            )
+            self._search_matches = list(res.matches)
+            if res.error or not res.matches:
                 self._search_cursor = -1
-                self.search_count_lbl.setText("0 matches")
+                self.search_panel.set_results(res, toc_entries=self._toc_entries, active_index=-1)
+                self._clear_search_layers()
                 return
             self._search_cursor = 0
+            self.search_panel.set_results(res, toc_entries=self._toc_entries, active_index=0)
             self._jump_to_search_match()
 
         task.signals.finished.connect(done)
@@ -4974,6 +5163,11 @@ class ReaderWindow(FluentWidget):
             pool.start(task)
         else:
             task.run()
+
+    def _on_search_match_selected(self, index: int) -> None:
+        if 0 <= index < len(self._search_matches):
+            self._search_cursor = index
+            self._jump_to_search_match()
 
     def _step_search(self, delta: int) -> None:
         if not self._search_matches:
@@ -4985,10 +5179,42 @@ class ReaderWindow(FluentWidget):
         if not (0 <= self._search_cursor < len(self._search_matches)):
             return
         match = self._search_matches[self._search_cursor]
-        self.search_count_lbl.setText(f"{self._search_cursor + 1} / {len(self._search_matches)}")
-        self._jump_to_unit(match.unit_index)
+        self.search_panel.set_active_index(self._search_cursor, total=len(self._search_matches))
+
+        if match.pane == "translated":
+            if self._view_mode in {"original", "lens"}:
+                self._apply_view_mode("side_by_side")
+        else:
+            if not self._is_epub and self._pdf_show_page_image:
+                self.pdf_canvas_btn.setChecked(False)
+            if self._view_mode == "lens":
+                has_tr = self.store.load_translation(self.book_id, match.unit_index, self._target_lang) is not None
+                self._apply_view_mode("side_by_side" if has_tr else "original")
+            elif self._view_mode == "translated":
+                self._apply_view_mode("side_by_side")
+
         target_pane = self.original_pane if match.pane == "original" else self.translated_pane
-        target_pane.scroll_to_anchor(match.unit_index, match.block_index, 0.0)
+        if self._current_unit != match.unit_index or match.unit_index not in target_pane._loaded_units:
+            self._jump_to_unit(match.unit_index)
+
+        span = self._utf16_match_range(target_pane, match)
+        doc = target_pane.document()
+        if span is not None and doc is not None:
+            cur = QTextCursor(doc)
+            cur.setPosition(span[0])
+            self._syncing_scroll = True
+            try:
+                target_pane.setTextCursor(cur)
+                target_pane.ensureCursorVisible()
+                if (vp := target_pane.viewport()) is not None and (sb := target_pane.verticalScrollBar()) is not None:
+                    rect = target_pane.cursorRect(cur)
+                    delta = rect.center().y() - (vp.height() // 2)
+                    sb.setValue(max(sb.minimum(), min(sb.maximum(), sb.value() + delta)))
+            finally:
+                self._syncing_scroll = False
+        else:
+            target_pane.scroll_to_anchor(match.unit_index, match.block_index, 0.0)
+        self._apply_search_highlights()
 
     # ------------------------------------------------------------------
     # Book Markdown Notes

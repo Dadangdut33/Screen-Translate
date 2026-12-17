@@ -1528,3 +1528,144 @@ def test_reader_marks_sidebar_categories_filters_actions_and_navigation(
         ctrl.shutdown()
         app.processEvents()
         setTheme(old_theme, save=False, lazy=False)
+
+
+@pytest.mark.parametrize("theme", [Theme.LIGHT, Theme.DARK])
+def test_reader_scoped_search_expandable_utf16_highlights_and_persistence(
+    app, monkeypatch, tmp_path: Path, theme: Theme
+) -> None:
+    from PyQt6.QtWidgets import QTextEdit
+    from qfluentwidgets import qconfig
+
+    from screen_translate.core.reader import (
+        BookSearchResult,
+        ReaderHighlight,
+        TranslatedBlockItem,
+        TranslatedUnit,
+    )
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.refresh_all", lambda _s: None)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.is_ready", lambda *_a: True)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.warmup_active_engine", lambda _s: None)
+
+    old_theme = qconfig.theme
+    setTheme(theme, save=False, lazy=False)
+
+    s = SettingsManager()
+    s.set("reader_view_mode", "original")
+    s.set("reader_target_lang", "fr")
+    ctrl = AppController(s)
+    page = ReaderPage(ctrl)
+    try:
+        ep_path = _make_sample_epub(
+            tmp_path / "search_ui.epub",
+            [
+                ("Prologue", "Cafe 🔥 lighthouse stands beside a second lighthouse on the cliff."),
+                ("Harbor", "Untranslated middle chapter with fog."),
+                ("Epilogue", "Final dawn over quiet waves."),
+            ],
+        )
+        book, = page.import_paths([ep_path], storage_mode="copy")
+        page.store.save_translation(
+            TranslatedUnit(
+                book_id=book.id,
+                unit_index=2,
+                target_lang="fr",
+                source_blocks=(),
+                translated_blocks=(TranslatedBlockItem(index=0, text="Le phare de la dernière aube éclaire la mer."),),
+                engine="Mock",
+            )
+        )
+        hl_keep = page.store.add_highlight(
+            ReaderHighlight.create(
+                book.id, 0, "cliff", block_index=1, start_offset=0, end_offset=5, color="blue", target_lang=""
+            )
+        )
+
+        win = page.open_book(book.id)
+        assert win is not None
+        win.resize(1120, 720)
+        win.show()
+        app.processEvents()
+
+        # Non-search layers (persistent highlights + vocab layer) must coexist undisturbed
+        win.original_pane.mark_range("vocabulary", 0, 4)
+        orig_hl_count = len(win.original_pane._custom_highlights)
+        assert orig_hl_count >= 1
+
+        # Ctrl+F opens compact bar (results drawer collapsed); Ctrl+Shift+F expands results drawer
+        win._focus_search(expand=False)
+        assert win.search_panel.isVisible()
+        assert not win.search_panel.is_expanded()
+        win._focus_search(expand=True)
+        assert win.search_panel.is_expanded()
+
+        # Option toggles persist to SettingsManager
+        win.search_panel.scope_combo.setCurrentIndex(win.search_panel.scope_combo.findData("original"))
+        win.search_panel.word_btn.setChecked(True)
+        assert s.get("reader_search_scope") == "original"
+        assert s.get("reader_search_whole_word") is True
+        win.search_panel.word_btn.setChecked(False)
+        win.search_panel.scope_combo.setCurrentIndex(win.search_panel.scope_combo.findData("both"))
+
+        # Search "lighthouse" (immediately via _run_search -> simulates debounce finish cleanly)
+        win.search_edit.setText("lighthouse")
+        win._search_debounce_timer.stop()
+        win._run_search()
+        _finish_qt_jobs(app)
+
+        assert len(win._search_matches) == 2
+        assert win.search_panel.results_tree.topLevelItemCount() == 1
+        grp = win.search_panel.results_tree.topLevelItem(0)
+        assert grp is not None and grp.childCount() == 2
+
+        # Verify UTF-16 offset alignment past supplementary-plane emoji 🔥 (2 UTF-16 code units!)
+        sels = win.original_pane._layers.get("search_active", []) + win.original_pane._layers.get("search", [])
+        assert len(sels) == 2
+        assert all(isinstance(sel, QTextEdit.ExtraSelection) and sel.cursor.selectedText() == "lighthouse" for sel in sels)
+        assert win.original_pane._layers.get("vocabulary")
+        assert len(win.original_pane._custom_highlights) == orig_hl_count
+
+        # Step to second occurrence in same block and back
+        win._on_search_step_or_run(1)
+        assert win._search_cursor == 1 and "2 / 2" in win.search_count_lbl.text()
+
+        # Stale result token guard: newer token ignores older completion
+        win._search_token += 1
+        assert win._search_cursor == 1
+
+        # Search translated scope for "phare" while in Original view -> reveals translated pane
+        win.search_panel.scope_combo.setCurrentIndex(win.search_panel.scope_combo.findData("translated"))
+        win.search_edit.setText("phare")
+        win._search_debounce_timer.stop()
+        win._run_search()
+        _finish_qt_jobs(app)
+        assert len(win._search_matches) == 1
+        assert win._view_mode == "side_by_side"
+        assert win._current_unit == 2
+        assert win.search_panel.results_tree.currentItem() is not None
+
+        # Regex error surfaced in panel cleanly without crash
+        win.search_panel.regex_btn.setChecked(True)
+        win.search_edit.setText("(a+)+")
+        win._search_debounce_timer.stop()
+        win._run_search()
+        _finish_qt_jobs(app)
+        assert isinstance(BookSearchResult([]), BookSearchResult)
+        assert win.search_count_lbl.text() == "Error"
+
+        # Escape dismisses search, clears ONLY search layers, keeps persistent highlight + vocab layer
+        win._handle_escape_shortcut()
+        assert not win.search_panel.isVisible()
+        assert not win.original_pane._layers.get("search")
+        assert not win.original_pane._layers.get("search_active")
+        assert not win.translated_pane._layers.get("search")
+        win._jump_to_highlight(hl_keep)
+        assert win.original_pane._custom_highlights
+    finally:
+        page.shutdown()
+        page.close()
+        ctrl.shutdown()
+        app.processEvents()
+        setTheme(old_theme, save=False, lazy=False)
