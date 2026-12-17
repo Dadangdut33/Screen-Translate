@@ -711,6 +711,11 @@ class ReaderBatchTab(QWidget):
         )
         self.mode_tabs.setCurrentItem("ocr_pdf")
         cfg_layout.addWidget(self.mode_tabs)
+        self.pipeline_hint = CaptionLabel(config_card)
+        self.pipeline_hint.setWordWrap(True)
+        cfg_layout.addWidget(self.pipeline_hint)
+        self.mode_stack.pipeline_chk.toggled.connect(self._pipeline_hint)
+        self._pipeline_hint()
 
         books_hdr = QHBoxLayout()
         books_hdr.setSpacing(6)
@@ -858,7 +863,17 @@ class ReaderBatchTab(QWidget):
 
         self.refresh_sources()
 
+    def _pipeline_hint(self) -> None:
+        if self.mode_stack.currentIndex() == 0:
+            hint = "OCR only. To run both tasks, mark a PDF for OCR and translation and choose Translated Copy."
+        elif self.mode_stack.pipeline_chk.isChecked():
+            hint = "PDFs marked for both tasks run OCR first, then translate automatically."
+        else:
+            hint = "Translation only. Enable Run OCR first below to process scanned PDFs."
+        self.pipeline_hint.setText(hint)
+
     def _change_mode(self) -> None:
+        self._pipeline_hint()
         self._checked_keys.clear()
         self._doc_page = 0
         self.refresh_sources()
