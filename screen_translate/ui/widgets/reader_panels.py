@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
     QListWidgetItem,
+    QSizePolicy,
     QStackedWidget,
     QStyleOptionViewItem,
     QVBoxLayout,
@@ -473,6 +474,8 @@ class AnkiPanel(ToolPanel):
         self.mode_tabs.addItem("browse", "Browse", lambda: self.set_study_mode(False))
         self.mode_tabs.addItem("study", "Study", lambda: self.set_study_mode(True))
         self.mode_tabs.setCurrentItem("browse")
+        self.mode_tabs.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.mode_tabs.setMinimumWidth(120)
         mode_row.addWidget(self.mode_tabs, 1)
 
         self.open_anki_btn = TransparentToolButton(load_qta_icon("mdi6.open-in-new"), self)
@@ -557,6 +560,8 @@ class AnkiPanel(ToolPanel):
             "Make card from selection…",
             self,
         )
+        self.create_btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.create_btn.setMinimumWidth(140)
         self.create_btn.clicked.connect(self.create_requested)
         self.body.addWidget(self.create_btn)
 

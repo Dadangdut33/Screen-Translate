@@ -194,6 +194,8 @@ class StudyCardWidget(QWidget):
 
         # Reveal button + SM-2 rating controls
         self.reveal_btn = PrimaryPushButton(load_primary_qta_icon("mdi6.eye-outline"), "Show answer", self)
+        self.reveal_btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.reveal_btn.setMinimumWidth(100)
         self.reveal_btn.setAccessibleName("Show flashcard answer")
         self.reveal_btn.clicked.connect(self.toggle_answer)
         root.addWidget(self.reveal_btn)
@@ -202,12 +204,16 @@ class StudyCardWidget(QWidget):
         rate_row.setContentsMargins(0, 0, 0, 0)
         rate_row.setSpacing(6)
         self.again_btn = PushButton("Again", self)
+        self.again_btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.again_btn.setMinimumWidth(68)
         self.again_btn.setToolTip("Mark card to review again soon (1)")
         self.again_btn.setAccessibleName("Rate card Again")
         self.again_btn.clicked.connect(lambda _c=False: self.rating_submitted.emit("again"))
         rate_row.addWidget(self.again_btn, 1)
 
         self.good_btn = PushButton("Good", self)
+        self.good_btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.good_btn.setMinimumWidth(68)
         self.good_btn.setToolTip("Schedule next interval with Good rating (2)")
         self.good_btn.setAccessibleName("Rate card Good")
         self.good_btn.clicked.connect(lambda _c=False: self.rating_submitted.emit("good"))

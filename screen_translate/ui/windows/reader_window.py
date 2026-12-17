@@ -1679,6 +1679,8 @@ class ReaderWindow(FluentWidget):
         self._translating_count = 0
         self._status_bar_visible = bool(self.controller.settings.get("reader_status_bar_visible", True))
         self._local_card_window: Any = None
+        self._focus_mode: bool = False
+        self._focus_snapshot: dict[str, Any] | None = None
 
         self._rlog.info("Reader", f"open format={self._book.format} units={self._doc.unit_count()}")
         self._rlog.debug(
@@ -2069,6 +2071,8 @@ class ReaderWindow(FluentWidget):
         self._search_expand_shortcut.activated.connect(lambda: self._focus_search(expand=True))
         self._escape_shortcut = QShortcut(QKeySequence("Escape"), self)
         self._escape_shortcut.activated.connect(self._handle_escape_shortcut)
+        self._focus_shortcut = QShortcut(QKeySequence("F11"), self)
+        self._focus_shortcut.activated.connect(self.toggle_focus_mode)
         self._zoom_in_shortcut = QShortcut(QKeySequence("Ctrl+="), self)
         self._zoom_in_shortcut.activated.connect(lambda: self._adjust_zoom(1))
         self._zoom_out_shortcut = QShortcut(QKeySequence("Ctrl+-"), self)
@@ -2376,6 +2380,7 @@ class ReaderWindow(FluentWidget):
         n_lay.addWidget(self.note_stack, 1)
 
         self.tools_stack = QStackedWidget(self)
+        self.tools_stack.setMinimumWidth(180)
         self.side_tools: dict[ToggleToolButton, QWidget] = {}
         self._register_side_tool(self.notes_btn, self.notes_panel)
         self.vocab_panel = VocabularyPanel(self.store, self.controller.settings, self)
@@ -2431,6 +2436,47 @@ class ReaderWindow(FluentWidget):
         if self._status_bar_visible:
             self._status_timer.start()
 
+        # Floating Focus Mode (F11) hover top bar & minimal progress pill
+        self.focus_top_bar = QFrame(self)
+        self.focus_top_bar.setObjectName("ReaderFocusTopBar")
+        self.focus_top_bar.setFixedHeight(40)
+        ft_lay = QHBoxLayout(self.focus_top_bar)
+        ft_lay.setContentsMargins(14, 4, 10, 4)
+        ft_lay.setSpacing(10)
+        self.focus_title_lbl = StrongBodyLabel(self._book.display_title if self._book else "", self.focus_top_bar)
+        ft_lay.addWidget(self.focus_title_lbl, 1)
+        self.focus_unit_lbl = CaptionLabel("", self.focus_top_bar)
+        ft_lay.addWidget(self.focus_unit_lbl)
+        self.focus_exit_btn = PushButton(
+            load_qta_icon("mdi6.fullscreen-exit"),
+            "Exit Focus Mode (F11)",
+            self.focus_top_bar,
+        )
+        self.focus_exit_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.focus_exit_btn.setAccessibleName("Exit Focus Mode")
+        self.focus_exit_btn.clicked.connect(self.exit_focus_mode)
+        ft_lay.addWidget(self.focus_exit_btn)
+        self.focus_top_bar.hide()
+
+        self.focus_progress_pill = QFrame(self)
+        self.focus_progress_pill.setObjectName("ReaderFocusPill")
+        fp_lay = QHBoxLayout(self.focus_progress_pill)
+        fp_lay.setContentsMargins(10, 4, 10, 4)
+        fp_lay.setSpacing(6)
+        self.focus_pill_lbl = CaptionLabel("", self.focus_progress_pill)
+        fp_lay.addWidget(self.focus_pill_lbl)
+        self.focus_progress_pill.hide()
+
+        self.setMouseTracking(True)
+        self.installEventFilter(self)
+        self.focus_top_bar.installEventFilter(self)
+        self.focus_top_bar.setMouseTracking(True)
+        self.pdf_canvas_scroll.setMouseTracking(True)
+        self.pdf_canvas_scroll.installEventFilter(self)
+        if p_vp := self.pdf_canvas_scroll.viewport():
+            p_vp.setMouseTracking(True)
+            p_vp.installEventFilter(self)
+
         self._restore_widths()
 
     def _remember_widths(self, _pos: int, _index: int) -> None:
@@ -2441,6 +2487,9 @@ class ReaderWindow(FluentWidget):
             self._right_width = right
 
     def _restore_widths(self) -> None:
+        if getattr(self, "_focus_mode", False):
+            self.workspace.setSizes([0, max(180, self.width() - 20), 0])
+            return
         avail = max(320, self.width() - 38)
         left = self._left_width if self.toc_btn.isChecked() else 0
         right = 0 if self.tools_stack.isHidden() else self._right_width
@@ -2655,6 +2704,11 @@ class ReaderWindow(FluentWidget):
             status_act.setCheckable(True)
             status_act.setChecked(self._status_bar_visible)
             status_act.triggered.connect(lambda checked: self.set_status_bar_visible(bool(checked)))
+        focus_act = menu.addAction(load_qta_icon("mdi6.fullscreen"), "Focus Mode (F11)")
+        if focus_act is not None:
+            focus_act.setCheckable(True)
+            focus_act.setChecked(self._focus_mode)
+            focus_act.triggered.connect(lambda _checked: self.toggle_focus_mode())
         diag_act = menu.addAction(load_qta_icon("mdi6.clipboard-text-outline"), "Copy Reader Diagnostics")
         if diag_act is not None:
             diag_act.triggered.connect(self.copy_diagnostics_to_clipboard)
@@ -2728,6 +2782,10 @@ class ReaderWindow(FluentWidget):
         position = min(float(total_units), self._current_unit + self._current_unit_ratio)
         pct = max(0, min(100, round(100.0 * position / total_units)))
         self.status_progress_lbl.setText(f"{pct}%")
+        if hasattr(self, "focus_pill_lbl"):
+            self.focus_pill_lbl.setText(f"{base} · {pct}%")
+            self.focus_unit_lbl.setText(elided_loc)
+            self._reposition_focus_chrome()
 
         if self._translating_count > 0:
             tr_state = "Translating…"
@@ -2784,6 +2842,9 @@ class ReaderWindow(FluentWidget):
     def _sync_title_bar_margins(self) -> None:
         if not hasattr(self, "_outer_layout"):
             return
+        if getattr(self, "_focus_mode", False):
+            self._outer_layout.setContentsMargins(10, 10, 10, 10)
+            return
         tb_h = self.titleBar.height() if self.titleBar.isVisible() else 0
         self._outer_layout.setContentsMargins(10, tb_h + 4 if tb_h else 6, 10, 8)
         if self.titleBar.isVisible():
@@ -2804,6 +2865,10 @@ class ReaderWindow(FluentWidget):
 
     def _show_title_menu(self) -> None:
         menu = QMenu(self)
+        focus_act = menu.addAction(load_qta_icon("mdi6.fullscreen"), "Focus Mode (F11)")
+        if focus_act is not None:
+            focus_act.setCheckable(True)
+            focus_act.setChecked(self._focus_mode)
         status_act = menu.addAction(load_qta_icon("mdi6.dock-bottom"), "Show status bar")
         if status_act is not None:
             status_act.setCheckable(True)
@@ -2816,7 +2881,9 @@ class ReaderWindow(FluentWidget):
         btn = self._reader_title_bar.settings_btn
         chosen = menu.exec(btn.mapToGlobal(QPoint(0, btn.height())))
         menu.deleteLater()
-        if chosen is status_act:
+        if chosen is focus_act:
+            self.toggle_focus_mode()
+        elif chosen is status_act:
             self.set_status_bar_visible(not self._status_bar_visible)
         elif chosen is diag_act:
             self.copy_diagnostics_to_clipboard()
@@ -2859,21 +2926,39 @@ class ReaderWindow(FluentWidget):
             return
         if self.titleBar.isVisible():
             self.titleBar.raise_()
-        if self.isVisible() and not self.isMaximized() and not self.isFullScreen():
+        if self.isVisible() and not self.isMaximized() and not self.isFullScreen() and not self._focus_mode:
             self._last_normal_size = QSize(self.size())
-        if hasattr(self, "toolbar_host"):
+        if hasattr(self, "toolbar_host") and not self._focus_mode:
             self._relayout_toolbar()
         if hasattr(self, "workspace"):
             self._restore_widths()
         if hasattr(self, "status_bar") and self.status_bar.isVisible():
             self._update_status_bar()
+        if hasattr(self, "focus_top_bar") and self._focus_mode:
+            self._reposition_focus_chrome()
         if hasattr(self, "_rlog") and self.isVisible():
             self._rlog.log_throttled("resize", 1.0, "DEBUG", "Reader.UI", f"resize w={self.width()} h={self.height()}")
 
     def closeEvent(self, event: QCloseEvent | None) -> None:
-        save_window(self, self.controller.settings, "reader_window", normal_size=self._last_normal_size)
-        self.controller.settings.set("reader_left_width", self._left_width)
-        self.controller.settings.set("reader_right_width", self._right_width)
+        if self._focus_mode and self._focus_snapshot is not None:
+            pre_normal = self._focus_snapshot.get("normal_size")
+            normal_size = pre_normal if isinstance(pre_normal, QSize) and pre_normal.isValid() else self._last_normal_size
+            pre_state = "maximized" if self._focus_snapshot.get("was_maximized") else "normal"
+            save_window(
+                self,
+                self.controller.settings,
+                "reader_window",
+                normal_size=normal_size,
+                state_override=pre_state,
+            )
+            self.controller.settings.set("reader_left_width", int(self._focus_snapshot.get("left_width", self._left_width)))
+            self.controller.settings.set(
+                "reader_right_width", int(self._focus_snapshot.get("right_width", self._right_width))
+            )
+        else:
+            save_window(self, self.controller.settings, "reader_window", normal_size=self._last_normal_size)
+            self.controller.settings.set("reader_left_width", self._left_width)
+            self.controller.settings.set("reader_right_width", self._right_width)
         elapsed = max(0, int(time.monotonic() - self._session_started))
         self._rlog.info(
             "Reader",
@@ -4013,6 +4098,20 @@ class ReaderWindow(FluentWidget):
                 f"QFrame#ReaderStatusBar {{ border-top: 1px solid {border_c}; background: transparent; }}"
                 f"QFrame#ReaderStatusBar QLabel {{ color: {fg_c}; }}"
             )
+        if hasattr(self, "focus_top_bar"):
+            app_dark = isDarkTheme()
+            bar_bg = "rgba(32, 32, 36, 232)" if app_dark else "rgba(250, 250, 252, 238)"
+            bar_bd = "rgba(255, 255, 255, 0.14)" if app_dark else "rgba(0, 0, 0, 0.12)"
+            pill_bg = "rgba(28, 28, 32, 215)" if app_dark else "rgba(245, 245, 248, 224)"
+            text_c = "#F4F4F5" if app_dark else "#18181B"
+            self.focus_top_bar.setStyleSheet(
+                f"QFrame#ReaderFocusTopBar {{ background-color: {bar_bg}; border: 1px solid {bar_bd}; border-radius: 8px; }}"
+                f"QFrame#ReaderFocusTopBar QLabel {{ color: {text_c}; background: transparent; }}"
+            )
+            self.focus_progress_pill.setStyleSheet(
+                f"QFrame#ReaderFocusPill {{ background-color: {pill_bg}; border: 1px solid {bar_bd}; border-radius: 12px; }}"
+                f"QFrame#ReaderFocusPill QLabel {{ color: {text_c}; background: transparent; }}"
+            )
         self._sync_unit_controls()
         if hasattr(self, "_reader_title_bar"):
             self._reader_title_bar._elide_title()
@@ -4999,6 +5098,165 @@ class ReaderWindow(FluentWidget):
         if hasattr(self, "search_panel") and self.search_panel.isVisible():
             self.search_btn.setChecked(False)
             self._focus_reading_surface()
+        elif self._focus_mode:
+            self.exit_focus_mode()
+
+    def _reposition_focus_chrome(self) -> None:
+        if not hasattr(self, "focus_top_bar"):
+            return
+        w = max(280, self.width())
+        self.focus_top_bar.setGeometry(12, 8, max(240, w - 24), 40)
+        self.focus_top_bar.raise_()
+        pill_sz = self.focus_progress_pill.sizeHint()
+        pw = max(90, pill_sz.width())
+        ph = max(24, pill_sz.height())
+        self.focus_progress_pill.setGeometry(max(8, w - pw - 14), max(8, self.height() - ph - 12), pw, ph)
+        self.focus_progress_pill.raise_()
+
+    def reveal_focus_bar(self) -> None:
+        if self._focus_mode and hasattr(self, "focus_top_bar"):
+            self._reposition_focus_chrome()
+            self.focus_top_bar.show()
+            self.focus_top_bar.raise_()
+
+    def hide_focus_bar(self) -> None:
+        if hasattr(self, "focus_top_bar") and self.focus_top_bar.isVisible():
+            self.focus_top_bar.hide()
+
+    def toggle_focus_mode(self) -> None:
+        if self._focus_mode:
+            self.exit_focus_mode()
+        else:
+            self.enter_focus_mode()
+
+    def enter_focus_mode(self) -> None:
+        if self._focus_mode:
+            return
+        was_maximized = bool(self.isMaximized())
+        was_fullscreen = bool(self.isFullScreen())
+        normal_size = (
+            QSize(self.size())
+            if (self.isVisible() and not was_maximized and not was_fullscreen)
+            else QSize(self._last_normal_size)
+        )
+        active_tool = next((btn for btn in self.side_tools if btn.isChecked()), None)
+        scroll_ratio = (
+            self._current_unit_ratio
+            if self._is_epub
+            else (
+                0.0
+                if self.original_stack.currentWidget() is self.pdf_canvas_scroll
+                else self.original_pane.unit_scroll_fraction(self._current_unit)
+            )
+        )
+        self._focus_snapshot = {
+            "was_maximized": was_maximized,
+            "was_fullscreen": was_fullscreen,
+            "normal_size": normal_size,
+            "toc_visible": bool(self.toc_btn.isChecked()),
+            "active_tool": active_tool,
+            "left_width": self._left_width,
+            "right_width": self._right_width,
+            "workspace_sizes": list(self.workspace.sizes()),
+            "status_visible": bool(self._status_bar_visible),
+            "search_visible": bool(self.search_panel.isVisible()),
+            "zoom": float(self._zoom),
+            "current_unit": int(self._current_unit),
+            "scroll_ratio": float(scroll_ratio),
+        }
+        self._focus_mode = True
+        self._rlog.debug("Reader.UI", f"focus_mode=enter unit={self._current_unit}")
+
+        self.titleBar.hide()
+        self.toolbar_host.hide()
+        self.search_panel.hide()
+        self.toc_panel.hide()
+        self.tools_stack.hide()
+        self.status_bar.hide()
+
+        self._sync_title_bar_margins()
+        if not was_fullscreen:
+            self.showFullScreen()
+        self._update_status_bar()
+        self.focus_top_bar.hide()
+        self.focus_progress_pill.show()
+        self._reposition_focus_chrome()
+        if scroll_ratio > 0.0 and self.original_stack.currentWidget() is not self.pdf_canvas_scroll:
+            u = int(self._current_unit)
+            self._apply_unit_ratio(u, scroll_ratio)
+            QTimer.singleShot(25, lambda unit=u, ratio=scroll_ratio: self._apply_unit_ratio(unit, ratio))
+
+    def exit_focus_mode(self) -> None:
+        if not self._focus_mode:
+            return
+        cur_unit = int(self._current_unit)
+        cur_ratio = (
+            self._current_unit_ratio
+            if self._is_epub
+            else (
+                0.0
+                if self.original_stack.currentWidget() is self.pdf_canvas_scroll
+                else self.original_pane.unit_scroll_fraction(cur_unit)
+            )
+        )
+        snap = self._focus_snapshot or {}
+        self._focus_mode = False
+        self._focus_snapshot = None
+        self._rlog.debug("Reader.UI", f"focus_mode=exit unit={cur_unit}")
+
+        self.focus_top_bar.hide()
+        self.focus_progress_pill.hide()
+
+        was_maximized = bool(snap.get("was_maximized", False))
+        was_fullscreen = bool(snap.get("was_fullscreen", False))
+        normal_size = snap.get("normal_size")
+        if was_maximized:
+            self.showMaximized()
+        elif not was_fullscreen:
+            self.showNormal()
+            if isinstance(normal_size, QSize) and normal_size.isValid():
+                self._last_normal_size = QSize(normal_size)
+                self.resize(normal_size)
+
+        self.titleBar.show()
+        self.toolbar_host.show()
+
+        toc_visible = bool(snap.get("toc_visible", True))
+        self.toc_btn.blockSignals(True)
+        self.toc_btn.setChecked(toc_visible)
+        self.toc_btn.blockSignals(False)
+        self.toc_panel.setVisible(toc_visible)
+
+        active_tool = snap.get("active_tool")
+        for btn, panel in self.side_tools.items():
+            is_act = btn is active_tool
+            btn.blockSignals(True)
+            btn.setChecked(is_act)
+            btn.blockSignals(False)
+            if is_act:
+                self.tools_stack.setCurrentWidget(panel)
+        self.tools_stack.setVisible(active_tool is not None)
+
+        if "left_width" in snap:
+            self._left_width = int(snap["left_width"])
+        if "right_width" in snap:
+            self._right_width = int(snap["right_width"])
+        if isinstance(ws := snap.get("workspace_sizes"), list) and len(ws) == 3:
+            self.workspace.setSizes([int(x) for x in ws])
+        else:
+            self._restore_widths()
+
+        self.status_bar.setVisible(self._status_bar_visible)
+        self.search_panel.setVisible(bool(snap.get("search_visible", False)))
+
+        if cur_ratio > 0.0 and self.original_stack.currentWidget() is not self.pdf_canvas_scroll:
+            self._apply_unit_ratio(cur_unit, cur_ratio)
+            QTimer.singleShot(25, lambda unit=cur_unit, ratio=cur_ratio: self._apply_unit_ratio(unit, ratio))
+
+        self._sync_title_bar_margins()
+        self._relayout_toolbar()
+        self._update_status_bar()
+        self._focus_reading_surface()
 
     def _focus_reading_surface(self) -> None:
         if self.original_stack.currentWidget() is self.original_pane and self.original_pane.isVisible():
@@ -5475,7 +5733,17 @@ class ReaderWindow(FluentWidget):
         return summary
 
     def eventFilter(self, watched: object, event: QEvent | None) -> bool:
-        if event and event.type() in (QEvent.Type.MouseMove, QEvent.Type.Leave):
+        if event is not None and getattr(self, "_focus_mode", False):
+            if event.type() == QEvent.Type.MouseMove and isinstance(event, QMouseEvent):
+                local_y = self.mapFromGlobal(event.globalPosition().toPoint()).y()
+                if local_y <= 36:
+                    self.reveal_focus_bar()
+                elif local_y > 54 and not self.focus_exit_btn.hasFocus():
+                    self.hide_focus_bar()
+            elif event.type() == QEvent.Type.Leave and watched is getattr(self, "focus_top_bar", None):
+                if not self.focus_exit_btn.hasFocus():
+                    self.hide_focus_bar()
+        if hasattr(self, "original_pane") and event and event.type() in (QEvent.Type.MouseMove, QEvent.Type.Leave):
             for pane, peer in ((self.original_pane, self.translated_pane), (self.translated_pane, self.original_pane)):
                 if watched is pane.viewport():
                     if (isinstance(event, QMouseEvent) and not event.buttons() and peer.isVisible()

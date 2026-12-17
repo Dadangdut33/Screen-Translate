@@ -1818,3 +1818,98 @@ def test_reader_anki_study_sidebar_modes_sm2_sync_and_storage_modes(
         ctrl.shutdown()
         app.processEvents()
         setTheme(old_theme, save=False, lazy=False)
+
+
+@pytest.mark.parametrize("theme", [Theme.LIGHT, Theme.DARK])
+def test_reader_focus_mode_enter_exit_restore_and_close_geometry(
+    app, monkeypatch, tmp_path: Path, theme: Theme
+) -> None:
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.refresh_all", lambda _s: None)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.is_ready", lambda *_a: True)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.warmup_active_engine", lambda _s: None)
+
+    old_theme = qconfig.theme
+    setTheme(theme, save=False, lazy=False)
+
+    s = SettingsManager()
+    ctrl = AppController(s)
+    page = ReaderPage(ctrl)
+    try:
+        ep = _make_sample_epub(
+            tmp_path / "focus.epub",
+            [
+                ("Chapter One", "\n".join(f"Line {n} of chapter one." for n in range(1, 30))),
+                ("Chapter Two", "Second chapter text."),
+            ],
+        )
+        book, = page.import_paths([ep], storage_mode="copy")
+
+        win = page.open_book(book.id)
+        assert win is not None
+        win.resize(740, 520)
+        win.show()
+        win.notes_btn.setChecked(True)
+        win._left_width = 210
+        win._right_width = 250
+        win._restore_widths()
+        win._set_zoom(1.2)
+        app.processEvents()
+
+        # Enter Focus Mode (F11)
+        win.toggle_focus_mode()
+        app.processEvents()
+        assert win._focus_mode
+        assert win.isFullScreen()
+        assert not win.titleBar.isVisible()
+        assert not win.toolbar_host.isVisible()
+        assert not win.toc_panel.isVisible()
+        assert not win.tools_stack.isVisible()
+        assert not win.status_bar.isVisible()
+        assert win.focus_progress_pill.isVisible()
+        assert "%" in win.focus_pill_lbl.text()
+
+        # Hover reveal / keyboard exit bar
+        win.reveal_focus_bar()
+        assert win.focus_top_bar.isVisible()
+        assert win.focus_exit_btn.isVisible()
+        win.hide_focus_bar()
+        assert not win.focus_top_bar.isVisible()
+
+        # Opening search inside Focus Mode: first Escape closes search, second exits Focus Mode
+        win._focus_search(expand=False)
+        assert win.search_panel.isVisible()
+        win._handle_escape_shortcut()
+        assert not win.search_panel.isVisible()
+        assert win._focus_mode
+        win._handle_escape_shortcut()
+        app.processEvents()
+
+        assert not win._focus_mode
+        assert not win.isFullScreen()
+        assert (win.width(), win.height()) == (740, 520)
+        assert win.titleBar.isVisible()
+        assert win.toolbar_host.isVisible()
+        assert win.toc_panel.isVisible()
+        assert win.notes_btn.isChecked() and win.tools_stack.isVisible()
+        assert win.status_bar.isVisible()
+        assert not win.focus_top_bar.isVisible()
+        assert not win.focus_progress_pill.isVisible()
+        assert abs(win._zoom - 1.2) < 0.01
+
+        # Entering Focus Mode from maximized state and closing must preserve pre-focus geometry & state
+        win.showMaximized()
+        app.processEvents()
+        win.enter_focus_mode()
+        app.processEvents()
+        assert win._focus_mode
+        win.close()
+        app.processEvents()
+        assert s.get("reader_window_state") == "maximized"
+        assert s.get("reader_window_size") == "740x520"
+    finally:
+        page.shutdown()
+        page.close()
+        ctrl.shutdown()
+        app.processEvents()
+        setTheme(old_theme, save=False, lazy=False)
