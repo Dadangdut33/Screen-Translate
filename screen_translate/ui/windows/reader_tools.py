@@ -364,7 +364,9 @@ class ReadAloudBar(QWidget):
         self.index = 0
         self.advance = QTimer(self)
         self.advance.setSingleShot(True)
-        self.advance.timeout.connect(self._speak)
+        self.advance.timeout.connect(self._advance_sentence)
+        self.paused = False
+        self._transport = "idle"
         row = QHBoxLayout(self)
         row.setContentsMargins(4, 2, 4, 2)
         row.setSpacing(4)
@@ -373,17 +375,33 @@ class ReadAloudBar(QWidget):
         self.side.setFixedWidth(102)
         self.side.setToolTip("Read the original (Source) or translation (Target)")
         self.play = PrimaryToolButton(load_primary_qta_icon("mdi6.play"), self)
-        self.play.clicked.connect(lambda: self.requested.emit(self.side.currentIndex() == 1))
-        row.addWidget(self.play)
+        self.play.clicked.connect(self._toggle_play)
+        self.previous_btn = TransparentToolButton(load_qta_icon("mdi6.skip-previous"), self)
+        self.next_btn = TransparentToolButton(load_qta_icon("mdi6.skip-next"), self)
+        self.previous_btn.clicked.connect(lambda: self._skip(-1))
+        self.next_btn.clicked.connect(lambda: self._skip(1))
         self.stop_btn = ToolButton(load_qta_icon("mdi6.stop"), self)
-        for button, title in ((self.play, "Read aloud"), (self.stop_btn, "Stop reading")):
+        for button, title in (
+            (self.previous_btn, "Previous sentence"),
+            (self.play, "Read aloud"),
+            (self.next_btn, "Next sentence"),
+            (self.stop_btn, "Stop reading"),
+        ):
+            row.addWidget(button)
             button.setFixedSize(32, 32)
             button.setToolTip(title)
             button.setAccessibleName(title)
         self.stop_btn.clicked.connect(self.stop)
         self.stop_btn.setEnabled(False)
-        row.addWidget(self.stop_btn)
+        self._update_controls()
         row.addWidget(self.side)
+        self.compact_side = ToolButton(self)
+        self.compact_side.setFixedSize(32, 32)
+        self.compact_side.clicked.connect(lambda: self.side.setCurrentIndex(1 - self.side.currentIndex()))
+        self.side.currentIndexChanged.connect(self._update_side)
+        self._update_side()
+        row.addWidget(self.compact_side)
+        self.compact_side.hide()
         self.speed = ComboBox(self)
         self.speed.setFixedWidth(88)
         for name, rate in (("0.5x", -0.5), ("0.75x", -0.25), ("1x", 0.0), ("1.25x", 0.25), ("1.5x", 0.5)):
@@ -442,8 +460,18 @@ class ReadAloudBar(QWidget):
 
     def resizeEvent(self, event: QResizeEvent | None) -> None:
         super().resizeEvent(event)
-        self.percent.setVisible(self.width() >= 660)
-        self.status.setVisible(self.width() >= 810)
+        compact = self.width() < 610
+        self.side.setVisible(not compact)
+        self.compact_side.setVisible(compact)
+        self.percent.setVisible(self.width() >= 690)
+        self.status.setVisible(self.width() >= 880)
+
+    def _update_side(self) -> None:
+        translated = self.side.currentIndex() == 1
+        self.compact_side.setIcon(load_qta_icon("mdi6.translate" if translated else "mdi6.book-open-outline"))
+        title = "Translation · switch to source" if translated else "Source · switch to translation"
+        self.compact_side.setToolTip(title)
+        self.compact_side.setAccessibleName(title)
 
     def _toggle_mute(self) -> None:
         self.volume.setValue(0 if self.volume.value() else self._unmuted)
@@ -633,11 +661,69 @@ class ReadAloudBar(QWidget):
     def _begin(self, pane: _ReaderTextPane) -> None:
         self.pane = pane
         self.stop_btn.setEnabled(True)
-        self.play.setEnabled(False)
         self.side.setEnabled(False)
+        self.compact_side.setEnabled(False)
         if self.picker:
             self.picker.setEnabled(False)
         self._speak()
+
+    def _update_controls(self) -> None:
+        active = self.pane is not None
+        self.previous_btn.setEnabled(active and self.index > 0)
+        self.next_btn.setEnabled(active and self.index + 1 < len(self.queue))
+        title = "Resume" if self.paused else "Pause" if active else "Read aloud"
+        self.play.setIcon(load_primary_qta_icon("mdi6.pause" if title == "Pause" else "mdi6.play"))
+        self.play.setToolTip(title)
+        self.play.setAccessibleName(title)
+
+    def _toggle_play(self) -> None:
+        if self.pane is None:
+            self.requested.emit(self.side.currentIndex() == 1)
+            return
+        self.paused = not self.paused
+        self._update_controls()
+        if self.paused:
+            self.activity.stop()
+            self.activity.hide()
+            self._speech_status("Paused")
+            if self._transport == "audio" and self.audio:
+                self.audio.pause()
+            elif self._transport == "waiting":
+                self._transport = "held"
+            elif self._transport == "system" and self.speaker:
+                from PyQt6.QtTextToSpeech import QTextToSpeech
+
+                if self.speaker.engineCapabilities().value & QTextToSpeech.Capability.PauseResume.value:
+                    self.speaker.pause(QTextToSpeech.BoundaryHint.Immediate)
+                else:
+                    # Some backends can only restart the current utterance.
+                    self._transport = "held"
+                    self.speaker.stop()
+            return
+        if self._transport == "held":
+            self._speak()
+        elif self._transport == "queued":
+            self._advance_sentence()
+        else:
+            self.activity.show()
+            self.activity.start()
+            self._speech_status("Preparing audio…" if self._transport == "rendering" else "Playing")
+            if self._transport == "audio" and self.audio:
+                self.audio.play()
+            elif self._transport == "system" and self.speaker:
+                self.speaker.resume()
+
+    def _skip(self, step: int) -> None:
+        if self.pane is None or not 0 <= self.index + step < len(self.queue):
+            return
+        self._interrupt_sentence()
+        self.index += step
+        self._speak()
+
+    def _advance_sentence(self) -> None:
+        if self._transport == "queued" and not self.paused:
+            self.index += 1
+            self._speak()
 
     def _speech_status(self, stage: str) -> None:
         if self.pane is not None:
@@ -650,12 +736,18 @@ class ReadAloudBar(QWidget):
         if not self.pane or self.index >= len(self.queue):
             self.stop()
             return
+        self._update_controls()
         cursor = self.queue[self.index]
         self.pane.mark_range("speech", cursor.selectionStart(), cursor.selectionEnd())
         rect = self.pane.cursorRect(cursor)
         if not self.pane.viewport().rect().contains(rect):
             bar = self.pane.verticalScrollBar()
             bar.setValue(bar.value() + rect.top() - self.pane.viewport().height() // 2)
+        if self.paused:
+            self._transport = "held"
+            self._speech_status("Paused")
+            return
+        self._transport = "rendering"
         self._speech_status("Preparing audio…")
         self.activity.show()
         self.activity.start()
@@ -664,6 +756,12 @@ class ReadAloudBar(QWidget):
         elif self.service in ("kokoro", "piper"):
             self._render_neural(cursor.selectedText())
         elif self.speaker:
+            # SAPI stops asynchronously. Wait for the old utterance's Ready
+            # before calling say(), or that signal will finish the new one.
+            if self.speaker.state() in (self.speaker.State.Speaking, self.speaker.State.Paused):
+                self._transport = "waiting"
+                return
+            self._transport = "system"
             self.speaker.setRate(float(self.speed.currentData()))
             self.speaker.say(cursor.selectedText())
 
@@ -777,10 +875,12 @@ class ReadAloudBar(QWidget):
         self._apply_volume()
         self.audio.setSource(QUrl.fromLocalFile(str(path)))
         self.audio.setPlaybackRate(1.0 + float(self.speed.currentData()))
-        self.audio.play()
+        self._transport = "audio"
+        if not self.paused:
+            self.audio.play()
 
     def _audio_state(self, state: QMediaPlayer.PlaybackState) -> None:
-        if self.audio and state == self.audio.PlaybackState.PlayingState:
+        if self.audio and not self.paused and state == self.audio.PlaybackState.PlayingState:
             self._speech_status("Playing")
 
     def _playback_error(self) -> None:
@@ -788,17 +888,22 @@ class ReadAloudBar(QWidget):
             self._warn("Unable to play the saved audio. Check your output device.")
 
     def _media_status(self, status: QMediaPlayer.MediaStatus) -> None:
-        if self.audio and self.pane and status == self.audio.MediaStatus.EndOfMedia:
-            self.index += 1
+        if self.audio and self._transport == "audio" and status == self.audio.MediaStatus.EndOfMedia:
+            self._transport = "queued"
             self.advance.start(0)
 
     def _state_changed(self, state: QTextToSpeech.State) -> None:
-        if not self.pane or not self.speaker:
+        if not self.speaker:
             return
-        if state == self.speaker.State.Speaking:
+        if self._transport == "waiting" and state == self.speaker.State.Ready:
+            self._speak()
+            return
+        if self._transport not in ("system", "waiting"):
+            return
+        if state == self.speaker.State.Speaking and not self.paused:
             self._speech_status("Playing")
         elif state == self.speaker.State.Ready:
-            self.index += 1
+            self._transport = "queued"
             self.advance.start(0)
         elif state == self.speaker.State.Error:
             self._warn("The system voice could not read this passage.")
@@ -811,28 +916,35 @@ class ReadAloudBar(QWidget):
         self.stop()
         InfoBar.warning("Read aloud", message, parent=self.window(), isClosable=True)
 
-    def stop(self) -> None:
-        was_active = self.pane is not None
+    def _interrupt_sentence(self) -> None:
+        # stop() can synchronously emit Ready. Ignore that before changing index.
+        self._transport = "idle"
         self.activity.stop()
         self.activity.hide()
         self.advance.stop()
         self._speech_cancel.set()
         self._speech_cancel = threading.Event()
         self.generation += 1
-        if self.pane:
-            self.pane.set_layer("speech", [])
-            self.pane = None
-            if self.speaker:
-                self.speaker.stop()
+        if self.pane and self.speaker:
+            self.speaker.stop()
         if self.audio:
             self.audio.stop()
             self.audio.setSource(QUrl())
+
+    def stop(self) -> None:
+        was_active = self.pane is not None
+        self._interrupt_sentence()
+        self.paused = False
+        if self.pane:
+            self.pane.set_layer("speech", [])
+            self.pane = None
         self.queue.clear()
         self.index = 0
         self.status.setText("Ready")
         self.stop_btn.setEnabled(False)
-        self.play.setEnabled(True)
+        self._update_controls()
         self.side.setEnabled(True)
+        self.compact_side.setEnabled(True)
         if self.picker:
             self.picker.setEnabled(True)
         if was_active and self.rlog is not None:

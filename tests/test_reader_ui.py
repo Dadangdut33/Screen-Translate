@@ -971,6 +971,93 @@ def test_reader_tools(app, tmp_path: Path, theme: Theme) -> None:
         setTheme(old_theme, save=False, lazy=False)
 
 
+def test_read_aloud_sentence_controls(app):
+    from PyQt6.QtCore import QLocale
+
+    from screen_translate.ui.windows.reader_tools import ReadAloudBar
+    from screen_translate.ui.windows.reader_window import _ReaderTextPane
+
+    qt = pytest.importorskip("PyQt6.QtTextToSpeech")
+    pane = _ReaderTextPane()
+    pane.set_blocks(0, [(0, "One. Two. Three.", "p")])
+    bar = ReadAloudBar(pane)
+    speaker = Mock()
+    speaker.availableLocales.return_value = [QLocale("en_US")]
+    speaker.engineCapabilities.return_value = qt.QTextToSpeech.Capability.PauseResume
+    speaker.stop.side_effect = lambda: bar._state_changed(speaker.State.Ready)
+    bar.speaker = speaker
+    bar.requested.connect(lambda _: bar.start(pane, 0, "en"))
+    bar.play.click()
+    assert not bar.previous_btn.isEnabled() and bar.next_btn.isEnabled()
+    bar.play.click()
+    speaker.pause.assert_called_once()
+    assert bar.paused and "Paused" in bar.status.text()
+    bar.play.click()
+    speaker.resume.assert_called_once()
+    # SAPI may still be stopping when we request the next utterance.
+    speaker.state.return_value = speaker.State.Speaking
+    bar.next_btn.click()
+    assert speaker.say.call_count == 1
+    speaker.state.return_value = speaker.State.Ready
+    bar._state_changed(speaker.State.Ready)
+    app.processEvents()
+    speaker.say.assert_called_with("Two.")
+    bar.play.click()
+    bar.next_btn.click()
+    assert bar.paused and not bar.next_btn.isEnabled()
+    assert pane.extraSelections()[0].cursor.selectedText() == "Three."
+    assert speaker.say.call_count == 2
+    bar.play.click()
+    speaker.say.assert_called_with("Three.")
+    bar.previous_btn.click()
+    speaker.say.assert_called_with("Two.")
+    speaker.engineCapabilities.return_value = qt.QTextToSpeech.Capability.Speak
+    bar.play.click()
+    bar.play.click()
+    speaker.say.assert_called_with("Two.")
+    bar._state_changed(speaker.State.Ready)
+    bar.previous_btn.click()
+    app.processEvents()
+    assert bar.index == 0
+    speaker.say.assert_called_with("One.")
+    bar.stop_btn.click()
+    assert not bar.paused and not bar.next_btn.isEnabled() and not bar.previous_btn.isEnabled()
+
+
+def test_read_aloud_pause_during_render_and_skip(app, monkeypatch, tmp_path):
+    from screen_translate.ui.windows.reader_tools import ReadAloudBar
+    from screen_translate.ui.windows.reader_window import _ReaderTextPane
+
+    pane = _ReaderTextPane()
+    pane.set_blocks(0, [(0, "One. Two. Three.", "p")])
+    bar = ReadAloudBar(pane)
+    bar.service = "kokoro"
+    bar.audio = player = Mock()
+    render = Mock()
+    monkeypatch.setattr(bar, "_render_neural", render)
+    bar.start(pane, 0, "en")
+    first = bar.generation
+    token = bar._speech_cancel
+    bar.next_btn.click()
+    assert token.is_set()
+    render.assert_called_with("Two.")
+    bar._rendered((first, "kokoro", tmp_path / "old.wav", ""), "")
+    player.play.assert_not_called()
+    bar.play.click()
+    bar._rendered((bar.generation, "kokoro", tmp_path / "second.wav", ""), "")
+    player.play.assert_not_called()
+    bar.play.click()
+    player.play.assert_called_once()
+    bar.play.click()
+    player.pause.assert_called_once()
+    bar.play.click()
+    assert player.play.call_count == 2
+    bar._media_status(player.MediaStatus.EndOfMedia)
+    app.processEvents()
+    render.assert_called_with("Three.")
+    bar.stop()
+
+
 def test_read_aloud_queue(app, monkeypatch) -> None:
     from PyQt6.QtCore import QLocale
     from PyQt6.QtGui import QTextCursor
