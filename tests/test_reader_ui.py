@@ -2106,6 +2106,8 @@ def test_reader_restores_view_mode_and_scroll_position_in_translated_mode(
         assert win is not None
         win.resize(760, 420)
         app.processEvents()
+        # Brand-new book at start of chapter 1 should not trigger resume indicator
+        assert win._resume_info_bar is None
 
         win._apply_view_mode("translated")
         app.processEvents()
@@ -2137,6 +2139,9 @@ def test_reader_restores_view_mode_and_scroll_position_in_translated_mode(
         sb2 = win2.translated_pane.verticalScrollBar()
         assert sb2 is not None and sb2.value() > 0
         assert win2.translated_pane.unit_scroll_fraction(0) > 0.3
+        # Last-read indicator and resumed paragraph highlight should be shown
+        assert win2._resume_info_bar is not None
+        assert len(win2.translated_pane._layers.get("emphasis", [])) == 1
 
         win2.close()
         app.processEvents()

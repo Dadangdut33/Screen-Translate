@@ -1621,6 +1621,8 @@ class ReaderWindow(FluentWidget):
         self._current_unit = max(0, min(self._book.current_unit, max(0, self._doc.unit_count() - 1)))
         self._current_unit_ratio = max(0.0, min(1.0, float(self._book.scroll_ratio or 0.0)))
         self._pending_initial_ratio = self._current_unit_ratio
+        self._pending_resume_indicator = self._current_unit > 0 or self._current_unit_ratio > 0.01
+        self._resume_info_bar: InfoBar | None = None
         self._current_vpage = (
             self._epub_virtual_page_for(self._current_unit, self._current_unit_ratio)
             if self._is_epub
@@ -1805,12 +1807,69 @@ class ReaderWindow(FluentWidget):
         self._pending_initial_ratio = 0.0
         unit_idx = self._current_unit
         self._apply_unit_ratio(unit_idx, ratio)
+        self._show_last_read_indicator()
         # Re-apply once after deferred layout/stream fill completes so viewport height is final.
         QTimer.singleShot(60, lambda u=unit_idx, r=ratio: self._reapply_initial_ratio_if_unchanged(u, r))
 
     def _reapply_initial_ratio_if_unchanged(self, unit_idx: int, ratio: float) -> None:
         if self._current_unit == unit_idx and abs(self._current_unit_ratio - ratio) < 0.02:
             self._apply_unit_ratio(unit_idx, ratio)
+            self._highlight_last_read_block()
+
+    def _highlight_last_read_block(self) -> None:
+        pane = self._active_text_pane()
+        if pane is None or (doc := pane.document()) is None:
+            return
+        top_u, blk_idx, _frac = pane.top_anchor()
+        span = next(((s, e) for u, b, s, e in pane._block_spans if (u, b) == (top_u, blk_idx)), None)
+        if span is None:
+            return
+        max_pos = max(0, doc.characterCount() - 1)
+        s = max(0, min(max_pos, span[0]))
+        e = max(s, min(max_pos, span[1]))
+        if e <= s:
+            return
+        mark = QTextEdit.ExtraSelection()
+        mark.cursor = QTextCursor(doc)
+        mark.cursor.setPosition(s)
+        mark.cursor.setPosition(e, QTextCursor.MoveMode.KeepAnchor)
+        col = themeColor()
+        col.setAlpha(75)
+        mark.format.setBackground(col)
+        other = self.translated_pane if pane is self.original_pane else self.original_pane
+        other.set_layer("emphasis", [])
+        pane.set_layer("emphasis", [mark])
+        self._emphasis_timer.stop()
+        self._emphasis_timer.start(2200)
+
+    def _show_last_read_indicator(self) -> None:
+        if not self._pending_resume_indicator or not self.isVisible() or self._doc is None:
+            return
+        self._pending_resume_indicator = False
+        self._highlight_last_read_block()
+        mode_labels = {
+            "original": "Original",
+            "translated": "Translated",
+            "side_by_side": "Side by Side",
+            "lens": "Lens Overlay",
+        }
+        unit_label = (
+            f"Chapter {self._current_unit + 1}" if self._is_epub else f"Page {self._current_unit + 1}"
+        )
+        parts = [unit_label]
+        pct = round(self._current_unit_ratio * 100)
+        if pct > 0:
+            parts.append(f"{pct}%")
+        parts.append(mode_labels.get(self._view_mode, "Original"))
+        self._resume_info_bar = InfoBar.info(
+            title="Resumed where you left off",
+            content=" · ".join(parts),
+            orient=Qt.Orientation.Horizontal,
+            isClosable=True,
+            position=InfoBarPosition.TOP_RIGHT,
+            duration=4000,
+            parent=self,
+        )
 
     def _apply_unit_ratio(self, unit_idx: int, ratio: float) -> None:
         self._current_unit_ratio = max(0.0, min(1.0, float(ratio)))
@@ -3092,6 +3151,8 @@ class ReaderWindow(FluentWidget):
         self._update_status_bar()
         if self._pending_initial_ratio > 0.0:
             QTimer.singleShot(0, self._apply_initial_scroll_ratio)
+        elif self._pending_resume_indicator:
+            QTimer.singleShot(40, self._show_last_read_indicator)
 
     def resizeEvent(self, a0: QResizeEvent | None) -> None:
         super().resizeEvent(a0)

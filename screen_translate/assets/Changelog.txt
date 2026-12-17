@@ -1,5 +1,10 @@
 # Changelog
-Latest V3.7.0
+Latest V3.7.1
+
+[V3.7.1 Reader Position Restore & Logging Fixes]
+- Fixed Reader reopening at the top of the chapter instead of restoring the last reading position and active reading tab
+- Added a last-read resume indicator and brief paragraph highlight when returning to a book
+- Reduced noisy Reader debug log output while preserving useful diagnostics for errors, search, OCR, and translation
 
 [V3.7.0 PDF & EPUB Reader]
 - Added a built-in PDF and EPUB Reader with a Library Hub, side-by-side translation, notes, highlights, bookmarks, glossaries, scoped search, and distraction-free Focus Mode (F11)
