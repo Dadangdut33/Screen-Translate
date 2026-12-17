@@ -1374,7 +1374,18 @@ class _ReaderTextPane(DictionaryTextEdit):
                                     )
                                 )
 
+        bg, fg = ("#292929", "#fafafa") if isDarkTheme() else ("#ffffff", "#202020")
+        accent = themeColor()
+        accent.setAlpha(64)
+        menu.setStyleSheet(
+            f"QMenu {{ background: {bg}; color: {fg}; padding: 4px; border: 1px solid #888888; }}"
+            "QMenu::item { padding: 6px 28px 6px 12px; border-radius: 4px; }"
+            f"QMenu::item:selected {{ background: {accent.name(QColor.NameFormat.HexArgb)}; color: {fg}; }}"
+            "QMenu::item:disabled { color: #888888; }"
+            "QMenu::separator { height: 1px; background: #888888; margin: 4px 8px; }"
+        )
         menu.exec(event.globalPos())
+        menu.deleteLater()
 
 
 class ReaderWindow(QWidget):
@@ -2894,7 +2905,7 @@ class ReaderWindow(QWidget):
             bg, fg = "#1b1c1f", "#ececec"
         else:
             bg, fg = "#ffffff", "#18181b"
-        qss = f"background-color: {bg}; color: {fg}; border: none;"
+        qss = f"QTextEdit {{ background-color: {bg}; color: {fg}; border: none; }}"
         self.original_pane.setStyleSheet(qss)
         self.translated_pane.setStyleSheet(qss)
         self._sync_unit_controls()
