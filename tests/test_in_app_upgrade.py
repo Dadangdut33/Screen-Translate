@@ -561,10 +561,34 @@ def test_release_notes_include_pipx_and_uvx_latest_commit(tmp_path):
         "[![Download Screen Translate](https://a.fsdn.com/con/app/sf-download-button)]"
         "(https://sourceforge.net/projects/screen-translate/files/latest/download)" in text
     )
+    assert "# What's New\n\n### Packaged Build Startup & App Icon Fix\n" in text
     assert "### Latest commit (pipx / uvx)" in text
     assert 'pipx install --python 3.14 "git+https://github.com/Dadangdut33/Screen-Translate.git"' in text
     assert 'uvx --python 3.14 --from "git+https://github.com/Dadangdut33/Screen-Translate.git" screen-translate' in text
     assert 'uv tool install --python 3.14 "git+https://github.com/Dadangdut33/Screen-Translate.git"' in text
+
+
+def test_release_notes_whats_new_fallback_when_version_missing(tmp_path):
+    from scripts import generate_release_notes
+
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / "screen_translate-9.9.9-py3-none-any.whl").write_bytes(b"wheel")
+    out_dir = tmp_path / "out"
+    fake_changelog = tmp_path / "Changelog.txt"
+    fake_changelog.write_text("# Changelog\nLatest V3.7.0\n\n[V3.7.0 Test]\n- Only 3.7.0\n", encoding="utf-8")
+
+    notes_file = generate_release_notes.generate_release_notes(
+        "v9.9.9",
+        "Dadangdut33/Screen-Translate",
+        artifacts,
+        out_dir,
+        changelog_path=fake_changelog,
+    )
+    text = notes_file.read_text(encoding="utf-8")
+    assert "# What's New\n" in text
+    assert "\n...\n" not in text
+    assert "## Changelog" in text
 
 
 def test_commit_based_update_check_and_git_upgrade(app, monkeypatch):

@@ -1,5 +1,15 @@
 # Changelog
-Latest V3.6.0
+Latest V3.7.0
+
+[V3.7.0 PDF & EPUB Reader]
+- Added a built-in PDF and EPUB Reader with a Library Hub, side-by-side translation, notes, highlights, bookmarks, glossaries, scoped search, and distraction-free Focus Mode (F11)
+- Added batch book processing to create OCR-selectable PDFs, translate whole books with saved progress and retries, and export translated or bilingual PDF and EPUB copies
+- Added translation refinement, revision history, vocabulary tracking, and reading statistics directly inside the Reader
+- Integrated Anki into the Reader with contextual flashcard creation, linked book cards, and an in-sidebar study mode
+- Added Read Aloud (Text-to-Speech) with play/pause, sentence navigation, live volume, per-book voice settings, and support for system voices alongside Kokoro-ONNX and Piper neural TTS (CPU/GPU)
+- Added Reader storage usage visualization and a missing/unlinked file cleanup manager, plus optional TTS setup during onboarding
+- Prioritized the app-managed uv runtime by default across OCR, TTS, and Argos Translate
+- Fixed Ctrl+C terminal shutdown hangs and improved window size and position restoration across screens
 
 [V3.6.0 Anki, Capture Presets & Custom Toolbars]
 - Added Anki flashcard collection with a simple study viewer, floating card window, and offline opening of .apkg, CSV, and TSV decks

@@ -93,11 +93,86 @@ def _commit_bullet(subject: str) -> str:
     return f"- **{label}**: {summary}"
 
 
+_CHANGELOG_SECTION_RE = re.compile(
+    r"(?m)^\[V(?P<version>\d+\.\d+\.\d+)(?:\s+(?P<title>[^\]]*))?\]\s*$",
+    re.IGNORECASE,
+)
+_BUMP_COMMIT_RE = re.compile(
+    r"^(?:chore\(release\):\s*)?bump version to\s",
+    re.IGNORECASE,
+)
+
+
+def _extract_whats_new(
+    tag: str,
+    changelog_path: Path | None = None,
+) -> tuple[str, list[str]]:
+    """Extract the release title and bullet points for *tag* from Changelog.txt."""
+    path = (
+        changelog_path
+        if changelog_path is not None
+        else Path(__file__).resolve().parent.parent
+        / "screen_translate"
+        / "assets"
+        / "Changelog.txt"
+    )
+    if not path.is_file():
+        return "", []
+
+    target_version = tag.strip().lstrip("vV")
+    text = path.read_text(encoding="utf-8")
+    matches = list(_CHANGELOG_SECTION_RE.finditer(text))
+    for idx, match in enumerate(matches):
+        if match.group("version").strip() != target_version:
+            continue
+        title = (match.group("title") or "").strip()
+        start = match.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        bullets: list[str] = []
+        for raw_line in text[start:end].splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            bullets.append(line if line.startswith("- ") else f"- {line.lstrip('- ').strip()}")
+        return title, bullets
+    return "", []
+
+
+def _format_whats_new(
+    tag: str,
+    commits: list[str],
+    changelog_path: Path | None = None,
+) -> list[str]:
+    """Build the `# What's New` markdown block from Changelog.txt or fallback commit highlights."""
+    title, bullets = _extract_whats_new(tag, changelog_path=changelog_path)
+    section: list[str] = ["# What's New", ""]
+    if bullets:
+        if title and title.lower() != "release":
+            section.extend([f"### {title}", ""])
+        section.extend(bullets)
+        section.append("")
+        return section
+
+    highlights: list[str] = []
+    for subject in commits:
+        m = _COMMIT_RE.match(subject.strip())
+        if m and m.group(1).lower() in {"feat", "fix"}:
+            highlights.append(_commit_bullet(subject))
+    if highlights:
+        section.extend(highlights)
+    else:
+        section.append("- Maintenance and stability improvements.")
+    section.append("")
+    return section
+
+
 def generate_release_notes(
     tag: str,
     repository: str,
     artifacts_dir: Path,
     output_dir: Path,
+    *,
+    changelog_path: Path | None = None,
 ) -> Path:
     """Stage release assets, write SHA256SUMS, and generate markdown release notes."""
     artifacts_root = artifacts_dir.resolve()
@@ -157,7 +232,7 @@ def generate_release_notes(
     commits = [
         ln
         for ln in raw_commits.splitlines()
-        if ln.strip() and not re.match(r"^bump version to\s", ln.strip(), re.IGNORECASE)
+        if ln.strip() and not _BUMP_COMMIT_RE.match(ln.strip())
     ]
     changelog = (
         "\n".join(_commit_bullet(c) for c in commits)
@@ -166,8 +241,7 @@ def generate_release_notes(
     )
 
     lines: list[str] = [
-        "# What's New",
-        "...",
+        *_format_whats_new(tag, commits, changelog_path=changelog_path),
         "## Changelog",
         "",
         changelog,
