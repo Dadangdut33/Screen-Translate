@@ -1825,16 +1825,22 @@ class ReaderWindow(QWidget):
         self.toc_stack.currentChanged.connect(lambda index: self.edit_toc_btn.setVisible(index == 0))
         toc_layout.addWidget(self.edit_toc_btn)
 
+        from .reader_tools import ReadingStats
+
         self.anki_btn = PushButton(load_qta_icon("mdi6.cards-outline"), "Make Anki card…", self.toc_panel)
         self.anki_btn.setToolTip("Select text in either pane. For PDFs, turn off Page View first.")
         self.anki_btn.clicked.connect(self._card_from_selection)
         toc_layout.addWidget(self.anki_btn)
-        secs, sessions = self.store.get_book_reading_stats(self.book_id)
-        self.stats_lbl = CaptionLabel(f"Read {max(0, secs // 60)} min · {sessions} session(s)", self.toc_panel)
-        toc_layout.addWidget(self.stats_lbl)
-        self.stats_btn = PushButton(load_qta_icon("mdi6.chart-bar"), "Reading stats", self.toc_panel)
-        self.stats_btn.clicked.connect(self._show_stats)
+        self.stats_btn = PushButton(load_qta_icon("mdi6.chart-bar"), "Reading stats  ⌄", self.toc_panel)
+        self.stats_btn.setCheckable(True)
+        self.stats_btn.toggled.connect(self._show_stats)
         toc_layout.addWidget(self.stats_btn)
+        self.stats_panel = ReadingStats(self.toc_panel)
+        self.stats_panel.hide()
+        toc_layout.addWidget(self.stats_panel)
+        self.stats_timer = QTimer(self)
+        self.stats_timer.setInterval(30000)
+        self.stats_timer.timeout.connect(self._refresh_stats)
         body.addWidget(self.toc_panel)
 
         # Center reading splitter (no distracting "Original"/"Translated" headers)
@@ -2093,6 +2099,7 @@ class ReaderWindow(QWidget):
         self._orig_autoscroll.stop()
         self._pdf_autoscroll.stop()
         self._tr_autoscroll.stop()
+        self.stats_timer.stop()
         self._note_save_timer.stop()
         self._progress_save_timer.stop()
         self.pdf_canvas_scroll.dispose()
@@ -3657,10 +3664,19 @@ class ReaderWindow(QWidget):
         self.store.track_word(self._pane_language(pane), term, state)
         for view in (self.original_pane, self.translated_pane):
             self._refresh_words(view)
+        if self.stats_btn.isChecked():
+            self._refresh_stats()
 
-    def _show_stats(self) -> None:
-        from .reader_tools import StatisticsDialog
+    def _show_stats(self, expanded: bool) -> None:
+        self.stats_btn.setText("Reading stats  ⌃" if expanded else "Reading stats  ⌄")
+        self.stats_panel.setVisible(expanded)
+        if expanded:
+            self._refresh_stats()
+            self.stats_timer.start()
+        else:
+            self.stats_timer.stop()
 
+    def _refresh_stats(self) -> None:
         if not self._doc:
             return
         elapsed = max(0, int(time.monotonic() - self._session_started))
@@ -3669,12 +3685,13 @@ class ReaderWindow(QWidget):
         total = max(1, self._doc.unit_count())
         position = min(total, self._current_unit + self._current_unit_ratio)
         words = self.store.vocabulary(self._pane_language(self.original_pane))
-        StatisticsDialog(
-            self, seconds + elapsed, sessions + 1, position / total,
+        self.stats_panel.refresh(
+            seconds + elapsed, sessions + 1, position / total,
             int(pace * (total - position)) if pace else None,
             self.store.reading_streak(active_today=elapsed > 0),
             sum(state == "mastered" for state in words.values()), len(words),
-        ).exec()
+            self.store.reading_week(self.book_id, elapsed),
+        )
 
     def _show_words(self) -> None:
         from .reader_tools import VocabularyDialog

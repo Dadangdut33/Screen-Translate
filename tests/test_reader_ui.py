@@ -170,6 +170,11 @@ def test_reader_window_split_sync_on_demand_translate_edit_notes_and_dict(app, m
         assert draft.args[1:] == ("swords", "[TR] swords")
         assert "page_1" in draft.kwargs["tags"] and "swords" in draft.kwargs["sentence"]
 
+        win.stats_btn.click()
+        assert win.stats_panel.isVisible()
+        win.stats_btn.click()
+        assert not win.stats_panel.isVisible()
+
         translated = win.translated_pane
         cursor = translated.document().find("swords")
         translated.setTextCursor(cursor)
@@ -838,7 +843,7 @@ def test_reader_tools(app, tmp_path: Path, theme: Theme) -> None:
     from PyQt6.QtWidgets import QWidget
 
     from screen_translate.core.reader import ReaderBook, TranslatedBlockItem, TranslatedUnit
-    from screen_translate.ui.windows.reader_tools import RevisionDialog, StatisticsDialog, VocabularyDialog
+    from screen_translate.ui.windows.reader_tools import ReadingStats, RevisionDialog, VocabularyDialog
 
     old_theme = qconfig.theme
     setTheme(theme, save=False, lazy=False)
@@ -853,7 +858,9 @@ def test_reader_tools(app, tmp_path: Path, theme: Theme) -> None:
     try:
         history = RevisionDialog(current, [previous], parent)
         assert history.preview.toPlainText() == "Old"
-        stats = StatisticsDialog(parent, 300, 2, 0.25, 900, 3, 4, 8)
+        stats = ReadingStats(parent)
+        stats.refresh(300, 2, 0.25, 900, 3, 4, 8, store.reading_week("demo", 300))
+        assert stats.days[-1][0].height() == 46
         for dialog in (history, stats, VocabularyDialog(store, ["es", "en"], parent)):
             dialog.show()
             app.processEvents()

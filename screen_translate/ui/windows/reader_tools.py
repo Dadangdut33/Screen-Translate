@@ -1,9 +1,10 @@
 """Secondary tools for the document reader."""
 from __future__ import annotations
 
+from datetime import date
 from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import QLocale, QTimer, pyqtSignal
+from PyQt6.QtCore import QLocale, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QTextCursor
 from PyQt6.QtWidgets import QDialog, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import CaptionLabel, ComboBox, PrimaryPushButton, PushButton, SubtitleLabel, TextEdit
@@ -117,43 +118,69 @@ class VocabularyDialog(ReaderToolDialog):
         refresh()
 
 
-class StatisticsDialog(ReaderToolDialog):
-    def __init__(
-        self, parent: QWidget, seconds: int, sessions: int, fraction: float, remaining: int | None,
-        streak: int, mastered: int, tracked: int,
-    ) -> None:
-        from qfluentwidgets import ProgressBar, SimpleCardWidget, StrongBodyLabel
+class ReadingStats(QWidget):
+    """Compact seven-day chart for the Reader sidebar."""
 
-        super().__init__("Reading stats", parent)
-        self.resize(460, 420)
-        self.body.addWidget(CaptionLabel(f"This book  ·  {fraction:.0%} through", self))
-        progress = ProgressBar(self)
-        progress.setValue(round(100 * fraction))
-        self.body.addWidget(progress)
+    def __init__(self, parent: QWidget) -> None:
+        from qfluentwidgets import ProgressBar
+
+        super().__init__(parent)
+        body = QVBoxLayout(self)
+        body.setContentsMargins(4, 0, 4, 0)
+        body.setSpacing(4)
+        self.summary = CaptionLabel(self)
+        self.progress = ProgressBar(self)
+        body.addWidget(self.summary)
+        body.addWidget(self.progress)
+        self.week = CaptionLabel(self)
+        body.addWidget(self.week)
+        bars = QHBoxLayout()
+        bars.setSpacing(4)
+        self.days: list[tuple[QWidget, CaptionLabel]] = []
+        for _ in range(7):
+            column = QVBoxLayout()
+            column.setSpacing(2)
+            column.addStretch()
+            bar = QWidget(self)
+            column.addWidget(bar)
+            label = CaptionLabel(self)
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            column.addWidget(label)
+            self.days.append((bar, label))
+            bars.addLayout(column, 1)
+        body.addLayout(bars)
+        self.details = CaptionLabel(self)
+        body.addWidget(self.details)
+
+    def refresh(
+        self, seconds: int, sessions: int, fraction: float, remaining: int | None,
+        streak: int, mastered: int, tracked: int, week: list[tuple[date, int]],
+    ) -> None:
+        from qfluentwidgets import themeColor
 
         def duration(value: int) -> str:
             if value < 60:
-                return f"{value} sec"
+                return f"{value}s"
             hours, minutes = divmod(value // 60, 60)
-            return f"{hours} h {minutes} min" if hours else f"{minutes} min"
+            return f"{hours}h {minutes}m" if hours else f"{minutes}m"
 
-        for label, value in (
-            ("Reading time", duration(seconds)),
-            ("Sessions", str(sessions)),
-            ("Estimated time left", duration(remaining) if remaining is not None else "Learning your pace"),
-            ("Library streak", f"{streak} day" if streak == 1 else f"{streak} days"),
-            ("Mastered in source language", f"{mastered} of {tracked} words"),
-        ):
-            card = SimpleCardWidget(self)
-            row = QHBoxLayout(card)
-            row.addWidget(CaptionLabel(label, card))
-            row.addStretch()
-            row.addWidget(StrongBodyLabel(value, card))
-            self.body.addWidget(card)
-        hint = CaptionLabel("Estimate based on time spent per page or chapter, including this session.", self)
-        hint.setWordWrap(True)
-        self.body.addWidget(hint)
-        self.body.addLayout(self.actions)
+        visits = "session" if sessions == 1 else "sessions"
+        self.summary.setText(f"{fraction:.0%} read  ·  {duration(seconds)}  ·  {sessions} {visits}")
+        self.progress.setValue(round(100 * fraction))
+        self.week.setText(f"Last 7 days  ·  {duration(sum(n for _, n in week))}")
+        peak = max(1, max(n for _, n in week))
+        for (bar, label), (day, value) in zip(self.days, week, strict=True):
+            bar.setFixedHeight(max(3, round(46 * value / peak)))
+            color = themeColor().name() if value else "rgba(128,128,128,80)"
+            bar.setStyleSheet(f"background-color: {color}; border-radius: 2px;")
+            label.setText(day.strftime("%a")[:2])
+            for widget in (bar, label):
+                widget.setToolTip(f"{day:%a, %d %b} · {duration(value)}")
+        estimate = duration(remaining) if remaining is not None else "Learning pace"
+        days = "day" if streak == 1 else "days"
+        self.details.setText(
+            f"Time left   {estimate}\nLibrary streak   {streak} {days}\nMastered   {mastered} / {tracked} words"
+        )
 
 
 class ReadAloudBar(QWidget):

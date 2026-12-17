@@ -926,6 +926,18 @@ class ReaderStore:
                     ),
                 )
 
+    def reading_week(self, book_id: str, elapsed: int) -> list[tuple[date, int]]:
+        today = date.today()
+        start = today - timedelta(days=6)
+        with closing(self._connect()) as conn:
+            totals = dict(conn.execute(
+                """SELECT date(started_at, 'localtime'), SUM(duration_seconds) FROM reader_sessions
+                   WHERE book_id=? AND date(started_at, 'localtime') >= ? GROUP BY 1""", (book_id, start.isoformat()),
+            ))
+        totals[today.isoformat()] = totals.get(today.isoformat(), 0) + elapsed
+        days = [start + timedelta(days=i) for i in range(7)]
+        return [(day, totals.get(day.isoformat(), 0)) for day in days]
+
     def reading_streak(self, *, active_today: bool = False) -> int:
         """Count consecutive local calendar days across the library, allowing today to be unfinished."""
         with closing(self._connect()) as conn:
