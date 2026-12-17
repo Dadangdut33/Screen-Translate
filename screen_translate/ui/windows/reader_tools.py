@@ -1,6 +1,7 @@
 """Secondary tools for the document reader."""
 from __future__ import annotations
 
+import threading
 from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -146,8 +147,14 @@ def service_name(name: str) -> str:
     from screen_translate.core.reader.speech import local_service
 
     return {
-        "": "Automatic · Qt system speech", "sapi": "Windows SAPI", "winrt": "Windows Runtime",
-        "darwin": "Apple Speech", "speechd": "Speech Dispatcher", "local": local_service(),
+        "": "Automatic · Qt system speech",
+        "sapi": "Windows SAPI",
+        "winrt": "Windows Runtime",
+        "darwin": "Apple Speech",
+        "speechd": "Speech Dispatcher",
+        "local": local_service(),
+        "kokoro": "Kokoro-ONNX (Neural)",
+        "piper": "Piper-TTS (Neural)",
     }.get(name, name)
 
 
@@ -336,6 +343,7 @@ class ReadAloudBar(QWidget):
         self.audio: QMediaPlayer | None = None
         self.local_voice = ""
         self.generation = 0
+        self._speech_cancel = threading.Event()
         self.speaker: QTextToSpeech | None = None
         self.pane: _ReaderTextPane | None = None
         self.queue: list[QTextCursor] = []
@@ -373,8 +381,12 @@ class ReadAloudBar(QWidget):
         self.rlog = rlog
 
     def _settings(self) -> None:
+        self.stop()
+        opener = getattr(self.parent(), "_open_tts_settings", None)
+        if callable(opener):
+            opener()
+            return
         if self.settings:
-            self.stop()
             dialog = SpeechSettings(self.settings, self)
             dialog.exec()
             dialog.deleteLater()
@@ -388,6 +400,7 @@ class ReadAloudBar(QWidget):
                 self.speaker.deleteLater()
                 self.speaker = None
             self.service, self.preference = name, voice
+            self.speed.setCurrentIndex(int(self.settings.get("reader_speech_speed", 2)))
         self.status.setText(service_name(self.service))
 
     def showEvent(self, event: QShowEvent | None) -> None:
@@ -443,6 +456,9 @@ class ReadAloudBar(QWidget):
             self.local_voice = voice
             self._begin(pane)
             return
+        if self.service in ("kokoro", "piper"):
+            self._begin(pane)
+            return
         engine = self._engine()
         if engine is None:
             self._warn("Install a system speech engine and voice to read aloud.")
@@ -488,10 +504,59 @@ class ReadAloudBar(QWidget):
         if self.service == "local":
             self.status.setText(f"{service_name(self.service)} · {progress}")
             self._render(cursor.selectedText())
+        elif self.service in ("kokoro", "piper"):
+            self.status.setText(f"{service_name(self.service)} · {progress}")
+            self._render_neural(cursor.selectedText())
         elif self.speaker:
             self.status.setText(f"{service_name(self.speaker.engine())} · {progress}")
             self.speaker.setRate(float(self.speed.currentData()))
             self.speaker.say(cursor.selectedText())
+
+    def _render_neural(self, text: str) -> None:
+        from screen_translate.core.tts import SERVICE_TO_TTS_ENGINE, NeuralTTSService
+        from screen_translate.ui.tts_controller import speech_preferences
+
+        from .reader_window import _ReaderTask
+
+        if self.settings is None:
+            self._warn("TTS settings unavailable.")
+            return
+        engine_name = SERVICE_TO_TTS_ENGINE.get(self.service, self.service)
+        folder = resolve_reader_root(self.settings) / "speech"
+        language = self.language
+        generation = self.generation
+        ctrl = getattr(self.parent(), "controller", None)
+        tts_ctrl = getattr(ctrl, "tts", None)
+        svc = getattr(tts_ctrl, "service", None)
+        if svc is None:
+            if not hasattr(self, "_fallback_neural_tts"):
+                self._fallback_neural_tts = NeuralTTSService()
+            svc = self._fallback_neural_tts
+        settings = speech_preferences(self.settings)
+        cancel = self._speech_cancel
+
+        def render() -> tuple[int, str, Path | None, str]:
+            try:
+                wav = svc.synthesize_to_cache(
+                    engine=engine_name,
+                    text=text,
+                    cache_dir=folder,
+                    settings=settings,
+                    language_hint=language,
+                    cancel=cancel,
+                )
+                return generation, engine_name, wav, ""
+            except Exception as exc:
+                if cancel.is_set():
+                    return generation, "", None, ""
+                if self.rlog is not None:
+                    self.rlog.warning("Reader.Speech", f"neural render failed type={type(exc).__name__}")
+                return generation, "", None, str(exc)
+
+        task = _ReaderTask(render)
+        task.setAutoDelete(True)
+        task.signals.finished.connect(self._rendered)
+        QThreadPool.globalInstance().start(task)
 
     def _render(self, text: str) -> None:
         from .reader_window import _ReaderTask
@@ -533,11 +598,15 @@ class ReadAloudBar(QWidget):
         if error or not isinstance(result, tuple):
             self._warn("Unable to save audio. Check the voice and storage folder.")
             return
-        generation, voice, path = result
+        if len(result) == 4:
+            generation, voice, path, err_msg = result
+        else:
+            generation, voice, path = result
+            err_msg = ""
         if generation != self.generation:
             return
         if not path:
-            self._warn("Could not render audio. Check the language, installed voices and storage folder.")
+            self._warn(err_msg or "Could not render audio. Check the language, installed voices and storage folder.")
             return
         self.local_voice = voice
         if self.audio is None:
@@ -583,6 +652,8 @@ class ReadAloudBar(QWidget):
     def stop(self) -> None:
         was_active = self.pane is not None
         self.advance.stop()
+        self._speech_cancel.set()
+        self._speech_cancel = threading.Event()
         self.generation += 1
         if self.pane:
             self.pane.set_layer("speech", [])

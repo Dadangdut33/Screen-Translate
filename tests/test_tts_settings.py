@@ -1,0 +1,238 @@
+"""Tests for isolated uv Neural TTS runtimes, Reader Settings sidebar, dedicated TTS page, and onboarding step."""
+
+from __future__ import annotations
+
+import json
+import os
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtCore import QEvent, Qt
+from PyQt6.QtTest import QSignalSpy
+from PyQt6.QtWidgets import QApplication
+from qfluentwidgets import Theme, qconfig, setTheme
+
+from screen_translate.config.settings import DEFAULTS
+from screen_translate.core.tts import (
+    KOKORO_ENGINE,
+    KOKORO_VOICES_FILENAME,
+    installed_tts_runtime_version,
+    kokoro_model_ready,
+    list_installed_kokoro_models,
+    list_installed_kokoro_voices,
+    list_installed_piper_voices,
+    tts_runtime_directory,
+    tts_runtime_ready,
+    tts_venv_python,
+)
+from screen_translate.ui.pages.settings.tts import NeuralTTSSettings, TTSSettingsPage
+from screen_translate.ui.tts_controller import TTSController
+from screen_translate.ui.windows.reader_tools import service_name
+
+
+class _MemSettings:
+    def __init__(self, initial: dict[str, Any] | None = None) -> None:
+        self._data: dict[str, Any] = dict(DEFAULTS)
+        if initial:
+            self._data.update(initial)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self._data.get(key, default)
+
+    def set(self, key: str, value: Any) -> None:
+        self._data[key] = value
+
+
+def test_kokoro_and_piper_filesystem_truth(tmp_path: Path) -> None:
+    # 1. Runtime marker + venv python detection in custom directory
+    rt_root = tmp_path / "custom_runtimes"
+    kokoro_rdir = tts_runtime_directory(KOKORO_ENGINE, str(rt_root), device="cpu")
+    assert not tts_runtime_ready(KOKORO_ENGINE, str(rt_root), device="cpu")
+    py = tts_venv_python(kokoro_rdir)
+    py.parent.mkdir(parents=True, exist_ok=True)
+    py.write_text("", encoding="utf-8")
+    (kokoro_rdir / "pyvenv.cfg").touch()
+    (kokoro_rdir / "screen-translate-tts-runtime.json").write_text(
+        json.dumps({"engine": "kokoro", "version": "0.4.9", "device": "cpu", "providers": ["CPUExecutionProvider"]}),
+        encoding="utf-8",
+    )
+    assert tts_runtime_ready(KOKORO_ENGINE, str(rt_root), device="cpu")
+    assert installed_tts_runtime_version(KOKORO_ENGINE, str(rt_root), device="cpu") == "0.4.9"
+
+    # 2. Kokoro model + voices-v1.0.bin (NPZ/ZIP) real voice discovery
+    k_mdir = tmp_path / "kokoro_models"
+    k_mdir.mkdir()
+    (k_mdir / "kokoro-v1.0.int8.onnx").write_bytes(b"\x00" * 2048)
+    with zipfile.ZipFile(k_mdir / KOKORO_VOICES_FILENAME, "w") as zf:
+        zf.writestr("af_heart.npy", b"\x00" * 1024)
+        zf.writestr("jm_kumo.npy", b"\x00" * 1024)
+    assert list_installed_kokoro_models(str(k_mdir)) == ["kokoro-v1.0.int8.onnx"]
+    assert list_installed_kokoro_voices(str(k_mdir)) == ["af_heart", "jm_kumo"]
+    assert kokoro_model_ready("kokoro-v1.0.int8.onnx", str(k_mdir))
+
+    # 3. Piper .onnx + .onnx.json discovery
+    p_mdir = tmp_path / "piper_models"
+    p_mdir.mkdir()
+    (p_mdir / "en_US-lessac-medium.onnx").write_bytes(b"\x00" * 4096)
+    (p_mdir / "en_US-lessac-medium.onnx.json").write_text(
+        json.dumps({"language": {"code": "en_US"}, "num_speakers": 1, "audio": {"sample_rate": 22050}}),
+        encoding="utf-8",
+    )
+    installed = list_installed_piper_voices(str(p_mdir))
+    assert len(installed) == 1
+    assert installed[0].key == "en_US-lessac-medium"
+    assert installed[0].language == "en_US"
+    assert installed[0].sample_rate == 22050
+
+
+@pytest.mark.parametrize("theme", [Theme.LIGHT, Theme.DARK])
+def test_tts_settings_page_tabs_and_controls(app, tmp_path, monkeypatch, theme) -> None:
+    # Avoid live network calls during unit test
+    monkeypatch.setattr(
+        "screen_translate.ui.tts_controller.fetch_available_tts_versions", lambda _e, **_kw: (["0.4.9"], "0.4.9")
+    )
+    monkeypatch.setattr("screen_translate.ui.tts_controller.fetch_piper_voice_catalog", lambda **_kw: [])
+
+    settings = _MemSettings(
+        {
+            "reader_library_dir": str(tmp_path / "reader"),
+            "reader_speech_kokoro_runtime_directory": str(tmp_path / "rt_k"),
+            "reader_speech_kokoro_model_directory": str(tmp_path / "md_k"),
+            "reader_speech_piper_runtime_directory": str(tmp_path / "rt_p"),
+            "reader_speech_piper_model_directory": str(tmp_path / "md_p"),
+        }
+    )
+    ctrl = TTSController(settings)
+    previous_theme = qconfig.theme
+    setTheme(theme, save=False, lazy=False)
+    page = TTSSettingsPage(settings, ctrl)
+    page.resize(790, 2050)
+    page.show()
+    try:
+        assert service_name("kokoro") == "Kokoro-ONNX (Neural)"
+        assert service_name("piper") == "Piper-TTS (Neural)"
+
+        system = page._tabs_built["system"]
+        system.pitch_combo.setCurrentIndex(0)
+        system.speed_combo.setCurrentIndex(0)
+        assert settings.get("reader_speech_pitch") == settings.get("reader_speech_speed") == 0
+        page.active_engine_combo.setCurrentIndex(page.active_engine_combo.findData("kokoro"))
+        assert settings.get("reader_speech_service") == "kokoro"
+        app.processEvents()
+        kokoro_tab = page._tabs_built["kokoro"]
+        assert isinstance(kokoro_tab, NeuralTTSSettings)
+        assert kokoro_tab.runtime_dir.text() == str(tmp_path / "rt_k")
+        assert kokoro_tab.version_combo.count() >= 1
+        assert kokoro_tab.console is not None
+        assert not kokoro_tab.grab().isNull()
+        kokoro_tab.version_combo.setCurrentIndex(kokoro_tab.version_combo.findData("0.4.9"))
+        assert settings.get("reader_speech_kokoro_runtime_version") == "0.4.9"
+        kokoro_tab.kokoro_speed_spin.setValue(1.25)
+        assert settings.get("reader_speech_kokoro_speed") == 1.25
+        from screen_translate.core.ocr.download_progress import DownloadProgress
+
+        ctrl.download_progress.emit(KOKORO_ENGINE, DownloadProgress("weights", 1, 4))
+        assert kokoro_tab.download_card._badge_label.text() == "25%"
+
+        page.select_tab("piper")
+        app.processEvents()
+        piper_tab = page._tabs_built["piper"]
+        assert isinstance(piper_tab, NeuralTTSSettings)
+        assert piper_tab.piper_table.rowCount() > 0
+        assert not piper_tab.grab().isNull()
+        item = piper_tab.piper_table.item(0, 0)
+        item.setCheckState(Qt.CheckState.Checked)
+        assert item.data(Qt.ItemDataRole.UserRole) in piper_tab._piper_checked
+        piper_tab.piper_noise_spin.setValue(0)
+        assert settings.get("reader_speech_piper_noise_scale") == 0
+        assert piper_tab.runtime_dir.text() == str(tmp_path / "rt_p")
+    finally:
+        ctrl.shutdown()
+        page.close()
+        page.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        setTheme(previous_theme, save=False, lazy=False)
+        app.processEvents()
+
+
+def test_tts_setup_cancel(app, monkeypatch, tmp_path):
+    def install(_engine, *, cancel, **kwargs):
+        assert cancel.wait(3)
+        raise RuntimeError("Installation cancelled.")
+
+    monkeypatch.setattr("screen_translate.ui.tts_controller.install_tts_runtime", install)
+    monkeypatch.setattr("screen_translate.core.tts.catalog.default_tts_directory", lambda: tmp_path)
+    ctrl = TTSController(_MemSettings())
+    finished = QSignalSpy(ctrl.operation_finished)
+    try:
+        assert ctrl.install_runtime(KOKORO_ENGINE)
+        assert not ctrl.install_runtime(KOKORO_ENGINE)
+        ctrl.cancel()
+        assert finished.wait(5000)
+        assert "cancelled" in finished[0][2]
+        assert not ctrl.busy
+    finally:
+        ctrl.shutdown()
+
+
+def test_tts_runtime_refuses_unrelated_environments(tmp_path):
+    from screen_translate.core.tts import TTSError, uninstall_tts_runtime
+
+    runtime = tts_runtime_directory(KOKORO_ENGINE, str(tmp_path))
+    runtime.mkdir()
+    marker = runtime / "pyvenv.cfg"
+    marker.touch()
+    with pytest.raises(TTSError):
+        uninstall_tts_runtime(KOKORO_ENGINE, custom_directory=str(tmp_path))
+    assert marker.exists()
+
+
+def test_tts_synthesis_uses_selected_options_and_cache(tmp_path, monkeypatch):
+    from screen_translate.core.reader.speech import audio_usage
+    from screen_translate.core.tts import PIPER_ENGINE, NeuralTTSService
+
+    requests = []
+
+    class Worker:
+        def send(self, line):
+            payload = json.loads(line)
+            requests.append(payload)
+            Path(payload["output_path"]).write_bytes(bytes(100))
+
+        def receive(self, cancel, timeout):
+            yield "loading model"
+            yield 'SCREEN_TRANSLATE_TTS:{"ok":true}'
+
+    service = NeuralTTSService()
+    monkeypatch.setattr(service, "_ensure_worker", lambda *args: Worker())
+    monkeypatch.setattr("screen_translate.core.tts.runtime.tts_runtime_ready", lambda *args, **kwargs: True)
+    (tmp_path / "voice.onnx").write_bytes(bytes(2048))
+    (tmp_path / "voice.onnx.json").write_text('{"num_speakers": 3}')
+    settings = {
+        "reader_speech_piper_model_directory": str(tmp_path),
+        "reader_speech_piper_voice": "voice",
+        "reader_speech_piper_speaker_id": 2,
+        "reader_speech_piper_noise_scale": 0,
+    }
+
+    def render():
+        return service.synthesize_to_cache(engine=PIPER_ENGINE, text="Hello", cache_dir=tmp_path, settings=settings)
+
+    try:
+        cached = render()
+        assert render() == cached and len(requests) == 1
+        assert requests[0]["speaker_id"] == 2 and requests[0]["noise_scale"] == 0
+        settings["reader_speech_piper_volume"] = 1.25
+        assert render() != cached
+        assert audio_usage(tmp_path) == (200, 2)
+        settings["reader_speech_cache_enabled"] = False
+        temporary = render()
+        assert temporary.parent != tmp_path and temporary.exists()
+    finally:
+        service.shutdown()
+    assert not temporary.exists()

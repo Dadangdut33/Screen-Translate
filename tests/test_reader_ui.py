@@ -110,6 +110,12 @@ def test_reader_hub_categories_missing_overlay_notes_and_settings(app, monkeypat
         assert page.hub_notes_list.count() == 1
         assert "Key plot note." in page.hub_note_editor.toPlainText()
 
+        page.open_settings_section("tts")
+        app.processEvents()
+        assert page.settings_nav.currentRow() == page.settings_subpages.currentIndex() == 3
+        assert page.tts_settings_page.tts is ctrl.tts
+        page.open_settings_section("appearance")
+        assert page.settings_subpages.currentIndex() == 1
         # Verify Reader settings persist via Tab 3
         page.font_size_spin.setValue(18)
         assert int(s.get("reader_font_size")) == 18

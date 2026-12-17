@@ -3008,6 +3008,21 @@ class ReaderWindow(FluentWidget):
             main.raise_()
             main.activateWindow()
 
+    def _open_tts_settings(self) -> None:
+        main = getattr(self.controller, "main_window", None)
+        if main is None:
+            return
+        if hasattr(main, "open_reader") and hasattr(main, "_reader_content"):
+            main.open_reader()
+            page = main._reader_content()
+            if hasattr(page, "open_settings_section"):
+                page.open_settings_section("tts")
+            elif hasattr(page, "_show_section"):
+                page._show_section("settings")
+            main.show()
+            main.raise_()
+            main.activateWindow()
+
     def _show_title_menu(self) -> None:
         menu = QMenu(self)
         focus_act = self._add_checkable_menu_action(

@@ -983,20 +983,63 @@ class ReaderPage(QWidget):
         lay.addLayout(body, 1)
         return panel
 
-    def _build_settings_tab(self) -> QWidget:
-        scroll = SmoothScrollArea(self.pages)
+    def _wrap_settings_subpage(self, content: QWidget) -> SmoothScrollArea:
+        scroll = SmoothScrollArea(self.settings_subpages)
         scroll.setWidgetResizable(True)
         scroll.enableTransparentBackground()
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(content)
+        return scroll
 
-        host = QWidget(scroll)
-        host.setStyleSheet("background: transparent;")
-        outer = QVBoxLayout(host)
-        outer.setContentsMargins(0, 6, 8, 16)
-        outer.setSpacing(14)
+    def _build_settings_tab(self) -> QWidget:
+        container = QWidget(self.pages)
+        container.setStyleSheet("background: transparent;")
+        root_row = QHBoxLayout(container)
+        root_row.setContentsMargins(0, 6, 0, 0)
+        root_row.setSpacing(12)
 
-        # Group 1: Library & Storage
-        grp_storage = SettingsCardGroup("Library & Storage", host)
+        # Left sidebar separating Reader settings into dedicated pages
+        nav_panel = QFrame(container)
+        nav_panel.setObjectName("ReaderSettingsNavPanel")
+        nav_panel.setFixedWidth(200)
+        nav_panel.setStyleSheet("background: transparent; border: none;")
+        nav_lay = QVBoxLayout(nav_panel)
+        nav_lay.setContentsMargins(0, 0, 0, 0)
+        nav_lay.setSpacing(4)
+        self.settings_nav = ListWidget(nav_panel)
+        self.settings_nav.setObjectName("ReaderSettingsNav")
+        self.settings_nav.setIconSize(QSize(16, 16))
+        self.settings_nav.setSpacing(2)
+        self._settings_nav_keys: list[str] = []
+        for key, label, icon_name in (
+            ("storage", "Library & Storage", "mdi6.bookshelf"),
+            ("appearance", "Reading Appearance", "mdi6.palette-outline"),
+            ("behavior", "Reading & OCR", "mdi6.book-open-page-variant-outline"),
+            ("tts", "Text-to-Speech (TTS)", "mdi6.volume-high"),
+        ):
+            item = QListWidgetItem(load_qta_icon(icon_name), label)
+            item.setData(Qt.ItemDataRole.UserRole, key)
+            item.setSizeHint(QSize(188, 36))
+            self.settings_nav.addItem(item)
+            self._settings_nav_keys.append(key)
+        nav_lay.addWidget(self.settings_nav, 1)
+        root_row.addWidget(nav_panel)
+
+        self.settings_subpages = QStackedWidget(container)
+        self.settings_subpages.setStyleSheet("background: transparent;")
+        root_row.addWidget(self.settings_subpages, 1)
+
+        def _make_page_host() -> tuple[QWidget, QVBoxLayout]:
+            h = QWidget(self.settings_subpages)
+            h.setStyleSheet("background: transparent;")
+            lay = QVBoxLayout(h)
+            lay.setContentsMargins(0, 0, 8, 16)
+            lay.setSpacing(14)
+            return h, lay
+
+        # Page 0: Library & Storage
+        host_storage, lay_storage = _make_page_host()
+        grp_storage = SettingsCardGroup("Library & Storage", host_storage)
         dir_widget = QWidget(grp_storage)
         dir_row = QHBoxLayout(dir_widget)
         dir_row.setContentsMargins(0, 0, 0, 0)
@@ -1050,10 +1093,13 @@ class ReaderPage(QWidget):
                 grp_storage,
             )
         )
-        outer.addWidget(grp_storage)
+        lay_storage.addWidget(grp_storage)
+        lay_storage.addStretch(1)
+        self.settings_subpages.addWidget(self._wrap_settings_subpage(host_storage))
 
-        # Group 2: Reading Appearance
-        grp_appearance = SettingsCardGroup("Reading Appearance", host)
+        # Page 1: Reading Appearance
+        host_appearance, lay_appearance = _make_page_host()
+        grp_appearance = SettingsCardGroup("Reading Appearance", host_appearance)
         self.font_combo = QFontComboBox(grp_appearance)
         if saved_font := str(self.settings.get("reader_font_family", "") or "").strip():
             self.font_combo.setCurrentText(saved_font)
@@ -1169,10 +1215,13 @@ class ReaderPage(QWidget):
             parent=grp_appearance,
         )
         grp_appearance.addSettingCard(self.collapsible_row2_chk)
-        outer.addWidget(grp_appearance)
+        lay_appearance.addWidget(grp_appearance)
+        lay_appearance.addStretch(1)
+        self.settings_subpages.addWidget(self._wrap_settings_subpage(host_appearance))
 
-        # Group 3: Reading, Reflow & OCR Behavior
-        grp_behavior = SettingsCardGroup("Reading, Reflow & OCR Defaults", host)
+        # Page 2: Reading, Reflow & OCR Behavior
+        host_behavior, lay_behavior = _make_page_host()
+        grp_behavior = SettingsCardGroup("Reading, Reflow & OCR Defaults", host_behavior)
         self.def_view_combo = ComboBox(grp_behavior)
         for label, key in (("Original", "original"), ("Translated", "translated"), ("Side by Side", "side_by_side")):
             self.def_view_combo.addItem(label, userData=key)
@@ -1298,24 +1347,70 @@ class ReaderPage(QWidget):
             parent=grp_behavior,
         )
         grp_behavior.addSettingCard(self.skip_ocr_chk)
-        speech = PushButton("Voice settings…", grp_behavior)
-        speech.clicked.connect(self._speech_settings)
-        grp_behavior.addSettingCard(WidgetSettingCard(
-            load_qta_icon("mdi6.volume-high"), "Read aloud",
-            "Choose a speech service, voice, sound and audio storage.", speech, grp_behavior,
-        ))
-        outer.addWidget(grp_behavior)
-        outer.addStretch(1)
+        speech = PushButton("Open TTS settings", grp_behavior)
+        speech.clicked.connect(lambda _c=False: self.open_settings_section("tts"))
+        grp_behavior.addSettingCard(
+            WidgetSettingCard(
+                load_qta_icon("mdi6.volume-high"),
+                "Read aloud (Text-to-Speech)",
+                "Configure System/Qt speech, Kokoro-ONNX, or Piper-TTS in the dedicated TTS settings page.",
+                speech,
+                grp_behavior,
+            )
+        )
+        lay_behavior.addWidget(grp_behavior)
+        lay_behavior.addStretch(1)
+        self.settings_subpages.addWidget(self._wrap_settings_subpage(host_behavior))
 
-        scroll.setWidget(host)
-        return scroll
+        # Page 3: Dedicated Text-to-Speech (TTS) page (lazily built on first open)
+        self._tts_page_placeholder = QWidget(self.settings_subpages)
+        self._tts_page_placeholder.setStyleSheet("background: transparent;")
+        self.tts_settings_page: Any = None
+        self.settings_subpages.addWidget(self._tts_page_placeholder)
+
+        self.settings_nav.currentRowChanged.connect(self._on_settings_nav_changed)
+        self.settings_nav.setCurrentRow(0)
+        return container
+
+    def _ensure_tts_settings_page(self) -> None:
+        if self.tts_settings_page is not None:
+            return
+        from screen_translate.ui.pages.settings.tts import TTSSettingsPage
+
+        host = QWidget(self.settings_subpages)
+        host.setStyleSheet("background: transparent;")
+        lay = QVBoxLayout(host)
+        lay.setContentsMargins(0, 0, 8, 16)
+        lay.setSpacing(12)
+        tts_ctrl = getattr(self.controller, "tts", None)
+        if tts_ctrl is None:
+            from screen_translate.ui.tts_controller import TTSController
+
+            tts_ctrl = TTSController(self.settings, self)
+        self.tts_settings_page = TTSSettingsPage(self.settings, tts_ctrl, host)
+        lay.addWidget(self.tts_settings_page)
+        wrapped = self._wrap_settings_subpage(host)
+        idx = self.settings_subpages.indexOf(self._tts_page_placeholder)
+        if idx >= 0:
+            self.settings_subpages.removeWidget(self._tts_page_placeholder)
+            self._tts_page_placeholder.deleteLater()
+            self.settings_subpages.insertWidget(idx, wrapped)
+
+    def _on_settings_nav_changed(self, row: int) -> None:
+        if row < 0 or row >= len(self._settings_nav_keys):
+            return
+        if self._settings_nav_keys[row] == "tts":
+            self._ensure_tts_settings_page()
+        self.settings_subpages.setCurrentIndex(row)
+
+    def open_settings_section(self, key: str) -> None:
+        """Jump to the Settings tab and select a specific sidebar section (e.g. 'tts')."""
+        self._show_section("settings")
+        if key in self._settings_nav_keys:
+            self.settings_nav.setCurrentRow(self._settings_nav_keys.index(key))
 
     def _speech_settings(self) -> None:
-        from screen_translate.ui.windows.reader_tools import SpeechSettings
-
-        dialog = SpeechSettings(self.settings, self.window())
-        dialog.exec()
-        dialog.deleteLater()
+        self.open_settings_section("tts")
 
     def _show_section(self, route: str) -> None:
         self.sections.setCurrentItem(route)
