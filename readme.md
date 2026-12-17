@@ -17,7 +17,7 @@
     <a href="https://github.com/Dadangdut33/Screen-Translate/network/members"><img alt="GitHub forks" src="https://img.shields.io/github/forks/Dadangdut33/Screen-Translate?style=social"></a>
 </p>
 
-STL a.k.a **Screen Translate** is a cross-platform desktop OCR and translation app built with **PyQt6** and **Fluent Widgets**, utilizing **Tesseract, PaddleOCR, EasyOCR, Baidu Unlimited OCR, or LLM Vision** alongside online, offline, and AI translation providers.
+STL a.k.a **Screen Translate** is a cross-platform desktop OCR, translation, and pdf/epub with MTL tools reader app built with **PyQt6** and **Fluent Widgets**, utilizing **Tesseract, PaddleOCR, EasyOCR, Baidu Unlimited OCR, or LLM Vision** alongside online, offline, and AI translation providers.
 
 Inspired by software such as Visual Novel Reader (VNR), [Visual Novel OCR](https://github.com/leminhyen2/Visual-Novel-OCR), and [QTranslate](https://quest-app.appspot.com/). Also available to download at [SourceForge](https://sourceforge.net/projects/screen-translate/).
 
@@ -113,22 +113,6 @@ Inspired by software such as Visual Novel Reader (VNR), [Visual Novel OCR](https
     <img src="user_manual/2_6_dictionary_2.png" width="700" alt="Translated Dictionary Definition">
   </p>
   </details>
-- **Customizable Hotkeys, Custom Tasks &amp; IPC CLI**: Edit shortcuts, add capture delays, build custom task workflows, and bind `screen-translate --action ...` commands for Wayland compositors or scripts.
-  <details open>
-  <summary>Preview — Settings, Hotkeys &amp; Custom Tasks</summary>
-  <p align="center">
-    <img src="user_manual/3_1_setting.png" width="700" alt="Settings Page"><br>
-    <img src="user_manual/3_2_setting_hotkeys.png" width="700" alt="Hotkeys Settings"><br>
-    <img src="user_manual/3_3_customizable_task.png" width="700" alt="Customizable Tasks">
-  </p>
-  </details>
-- **System Tray, History &amp; Backup**: Minimize to tray with quick capture/view shortcuts, searchable history, saved OCR images for troubleshooting, live log viewer, and selective **Backup & Import**.
-  <details open>
-  <summary>Preview — System Tray Menu</summary>
-  <p align="center">
-    <img src="user_manual/4_tray_app.png" width="420" alt="System Tray Menu">
-  </p>
-  </details>
 - **PDF &amp; EPUB Reader** — Read the original and translation side by side. If a sentence sounds off, edit it yourself or translate it again without changing the rest of the chapter.
   <details open>
   <summary>Preview — Bilingual reading and sentence editing</summary>
@@ -145,6 +129,22 @@ Inspired by software such as Visual Novel Reader (VNR), [Visual Novel OCR](https
   <p align="center">
     <img src="user_manual/6_1_anki_collection.png" width="700" alt="Anki Collection listing Spanish vocabulary, English meanings, decks, and tags"><br>
     <img src="user_manual/6_2_anki_study.png" width="700" alt="Study card for el faro with a Spanish example sentence, the answer lighthouse, and Again and Good buttons">
+  </p>
+  </details>
+- **Customizable Hotkeys, Custom Tasks &amp; IPC CLI**: Edit shortcuts, add capture delays, build custom task workflows, and bind `screen-translate --action ...` commands for Wayland compositors or scripts.
+  <details open>
+  <summary>Preview — Settings, Hotkeys &amp; Custom Tasks</summary>
+  <p align="center">
+    <img src="user_manual/3_1_setting.png" width="700" alt="Settings Page"><br>
+    <img src="user_manual/3_2_setting_hotkeys.png" width="700" alt="Hotkeys Settings"><br>
+    <img src="user_manual/3_3_customizable_task.png" width="700" alt="Customizable Tasks">
+  </p>
+  </details>
+- **System Tray, History &amp; Backup**: Minimize to tray with quick capture/view shortcuts, searchable history, saved OCR images for troubleshooting, live log viewer, and selective **Backup & Import**.
+  <details open>
+  <summary>Preview — System Tray Menu</summary>
+  <p align="center">
+    <img src="user_manual/4_tray_app.png" width="420" alt="System Tray Menu">
   </p>
   </details>
 - **Cross-Platform**: Designed to work on **Windows**, **macOS**, and **Linux** (*extensively tested on Windows. Tested some on Linux Wayland/X11. MacOS usage not tested personally, you can let me know if any issues arise by creating an issue on GitHub*).
@@ -185,26 +185,12 @@ Screen Translate is built around a few simple workflows depending on what you ar
 7. **Anki Flashcards**
    - Use **Make Anki card…** from **Quick Translate**, **History**, the Dictionary popup, or right-click selected text on **Translate** or in the **Reader**. Reader includes the surrounding sentence and tags the card with the book and page or chapter.
    - In **Anki → Open Deck / Collection…**, open an `.apkg`, `.colpkg`, CSV, TSV, or Anki text export offline, or study cards directly from your local **Collection** and custom decks (inside the Study tab or in a dedicated **Card Window**). Search cards, flip to reveal the answer, rate **Again** / **Good**, or save package cards into your Collection. Text files also import their first two note fields into your Collection, and local decks can be exported as an Anki-compatible TSV.
-   - For your live Anki Desktop profile, install [AnkiConnect](https://ankiweb.net/shared/info/2055492159) using add-on code `2055492159`, restart Anki Desktop, then use the **Anki Desktop** tab to connect. **Study in Viewer** loads cards into the in-app viewer. Anki Desktop handles full templates, media, spaced repetition, and native package import and export. Map your deck's fields to send selected local cards to it.
-
-   For example, while playing a Japanese game, make a card for a word you want to remember, such as `焚き火 → bonfire`, and quiz yourself in the Study tab or Card Window. A capture preset saves where the game's dialogue appears so you can return to it after using a different capture region.
+   - For your live Anki Desktop profile, install [AnkiConnect](https://ankiweb.net/shared/info/2055492159) using add-on code `2055492159`, restart Anki Desktop, then use the **Anki Desktop** tab to connect. **Study in Viewer** loads cards into the in-app viewer. Anki Desktop handles full templates, media, spaced repetition, and native package import and export.
 
 8. **PDF & EPUB Reader**
-   - Drag one or more PDFs or EPUBs onto **Reader**. Review the title, author, and source language, then mark which documents need OCR or translation.
-   - In **Batch Process → Translated Copy**, select a PDF marked for both tasks, leave **Run OCR first for PDFs marked for OCR** checked, choose a target language, and click **Add Selected to Queue**. The searchable copy becomes the reading copy. **Retry** a failed job or **Resume** a cancelled one to reuse completed translation pages. Each successful task clears its mark.
-   - Open a book in **Library Hub** and choose **Side by Side** to compare the original with the translation. You can also use **Translate This Page** to try a single page before translating the whole book.
-   - Choose **Re-translate…** to review a page, chapter, paragraph, or individual sentences. Check the source text, then choose **Edit manually…** or **Re-translate selection**. To change chapter titles, right-click a chapter in **TOC** and choose **Edit contents…**. Use **Translation history** to compare and restore up to 20 earlier versions of the current page or chapter in that language.
-   - Right-click a book in **Library Hub** to find the processed file, **Export copy…**, or **Reprocess document…**. Batch translation protects manually edited paragraphs by default.
-   - To create a flashcard, select a word or sentence in either text pane and click **Make Anki card…** in the sidebar. Review the suggested answer and example sentence before saving the card to a deck.
-   - Open **Anki cards** on the toolbar. **This book** shows linked cards. New cards link automatically and include a shortcut to their source page or chapter. **Collection** searches all local cards by deck, text, example, or tag. Select text, right-click it, and choose **Find in Anki collection…** to look it up directly.
-   - Use **Link to book** for existing cards, including cards created before book links were added. One card can belong to multiple books. Unlinking or removing a book keeps the card in Collection. Deleting a local card removes its book links.
-   - In **Side by Side**, hover over a sentence to see its counterpart. Use the **Highlight matching sentences** toolbar button to toggle this. If the sentence counts differ, Reader highlights the matching paragraph. For scanned PDFs, run OCR and switch off **Page View** to work with the text.
-   - Right-click selected text and choose **Vocabulary** to mark a word as unknown, learning, or mastered across books in that language. Click **Vocabulary** on the top toolbar to search your list, switch languages, or update a word's status.
-   - Drag either sidebar edge to resize it. Use **Glossary** in the toolbar to add preferred translations for this book, edit terms, or exchange them as CSV files.
-   - Expand **Reading stats** in the sidebar for a seven-day graph, streak, estimated time left, and mastered word count. Hover over a bar for that day's reading time.
-   - Use **Read aloud** to listen to the original or translation. Choose a speed and play the current page or chapter, or right-click a selection to hear just that passage. Playback highlights each sentence.
-   - Open **Reader → Settings → Voice settings…** or use **Voice settings…** in the playback bar. **Play only** uses Qt system speech without saving files. Pick a service to select an installed voice and adjust pitch where supported.
-   - **Save and reuse sentences locally** stores spoken passages as WAV files in the Reader library's `speech` folder. It uses Windows Speech, macOS Say, or eSpeak NG/eSpeak on Linux. The settings show the folder, file count, and size. **Clear audio** removes saved passages. Switching back to **Play only** leaves existing files intact.
+   - Translate individual pages or whole books, including scanned PDFs with OCR.
+   - Read the original and translation side by side. Edit or retranslate just the sentences you choose.
+   - Highlight passages, take notes, and turn unfamiliar words into Anki flashcards.
 
 ---
 
