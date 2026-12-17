@@ -377,6 +377,7 @@ def translate_book_units(
     use_glossary: bool = True,
     skip_cached: bool = True,
     protect_edits: bool = True,
+    resume_from: int = 0,
     cancel_event: threading.Event | None = None,
     on_progress: Callable[[int, int, str], None] | None = None,
     on_unit_saved: Callable[[int], None] | None = None,
@@ -405,7 +406,7 @@ def translate_book_units(
         for unit_idx in range(total):
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("Book translation cancelled.")
-            if unit_idx in cached:
+            if unit_idx in cached or unit_idx < resume_from:
                 skipped_count += 1
                 if on_progress is not None:
                     on_progress(unit_idx + 1, total, f"{_stage_label(unit_idx, '')}: cached")

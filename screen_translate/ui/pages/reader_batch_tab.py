@@ -207,7 +207,7 @@ class _BatchWorker(QRunnable):
         self,
         spec: BatchJobSpec,
         work_fn: Callable[
-            [threading.Event, Callable[[int, int, str], None], Callable[[str, str], None]],
+            [threading.Event, Callable[[int, int, str], None], Callable[[str, str, int], None]],
             dict[str, Any],
         ],
     ) -> None:
@@ -223,7 +223,8 @@ class _BatchWorker(QRunnable):
         def _report(current: int, total: int, stage: str) -> None:
             self.signals.progress.emit(self.spec.id, current, total, stage)
 
-        def _notify_saved(book_id: str, target_lang: str) -> None:
+        def _notify_saved(book_id: str, target_lang: str, index: int) -> None:
+            self.spec = replace(self.spec, resume_from=index + 1)
             self.signals.unit_saved.emit(book_id, target_lang)
 
         try:
@@ -261,6 +262,8 @@ class _BatchJobCard(SimpleCardWidget):
         mode_name = (
             "Make PDF Selectable (OCR)" if spec.mode == "ocr_pdf" else "Translate Book"
         )
+        if spec.ocr_first:
+            mode_name = "OCR → Translate"
         self.title_lbl = StrongBodyLabel(f"{spec.title} · {mode_name}", self)
         self.title_lbl.setTextFormat(Qt.TextFormat.PlainText)
         top.addWidget(self.title_lbl, 1)
@@ -333,9 +336,10 @@ class _BatchJobCard(SimpleCardWidget):
         elif status == "cancelled":
             self.status_lbl.setText("Cancelled")
             self.stage_lbl.setText(message or "Cancelled (completed pages preserved).")
-            if self.spec.mode == "translate_book":
-                self.resume_btn.show()
+            self.resume_btn.show()
         else:
+            self.resume_btn.setText("Retry")
+            self.resume_btn.show()
             self.status_lbl.setText("Failed")
             self.stage_lbl.setText(message or "Job failed.")
         if message:
@@ -412,6 +416,9 @@ class ProcessingOptions(QStackedWidget):
         )
         self.use_glossary_chk = CheckBox("Use book glossary", tr_page)
         self.use_glossary_chk.setChecked(True)
+        self.pipeline_chk = CheckBox("Run OCR first for PDFs marked for OCR", tr_page)
+        self.pipeline_chk.setToolTip("Uses the OCR tab settings and attaches the searchable PDF to the book.")
+        self.pipeline_chk.setChecked(True)
         self.protect_chk = CheckBox("Protect manually edited paragraphs", tr_page)
         self.protect_chk.setChecked(True)
         self.skip_cached_chk = CheckBox("Keep previously translated sections", tr_page)
@@ -453,7 +460,7 @@ class ProcessingOptions(QStackedWidget):
                 ("Output format", self.export_fmt_combo),
             ],
             [self.strip_hf_chk, self.cross_page_chk, self.use_glossary_chk,
-             self.skip_cached_chk, self.protect_chk, self.translate_meta_chk],
+             self.skip_cached_chk, self.protect_chk, self.translate_meta_chk, self.pipeline_chk],
         )
         self.setSizePolicy(
             QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum
@@ -553,6 +560,12 @@ class ProcessingOptions(QStackedWidget):
             mode="translate_book",
             book_id=book.id,
             title=book.title,
+            ocr_first=book.format == "pdf" and book.needs_ocr and self.pipeline_chk.isChecked(),
+            ocr_engine=self.ocr_engine_combo.currentText() or "Tesseract",
+            ocr_lang=str(self.ocr_lang_combo.currentData() or book.source_lang or "auto"),
+            dpi=int(self.ocr_dpi_combo.currentData() or 200),
+            skip_selectable=self.skip_selectable_chk.isChecked(),
+            use_tesseract_native=self.tess_native_chk.isChecked(),
             source_lang=str(self.tr_src_combo.currentData() or book.source_lang or "auto"),
             target_lang=str(self.tr_dst_combo.currentData() or "en"),
             translation_engine=self.tr_engine_combo.currentText()
@@ -861,7 +874,8 @@ class ReaderBatchTab(QWidget):
         mode = "ocr_pdf" if ocr else "translate_book"
         busy = {
             card.spec.book_id for card in self._job_cards.values()
-            if card.spec.mode == mode and card._status in {"queued", "running"}
+            if (card.spec.mode == mode or card.spec.ocr_first or (not ocr and card.spec.mode == "ocr_pdf"))
+            and card._status in {"queued", "running"}
         }
         for book in books:
             pending = book.needs_ocr and book.format == "pdf" if ocr else book.needs_translation
@@ -1021,6 +1035,9 @@ class ReaderBatchTab(QWidget):
             mode="translate_book",
             book_id=book.id,
             title=book.title,
+            ocr_first=book.format == "pdf" and book.needs_ocr,
+            ocr_lang=book.source_lang or "auto",
+            ocr_engine=self.mode_stack.ocr_engine_combo.currentText() or "Tesseract",
             source_lang=source_lang or book.source_lang or "auto",
             target_lang=target_lang
             or str(self.controller.settings.get("targetLang", "en")),
@@ -1075,7 +1092,9 @@ class ReaderBatchTab(QWidget):
     def _resume_job(self, old_spec: object) -> None:
         if not isinstance(old_spec, BatchJobSpec):
             return
-        resumed = replace(old_spec, id=uuid4().hex, skip_cached=True)
+        if old := self._job_cards.get(old_spec.id):
+            old.resume_btn.hide()
+        resumed = replace(old_spec, id=uuid4().hex)
         self._add_job(resumed)
         self.refresh_sources()
 
@@ -1109,11 +1128,22 @@ class ReaderBatchTab(QWidget):
         spec: BatchJobSpec,
         cancel: threading.Event,
         on_progress: Callable[[int, int, str], None],
-        on_unit_saved: Callable[[str, str], None] | None = None,
+        on_unit_saved: Callable[[str, str, int], None] | None = None,
     ) -> dict[str, Any]:
         book = self.store.get_book(spec.book_id) if spec.book_id else None
         if book is None:
             raise ValueError("Target document is no longer available.")
+
+        if spec.ocr_first and spec.mode == "translate_book" and book.needs_ocr:
+            on_progress(0, 1, "Preparing searchable PDF…")
+            ocr = replace(spec, mode="ocr_pdf", ocr_first=False, attach_to_book=True, output_path="")
+            self._execute_spec(ocr, cancel, on_progress)
+            self.store.complete_processing(book.id, "ocr_pdf")
+            if cancel.is_set():
+                raise InterruptedError("OCR complete. Resume to translate.")
+            book = self.store.get_book(spec.book_id)
+            if not book or not Path(book.ocr_pdf_path).is_file():
+                raise ValueError("Searchable PDF unavailable.")
 
         if spec.mode == "ocr_pdf":
             src_pdf = Path(book.file_path)
@@ -1235,9 +1265,10 @@ class ReaderBatchTab(QWidget):
             use_glossary=spec.use_glossary,
             skip_cached=spec.skip_cached,
             protect_edits=spec.protect_edits,
+            resume_from=spec.resume_from,
             cancel_event=cancel,
             on_progress=on_progress,
-            on_unit_saved=(lambda _u: on_unit_saved(book.id, spec.target_lang)) if on_unit_saved is not None else None,
+            on_unit_saved=(lambda i: on_unit_saved(book.id, spec.target_lang, i)) if on_unit_saved else None,
         )
 
         export_fmt = spec.export_format
@@ -1316,6 +1347,8 @@ class ReaderBatchTab(QWidget):
         summary = summary_obj if isinstance(summary_obj, dict) else {}
         card = self._job_cards.get(job_id)
         if card is not None:
+            if prev_worker is not None:
+                card.spec = prev_worker.spec
             if status == "completed":
                 out_path = str(summary.get("output_path") or "")
                 msg = (

@@ -611,6 +611,25 @@ def test_reader_import_pending_jobs_reprocess_and_export(app, monkeypatch, tmp_p
         assert len(outputs) == 2
         assert Path(latest.translated_copy_path) in outputs
 
+        page.store.upsert_book(replace(other, needs_ocr=True, needs_translation=True))
+        tab.refresh_sources()
+        tab._checked_keys = {other.id}
+        with monkeypatch.context() as patch:
+            patch.setattr("screen_translate.ui.pages.reader_batch_tab.export_translated_pdf",
+                          Mock(side_effect=OSError("test export failure")))
+            tab._enqueue_selected()
+            _finish_qt_jobs(app)
+        failed = next(c for c in tab._job_cards.values() if c.spec.book_id == other.id)
+        assert failed._status == "failed" and failed.spec.resume_from == 2
+        assert not page.store.get_book(other.id).needs_ocr
+        calls = backend.translate.call_count
+        failed.resume_btn.click()
+        _finish_qt_jobs(app)
+        assert backend.translate.call_count == calls
+        chained = page.store.get_book(other.id)
+        assert chained and not chained.needs_ocr and not chained.needs_translation
+        assert Path(chained.ocr_pdf_path).is_file() and Path(chained.translated_copy_path).is_file()
+
         dlg = ReprocessDialog(latest, controller, page)
         assert not dlg.options.build_spec(latest).skip_cached
         assert "manual edits" in dlg.note.text()

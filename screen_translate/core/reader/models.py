@@ -351,6 +351,8 @@ class BatchJobSpec:
     use_glossary: bool = True
     skip_cached: bool = True
     protect_edits: bool = True
+    ocr_first: bool = False
+    resume_from: int = 0
     translate_metadata: bool = True
     export_format: str = "auto_translated"  # "auto_translated"|"auto_bilingual"|"translated_epub"|"bilingual_epub"|"translated_pdf"|"bilingual_pdf"
 
