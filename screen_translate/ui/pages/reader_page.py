@@ -1201,6 +1201,14 @@ class ReaderPage(QWidget):
             parent=grp_behavior,
         )
         grp_behavior.addSettingCard(self.sync_scroll_chk)
+        grp_behavior.addSettingCard(make_switch_setting_card(
+            icon=load_qta_icon("mdi6.text-search"),
+            title="Highlight matching sentences",
+            content="Hover in either text pane to see the corresponding sentence or paragraph.",
+            checked=bool(self.settings.get("reader_sentence_hover", True)),
+            on_changed=lambda c: self.settings.set("reader_sentence_hover", c),
+            parent=grp_behavior,
+        ))
 
         self.dict_enabled_chk = make_switch_setting_card(
             icon=load_qta_icon("mdi6.book-search-outline"),

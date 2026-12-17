@@ -726,6 +726,8 @@ class _ReaderTextPane(DictionaryTextEdit):
         self._unit_spans: list[tuple[int, int, int]] = []  # (unit_idx, doc_start, doc_end)
         self._block_spans: list[tuple[int, int, int, int]] = []  # (unit_idx, block_idx, start, end)
         self._block_texts: dict[tuple[int, int], str] = {}
+        self._layers: dict[str, list[QTextEdit.ExtraSelection]] = {}
+        self._sentences: dict[tuple[int, int], list[tuple[int, int, str]]] = {}
         self._custom_highlights: list[QTextEdit.ExtraSelection] = []
 
         self.setReadOnly(True)
@@ -806,6 +808,8 @@ class _ReaderTextPane(DictionaryTextEdit):
         self._block_spans.clear()
         self._block_texts.clear()
         self._custom_highlights.clear()
+        self._layers.clear()
+        self._sentences.clear()
         self._max_col_width = max(140, int(max_col_width))
 
         self.blockSignals(True)
@@ -1035,8 +1039,54 @@ class _ReaderTextPane(DictionaryTextEdit):
             sb.setValue(prev_scroll + added_h)
 
     def setExtraSelections(self, selections: list[QTextEdit.ExtraSelection]) -> None:  # type: ignore[override]
-        merged = [*self._custom_highlights, *selections]
-        super().setExtraSelections(merged)
+        self.set_layer("dictionary", selections)
+
+    def set_layer(self, name: str, selections: list[QTextEdit.ExtraSelection]) -> None:
+        self._layers[name] = selections
+        super().setExtraSelections(self._custom_highlights + [s for layer in self._layers.values() for s in layer])
+
+    def mark_range(self, layer: str, start: int, end: int) -> None:
+        mark = QTextEdit.ExtraSelection()
+        mark.cursor = QTextCursor(self.document())
+        mark.cursor.setPosition(start)
+        mark.cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        color = themeColor()
+        color.setAlpha(60)
+        mark.format.setBackground(color)
+        self.set_layer(layer, [mark])
+
+    def sentences(self, unit: int, block: int, start: int) -> list[tuple[int, int, str]]:
+        """Return absolute QTextCursor offsets, even for supplementary characters."""
+        key = (unit, block)
+        if key not in self._sentences:
+            text = self._block_texts[key]
+            spans = []
+            pos = offset = 0
+            for left, right, sentence in split_sentences(text):
+                offset += len(text[pos:left].encode("utf-16-le")) // 2
+                end = offset + len(text[left:right].encode("utf-16-le")) // 2
+                spans.append((offset, end, sentence))
+                pos, offset = right, end
+            self._sentences[key] = spans
+        return [(start + a, start + b, text) for a, b, text in self._sentences[key]]
+
+    def match_sentence(self, pos: int, other: _ReaderTextPane) -> None:
+        other.set_layer("match", [])
+        for unit, block, start, end in self._block_spans:
+            if not start <= pos < end:
+                continue
+            spans = self.sentences(unit, block, start)
+            index = next((i for i, (a, b, _) in enumerate(spans) if a <= pos < b), None)
+            if index is None:
+                return
+            for u, k, left, right in other._block_spans:
+                if (u, k) == (unit, block):
+                    targets = other.sentences(u, k, left)
+                    if len(targets) == len(spans):
+                        left, right, _ = targets[index]
+                    other.mark_range("match", left, right)
+                    return
+            return
 
     def unit_and_block_at_pos(self, pos: int) -> tuple[int, int]:
         for unit_idx, blk_idx, start, end in self._block_spans:
@@ -1821,6 +1871,7 @@ class ReaderWindow(QWidget):
         )
         self.translated_pane.highlight_requested.connect(self._on_highlight_requested)
         for pane in (self.original_pane, self.translated_pane):
+            pane.viewport().installEventFilter(self)
             pane.card_requested.connect(lambda text, pos, p=pane: self._make_card(p, text, pos))
         self.translated_pane.quote_note_requested.connect(self._add_note_with_quote)
         self.translated_pane.edit_paragraph_requested.connect(self._edit_translated_paragraph)
@@ -3670,4 +3721,13 @@ class ReaderWindow(QWidget):
         )
 
     def eventFilter(self, watched: object, event: QEvent | None) -> bool:
+        if event and event.type() in (QEvent.Type.MouseMove, QEvent.Type.Leave):
+            for pane, peer in ((self.original_pane, self.translated_pane), (self.translated_pane, self.original_pane)):
+                if watched is pane.viewport():
+                    if (isinstance(event, QMouseEvent) and not event.buttons() and peer.isVisible()
+                            and self.controller.settings.get("reader_sentence_hover", True)):
+                        pane.match_sentence(pane.cursorForPosition(event.pos()).position(), peer)
+                    elif peer._layers.get("match"):
+                        peer.set_layer("match", [])
+                    break
         return super().eventFilter(watched, event)  # type: ignore[arg-type]

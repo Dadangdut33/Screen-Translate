@@ -780,3 +780,20 @@ def test_manual_review_offline_keeps_unselected_text_and_drafts(app, monkeypatch
     finally:
         dlg.close()
         parent.close()
+
+
+def test_sentence_matching(app) -> None:
+    from screen_translate.ui.windows.reader_window import _ReaderTextPane
+
+    left, right = _ReaderTextPane(), _ReaderTextPane()
+    left.set_blocks(0, [(1, "🌊 Waves. A boat.", "p")])
+    right.set_blocks(0, [(1, "Olas. Un barco.", "p")])
+    left.match_sentence(11, right)
+    assert right.extraSelections()[0].cursor.selectedText() == "Un barco."
+    right.match_sentence(2, left)
+    assert left.extraSelections()[0].cursor.selectedText() == "🌊 Waves."
+    right.set_blocks(0, [(1, "Olas y un barco.", "p")])
+    left.match_sentence(11, right)
+    assert right.extraSelections()[0].cursor.selectedText() == "Olas y un barco."
+    left.close()
+    right.close()

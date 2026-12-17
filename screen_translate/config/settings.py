@@ -209,6 +209,7 @@ DEFAULTS: dict[str, Any] = {
     "reader_default_view_mode": "original",
     "reader_hub_view_mode": "grid",
     "reader_sync_scroll": True,
+    "reader_sentence_hover": True,
     "reader_dict_enabled": True,
     "reader_reflow_mode": "auto",
     "reader_strip_headers_footers": True,
