@@ -704,6 +704,7 @@ class _ReaderTextPane(DictionaryTextEdit):
     highlight_requested = pyqtSignal(str, int, int, int, int, str)  # color, unit_idx, block_idx, start, end, text
     vocabulary_requested = pyqtSignal(str, str)
     blocks_changed = pyqtSignal(object)
+    read_requested = pyqtSignal()
     card_requested = pyqtSignal(str, int)
     quote_note_requested = pyqtSignal(str, int)
     edit_paragraph_requested = pyqtSignal(int, int)  # unit_idx, block_idx
@@ -1317,6 +1318,9 @@ class _ReaderTextPane(DictionaryTextEdit):
                                 action.triggered.connect(
                                     lambda _c=False, s=state: self.vocabulary_requested.emit(selected, s)
                                 )
+                read = menu.addAction("Read selection aloud")
+                if read:
+                    read.triggered.connect(lambda: self.read_requested.emit())
                 card = menu.addAction("Make Anki card…")
                 if card:
                     card.triggered.connect(lambda: self.card_requested.emit(selected, cur.selectionStart()))
@@ -1664,6 +1668,11 @@ class ReaderWindow(QWidget):
         self.toolbar_flow.addWidget(type_grp)
 
         tools_grp, tools_lay = _make_tb_group()
+        self.speech_btn = ToggleToolButton(tools_grp)
+        bind_toggle_qta_icon(self.speech_btn, "mdi6.volume-high")
+        self.speech_btn.setToolTip("Read aloud")
+        tools_lay.addWidget(self.speech_btn)
+
         self.search_btn = ToggleToolButton(load_qta_icon("mdi6.magnify"), tools_grp)
         self.search_btn.setToolTip("Search book (Ctrl+F)")
         bind_toggle_qta_icon(self.search_btn, "mdi6.magnify")
@@ -1707,6 +1716,13 @@ class ReaderWindow(QWidget):
         outer.addWidget(self.toolbar_host)
 
         # Collapsible Ctrl+F Search bar
+        from .reader_tools import ReadAloudBar
+
+        self.speech_bar = ReadAloudBar(self)
+        self.speech_bar.hide()
+        self.speech_btn.toggled.connect(self._toggle_speech)
+        self.speech_bar.requested.connect(self._read_aloud)
+        outer.addWidget(self.speech_bar)
         self.search_bar = QWidget(self)
         s_row = QHBoxLayout(self.search_bar)
         s_row.setContentsMargins(0, 0, 0, 0)
@@ -1928,6 +1944,7 @@ class ReaderWindow(QWidget):
         )
         self.translated_pane.highlight_requested.connect(self._on_highlight_requested)
         for pane in (self.original_pane, self.translated_pane):
+            pane.read_requested.connect(lambda p=pane: self._read_aloud(p is self.translated_pane))
             pane.vocabulary_requested.connect(lambda term, state, p=pane: self._track_word(p, term, state))
             pane.blocks_changed.connect(lambda spans, p=pane: self._refresh_words(p, spans))
             pane.viewport().installEventFilter(self)
@@ -2041,6 +2058,7 @@ class ReaderWindow(QWidget):
 
     def closeEvent(self, event: QCloseEvent | None) -> None:
         save_window(self, self.controller.settings, "reader_window")
+        self.speech_bar.stop()
         self._orig_autoscroll.stop()
         self._pdf_autoscroll.stop()
         self._tr_autoscroll.stop()
@@ -2320,6 +2338,7 @@ class ReaderWindow(QWidget):
         )
 
     def _render_stream_from(self, start_unit: int) -> None:
+        self.speech_bar.stop()
         if self._doc is None or self._book is None:
             return
         self._sync_unit_controls()
@@ -2423,6 +2442,7 @@ class ReaderWindow(QWidget):
 
     def _sync_pdf_translated_pane(self, page_idx: int) -> None:
         """Keep ``translated_pane`` and toolbar state synced to *page_idx* in Virtual PDF Page View."""
+        self.speech_bar.stop()
         if self._doc is None or self._book is None:
             return
         self._translated_unit = self.store.load_translation(self.book_id, page_idx, self._target_lang)
@@ -3537,6 +3557,28 @@ class ReaderWindow(QWidget):
         self._load_toc_and_sidebar()
         self._sync_unit_controls()
         self.book_data_changed.emit(self.book_id)
+
+    def _toggle_speech(self, visible: bool) -> None:
+        self.speech_bar.setVisible(visible)
+        if visible:
+            self.speech_bar.side.setCurrentIndex(int(self._view_mode == "translated"))
+        else:
+            self.speech_bar.stop()
+
+    def _read_aloud(self, translated: bool) -> None:
+        self.speech_btn.setChecked(True)
+        self.speech_bar.side.setCurrentIndex(int(translated))
+        pane = self.translated_pane if translated else self.original_pane
+        if self._view_mode == "lens" or (translated and self._view_mode == "original"):
+            self._apply_view_mode("translated" if translated else "original")
+        elif not translated and self._view_mode == "translated":
+            self._apply_view_mode("original")
+        if not translated and not self._is_epub and self._pdf_show_page_image:
+            self.pdf_canvas_btn.setChecked(False)
+        if not pane.isVisible():
+            InfoBar.warning("Read aloud", "Translate this page first.", parent=self)
+            return
+        self.speech_bar.start(pane, self._current_unit, self._pane_language(pane))
 
     def _pane_language(self, pane: _ReaderTextPane) -> str:
         if pane is self.original_pane:

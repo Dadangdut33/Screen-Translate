@@ -175,6 +175,16 @@ def test_reader_window_split_sync_on_demand_translate_edit_notes_and_dict(app, m
         win.original_pane.vocabulary_requested.emit("Swords", "")
         assert not win.original_pane._layers["words"]
 
+        speaker = Mock()
+        from PyQt6.QtCore import QLocale
+
+        speaker.availableLocales.return_value = [QLocale("en_US")]
+        win.speech_bar.speaker = speaker
+        win._read_aloud(False)
+        assert speaker.say.called and win.speech_bar.isVisible()
+        win.speech_btn.click()
+        assert not win.speech_bar.queue
+
         # Inline edit / store update persists
         assert page.store.update_single_translated_block(book.id, 0, win._target_lang, 0, "Custom edited line")
         win.reload_from_store()
@@ -835,3 +845,39 @@ def test_reader_tools(app, tmp_path: Path, theme: Theme) -> None:
     finally:
         parent.close()
         setTheme(old_theme, save=False, lazy=False)
+
+
+def test_read_aloud_queue(app, monkeypatch) -> None:
+    from PyQt6.QtCore import QLocale
+    from PyQt6.QtGui import QTextCursor
+    from qfluentwidgets import InfoBar
+
+    from screen_translate.ui.windows.reader_tools import ReadAloudBar
+    from screen_translate.ui.windows.reader_window import _ReaderTextPane
+
+    pane = _ReaderTextPane()
+    pane.set_blocks(0, [(0, "One. Two. Three.", "p")])
+    bar = ReadAloudBar(pane)
+    speaker = Mock()
+    speaker.availableLocales.return_value = [QLocale("en_US")]
+    bar.speaker = speaker
+    cursor = pane.textCursor()
+    cursor.setPosition(5)
+    cursor.setPosition(16, QTextCursor.MoveMode.KeepAnchor)
+    pane.setTextCursor(cursor)
+    bar.start(pane, 0, "en")
+    speaker.say.assert_called_once_with("Two.")
+    assert pane.extraSelections()[0].cursor.selectedText() == "Two."
+    bar.speed.setCurrentIndex(4)
+    bar._state_changed(speaker.State.Ready)
+    app.processEvents()
+    speaker.say.assert_called_with("Three.")
+    speaker.setRate.assert_called_with(0.5)
+    bar.stop_btn.click()
+    assert not pane.extraSelections()
+    assert not bar.queue and bar.play.isEnabled()
+    warn = Mock()
+    monkeypatch.setattr(InfoBar, "warning", warn)
+    bar.start(pane, 0, "ja")
+    assert warn.called and not bar.queue
+    pane.close()

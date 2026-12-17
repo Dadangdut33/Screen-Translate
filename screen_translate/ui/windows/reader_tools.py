@@ -1,12 +1,21 @@
 """Secondary tools for the document reader."""
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+from PyQt6.QtCore import QLocale, QTimer, pyqtSignal
+from PyQt6.QtGui import QTextCursor
 from PyQt6.QtWidgets import QDialog, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import CaptionLabel, ComboBox, PrimaryPushButton, PushButton, SubtitleLabel, TextEdit
 
 from screen_translate.core.reader import ReaderStore, TranslatedUnit
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
+
+if TYPE_CHECKING:
+    from PyQt6.QtTextToSpeech import QTextToSpeech
+
+    from .reader_window import _ReaderTextPane
 
 
 class ReaderToolDialog(QDialog):
@@ -145,3 +154,135 @@ class StatisticsDialog(ReaderToolDialog):
         hint.setWordWrap(True)
         self.body.addWidget(hint)
         self.body.addLayout(self.actions)
+
+
+class ReadAloudBar(QWidget):
+    requested = pyqtSignal(bool)
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.speaker: QTextToSpeech | None = None
+        self.pane: _ReaderTextPane | None = None
+        self.queue: list[QTextCursor] = []
+        self.index = 0
+        self.advance = QTimer(self)
+        self.advance.setSingleShot(True)
+        self.advance.timeout.connect(self._speak)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(4, 2, 4, 2)
+        self.side = ComboBox(self)
+        self.side.addItems(["Original", "Translation"])
+        row.addWidget(self.side)
+        self.play = PrimaryPushButton("Read aloud", self)
+        self.play.clicked.connect(lambda: self.requested.emit(self.side.currentIndex() == 1))
+        row.addWidget(self.play)
+        self.stop_btn = PushButton("Stop", self)
+        self.stop_btn.clicked.connect(self.stop)
+        self.stop_btn.setEnabled(False)
+        row.addWidget(self.stop_btn)
+        self.speed = ComboBox(self)
+        for name, rate in (("Slower", -0.5), ("Slow", -0.25), ("Normal", 0.0), ("Fast", 0.25), ("Faster", 0.5)):
+            self.speed.addItem(name, userData=rate)
+        self.speed.setCurrentIndex(2)
+        self.speed.setToolTip("Reading speed from the next sentence")
+        row.addWidget(self.speed)
+        self.status = CaptionLabel("Current page, chapter or selection", self)
+        row.addWidget(self.status, 1)
+
+    def _engine(self) -> QTextToSpeech | None:
+        try:
+            from PyQt6.QtTextToSpeech import QTextToSpeech
+        except ImportError:
+            return None
+        if self.speaker is None:
+            for name in QTextToSpeech.availableEngines():
+                if name == "mock":
+                    continue
+                engine = QTextToSpeech(name, self)
+                if engine.state() == engine.State.Ready and engine.availableVoices():
+                    self.speaker = engine
+                    engine.stateChanged.connect(self._state_changed)
+                    break
+                engine.deleteLater()
+        return self.speaker
+
+    def start(self, pane: _ReaderTextPane, unit: int, language: str) -> None:
+        self.stop()
+        selected = pane.textCursor()
+        for u, block, start, _ in pane._block_spans:
+            if not selected.hasSelection() and u != unit:
+                continue
+            for left, right, _ in pane.sentences(u, block, start):
+                if selected.hasSelection():
+                    left = max(left, selected.selectionStart())
+                    right = min(right, selected.selectionEnd())
+                if left < right:
+                    cursor = QTextCursor(pane.document())
+                    cursor.setPosition(left)
+                    cursor.setPosition(right, QTextCursor.MoveMode.KeepAnchor)
+                    if cursor.selectedText().strip():
+                        self.queue.append(cursor)
+        if not self.queue:
+            self._warn("No readable text here. Scanned pages may need OCR.")
+            return
+        engine = self._engine()
+        if engine is None:
+            self._warn("Install a system speech engine and voice to read aloud.")
+            return
+        if language and language != "auto":
+            target = QLocale(language)
+            locales = [loc for loc in engine.availableLocales() if loc.language() == target.language()]
+            if not locales:
+                self._warn("Install a system voice for this language to read aloud.")
+                return
+            engine.setLocale(target if target in locales else locales[0])
+        elif QLocale.system() in engine.availableLocales():
+            engine.setLocale(QLocale.system())
+        self.pane = pane
+        self.stop_btn.setEnabled(True)
+        self.play.setEnabled(False)
+        self.side.setEnabled(False)
+        self._speak()
+
+    def _speak(self) -> None:
+        if not self.pane or not self.speaker or self.index >= len(self.queue):
+            self.stop()
+            return
+        cursor = self.queue[self.index]
+        self.pane.mark_range("speech", cursor.selectionStart(), cursor.selectionEnd())
+        rect = self.pane.cursorRect(cursor)
+        if not self.pane.viewport().rect().contains(rect):
+            bar = self.pane.verticalScrollBar()
+            bar.setValue(bar.value() + rect.top() - self.pane.viewport().height() // 2)
+        self.status.setText(f"Sentence {self.index + 1} of {len(self.queue)}")
+        self.speaker.setRate(float(self.speed.currentData()))
+        self.speaker.say(cursor.selectedText())
+
+    def _state_changed(self, state: QTextToSpeech.State) -> None:
+        if not self.pane or not self.speaker:
+            return
+        if state == self.speaker.State.Ready:
+            self.index += 1
+            self.advance.start(0)
+        elif state == self.speaker.State.Error:
+            self._warn("The system voice could not read this passage.")
+
+    def _warn(self, message: str) -> None:
+        from qfluentwidgets import InfoBar
+
+        self.stop()
+        InfoBar.warning("Read aloud", message, parent=self.window(), isClosable=True)
+
+    def stop(self) -> None:
+        self.advance.stop()
+        if self.pane:
+            self.pane.set_layer("speech", [])
+            self.pane = None
+            if self.speaker:
+                self.speaker.stop()
+        self.queue.clear()
+        self.index = 0
+        self.status.setText("Current page, chapter or selection")
+        self.stop_btn.setEnabled(False)
+        self.play.setEnabled(True)
+        self.side.setEnabled(True)
