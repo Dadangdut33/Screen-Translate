@@ -230,6 +230,18 @@ def test_tts_synthesis_uses_selected_options_and_cache(tmp_path, monkeypatch):
         settings["reader_speech_piper_volume"] = 1.25
         assert render() != cached
         assert audio_usage(tmp_path) == (200, 2)
+        settings["reader_speech_kokoro_model_directory"] = str(tmp_path)
+        (tmp_path / "kokoro-v1.0.onnx").touch()
+        (tmp_path / KOKORO_VOICES_FILENAME).touch()
+        for hint, text, expected in [
+            ("en", "今日は晴れです", "ja"),
+            ("en", "今天天气很好", "cmn"),
+            ("ja", "Good morning", "en-us"),
+        ]:
+            service.synthesize_to_cache(
+                engine=KOKORO_ENGINE, text=text, cache_dir=tmp_path, settings=settings, language_hint=hint
+            )
+            assert requests[-1]["lang"] == expected
         settings["reader_speech_cache_enabled"] = False
         temporary = render()
         assert temporary.parent != tmp_path and temporary.exists()
@@ -395,3 +407,16 @@ def test_tts_managed_paths_and_uv_priority(tmp_path, monkeypatch):
     assert tts_model_directory(KOKORO_ENGINE) == root / "models/kokoro"
     assert tts_model_directory(KOKORO_ENGINE, str(tmp_path)) == tmp_path
     assert tts_runtime_directory(KOKORO_ENGINE, str(tmp_path)) == tmp_path / "kokoro-cpu"
+
+
+def test_kokoro_mixed_pronunciation(monkeypatch):
+    from unittest.mock import Mock
+
+    from screen_translate.core.tts import runtime_worker
+
+    model = Mock()
+    model.tokenizer.phonemize.return_value = "hello"
+    monkeypatch.setattr(runtime_worker, "_pronouncer", lambda lang: lambda part: (lang, None))
+    assert runtime_worker._kokoro_phonemes(model, "今日はHelloです", "ja") == "ja hello ja"
+    model.tokenizer.phonemize.assert_called_once_with("Hello", "en-us")
+    assert runtime_worker._kokoro_phonemes(model, "你好", "cmn") == "cmn"

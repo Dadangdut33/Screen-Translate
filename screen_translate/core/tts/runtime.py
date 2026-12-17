@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -670,7 +671,15 @@ class NeuralTTSService:
                     f"Kokoro model files missing ({model_name} / {KOKORO_VOICES_FILENAME}). Download them in TTS settings."
                 )
             if lang_pref == "auto":
-                lang = kokoro_lang_from_reader_code(language_hint, fallback=kokoro_lang_for_voice(voice))
+                native = kokoro_lang_for_voice(voice)
+                lang = kokoro_lang_from_reader_code(language_hint, fallback=native)
+                if re.search(r"[\u3040-\u30ff]", cleaned):
+                    lang = "ja"
+                elif re.search(r"[\u3400-\u9fff]", cleaned):
+                    if lang not in ("ja", "cmn"):
+                        lang = native if native in ("ja", "cmn") else "cmn"
+                elif lang in ("ja", "cmn") and re.search("[a-zA-Z]", cleaned):
+                    lang = "en-us"
             else:
                 lang = lang_pref
             payload: dict[str, Any] = {
@@ -684,7 +693,7 @@ class NeuralTTSService:
                 "speed": round(speed, 2),
                 "device": device,
             }
-            cache_sig = f"kokoro|{model_name}|{voice}|{lang}|{speed:.2f}|{cleaned}"
+            cache_sig = f"kokoro-v2|{model_name}|{voice}|{lang}|{speed:.2f}|{cleaned}"
         elif eng_key == "piper":
             device = str(settings.get("reader_speech_piper_device", "cpu") or "cpu")
             custom_rdir = str(settings.get("reader_speech_piper_runtime_directory", "") or "")

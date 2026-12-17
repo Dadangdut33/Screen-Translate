@@ -10,12 +10,43 @@ import importlib.metadata
 import inspect
 import json
 import os
+import re
 import sys
 import wave
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 PROTOCOL_PREFIX = "SCREEN_TRANSLATE_TTS:"
+
+
+@lru_cache(maxsize=2)
+def _pronouncer(lang: str) -> Any:
+    try:
+        if lang == "ja":
+            from misaki.cutlet import Cutlet  # type: ignore[import-not-found]
+
+            return Cutlet()
+        from misaki.zh import ZHG2P  # type: ignore[import-not-found]
+
+        return ZHG2P()
+    except ImportError as exc:
+        raise RuntimeError("Japanese and Mandarin require Repair / update with uv in Kokoro settings.") from exc
+
+
+def _kokoro_phonemes(kokoro: Any, text: str, lang: str) -> str:
+    # eSpeak spells out kanji as English character names. Convert CJK with
+    # Kokoro's native G2P frontends, keeping embedded English words audible.
+    pronounce = _pronouncer(lang)
+    parts = re.split(r"([A-Za-z]+(?:[ '-][A-Za-z]+)*)", text)
+    sounds = []
+    for i, part in enumerate(parts):
+        if part.strip():
+            sounds.append(kokoro.tokenizer.phonemize(part, "en-us") if i % 2 else pronounce(part)[0])
+    phonemes = " ".join(sounds).strip()
+    if not phonemes:
+        raise ValueError("No pronounceable text for the selected Kokoro language.")
+    return phonemes
 
 
 def _emit(payload: dict[str, Any]) -> None:
@@ -176,7 +207,11 @@ class _TTSWorkerSession:
                 speed = max(0.5, min(2.0, float(req.get("speed", 1.0) or 1.0)))
                 device = str(req.get("device") or "cpu")
                 kokoro = self._get_kokoro(model_path, voices_path, device)
-                samples, sample_rate = kokoro.create(text, voice=voice, speed=speed, lang=lang)
+                if lang in ("ja", "cmn"):
+                    sounds = _kokoro_phonemes(kokoro, text, lang)
+                    samples, sample_rate = kokoro.create(sounds, voice=voice, speed=speed, is_phonemes=True)
+                else:
+                    samples, sample_rate = kokoro.create(text, voice=voice, speed=speed, lang=lang)
                 sf.write(str(tmp), samples, int(sample_rate), format="WAV", subtype="PCM_16")
                 os.replace(tmp, out)
                 duration_ms = round((len(samples) / max(1, int(sample_rate))) * 1000)

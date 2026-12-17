@@ -25,7 +25,15 @@ TTS_SERVICE_KEYS: dict[str, str] = {
 SERVICE_TO_TTS_ENGINE: dict[str, str] = {v: k for k, v in TTS_SERVICE_KEYS.items()}
 
 TTS_RUNTIME_PACKAGES: dict[str, tuple[str, ...]] = {
-    KOKORO_ENGINE: ("kokoro-onnx==0.4.9", "soundfile"),
+    KOKORO_ENGINE: (
+        "kokoro-onnx==0.4.9",
+        "soundfile",
+        "misaki[zh]==0.9.4",
+        "fugashi",
+        "jaconv",
+        "mojimoji",
+        "unidic-lite",
+    ),
     PIPER_ENGINE: ("piper-tts==1.3.0",),
 }
 
@@ -92,7 +100,7 @@ KOKORO_MODEL_VARIANTS: tuple[KokoroModelVariant, ...] = (
 KOKORO_VARIANT_BY_NAME: dict[str, KokoroModelVariant] = {v.filename: v for v in KOKORO_MODEL_VARIANTS}
 
 KOKORO_LANGUAGES: tuple[tuple[str, str], ...] = (
-    ("auto", "Automatic (match reading pane / voice)"),
+    ("auto", "Automatic (match text and voice)"),
     ("en-us", "English (US)"),
     ("en-gb", "English (UK)"),
     ("ja", "Japanese"),
