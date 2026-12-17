@@ -439,13 +439,23 @@ class NeuralTTSSettings(QWidget):
         act_row = QWidget(parent)
         alay = QHBoxLayout(act_row)
         alay.setContentsMargins(0, 0, 0, 0)
-        self.piper_dl_btn = PushButton("Download selected voices", act_row)
+        self.piper_select_btn = PushButton("Select all", act_row)
+        self.piper_select_btn.clicked.connect(self._toggle_piper_selection)
+        self.piper_delete_btn = PushButton("Delete selected", act_row)
+        self.piper_delete_btn.clicked.connect(self._delete_selected_piper_voices)
+        self.piper_dl_btn = PushButton("Download selected", act_row)
         self.piper_dl_btn.clicked.connect(self._download_selected_piper_voices)
-        self.piper_summary_lbl = QLabel("", act_row)
+        alay.addWidget(self.piper_select_btn)
+        alay.addStretch()
+        alay.addWidget(self.piper_delete_btn)
         alay.addWidget(self.piper_dl_btn)
-        alay.addWidget(self.piper_summary_lbl, 1)
         lay.addWidget(act_row)
-        self.controls.extend([self.piper_refresh_cat_btn, self.piper_dl_btn, self.piper_table])
+        self.piper_summary_lbl = QLabel("", parent)
+        self.piper_summary_lbl.setWordWrap(True)
+        lay.addWidget(self.piper_summary_lbl)
+        self.controls.extend([
+            self.piper_refresh_cat_btn, self.piper_dl_btn, self.piper_delete_btn, self.piper_select_btn, self.piper_table
+        ])
 
     def _build_kokoro_synth_ui(self, parent: QGroupBox, form: QFormLayout) -> None:
         self.kokoro_voice_combo = ComboBox(parent)
@@ -698,9 +708,13 @@ class NeuralTTSSettings(QWidget):
         st = self.tts.status(PIPER_ENGINE)
         installed_keys = {v.key for v in st.piper_voices}
         query = self.piper_search.text().strip().lower()
+        catalog = {spec.key: spec for spec in self._piper_catalog}
+        for v in st.piper_voices:
+            # Custom or discontinued voices must remain removable offline.
+            catalog.setdefault(v.key, PiperVoiceSpec(v.key, v.key, v.language, v.language, "Local", 0, "", ""))
         rows = [
             spec
-            for spec in self._piper_catalog
+            for spec in catalog.values()
             if not query
             or query in spec.key.lower()
             or query in spec.name.lower()
@@ -711,6 +725,7 @@ class NeuralTTSSettings(QWidget):
         # Keep installed voices sorted to the top for clarity
         rows.sort(key=lambda s: (0 if s.key in installed_keys else 1, s.language_name.lower(), s.name.lower()))
 
+        self._piper_visible = {s.key for s in rows}
         self.piper_table.blockSignals(True)
         self.piper_table.setRowCount(len(rows))
         for r, spec in enumerate(rows):
@@ -736,7 +751,29 @@ class NeuralTTSSettings(QWidget):
             else:
                 self.piper_table.removeCellWidget(r, 3)
         self.piper_table.blockSignals(False)
-        self.piper_summary_lbl.setText(f"{len(installed_keys)} installed · {len(self._piper_catalog)} in catalog")
+        self._update_piper_actions()
+
+    def _toggle_piper_selection(self) -> None:
+        if self._piper_visible <= self._piper_checked:
+            self._piper_checked -= self._piper_visible
+        else:
+            self._piper_checked |= self._piper_visible
+        self._render_piper_table()
+
+    def _update_piper_actions(self) -> None:
+        visible = self._piper_visible
+        checked = self._piper_checked & visible
+        installed = {v.key for v in self.tts.status(PIPER_ENGINE).piper_voices}
+        missing = [s for s in self._piper_catalog if s.key in checked - installed]
+        size = sum(s.size_mb for s in missing)
+        self.piper_select_btn.setText("Clear selection" if checked and checked == visible else "Select all")
+        self.piper_select_btn.setEnabled(bool(visible) and not self.tts.busy)
+        self.piper_delete_btn.setEnabled(bool(checked & installed) and not self.tts.busy)
+        self.piper_dl_btn.setEnabled(bool(missing) and not self.tts.busy)
+        self.piper_summary_lbl.setText(
+            f"{len(checked)} of {len(visible)} shown selected · {len(checked & installed)} installed selected"
+            f" · {len(missing)} to download (~{size:,.0f} MB)"
+        )
 
     def _on_piper_item_changed(self, item: QTableWidgetItem) -> None:
         if item.column() != 0:
@@ -749,16 +786,38 @@ class NeuralTTSSettings(QWidget):
         else:
             self._piper_checked.discard(key)
 
+        self._update_piper_actions()
+
+    def _confirm_piper(self, action: str, keys: list[str], detail: str) -> bool:
+        if not keys:
+            return False
+        names = "\n".join(keys[:6])
+        if len(keys) > 6:
+            names += f"\n… and {len(keys) - 6} more"
+        dest = tts_model_directory(PIPER_ENGINE, self.s.get("reader_speech_piper_model_directory", ""))
+        box = MessageBox(
+            f"{action} {len(keys)} Piper voice(s)?", f"{names}\n\n{detail}\n\nFolder: {dest}", self.window()
+        )
+        box.yesButton.setText(action)
+        box.cancelButton.setText("Cancel")
+        return bool(box.exec())
+
     def _download_selected_piper_voices(self) -> None:
-        specs = [s for s in self._piper_catalog if s.key in self._piper_checked]
-        if not specs:
-            InfoBar.warning(
-                "Piper-TTS", "Check at least one voice to download.", parent=self.window(), position=InfoBarPosition.TOP
-            )
+        installed = {v.key for v in self.tts.status(PIPER_ENGINE).piper_voices}
+        keys = (self._piper_checked & self._piper_visible) - installed
+        specs = [s for s in self._piper_catalog if s.key in keys]
+        size = sum(s.size_mb for s in specs)
+        if not self._confirm_piper("Download", [s.key for s in specs], f"Estimated download: {size:,.0f} MB"):
             return
         self.console.set_expanded(True)
         self.status_lbl.setText(f"Downloading {len(specs)} Piper voice(s)…")
         self.tts.download_piper_voices(specs)
+
+    def _delete_selected_piper_voices(self) -> None:
+        checked = self._piper_checked & self._piper_visible
+        keys = [v.key for v in self.tts.status(PIPER_ENGINE).piper_voices if v.key in checked]
+        if self._confirm_piper("Delete", keys, "Removes each model and its configuration for all books."):
+            self.tts.delete_piper_voices(keys)
 
     def _delete_piper_voice(self, voice_key: str) -> None:
         box = MessageBox("Delete Piper voice?", f"Delete {voice_key} (.onnx and .onnx.json)?", self.window())
@@ -827,7 +886,7 @@ class NeuralTTSSettings(QWidget):
             InfoBar.error(self.engine, error, parent=self.window(), position=InfoBarPosition.TOP)
         else:
             self.status_lbl.setText(f"Completed: {action.replace('_', ' ')}")
-            if action in ("install_runtime", "download_model", "download_voice"):
+            if action in ("install_runtime", "download_model", "download_voice", "delete_voice"):
                 self._piper_checked.clear()
                 InfoBar.success(
                     self.engine,
@@ -930,6 +989,8 @@ class NeuralTTSSettings(QWidget):
                 if idx < 0:
                     self.s.set("reader_speech_piper_voice", st.piper_voices[0].key)
             else:
+                if st.model_dir and saved_pv:
+                    self.s.set("reader_speech_piper_voice", "")
                 self.piper_voice_combo.addItem("No Piper voices downloaded yet", userData="")
             self.piper_voice_combo.blockSignals(False)
             if st.piper_voices:

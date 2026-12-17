@@ -148,6 +148,34 @@ def test_tts_settings_page_tabs_and_controls(app, tmp_path, monkeypatch, theme) 
         item = piper_tab.piper_table.item(0, 0)
         item.setCheckState(Qt.CheckState.Checked)
         assert item.data(Qt.ItemDataRole.UserRole) in piper_tab._piper_checked
+        from unittest.mock import Mock
+
+        from screen_translate.core.tts import PIPER_ENGINE
+
+        box = Mock()
+        monkeypatch.setattr("screen_translate.ui.pages.settings.tts.MessageBox", box)
+        download = Mock()
+        monkeypatch.setattr(ctrl, "download_piper_voices", download)
+        piper_tab.piper_select_btn.click()
+        assert piper_tab._piper_checked == {s.key for s in piper_tab._piper_catalog}
+        box.return_value.exec.return_value = False
+        piper_tab.piper_dl_btn.click()
+        download.assert_not_called()
+        box.return_value.exec.return_value = True
+        first = piper_tab._piper_catalog[0]
+        piper_tab.piper_search.setText(first.key)
+        piper_tab.piper_dl_btn.click()
+        download.assert_called_once_with([first])
+        assert first.key in box.call_args.args[1] and "MB" in box.call_args.args[1]
+        ctrl.status(PIPER_ENGINE).piper_voices = [Mock(key=first.key, language="en", sample_rate=22050)]
+        remove = Mock()
+        monkeypatch.setattr(ctrl, "delete_piper_voices", remove)
+        piper_tab._render_piper_table()
+        assert not piper_tab.piper_dl_btn.isEnabled()
+        piper_tab.piper_delete_btn.click()
+        remove.assert_called_once_with([first.key])
+        piper_tab.piper_select_btn.click()
+        assert first.key not in piper_tab._piper_checked
         piper_tab.piper_noise_spin.setValue(0)
         assert settings.get("reader_speech_piper_noise_scale") == 0
         assert piper_tab.runtime_dir.text() == str(tmp_path / "rt_p")

@@ -358,12 +358,18 @@ class TTSController(QObject):
         return self._run_exclusive(PIPER_ENGINE, "download_voice", _do)
 
     def delete_piper_voice(self, voice_key: str) -> bool:
+        return self.delete_piper_voices([voice_key])
+
+    def delete_piper_voices(self, keys: list[str]) -> bool:
         _rdir_cfg, mdir_cfg, _ver, _dev = self._engine_settings(PIPER_ENGINE)
 
-        def _do(_token: threading.Event) -> None:
+        def _do(token: threading.Event) -> None:
             self.service.stop_engine(PIPER_ENGINE)
-            delete_piper_voice(voice_key, custom_model_dir=mdir_cfg)
-            self.progress.emit(PIPER_ENGINE, f"Deleted Piper voice {voice_key}.")
+            for key in keys:
+                if token.is_set():
+                    raise RuntimeError("Deletion cancelled.")
+                delete_piper_voice(key, custom_model_dir=mdir_cfg)
+                self.progress.emit(PIPER_ENGINE, f"Deleted Piper voice {key}.")
 
         return self._run_exclusive(PIPER_ENGINE, "delete_voice", _do)
 
