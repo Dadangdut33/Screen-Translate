@@ -1709,11 +1709,6 @@ class ReaderWindow(QWidget):
         self.bookmark_btn.clicked.connect(lambda _c=False: self._toggle_bookmark())
         tools_lay.addWidget(self.bookmark_btn)
 
-        self.words_btn = ToolButton(load_qta_icon("mdi6.format-list-bulleted"), tools_grp)
-        self.words_btn.setToolTip("Vocabulary across books")
-        self.words_btn.clicked.connect(self._show_words)
-        tools_lay.addWidget(self.words_btn)
-
         self.history_btn = ToolButton(load_qta_icon("mdi6.history"), tools_grp)
         self.history_btn.setToolTip("Translation history for this page or chapter")
         self.history_btn.clicked.connect(self._show_history)
@@ -1831,6 +1826,9 @@ class ReaderWindow(QWidget):
         self.anki_btn.setToolTip("Select text in either pane. For PDFs, turn off Page View first.")
         self.anki_btn.clicked.connect(self._card_from_selection)
         toc_layout.addWidget(self.anki_btn)
+        self.vocab_btn = PushButton(load_qta_icon("mdi6.format-list-bulleted"), "Vocabulary", self.toc_panel)
+        self.vocab_btn.clicked.connect(self._show_words)
+        toc_layout.addWidget(self.vocab_btn)
         self.stats_btn = PushButton(load_qta_icon("mdi6.chart-bar"), "Reading stats  ⌄", self.toc_panel)
         self.stats_btn.setCheckable(True)
         self.stats_btn.toggled.connect(self._show_stats)
@@ -3697,7 +3695,12 @@ class ReaderWindow(QWidget):
         from .reader_tools import VocabularyDialog
 
         languages = list(dict.fromkeys(self._pane_language(p) for p in (self.original_pane, self.translated_pane)))
-        VocabularyDialog(self.store, languages, self).exec()
+        languages.extend(code for code in self.store.vocabulary_languages() if code not in languages)
+        dialog = VocabularyDialog(self.store, languages, self)
+        dialog.exec()
+        dialog.deleteLater()
+        if self.stats_btn.isChecked():
+            self._refresh_stats()
         for pane in (self.original_pane, self.translated_pane):
             self._refresh_words(pane)
 

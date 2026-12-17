@@ -894,6 +894,10 @@ class ReaderStore:
     # Reading Sessions
     # ------------------------------------------------------------------
 
+    def vocabulary_languages(self) -> list[str]:
+        with closing(self._connect()) as conn:
+            return [row[0] for row in conn.execute("SELECT DISTINCT language FROM reader_vocabulary ORDER BY language")]
+
     def vocabulary(self, language: str) -> dict[str, str]:
         with closing(self._connect()) as conn:
             return dict(conn.execute(

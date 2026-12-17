@@ -78,7 +78,10 @@ class VocabularyDialog(ReaderToolDialog):
 
         super().__init__("Vocabulary", parent)
         self.resize(530, 480)
-        self.body.addWidget(CaptionLabel("Select a word in any book and right-click to track it.", self))
+        guide = CaptionLabel("Right-click a word in a book to track it. Its underline follows you across books "
+                             "in the same language. Select a word below to change its status.", self)
+        guide.setWordWrap(True)
+        self.body.addWidget(guide)
         language = ComboBox(self)
         for code in languages:
             language.addItem(language_name(code), userData=code)
@@ -87,6 +90,8 @@ class VocabularyDialog(ReaderToolDialog):
         search = LineEdit(self)
         search.setPlaceholderText("Filter by word or status")
         self.body.addWidget(search)
+        count = CaptionLabel(self)
+        self.body.addWidget(count)
         words = ListWidget(self)
         self.body.addWidget(words, 1)
         terms: list[str] = []
@@ -99,6 +104,7 @@ class VocabularyDialog(ReaderToolDialog):
                 if search.text().lower() in label.lower():
                     terms.append(term)
                     words.addItem(label)
+            count.setText(f"{len(terms)} matching words" if terms else "No words found for this language and filter.")
 
         def change(state: str) -> None:
             if words.currentRow() >= 0:
