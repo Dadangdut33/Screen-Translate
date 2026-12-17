@@ -83,15 +83,19 @@ from screen_translate.core.reader import (
     ReaderCategory,
     ReaderHighlight,
     ReaderNote,
+    ReaderStorageSummary,
     ReaderStore,
     TOCEntry,
+    delete_unlinked_items,
     export_notes_document,
     export_translated_epub,
     export_translated_pdf,
+    format_bytes,
     import_document,
     is_book_missing,
     relink_book_file,
     resolve_reader_root,
+    scan_reader_storage,
     translate_toc_titles,
     utc_now_iso,
 )
@@ -112,6 +116,7 @@ from screen_translate.ui.widgets import (
     load_qta_icon,
     make_switch_setting_card,
 )
+from screen_translate.ui.widgets.reader_storage import StorageUsageCard, UnlinkedDataCard
 from screen_translate.ui.widgets.settings_navigation import SettingsNavigation
 from screen_translate.ui.windows.reader_window import ReaderWindow
 
@@ -719,6 +724,7 @@ class ReaderPage(QWidget):
         self._nav_items: dict[tuple[str, str], _SidebarNavItem] = {}
         self._cat_nav_items: dict[str, _SidebarNavItem] = {}
         self._tasks: set[_PageTask] = set()
+        self._storage_scan_seq: int = 0
 
         self.setAcceptDrops(True)
         self.drop_indicator = _ReaderDropIndicator(self)
@@ -1085,6 +1091,18 @@ class ReaderPage(QWidget):
             )
         )
         lay_storage.addWidget(grp_storage)
+
+        self.storage_usage_card = StorageUsageCard(host_storage)
+        self.storage_usage_card.refresh_requested.connect(self.refresh_storage_overview)
+        lay_storage.addWidget(self.storage_usage_card)
+
+        self.unlinked_data_card = UnlinkedDataCard(host_storage)
+        self.unlinked_data_card.delete_paths_requested.connect(self._delete_unlinked_storage_paths)
+        self.unlinked_data_card.open_path_requested.connect(self._open_storage_path)
+        self.unlinked_data_card.locate_book_requested.connect(self._locate_missing_book_from_storage)
+        self.unlinked_data_card.remove_book_requested.connect(self._remove_missing_book_from_storage)
+        lay_storage.addWidget(self.unlinked_data_card)
+
         lay_storage.addStretch(1)
         self.settings_subpages.addWidget(self._wrap_settings_subpage(host_storage))
 
@@ -1390,8 +1408,11 @@ class ReaderPage(QWidget):
     def _on_settings_nav_changed(self, row: int) -> None:
         if row < 0 or row >= len(self._settings_nav_keys):
             return
-        if self._settings_nav_keys[row] == "tts":
+        key = self._settings_nav_keys[row]
+        if key == "tts":
             self._ensure_tts_settings_page()
+        elif key == "storage" and self.pages.currentWidget() is getattr(self, "_section_map", {}).get("settings"):
+            self.refresh_storage_overview()
         self.settings_subpages.setCurrentIndex(row)
 
     def open_settings_section(self, key: str) -> None:
@@ -1408,6 +1429,10 @@ class ReaderPage(QWidget):
         self.pages.setCurrentWidget(self._section_map[route])
         if route == "batch":
             self.batch_tab.refresh_sources()
+        elif route == "settings":
+            row = self.settings_nav.currentRow()
+            if 0 <= row < len(self._settings_nav_keys) and self._settings_nav_keys[row] == "storage":
+                self.refresh_storage_overview()
 
     def _on_mica_toggled(self, enabled: bool) -> None:
         self.settings.set("reader_mica_effect", bool(enabled))
@@ -2322,6 +2347,7 @@ class ReaderPage(QWidget):
         if chosen:
             self.settings.set("reader_library_dir", chosen)
             self.lib_dir_edit.setText(str(resolve_reader_root(self.settings)))
+            self.refresh_storage_overview()
 
     def _move_library_files(self) -> None:
         old_root = resolve_reader_root(self.settings)
@@ -2332,7 +2358,7 @@ class ReaderPage(QWidget):
         if new_root == old_root.resolve():
             return
         new_root.mkdir(parents=True, exist_ok=True)
-        for sub in ("library", "covers", "outputs"):
+        for sub in ("library", "covers", "outputs", "speech"):
             src_sub = old_root / sub
             dst_sub = new_root / sub
             if src_sub.is_dir():
@@ -2353,9 +2379,115 @@ class ReaderPage(QWidget):
         self.settings.set("reader_library_dir", str(new_root))
         self.lib_dir_edit.setText(str(new_root))
         self.refresh_library()
+        self.refresh_storage_overview()
         self._set_status(f"Moved managed Reader files to {new_root}.", level="success")
 
+    def refresh_storage_overview(self) -> None:
+        """Scan Reader storage off the GUI thread and update the chart and unlinked data card."""
+        if not hasattr(self, "storage_usage_card"):
+            return
+        self._storage_scan_seq += 1
+        seq = self._storage_scan_seq
+        self.storage_usage_card.set_loading(True)
+        self.unlinked_data_card.set_loading(True)
+        root = resolve_reader_root(self.settings)
+
+        task = _PageTask(lambda: scan_reader_storage(self.store, self.settings, root=root))
+
+        def done(res: object, err: str) -> None:
+            self._tasks.discard(task)
+            if seq != self._storage_scan_seq:
+                return
+            try:
+                if err or not isinstance(res, ReaderStorageSummary):
+                    self.storage_usage_card.set_loading(False)
+                    self.storage_usage_card.total_lbl.setText("Storage scan failed")
+                    self.unlinked_data_card.summary_lbl.setText("Could not inspect Reader storage")
+                    return
+                self.storage_usage_card.set_summary(res)
+                self.unlinked_data_card.set_summary(res)
+            except RuntimeError:
+                return
+
+        task.signals.finished.connect(done)
+        self._tasks.add(task)
+        pool = QThreadPool.globalInstance()
+        if pool is not None:
+            pool.start(task)
+        else:
+            task.run()
+
+    def _delete_unlinked_storage_paths(self, paths: list[Path]) -> None:
+        clean_paths = [Path(p) for p in paths if p]
+        if not clean_paths:
+            return
+        count = len(clean_paths)
+        noun = "item" if count == 1 else "items"
+        if not MessageBox(
+            f"Delete {count} unlinked {noun}?",
+            "Permanently deletes the selected unlinked files from the managed Reader folder. "
+            "Books currently in your library will not be affected.",
+            self.window(),
+        ).exec():
+            return
+        root = resolve_reader_root(self.settings)
+        task = _PageTask(lambda: delete_unlinked_items(root, clean_paths))
+
+        def done(res: object, err: str) -> None:
+            self._tasks.discard(task)
+            try:
+                if err or not isinstance(res, tuple) or len(res) != 3:
+                    self._set_status(f"Could not delete unlinked files: {err or 'Unknown error'}", level="warning")
+                    self.refresh_storage_overview()
+                    return
+                deleted, freed, errors = res
+                if deleted > 0:
+                    item_word = "item" if deleted == 1 else "items"
+                    self._set_status(
+                        f"Removed {deleted} unlinked {item_word} ({format_bytes(int(freed))} freed).",
+                        level="success",
+                    )
+                if errors:
+                    self._set_status(f"Some items could not be removed: {errors[0]}", level="warning")
+                self.refresh_storage_overview()
+            except RuntimeError:
+                return
+
+        task.signals.finished.connect(done)
+        self._tasks.add(task)
+        pool = QThreadPool.globalInstance()
+        if pool is not None:
+            pool.start(task)
+        else:
+            task.run()
+
+    def _open_storage_path(self, path: object) -> None:
+        target = Path(str(path))
+        if target.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+    def _locate_missing_book_from_storage(self, book_id: str) -> None:
+        self.locate_missing_book(book_id)
+        self.refresh_storage_overview()
+
+    def _remove_missing_book_from_storage(self, book_id: str) -> None:
+        book = self.store.get_book(book_id)
+        if book is None:
+            self.refresh_storage_overview()
+            return
+        if MessageBox(
+            f'Remove "{book.title}"?',
+            "Removes the missing book entry, cached translations, and notes from your library.",
+            self.window(),
+        ).exec():
+            if win := self._open_windows.pop(book.id, None):
+                win.close()
+            self.store.delete_book(book.id)
+            self.refresh_library()
+            self.refresh_storage_overview()
+
     def shutdown(self) -> None:
+        self._storage_scan_seq += 1
         self.batch_tab.shutdown()
         for win in list(self._open_windows.values()):
             win.close()
