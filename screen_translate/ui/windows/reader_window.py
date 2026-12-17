@@ -1825,6 +1825,10 @@ class ReaderWindow(QWidget):
         self.toc_stack.currentChanged.connect(lambda index: self.edit_toc_btn.setVisible(index == 0))
         toc_layout.addWidget(self.edit_toc_btn)
 
+        self.anki_btn = PushButton(load_qta_icon("mdi6.cards-outline"), "Make Anki card…", self.toc_panel)
+        self.anki_btn.setToolTip("Select text in either pane. For PDFs, turn off Page View first.")
+        self.anki_btn.clicked.connect(self._card_from_selection)
+        toc_layout.addWidget(self.anki_btn)
         secs, sessions = self.store.get_book_reading_stats(self.book_id)
         self.stats_lbl = CaptionLabel(f"Read {max(0, secs // 60)} min · {sessions} session(s)", self.toc_panel)
         toc_layout.addWidget(self.stats_lbl)
@@ -1872,6 +1876,7 @@ class ReaderWindow(QWidget):
 
         self.original_stack = QStackedWidget(self.original_card)
         self.original_pane = _ReaderTextPane(is_translated_pane=False, parent=self.original_stack)
+        self._selected_pane = self.original_pane
         self.original_pane.set_dictionary_hover_mode(self.dict_btn.isChecked())
         self.original_pane.word_clicked.connect(lambda w, p: self._on_word_lookup(self.original_pane, w, p, is_orig=True))
         self.original_pane.highlight_requested.connect(self._on_highlight_requested)
@@ -1969,6 +1974,7 @@ class ReaderWindow(QWidget):
         )
         self.translated_pane.highlight_requested.connect(self._on_highlight_requested)
         for pane in (self.original_pane, self.translated_pane):
+            pane.selectionChanged.connect(lambda p=pane: self._remember_selection(p))
             pane.read_requested.connect(lambda p=pane: self._read_aloud(p is self.translated_pane))
             pane.vocabulary_requested.connect(lambda term, state, p=pane: self._track_word(p, term, state))
             pane.blocks_changed.connect(lambda spans, p=pane: self._refresh_words(p, spans))
@@ -2933,6 +2939,22 @@ class ReaderWindow(QWidget):
         self.original_pane.set_dictionary_hover_mode(enabled)
         self.translated_pane.set_dictionary_hover_mode(enabled)
         self.controller.settings.set("reader_dict_enabled", enabled)
+
+    def _remember_selection(self, pane: _ReaderTextPane) -> None:
+        if pane.textCursor().hasSelection():
+            self._selected_pane = pane
+
+    def _card_from_selection(self) -> None:
+        for pane in (self._selected_pane, self.original_pane, self.translated_pane):
+            cursor = pane.textCursor()
+            text = cursor.selectedText().replace("\u2029", "\n").strip()
+            if pane.isVisible() and text:
+                self._make_card(pane, text, cursor.selectionStart())
+                return
+        help_text = "Select a word or sentence in either text pane first."
+        if not self._is_epub and self._pdf_show_page_image:
+            help_text += " Turn off Page View to select original PDF text."
+        InfoBar.info("Make Anki card", help_text, parent=self, isClosable=True)
 
     def _make_card(self, pane: _ReaderTextPane, text: str, pos: int) -> None:
         from screen_translate.core.anki import extract_sentence_context

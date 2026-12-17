@@ -163,7 +163,8 @@ def test_reader_window_split_sync_on_demand_translate_edit_notes_and_dict(app, m
         win._toggle_pdf_canvas(False)
         main = Mock()
         monkeypatch.setattr(ctrl, "main_window", main)
-        win.original_pane.card_requested.emit("swords", 0)
+        win.original_pane.setTextCursor(win.original_pane.document().find("swords"))
+        win.anki_btn.click()
         _finish_qt_jobs(app)
         draft = main.save_translation_for_review.call_args
         assert draft.args[1:] == ("swords", "[TR] swords")
