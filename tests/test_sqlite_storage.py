@@ -456,3 +456,35 @@ def test_sqlite_v1_to_v2_migration_and_wal_pragma_reads(monkeypatch, tmp_path):
     with closing(sqlite3.connect(str(db_path))) as conn:
         assert str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
 
+
+def test_delete_anki_deck_and_save_decks_prune_reader_card_links(tmp_path: Path) -> None:
+    from dataclasses import asdict
+
+    from screen_translate.core.reader import ReaderBook, ReaderStore
+
+    db_path = tmp_path / "pruning.db"
+    db = db_mod.AppDatabase(db_path)
+    db.initialize_schema()
+    store = ReaderStore(db_path)
+    book = store.upsert_book(ReaderBook(id="book_prune", title="Prune Book"))
+
+    db.save_anki_decks(["Default", "JLPT", "Archive"])
+    c1 = anki_mod.Flashcard.create("山", "mountain", deck="JLPT")
+    c2 = anki_mod.Flashcard.create("川", "river", deck="Archive")
+    c3 = anki_mod.Flashcard.create("木", "tree", deck="Default")
+    db.save_anki_cards([asdict(c1), asdict(c2), asdict(c3)])
+    store.link_card(book.id, c1.id, 0)
+    store.link_card(book.id, c2.id, 1)
+    store.link_card(book.id, c3.id, 2)
+    assert set(store.book_cards(book.id).keys()) == {c1.id, c2.id, c3.id}
+
+    removed = db.delete_anki_deck("JLPT")
+    assert removed == 1
+    assert set(store.book_cards(book.id).keys()) == {c2.id, c3.id}
+
+    db.save_anki_decks(["Default"])
+    assert set(store.book_cards(book.id).keys()) == {c3.id}
+    with closing(sqlite3.connect(str(db_path))) as conn:
+        orphan_count = conn.execute("SELECT COUNT(*) FROM reader_card_links").fetchone()[0]
+    assert orphan_count == 1
+

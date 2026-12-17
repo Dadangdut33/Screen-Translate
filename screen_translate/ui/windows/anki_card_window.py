@@ -6,7 +6,7 @@ import random
 from pathlib import Path
 
 from PyQt6.QtCore import QEvent, QPoint, Qt, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent, QPixmap
+from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent, QPixmap, QShowEvent
 from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -88,16 +88,23 @@ class AnkiCardWindow(QWidget):
         self._drag_pos: QPoint | None = None
         self._press_pos: QPoint | None = None
         self._tag_pills: list[QLabel] = []
+        self._signals_connected = False
 
         self._build_ui()
+        self._connect_runtime_signals()
+        self.destroyed.connect(self._disconnect_theme)
+        self._apply_theme_styles()
+        self._render()
+
+    def _connect_runtime_signals(self) -> None:
+        if self._signals_connected:
+            return
         qconfig.themeChanged.connect(self._apply_theme_styles)
         player = get_pronunciation_player()
         player.playback_started.connect(self._on_playback_started)
         player.playback_finished.connect(self._on_playback_finished)
         player.playback_failed.connect(self._on_playback_finished)
-        self.destroyed.connect(self._disconnect_theme)
-        self._apply_theme_styles()
-        self._render()
+        self._signals_connected = True
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -418,10 +425,26 @@ class AnkiCardWindow(QWidget):
                 sig.disconnect(slot)
             except (RuntimeError, TypeError):
                 pass
+        self._signals_connected = False
+
+    def showEvent(self, event: QShowEvent | None) -> None:
+        self._connect_runtime_signals()
+        self._apply_theme_styles()
+        super().showEvent(event)
 
     def closeEvent(self, event: object) -> None:
         self._disconnect_theme()
         super().closeEvent(event)  # type: ignore[arg-type]
+
+    def update_card(self, updated: Flashcard) -> None:
+        if updated.id in self._card_states:
+            self._card_states[updated.id] = updated
+        self._all_cards = [updated if c.id == updated.id else c for c in self._all_cards]
+        self._deck_cards = [updated if c.id == updated.id else c for c in self._deck_cards]
+        self._study_cards = [updated if c.id == updated.id else c for c in self._study_cards]
+        cur = self._current_card()
+        if cur is not None and cur.id == updated.id:
+            self._render()
 
     def load_cards(
         self,
@@ -431,6 +454,8 @@ class AnkiCardWindow(QWidget):
         selected_id: str = "",
         allow_copy: bool = False,
     ) -> None:
+        self._connect_runtime_signals()
+        self._apply_theme_styles()
         self.title_label.setText(title or "Study Card")
         self.setWindowTitle(f"{title or 'Study Card'} — Anki Card")
         self._all_cards = list(preview.cards)
@@ -683,7 +708,11 @@ class AnkiCardWindow(QWidget):
             elif event.type() == QEvent.Type.MouseButtonRelease and self._press_pos is not None:
                 moved = (event.pos() - self._press_pos).manhattanLength()
                 self._press_pos = None
-                if moved <= 5 and not (self.front_label.hasSelectedText() or self.back_label.hasSelectedText()):
+                if moved <= 5 and not (
+                    self.front_label.hasSelectedText()
+                    or self.back_label.hasSelectedText()
+                    or self.sentence_label.hasSelectedText()
+                ):
                     self._flip()
         return super().eventFilter(watched, event)  # type: ignore[arg-type]
 

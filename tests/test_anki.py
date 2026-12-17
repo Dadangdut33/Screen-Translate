@@ -708,3 +708,86 @@ def test_ankiconnect_review_sync_from_viewer_and_card_window(app, settings, monk
         assert answer_calls[-1] == [{"cardId": 555, "ease": 4}]
     finally:
         page.close()
+
+
+def test_anki_viewer_update_card_audio_copy_and_card_window_reopen_sentence(app, settings, tmp_path: Path) -> None:
+    from PyQt6.QtCore import QEvent, QPointF
+    from PyQt6.QtGui import QMouseEvent
+
+    from screen_translate.core.anki import save_collection_cards
+
+    audio_file = tmp_path / "pronounce.mp3"
+    audio_file.write_bytes(b"ID3-audio")
+    card = Flashcard.create(
+        "灯台",
+        "lighthouse",
+        deck="Default",
+        sentence="夜の灯台は明るい。",
+        audio_path=str(audio_file),
+    )
+    other = Flashcard.create("海", "sea", deck="Archive", sentence="青い海。")
+    save_collection_cards(settings, [card, other])
+
+    page = AnkiPage(settings)
+    try:
+        page.show()
+        page.refresh_collection()
+        app.processEvents()
+
+        # Search role covers card.sentence
+        page.viewer.search.setText("明るい")
+        assert page.viewer._filter.rowCount() == 1
+        page.viewer.search.clear()
+
+        # Local SM-2 review updates FlashcardViewer in-memory card cleanly (no stale second review)
+        assert not page.viewer._answer_visible
+        page.viewer.flip.click()
+        page.viewer.good_button.click()
+        app.processEvents()
+        refreshed_viewer_card = next(c for c in page.viewer._cards.cards if c.id == card.id)
+        assert refreshed_viewer_card.review_count == 1
+        assert refreshed_viewer_card.study_status == "learning"
+
+        # Selecting sentence_label text must not flip card in FlashcardViewer
+        page.viewer._flip() if page.viewer._answer_visible else None
+        page.viewer.sentence_label.setSelection(0, 3)
+        assert page.viewer.sentence_label.hasSelectedText()
+        press = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            QPointF(5, 5),
+            QPointF(5, 5),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        release = QMouseEvent(
+            QEvent.Type.MouseButtonRelease,
+            QPointF(5, 5),
+            QPointF(5, 5),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        page.viewer.eventFilter(page.viewer.sentence_label, press)
+        page.viewer.eventFilter(page.viewer.sentence_label, release)
+        assert not page.viewer._answer_visible
+
+        # Copy preview card preserves audio_path
+        preview_card = Flashcard.create("波", "wave", deck="Travel", audio_path=str(audio_file))
+        page._copy_preview_card(preview_card)
+        copied = next(c for c in load_collection_cards(settings) if c.front == "波")
+        assert copied.audio_path == str(audio_file)
+
+        # Closing & reopening Card Window preserves live runtime signal bindings
+        cw = page.open_card_window(from_collection=True)
+        assert cw is not None and cw._signals_connected
+        cw.close()
+        assert not cw._signals_connected
+        cw2 = page.open_card_window(from_collection=True)
+        assert cw2 is cw and cw2._signals_connected
+        cw2.sentence_label.setSelection(0, 2)
+        cw2.eventFilter(cw2.sentence_label, press)
+        cw2.eventFilter(cw2.sentence_label, release)
+        assert not cw2._answer_visible
+    finally:
+        page.close()

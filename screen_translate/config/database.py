@@ -1159,6 +1159,7 @@ class AppDatabase:
                     )
                 else:
                     conn.execute("DELETE FROM anki_decks")
+                conn.execute("DELETE FROM reader_card_links WHERE card_id NOT IN (SELECT id FROM anki_cards)")
                 if cleaned:
                     conn.executemany(
                         """
@@ -1327,6 +1328,7 @@ class AppDatabase:
                     ).fetchone()[0]
                 )
                 conn.execute("DELETE FROM anki_decks WHERE name = ?", (cleaned,))
+                conn.execute("DELETE FROM reader_card_links WHERE card_id NOT IN (SELECT id FROM anki_cards)")
                 self._seed_meta(conn, "anki_decks")
                 self._seed_meta(conn, "anki_drafts")
         return removed

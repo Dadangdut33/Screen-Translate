@@ -1594,6 +1594,7 @@ class ReaderWindow(FluentWidget):
     book_data_changed = pyqtSignal(str)
     sentence_hover_changed = pyqtSignal(bool)
     status_bar_changed = pyqtSignal(bool)
+    anki_collection_changed = pyqtSignal()
     queue_whole_book_requested = pyqtSignal(str, str)
     window_closed = pyqtSignal(str)
 
@@ -1677,6 +1678,7 @@ class ReaderWindow(FluentWidget):
         self._overflowed_controls: list[str] = []
         self._translating_count = 0
         self._status_bar_visible = bool(self.controller.settings.get("reader_status_bar_visible", True))
+        self._local_card_window: Any = None
 
         self._rlog.info("Reader", f"open format={self._book.format} units={self._doc.unit_count()}")
         self._rlog.debug(
@@ -2390,6 +2392,9 @@ class ReaderWindow(FluentWidget):
         self.cards_panel.close_requested.connect(self.cards_btn.click)
         self.cards_panel.create_requested.connect(self._card_from_selection)
         self.cards_panel.jump_requested.connect(self._go_unit)
+        self.cards_panel.open_anki_page_requested.connect(self._open_anki_page)
+        self.cards_panel.expand_card_window_requested.connect(self._expand_anki_card_window)
+        self.cards_panel.collection_changed.connect(self.anki_collection_changed.emit)
         body.addWidget(self.tools_stack)
         body.setStretchFactor(1, 1)
         self.tools_stack.hide()
@@ -2887,6 +2892,9 @@ class ReaderWindow(FluentWidget):
         self._search_debounce_timer.stop()
         self._search_cancel_event.set()
         self._search_token += 1
+        if self._local_card_window is not None:
+            self._local_card_window.close()
+            self._local_card_window = None
         self.pdf_canvas_scroll.dispose()
         self._flush_active_note()
         self._persist_current_progress()
@@ -4039,6 +4047,7 @@ class ReaderWindow(FluentWidget):
 
     def _find_card(self, text: str) -> None:
         self.cards_btn.setChecked(True)
+        self.cards_panel.set_study_mode(False)
         self.cards_panel.browse(True, text)
         self.cards_panel.search.setFocus()
 
@@ -4048,6 +4057,50 @@ class ReaderWindow(FluentWidget):
         self.cards_btn.setChecked(True)
         self.cards_panel.browse(False)
         self.cards_panel.refresh(card_id)
+        self.anki_collection_changed.emit()
+
+    def refresh_anki_panel(self) -> None:
+        if hasattr(self, "cards_panel"):
+            self.cards_panel.refresh()
+
+    def _open_anki_page(self) -> None:
+        main = self.controller.main_window
+        if main is not None:
+            main.open_anki()
+            main.show()
+            main.raise_()
+            main.activateWindow()
+
+    def _expand_anki_card_window(self, title: str, cards: object, selected_id: str) -> None:
+        card_list = list(cards) if isinstance(cards, (list, tuple)) else []
+        if not card_list:
+            return
+        main = self.controller.main_window
+        if main is not None and hasattr(main, "_anki_content"):
+            anki_page = main._anki_content()
+            anki_page.open_card_window_for_cards(title, card_list, selected_id=selected_id)
+            return
+
+        from screen_translate.core.anki import CardPreview, Flashcard, load_collection_cards, update_collection_card
+        from screen_translate.ui.windows.anki_card_window import AnkiCardWindow
+
+        if self._local_card_window is None:
+            self._local_card_window = AnkiCardWindow()
+
+            def _on_local_progress(updated: Flashcard) -> None:
+                if any(c.id == updated.id for c in load_collection_cards(self.controller.settings)):
+                    if update_collection_card(self.controller.settings, updated):
+                        self.cards_panel.refresh(updated.id)
+                        self.anki_collection_changed.emit()
+
+            self._local_card_window.study_progress_changed.connect(_on_local_progress)
+        decks = tuple(dict.fromkeys(c.deck for c in card_list if c.deck))
+        self._local_card_window.load_cards(
+            title, CardPreview(card_list, decks=decks), selected_id=selected_id, allow_copy=False
+        )
+        self._local_card_window.show()
+        self._local_card_window.raise_()
+        self._local_card_window.activateWindow()
 
     def _make_card(self, pane: _ReaderTextPane, text: str, pos: int) -> None:
         from screen_translate.core.anki import extract_sentence_context

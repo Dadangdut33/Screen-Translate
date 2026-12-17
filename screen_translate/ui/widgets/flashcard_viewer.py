@@ -81,7 +81,7 @@ class _CardList(QAbstractListModel):
         if role == Qt.ItemDataRole.ToolTipRole:
             return f"{card.deck} — {card.front[:120]}" if card.deck else card.front[:120]
         if role == _SEARCH_ROLE:
-            return "\n".join((card.front, card.back, card.deck, *card.tags))
+            return "\n".join((card.front, card.back, card.sentence, card.deck, *card.tags))
         if role == _DECK_ROLE:
             return card.deck
         return None
@@ -90,6 +90,15 @@ class _CardList(QAbstractListModel):
         self.beginResetModel()
         self.cards = list(cards)
         self.endResetModel()
+
+    def update_card(self, updated: Flashcard) -> bool:
+        for row, card in enumerate(self.cards):
+            if card.id == updated.id:
+                self.cards[row] = updated
+                idx = self.index(row, 0)
+                self.dataChanged.emit(idx, idx)
+                return True
+        return False
 
     def shuffle(self) -> None:
         if len(self.cards) < 2:
@@ -494,7 +503,11 @@ class FlashcardViewer(SimpleCardWidget):
             elif event.type() == QEvent.Type.MouseButtonRelease and self._press_pos is not None:
                 moved = (event.pos() - self._press_pos).manhattanLength()
                 self._press_pos = None
-                if moved <= 5 and not (self.front_label.hasSelectedText() or self.back_label.hasSelectedText()):
+                if moved <= 5 and not (
+                    self.front_label.hasSelectedText()
+                    or self.back_label.hasSelectedText()
+                    or self.sentence_label.hasSelectedText()
+                ):
                     if self._current_card() is not None:
                         self._flip()
         return super().eventFilter(watched, event)  # type: ignore[arg-type]
@@ -619,6 +632,12 @@ class FlashcardViewer(SimpleCardWidget):
             empty_title=empty_title,
             empty_description=empty_description,
         )
+
+    def update_card(self, updated: Flashcard) -> bool:
+        changed = self._cards.update_card(updated)
+        if changed and (cur := self._current_card()) is not None and cur.id == updated.id:
+            self._render()
+        return changed
 
     def _on_deck_filtered(self) -> None:
         deck = str(self.deck_filter.currentData() or "")

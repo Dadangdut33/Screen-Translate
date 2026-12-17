@@ -768,6 +768,8 @@ class _AnkiJob(QRunnable):
 
 
 class AnkiPage(QWidget):
+    collection_changed = pyqtSignal()
+
     def __init__(self, settings: SettingsManager) -> None:
         super().__init__()
         self.settings = settings
@@ -1074,6 +1076,37 @@ class AnkiPage(QWidget):
         self._card_window.activateWindow()
         return self._card_window
 
+    def open_card_window_for_cards(
+        self,
+        title: str,
+        cards: list[Flashcard],
+        *,
+        selected_id: str = "",
+    ) -> AnkiCardWindow | None:
+        """Open the given Flashcard collection slice in the reusable Card Window."""
+        if not cards:
+            return None
+        decks = tuple(dict.fromkeys(card.deck for card in cards if card.deck))
+        preview = CardPreview(list(cards), decks=decks)
+        self._card_window_is_desktop = False
+        if self._card_window is None:
+            self._card_window = AnkiCardWindow()
+            self._card_window.save_requested.connect(self._copy_preview_card)
+            self._card_window.study_progress_changed.connect(self._on_card_study_progress)
+            self._card_window.review_submitted.connect(self._on_card_window_review_submitted)
+        self._card_window.load_cards(title, preview, selected_id=selected_id, allow_copy=False)
+        host = self.window()
+        if host is not None and host.isVisible():
+            center = host.frameGeometry().center()
+            self._card_window.move(
+                center.x() - self._card_window.width() // 2,
+                center.y() - self._card_window.height() // 2,
+            )
+        self._card_window.show()
+        self._card_window.raise_()
+        self._card_window.activateWindow()
+        return self._card_window
+
     def _selected_cards(self) -> list[Flashcard]:
         selection = self.table.selectionModel()
         rows = selection.selectedRows() if selection else []
@@ -1185,10 +1218,13 @@ class AnkiPage(QWidget):
                     deck=target_deck,
                     sentence=card.sentence,
                     image_path=card.image_path,
+                    audio_path=card.audio_path,
                 )
             ],
         )
         self.refresh_collection()
+        if added:
+            self.collection_changed.emit()
         self._set_status(
             f"Saved card to {target_deck}." if added else f"This card is already in {target_deck}."
         )
@@ -1199,6 +1235,10 @@ class AnkiPage(QWidget):
                 updated if c.id == updated.id else c for c in self._all_cards
             ]
             self._populate_table()
+            self.viewer.update_card(updated)
+            if self._card_window is not None:
+                self._card_window.update_card(updated)
+            self.collection_changed.emit()
 
     def _on_viewer_review_submitted(self, card: Flashcard, ease: int) -> None:
         if self._active_source is not None and self._active_source[0] == "desktop":
@@ -1536,6 +1576,7 @@ class AnkiPage(QWidget):
         if self._active_source == ("collection", deck):
             self._active_source = ("collection", "")
         self.refresh_collection()
+        self.collection_changed.emit()
         self._set_status(f'Deleted deck "{deck}" ({removed} card(s) removed).')
 
     def _recent_captures_for_editor(self) -> list[tuple[str, Any]] | None:
@@ -1569,6 +1610,7 @@ class AnkiPage(QWidget):
             [edited if card.id == edited.id else card for card in load_collection_cards(self.settings)],
         )
         self.refresh_collection()
+        self.collection_changed.emit()
         self._set_status("Card saved.")
 
     def _remove_selected(self) -> None:
@@ -1583,11 +1625,14 @@ class AnkiPage(QWidget):
                 [card for card in load_collection_cards(self.settings) if card.id not in selected],
             )
             self.refresh_collection()
+            self.collection_changed.emit()
             self._set_status(f"Deleted {len(selected)} card(s).")
 
     def _add_imported(self, cards: list[Flashcard]) -> None:
         count = add_collection_cards(self.settings, cards)
         self.refresh_collection()
+        if count:
+            self.collection_changed.emit()
         self._set_status(
             f"Added {count} card(s) to Collection. {len(cards) - count} already present."
             if cards
@@ -1605,6 +1650,8 @@ class AnkiPage(QWidget):
                 [card for card in load_collection_cards(self.settings) if card.id not in sent],
             )
             self.refresh_collection()
+            if sent:
+                self.collection_changed.emit()
             self._set_status(
                 f"Sent {len(sent)} card(s) to {destination.deck}. {len(selected) - len(sent)} kept in Collection."
             )

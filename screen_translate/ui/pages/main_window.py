@@ -919,6 +919,7 @@ class MainWindow(FluentWindow):
         if item is not None and isinstance(page := item.widget(), AnkiPage):
             return page
         page = AnkiPage(self.controller.settings)
+        page.collection_changed.connect(self._on_main_anki_collection_changed)
         self._anki_host.addWidget(page)
         return page
 
@@ -939,8 +940,19 @@ class MainWindow(FluentWindow):
         if item is not None and isinstance(page := item.widget(), ReaderPage):
             return page
         page = ReaderPage(self.controller)
+        page.anki_collection_changed.connect(self._on_reader_anki_collection_changed)
         self._reader_host.addWidget(page)
         return page
+
+    def _on_main_anki_collection_changed(self) -> None:
+        item = self._reader_host.itemAt(0)
+        if item is not None and (page := item.widget()) is not None and hasattr(page, "refresh_open_anki_panels"):
+            page.refresh_open_anki_panels()
+
+    def _on_reader_anki_collection_changed(self) -> None:
+        item = self._anki_host.itemAt(0)
+        if item is not None and isinstance(page := item.widget(), AnkiPage):
+            page.refresh_collection()
 
     def _refresh_review_pages(self, index: int) -> None:
         page = self.stackedWidget.widget(index)

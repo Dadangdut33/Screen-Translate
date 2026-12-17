@@ -1669,3 +1669,152 @@ def test_reader_scoped_search_expandable_utf16_highlights_and_persistence(
         ctrl.shutdown()
         app.processEvents()
         setTheme(old_theme, save=False, lazy=False)
+
+
+@pytest.mark.parametrize("storage_mode", ["sqlite", "legacy_fallback"])
+@pytest.mark.parametrize("theme", [Theme.LIGHT, Theme.DARK])
+def test_reader_anki_study_sidebar_modes_sm2_sync_and_storage_modes(
+    app, monkeypatch, tmp_path: Path, storage_mode: str, theme: Theme
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from qfluentwidgets import qconfig
+
+    from screen_translate.core.anki import (
+        Flashcard,
+        load_collection_cards,
+        save_collection_cards,
+    )
+    from screen_translate.ui.pages.anki_page import AnkiPage
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.refresh_all", lambda _s: None)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.is_ready", lambda *_a: True)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.warmup_active_engine", lambda _s: None)
+
+    old_theme = qconfig.theme
+    setTheme(theme, save=False, lazy=False)
+
+    s = SettingsManager()
+    if storage_mode == "legacy_fallback":
+        monkeypatch.setattr(settings_module, "_ACTIVE_STORAGE_MODE", "legacy_fallback")
+        s._storage_mode = "legacy_fallback"
+        s._db = None
+        settings_module._set_active_database_context(None, "legacy_fallback")
+
+    ctrl = AppController(s)
+    page = ReaderPage(ctrl)
+    anki_page = AnkiPage(s)
+    try:
+        future_due = (datetime.now(UTC) + timedelta(days=5)).isoformat()
+        c_due = Flashcard.create(
+            "el faro",
+            "the lighthouse",
+            "nautical",
+            deck="Spanish",
+            sentence="El faro iluminaba la bahía.",
+            image_path=str(tmp_path / "missing_img.png"),
+            audio_path=str(tmp_path / "missing_audio.mp3"),
+        )
+        c_known = Flashcard.create(
+            "la ola",
+            "the wave",
+            deck="Travel",
+            study_status="known",
+            review_count=3,
+            due_at=future_due,
+            interval_days=6,
+        )
+        c_other = Flashcard.create("el puerto", "the harbor", deck="Spanish")
+        save_collection_cards(s, [c_due, c_known, c_other])
+
+        ep1 = _make_sample_epub(tmp_path / "book1.epub", [("Ch 1", "El faro iluminaba.")])
+        ep2 = _make_sample_epub(tmp_path / "book2.epub", [("Ch 1", "Otro faro.")])
+        book1, book2 = page.import_paths([ep1, ep2], storage_mode="copy")
+        page.store.link_card(book1.id, c_due.id, 0)
+        page.store.link_card(book1.id, c_known.id, 0)
+        # Share c_due across two books cleanly
+        page.store.link_card(book2.id, c_due.id, 0)
+
+        win = page.open_book(book1.id)
+        assert win is not None
+        win.resize(1120, 720)
+        win.cards_btn.setChecked(True)
+        app.processEvents()
+
+        panel = win.cards_panel
+        sc = panel.study_card
+        assert len(panel.matches) == 2 and not panel.study_mode
+
+        # Browse <-> Study preserves state (source, search, selected card)
+        panel.rows.setCurrentRow(1)  # c_known
+        panel.set_study_mode(True)
+        assert panel.study_mode and sc._card is not None and sc._card.id == c_known.id
+
+        # Due filter filters out future c_known and shows due c_due
+        sc.due_btn.setChecked(True)
+        assert [c.id for c in panel.study_cards] == [c_due.id]
+        assert sc._card is not None and sc._card.id == c_due.id
+
+        # Missing image / audio fallbacks stay safe without crashes
+        assert not sc._answer_visible
+        assert not sc.again_btn.isEnabled() and not sc.good_btn.isEnabled()
+        sc.reveal_btn.click()
+        assert sc._answer_visible
+        assert sc.media_fallback_lbl.isVisible() and "not found" in sc.media_fallback_lbl.text()
+        assert sc.again_btn.isEnabled() and sc.good_btn.isEnabled()
+
+        # Scoped shortcut guard: typing focus in search/note_editor must NOT trigger Study actions
+        panel.search.setFocus()
+        sc._on_space_shortcut()
+        assert sc._answer_visible  # did not toggle while search had focus
+
+        # Rate Good -> SM-2 persists cleanly and AnkiPage viewer sees exact updated card
+        sc.good_btn.click()
+        app.processEvents()
+        rated_card = next(c for c in load_collection_cards(s) if c.id == c_due.id)
+        assert rated_card.review_count == 1
+        assert rated_card.study_status == "learning"
+        assert rated_card.due_at
+
+        anki_page.refresh_collection()
+        viewer_card = next(c for c in anki_page.viewer._cards.cards if c.id == c_due.id)
+        assert (viewer_card.review_count, viewer_card.due_at, viewer_card.study_status) == (
+            rated_card.review_count,
+            rated_card.due_at,
+            rated_card.study_status,
+        )
+
+        # Turn off due filter & test Shuffle + Find in Anki collection reload
+        sc.due_btn.setChecked(False)
+        assert len(panel.study_cards) == 2
+        sc.shuffle_btn.click()
+        assert len(panel.study_cards) == 2
+
+        win._find_card("puerto")
+        assert panel.collection and not panel.study_mode
+        assert [c.id for c in panel.matches] == [c_other.id]
+
+        # External card deletion mid-session must NOT resurrect card on rating
+        panel.browse(False)
+        panel.set_study_mode(True)
+        save_collection_cards(s, [c_known])  # c_due & c_other removed externally
+        panel._active_card_id = c_due.id
+        panel._on_study_rated("good")
+        assert [c.id for c in load_collection_cards(s)] == [c_known.id]
+        assert sc._card is not None and sc._card.id == c_known.id
+
+        # Deleting book2 leaves shared card & book1 link intact
+        save_collection_cards(s, [rated_card, c_known])
+        page.store.link_card(book1.id, rated_card.id, 0)
+        page.store.link_card(book2.id, rated_card.id, 0)
+        page.store.delete_book(book2.id)
+        assert rated_card.id in page.store.book_cards(book1.id)
+        assert any(c.id == rated_card.id for c in load_collection_cards(s))
+    finally:
+        anki_page.close()
+        page.shutdown()
+        page.close()
+        ctrl.shutdown()
+        app.processEvents()
+        setTheme(old_theme, save=False, lazy=False)

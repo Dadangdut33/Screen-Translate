@@ -698,6 +698,8 @@ class _ReaderDropIndicator(QWidget):
 class ReaderPage(QWidget):
     """Three-tab Reader experience inside MainWindow: Hub, Batch Process, and Settings."""
 
+    anki_collection_changed = pyqtSignal()
+
     def __init__(self, controller: Any, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.controller = controller
@@ -2002,6 +2004,9 @@ class ReaderPage(QWidget):
             win.book_data_changed.connect(lambda _bid: self.refresh_library())
             win.sentence_hover_changed.connect(self.sentence_hover_chk.setChecked)
             win.status_bar_changed.connect(self._sync_status_bar_setting)
+            win.anki_collection_changed.connect(
+                lambda bid=book_id: self._on_reader_anki_collection_changed(bid)
+            )
             win.queue_whole_book_requested.connect(self._on_queue_whole_book)
             win.window_closed.connect(lambda bid: self._open_windows.pop(bid, None))
             win.destroyed.connect(lambda _obj=None, bid=book_id: self._open_windows.pop(bid, None))
@@ -2017,6 +2022,16 @@ class ReaderPage(QWidget):
         self.batch_tab.queue_translation_for_book(book_id, target_lang=target_lang)
         self._show_section("batch")
         self._set_status("Queued whole-book translation in Batch Process.", level="info")
+
+    def _on_reader_anki_collection_changed(self, source_book_id: str) -> None:
+        for bid, win in list(self._open_windows.items()):
+            if bid != source_book_id:
+                win.refresh_anki_panel()
+        self.anki_collection_changed.emit()
+
+    def refresh_open_anki_panels(self) -> None:
+        for win in list(self._open_windows.values()):
+            win.refresh_anki_panel()
 
     def _on_batch_book_updated(self, book_id: str) -> None:
         self.refresh_library()
