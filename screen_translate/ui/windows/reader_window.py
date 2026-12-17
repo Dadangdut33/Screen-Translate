@@ -2044,6 +2044,12 @@ class ReaderWindow(FluentWidget):
         self.dict_btn.toggled.connect(self._on_dict_toggled)
         self.toolbar_row2.addWidget(self.dict_btn)
 
+        self.row2_pin_btn = TransparentToolButton(load_qta_icon("mdi6.pin-outline"), self.toolbar_host)
+        self.row2_pin_btn.setFixedSize(28, 28)
+        self.row2_pin_btn.setAccessibleName("Auto-collapse secondary toolbar")
+        self.row2_pin_btn.clicked.connect(lambda _c=False: self.set_collapsible_toolbar_row2(not self._collapsible_row2))
+        self.toolbar_row2.addWidget(self.row2_pin_btn)
+
         self.toolbar_layout.addWidget(self.toolbar_row1_widget)
         self.toolbar_layout.addWidget(self.toolbar_row2_widget)
 
@@ -2646,23 +2652,54 @@ class ReaderWindow(FluentWidget):
             w.setVisible(w not in hidden1)
 
         spacing2 = self.toolbar_row2.spacing()
-        hidden2, over2 = _fit_row(row2_entries, 0, spacing2)
+        base2 = (_req_width(self.row2_pin_btn) + spacing2) if hasattr(self, "row2_pin_btn") else 0
+        hidden2, over2 = _fit_row(row2_entries, base2, spacing2)
         for _k, w in row2_entries:
             w.setVisible(w not in hidden2)
 
         self._overflowed_controls = over1 + over2
         self.toolbar_host.updateGeometry()
 
+    def _add_checkable_menu_action(
+        self,
+        menu: QMenu,
+        label: str,
+        checked: bool,
+        unchecked_icon: str,
+        *,
+        checked_icon: str = "mdi6.check-circle",
+        enabled: bool = True,
+    ) -> Any:
+        """Add a checkable QMenu action with an unmistakable accent icon when active.
+
+        Qt hides the native QMenu checkmark whenever an action has an icon, so swapping
+        to an accent-colored active icon keeps enabled toggles immediately readable.
+        """
+        icon = (
+            load_colored_qta_icon(checked_icon, themeColor().name())
+            if checked
+            else load_qta_icon(unchecked_icon)
+        )
+        act = menu.addAction(icon, label)
+        if act is not None:
+            act.setCheckable(True)
+            act.setChecked(checked)
+            act.setEnabled(enabled)
+        return act
+
     def _show_toolbar_overflow_menu(self) -> None:
         menu = QMenu(self)
         overflow = set(self._overflowed_controls)
 
         def _add_toggle_action(label: str, icon_name: str, btn: Any) -> None:
-            act = menu.addAction(load_qta_icon(icon_name), label)
+            act = self._add_checkable_menu_action(
+                menu,
+                label,
+                bool(btn.isChecked()),
+                icon_name,
+                enabled=bool(btn.isEnabled()),
+            )
             if act is not None:
-                act.setCheckable(True)
-                act.setChecked(bool(btn.isChecked()))
-                act.setEnabled(bool(btn.isEnabled()))
                 act.triggered.connect(btn.click)
 
         def _add_click_action(label: str, icon_name: str, btn: Any) -> None:
@@ -2733,20 +2770,24 @@ class ReaderWindow(FluentWidget):
         if menu.actions():
             menu.addSeparator()
 
-        status_act = menu.addAction(load_qta_icon("mdi6.dock-bottom"), "Show status bar")
+        status_act = self._add_checkable_menu_action(
+            menu, "Show status bar", self._status_bar_visible, "mdi6.dock-bottom"
+        )
         if status_act is not None:
-            status_act.setCheckable(True)
-            status_act.setChecked(self._status_bar_visible)
             status_act.triggered.connect(lambda checked: self.set_status_bar_visible(bool(checked)))
-        ribbon_act = menu.addAction(load_qta_icon("mdi6.dock-top"), "Auto-collapse secondary toolbar")
+        ribbon_act = self._add_checkable_menu_action(
+            menu,
+            "Auto-collapse secondary toolbar",
+            self._collapsible_row2,
+            "mdi6.pin-outline",
+            checked_icon="mdi6.pin-off",
+        )
         if ribbon_act is not None:
-            ribbon_act.setCheckable(True)
-            ribbon_act.setChecked(self._collapsible_row2)
             ribbon_act.triggered.connect(lambda checked: self.set_collapsible_toolbar_row2(bool(checked)))
-        focus_act = menu.addAction(load_qta_icon("mdi6.fullscreen"), "Focus Mode (F11)")
+        focus_act = self._add_checkable_menu_action(
+            menu, "Focus Mode (F11)", self._focus_mode, "mdi6.fullscreen"
+        )
         if focus_act is not None:
-            focus_act.setCheckable(True)
-            focus_act.setChecked(self._focus_mode)
             focus_act.triggered.connect(lambda _checked: self.toggle_focus_mode())
         settings_act = menu.addAction(load_qta_icon("mdi6.cog-outline"), "Open Reader Settings…")
         if settings_act is not None:
@@ -2789,9 +2830,20 @@ class ReaderWindow(FluentWidget):
         if changed:
             self.collapsible_row2_changed.emit(self._collapsible_row2)
 
+    def _sync_row2_pin_indicator(self) -> None:
+        if not hasattr(self, "row2_pin_btn"):
+            return
+        if self._collapsible_row2:
+            self.row2_pin_btn.setIcon(load_colored_qta_icon("mdi6.pin-off", themeColor().name()))
+            self.row2_pin_btn.setToolTip("Pin secondary toolbar open (auto-collapse is ON)")
+        else:
+            self.row2_pin_btn.setIcon(load_qta_icon("mdi6.pin-outline"))
+            self.row2_pin_btn.setToolTip("Auto-collapse secondary toolbar (hover to expand)")
+
     def _sync_row2_visibility(self) -> None:
         if not hasattr(self, "toolbar_row2_widget"):
             return
+        self._sync_row2_pin_indicator()
         if getattr(self, "_focus_mode", False):
             self.toolbar_row2_widget.hide()
             self.toolbar_ribbon_hint.hide()
@@ -2958,18 +3010,19 @@ class ReaderWindow(FluentWidget):
 
     def _show_title_menu(self) -> None:
         menu = QMenu(self)
-        focus_act = menu.addAction(load_qta_icon("mdi6.fullscreen"), "Focus Mode (F11)")
-        if focus_act is not None:
-            focus_act.setCheckable(True)
-            focus_act.setChecked(self._focus_mode)
-        status_act = menu.addAction(load_qta_icon("mdi6.dock-bottom"), "Show status bar")
-        if status_act is not None:
-            status_act.setCheckable(True)
-            status_act.setChecked(self._status_bar_visible)
-        ribbon_act = menu.addAction(load_qta_icon("mdi6.dock-top"), "Auto-collapse secondary toolbar")
-        if ribbon_act is not None:
-            ribbon_act.setCheckable(True)
-            ribbon_act.setChecked(self._collapsible_row2)
+        focus_act = self._add_checkable_menu_action(
+            menu, "Focus Mode (F11)", self._focus_mode, "mdi6.fullscreen"
+        )
+        status_act = self._add_checkable_menu_action(
+            menu, "Show status bar", self._status_bar_visible, "mdi6.dock-bottom"
+        )
+        ribbon_act = self._add_checkable_menu_action(
+            menu,
+            "Auto-collapse secondary toolbar",
+            self._collapsible_row2,
+            "mdi6.pin-outline",
+            checked_icon="mdi6.pin-off",
+        )
         settings_act = menu.addAction(load_qta_icon("mdi6.cog-outline"), "Open Reader Settings…")
         if settings_act is not None:
             settings_act.setEnabled(getattr(self.controller, "main_window", None) is not None)
@@ -4211,13 +4264,14 @@ class ReaderWindow(FluentWidget):
             )
         if hasattr(self, "toolbar_ribbon_hint"):
             app_dark = isDarkTheme()
-            pill_c = "rgba(255, 255, 255, 0.24)" if app_dark else "rgba(0, 0, 0, 0.20)"
-            hover_c = "rgba(255, 255, 255, 0.42)" if app_dark else "rgba(0, 0, 0, 0.36)"
+            pill_c = "rgba(255, 255, 255, 0.28)" if app_dark else "rgba(0, 0, 0, 0.22)"
+            hover_c = themeColor().name()
             self.toolbar_ribbon_hint.setStyleSheet(
                 "QFrame#ReaderRibbonHandle { background: transparent; border: none; }"
                 f"QFrame#ReaderRibbonPill {{ background-color: {pill_c}; border-radius: 2px; border: none; }}"
                 f"QFrame#ReaderRibbonHandle:hover QFrame#ReaderRibbonPill {{ background-color: {hover_c}; }}"
             )
+        self._sync_row2_pin_indicator()
         self._sync_unit_controls()
         if hasattr(self, "_reader_title_bar"):
             self._reader_title_bar._elide_title()

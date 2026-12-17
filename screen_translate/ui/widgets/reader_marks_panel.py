@@ -7,13 +7,15 @@ from dataclasses import dataclass
 from typing import Literal
 
 from PyQt6.QtCore import QEvent, QModelIndex, QObject, QPoint, QRect, QRectF, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QFontMetrics, QMouseEvent, QPainter, QTextLayout, QTextOption
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QMouseEvent, QPainter, QPaintEvent, QPen, QTextLayout, QTextOption
 from PyQt6.QtWidgets import (
+    QAbstractButton,
     QAbstractItemView,
     QButtonGroup,
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QPushButton,
     QSizePolicy,
     QStackedWidget,
     QStyle,
@@ -120,6 +122,53 @@ def _wrap_lines(text: str, font: QFont, max_width: int, max_lines: int = 2) -> l
         lines.append(cleaned[start : start + length].rstrip())
     layout.endLayout()
     return lines or [fm.elidedText(cleaned, Qt.TextElideMode.ElideRight, max_width)]
+
+
+class _ColorSwatchButton(QPushButton):
+    """Crisp circular highlight color swatch with accent selection ring and checkmark."""
+
+    def __init__(self, color_hex: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._color = QColor(color_hex)
+        self.setCheckable(True)
+        self.setFixedSize(26, 26)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet("QPushButton { background: transparent; border: none; padding: 0; }")
+
+    def paintEvent(self, a0: QPaintEvent | None) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+        dark = isDarkTheme()
+
+        if self.isChecked():
+            ring_pen = QPen(themeColor(), 2.0)
+            painter.setPen(ring_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(QRectF(cx - 11.0, cy - 11.0, 22.0, 22.0))
+        elif self.underMouse():
+            hover_col = QColor(255, 255, 255, 95) if dark else QColor(0, 0, 0, 75)
+            painter.setPen(QPen(hover_col, 1.5))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(QRectF(cx - 10.5, cy - 10.5, 21.0, 21.0))
+
+        # Solid highlight color dot
+        dot_r = 8.0
+        border_col = QColor(255, 255, 255, 55) if dark else QColor(0, 0, 0, 45)
+        painter.setPen(QPen(border_col, 1.0))
+        painter.setBrush(self._color)
+        painter.drawEllipse(QRectF(cx - dot_r, cy - dot_r, dot_r * 2.0, dot_r * 2.0))
+
+        # High-contrast checkmark when selected
+        if self.isChecked():
+            check_pen = QPen(QColor("#18181B"), 2.0)
+            check_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            check_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(check_pen)
+            painter.drawLine(round(cx - 3.5), round(cy + 0.2), round(cx - 1.0), round(cy + 2.8))
+            painter.drawLine(round(cx - 1.0), round(cy + 2.8), round(cx + 3.8), round(cy - 2.6))
+        painter.end()
 
 
 class _BookmarkLabelDialog(MessageBoxBase):
@@ -490,24 +539,21 @@ class MarksPanel(QWidget):
         hl_flow.setVerticalSpacing(4)
         self._color_group = QButtonGroup(self)
         self._color_group.setExclusive(True)
-        self.color_buttons: dict[str, PillPushButton] = {}
+        self.color_buttons: dict[str, QAbstractButton] = {}
         all_col = PillPushButton(swatch_host)
         all_col.setText("Any")
         all_col.setCheckable(True)
         all_col.setChecked(True)
-        all_col.setFixedHeight(24)
+        all_col.setFixedHeight(26)
         all_col.clicked.connect(lambda _c=False: self._set_color_filter(""))
         self._color_group.addButton(all_col)
         hl_flow.addWidget(all_col)
         self.color_buttons[""] = all_col
 
         for color in HIGHLIGHT_COLORS:
-            cb = PillPushButton(swatch_host)
-            cb.setIcon(dot_icon(HIGHLIGHT_COLOR_HEX[color]))
+            cb = _ColorSwatchButton(HIGHLIGHT_COLOR_HEX[color], swatch_host)
             cb.setToolTip(f"{color.title()} highlights")
             cb.setAccessibleName(f"{color.title()} highlights")
-            cb.setCheckable(True)
-            cb.setFixedSize(30, 24)
             cb.clicked.connect(lambda _c=False, col=color: self._set_color_filter(col))
             self._color_group.addButton(cb)
             hl_flow.addWidget(cb)
