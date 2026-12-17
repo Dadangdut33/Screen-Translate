@@ -473,6 +473,14 @@ class ReaderStore:
             updated_at=str(row["updated_at"] or ""),
         )
 
+    def revisions(self, book_id: str, index: int, language: str) -> list[TranslatedUnit]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """SELECT * FROM reader_revisions WHERE book_id=? AND unit_index=? AND target_lang=?
+                   ORDER BY id DESC""", (book_id, index, language),
+            )
+            return [self._row_to_translation(row) for row in rows]
+
     def save_translation(self, unit: TranslatedUnit) -> None:
         src_payload = [
             {
@@ -495,6 +503,23 @@ class ReaderStore:
         now = unit.updated_at or utc_now_iso()
         with closing(self._connect()) as conn:
             with conn:
+                key = (unit.book_id, unit.unit_index, unit.target_lang)
+                source = json.dumps(src_payload, ensure_ascii=False)
+                translated = json.dumps(dst_payload, ensure_ascii=False)
+                conn.execute(
+                    """INSERT INTO reader_revisions
+                       (book_id, unit_index, target_lang, engine, source_blocks_json, translated_blocks_json, updated_at)
+                       SELECT book_id, unit_index, target_lang, engine, source_blocks_json, translated_blocks_json,
+                              updated_at FROM reader_translations
+                       WHERE book_id=? AND unit_index=? AND target_lang=?
+                       AND (source_blocks_json != ? OR translated_blocks_json != ?)""",
+                    (*key, source, translated),
+                )
+                conn.execute(
+                    """DELETE FROM reader_revisions WHERE id IN (
+                       SELECT id FROM reader_revisions WHERE book_id=? AND unit_index=? AND target_lang=?
+                       ORDER BY id DESC LIMIT -1 OFFSET 20)""", key,
+                )
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO reader_translations (
@@ -508,8 +533,8 @@ class ReaderStore:
                         int(unit.unit_index),
                         unit.target_lang,
                         unit.engine,
-                        json.dumps(src_payload, ensure_ascii=False),
-                        json.dumps(dst_payload, ensure_ascii=False),
+                        source,
+                        translated,
                         now,
                     ),
                 )

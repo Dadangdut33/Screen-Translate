@@ -193,7 +193,7 @@ Screen Translate is built around a few simple workflows depending on what you ar
    - Drag one or more PDFs or EPUBs onto **Reader**. Review the title, author, and source language, then mark which documents need OCR or translation.
    - Open **Batch Process** to run jobs for marked documents. For scanned PDFs, run OCR first so the translator has text to work with. Once a job succeeds, the document drops out of the list for that task.
    - Open a book in **Library Hub** and choose **Side by Side** to compare the original with the translation. You can also use **Translate This Page** to try a single page before translating the whole book.
-   - Choose **Re-translate…** to review a page, chapter, paragraph, or individual sentences. Check the source text, then choose **Edit manually…** or **Re-translate selection**. To change chapter titles, open **TOC → Edit contents…**.
+   - Choose **Re-translate…** to review a page, chapter, paragraph, or individual sentences. Check the source text, then choose **Edit manually…** or **Re-translate selection**. To change chapter titles, open **TOC → Edit contents…**. Use **Translation history** to compare and restore up to 20 earlier versions of the current page or chapter in that language.
    - Right-click a book in **Library Hub** to find the processed file, **Export copy…**, or **Reprocess document…**.
 
 ---

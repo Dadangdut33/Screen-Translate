@@ -227,6 +227,21 @@ READER_SCHEMA_STATEMENTS: tuple[str, ...] = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS reader_revisions (
+        id INTEGER PRIMARY KEY,
+        book_id TEXT NOT NULL REFERENCES reader_books(id) ON DELETE CASCADE,
+        unit_index INTEGER NOT NULL,
+        target_lang TEXT NOT NULL,
+        engine TEXT NOT NULL,
+        source_blocks_json TEXT NOT NULL,
+        translated_blocks_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS reader_revision_lookup ON reader_revisions(book_id, unit_index, target_lang, id)
+    """,
+    """
     CREATE TABLE IF NOT EXISTS reader_notes (
         id TEXT PRIMARY KEY,
         book_id TEXT NOT NULL REFERENCES reader_books(id) ON DELETE CASCADE,

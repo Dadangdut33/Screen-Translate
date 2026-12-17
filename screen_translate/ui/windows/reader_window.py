@@ -1576,6 +1576,11 @@ class ReaderWindow(QWidget):
         self.bookmark_btn.clicked.connect(lambda _c=False: self._toggle_bookmark())
         tools_lay.addWidget(self.bookmark_btn)
 
+        self.history_btn = ToolButton(load_qta_icon("mdi6.history"), tools_grp)
+        self.history_btn.setToolTip("Translation history for this page or chapter")
+        self.history_btn.clicked.connect(self._show_history)
+        tools_lay.addWidget(self.history_btn)
+
         self.glossary_btn = ToolButton(load_qta_icon("mdi6.book-alphabet"), tools_grp)
         self.glossary_btn.setToolTip("Per-book Glossary")
         self.glossary_btn.clicked.connect(lambda _c=False: self._open_glossary())
@@ -3422,6 +3427,25 @@ class ReaderWindow(QWidget):
         self._load_toc_and_sidebar()
         self._sync_unit_controls()
         self.book_data_changed.emit(self.book_id)
+
+    def _show_history(self) -> None:
+        from .reader_tools import RevisionDialog
+
+        key = (self.book_id, self._current_unit, self._target_lang)
+        current = self.store.load_translation(*key)
+        versions = self.store.revisions(*key)
+        if not current or not versions:
+            InfoBar.info("Translation history", "No earlier translations here yet.", parent=self)
+            return
+        dialog = RevisionDialog(current, versions, self)
+        if dialog.exec():
+            if self.store.load_translation(*key) != current:
+                InfoBar.warning("Translation changed", "Reopen history to review the latest version.", parent=self)
+                return
+            self.store.save_translation(replace(versions[dialog.version.currentIndex()], updated_at=utc_now_iso()))
+            self.pdf_canvas_scroll.invalidate_page(key[1])
+            self._render_stream_from(self._current_unit)
+            self.book_data_changed.emit(self.book_id)
 
     def _open_glossary(self) -> None:
         if self._book is None:
