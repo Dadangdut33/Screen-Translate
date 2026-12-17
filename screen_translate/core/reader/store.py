@@ -369,6 +369,21 @@ class ReaderStore:
     # Incremental Translations Cache
     # ------------------------------------------------------------------
 
+    def list_book_target_langs(self, book_id: str) -> list[str]:
+        """Return target language codes cached for *book_id*, most recently updated first."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT target_lang, MAX(updated_at) AS latest_at
+                FROM reader_translations
+                WHERE book_id = ?
+                GROUP BY target_lang
+                ORDER BY latest_at DESC
+                """,
+                (book_id,),
+            ).fetchall()
+        return [str(r["target_lang"]).strip() for r in rows if str(r["target_lang"] or "").strip()]
+
     def list_translated_unit_indices(self, book_id: str, target_lang: str | None = None) -> set[int]:
         with closing(self._connect()) as conn:
             if target_lang:

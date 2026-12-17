@@ -15,11 +15,16 @@ from screen_translate.core.reader.models import (
     TranslatedUnit,
     utc_now_iso,
 )
+from screen_translate.core.reader.reflow import join_reflow_lines
 from screen_translate.core.reader.store import ReaderStore
 
 _MARKER_PREFIX = "[[[ST_BLK_"
 _MARKER_SUFFIX = "]]]"
 _MARKER_SPLIT_RE = re.compile(r"\[\[\[ST_BLK_(\d+)\]\]\]")
+_SENTENCE_END_RE = re.compile(
+    r'(?:[。！？]+["\'”’」』）】]*)|(?:[.!?]+["\'”’)\]]*(?=\s|$))|(?:\n+)'  # noqa: RUF001
+)
+_CJK_LINE_JOIN_RE = re.compile(r"(?<=[\u3000-\u9fff\uff00-\uffef])\s*\n+\s*(?=[\u3000-\u9fff\uff00-\uffef])")
 
 
 def apply_glossary_before(text: str, glossary: list[GlossaryEntry]) -> tuple[str, dict[str, str]]:
@@ -77,6 +82,117 @@ def _translate_single_with_glossary(
     masked, token_map = apply_glossary_before(text, glossary)
     translated = str(translate_fn(masked, source_lang, target_lang) or "").strip()
     return restore_glossary_after(translated, token_map)
+
+
+def split_sentences(text: str) -> list[tuple[int, int, str]]:
+    """Split *text* into non-empty ``(start, end, sentence_text)`` spans preserving offsets."""
+    if not text or not text.strip():
+        return []
+
+    spans: list[tuple[int, int, str]] = []
+    cursor = 0
+
+    def _emit(raw_start: int, raw_end: int) -> None:
+        chunk = text[raw_start:raw_end]
+        stripped = chunk.strip()
+        if not stripped:
+            return
+        lead = len(chunk) - len(chunk.lstrip())
+        trail = len(chunk) - len(chunk.rstrip())
+        s = raw_start + lead
+        e = raw_end - trail
+        if e > s:
+            spans.append((s, e, text[s:e]))
+
+    for match in _SENTENCE_END_RE.finditer(text):
+        end_pos = match.end()
+        if match.group(0).startswith("\n"):
+            _emit(cursor, match.start())
+        else:
+            _emit(cursor, end_pos)
+        cursor = end_pos
+
+    if cursor < len(text):
+        _emit(cursor, len(text))
+
+    return spans
+
+
+def apply_spacing_mode(text: str, spacing_mode: str) -> str:
+    """Normalize newlines and line wraps in *text* according to *spacing_mode*."""
+    if not text:
+        return ""
+    norm = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not norm:
+        return ""
+    mode = (spacing_mode or "auto").strip().lower()
+    if mode == "preserve":
+        return norm
+    if mode == "join":
+        joined_cjk = _CJK_LINE_JOIN_RE.sub("", norm)
+        return re.sub(r"\s+", " ", joined_cjk).strip()
+    lines = [ln for ln in norm.split("\n") if ln.strip()]
+    return join_reflow_lines(lines) if len(lines) > 1 else re.sub(r"[ \t]+", " ", norm).strip()
+
+
+def retranslate_block_sentences(
+    source_text: str,
+    current_translated_text: str,
+    selected_indices: Sequence[int],
+    *,
+    translate_fn: Callable[[str, str, str], str],
+    source_lang: str,
+    target_lang: str,
+    glossary: Sequence[GlossaryEntry] = (),
+    spacing_mode: str = "auto",
+    group_context: bool = True,
+) -> str:
+    """Re-translate selected sentence indices/groups inside one block and splice them back cleanly."""
+    src_sents = split_sentences(source_text)
+    if not src_sents:
+        return current_translated_text
+
+    sel = sorted({int(i) for i in selected_indices if 0 <= int(i) < len(src_sents)})
+    if not sel:
+        return current_translated_text
+
+    tr_sents = split_sentences(current_translated_text)
+    if len(sel) != len(src_sents) and len(tr_sents) != len(src_sents):
+        raise ValueError("Sentence counts differ. Select the entire paragraph to avoid replacing unrelated text.")
+
+    if group_context:
+        runs: list[list[int]] = []
+        for idx in sel:
+            if runs and idx == runs[-1][-1] + 1:
+                runs[-1].append(idx)
+            else:
+                runs.append([idx])
+    else:
+        runs = [[idx] for idx in sel]
+
+    glossary_list = list(glossary)
+    translated_runs: list[tuple[int, int, str]] = []
+    for run in runs:
+        raw_slice = source_text[src_sents[run[0]][0] : src_sents[run[-1]][1]]
+        prepared = apply_spacing_mode(raw_slice, spacing_mode) or raw_slice.strip()
+        tr_piece = _translate_single_with_glossary(
+            prepared,
+            translate_fn=translate_fn,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            glossary=glossary_list,
+        )
+        if not tr_piece:
+            raise ValueError("The translator returned an empty sentence.")
+        translated_runs.append((run[0], run[-1], tr_piece))
+
+    # Splice backwards to preserve offsets and whitespace outside the selection.
+    result = current_translated_text
+    if len(tr_sents) != len(src_sents):
+        result, tr_sents = source_text, src_sents
+    for first, last, piece in reversed(translated_runs):
+        result = result[:tr_sents[first][0]] + piece + result[tr_sents[last][1]:]
+    return result
 
 
 def _translate_batch(

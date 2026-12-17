@@ -29,6 +29,7 @@ from screen_translate.core.reader import (
     join_reflow_lines,
     make_pdf_searchable,
     relink_book_file,
+    retranslate_block_sentences,
     translate_book_units,
     translate_unit_blocks,
 )
@@ -276,3 +277,23 @@ def test_glossary_lock_incremental_cache_resume_and_exports(monkeypatch, tmp_pat
     json_out = export_notes_document(tmp_path / "notes.json", books={book.id: book}, notes=[note], highlights=[hl], fmt="json")
     parsed_json = json.loads(json_out.read_text(encoding="utf-8"))
     assert parsed_json["notes"][0]["title"] == "Key Scene"
+
+
+def test_retranslate_groups_and_protect_unselected_text() -> None:
+    calls: list[str] = []
+
+    def translate(text: str, _src: str, _dst: str) -> str:
+        calls.append(text)
+        return text.upper()
+
+    def run(current: str, indices: list[int]) -> str:
+        return retranslate_block_sentences(
+            "One. Two. Three. Four. Five.", current, indices,
+            translate_fn=translate, source_lang="en", target_lang="fr",
+        )
+
+    assert run("Un.  Deux. Trois.\nQuatre. Cinq.", [1, 2, 4]) == "Un.  TWO. THREE.\nQuatre. FIVE."
+    assert calls == ["Two. Three.", "Five."]
+    with pytest.raises(ValueError, match="Sentence counts"):
+        run("Merged translation.", [1])
+    assert len(calls) == 2

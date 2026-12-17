@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import csv
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QObject, QRunnable, QThreadPool, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import (
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
+    QListWidgetItem,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -26,9 +27,13 @@ from qfluentwidgets import (
     CheckBox,
     ComboBox,
     LineEdit,
+    ListWidget,
     PrimaryPushButton,
     PushButton,
     RadioButton,
+    SegmentedWidget,
+    SimpleCardWidget,
+    StrongBodyLabel,
     SubtitleLabel,
     TableWidget,
     TextEdit,
@@ -38,10 +43,13 @@ from screen_translate.core.reader.models import (
     BOOK_STATUS_LABELS,
     BOOK_STATUSES,
     GlossaryEntry,
+    ReaderBlock,
     ReaderBook,
     ReaderCategory,
+    TranslatedBlockItem,
 )
 from screen_translate.core.reader.store import ReaderStore
+from screen_translate.core.reader.translator import apply_spacing_mode, split_sentences
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
 from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
@@ -457,7 +465,7 @@ class ParagraphEditDialog(QDialog):
 
 
 class RefineTranslationDialog(QDialog):
-    """Configure engine, language, spacing/reflow, and glossary options before re-translating a page/chapter."""
+    """Precision Re-translate dialog: target page, paragraphs, sentences/groups, or whole chapter."""
 
     def __init__(
         self,
@@ -466,33 +474,153 @@ class RefineTranslationDialog(QDialog):
         *,
         controller: Any,
         current_target_lang: str,
+        source_blocks: Sequence[ReaderBlock] = (),
+        translated_blocks: Sequence[TranslatedBlockItem] = (),
+        visible_block_indices: Sequence[int] = (),
+        preset_block_indices: Sequence[int] = (),
+        preset_sentences: dict[int, set[int]] | None = None,
+        page_label: str = "",
         parent: QWidget,
     ) -> None:
         super().__init__(parent)
         self.book = book
         self.controller = controller
+        self._source_blocks = [b for b in source_blocks if b.text.strip()]
+        self._tr_map: dict[int, TranslatedBlockItem] = {tb.index: tb for tb in translated_blocks}
+        self._block_map: dict[int, ReaderBlock] = {b.index: b for b in self._source_blocks}
+        self._block_ord: dict[int, int] = {b.index: i + 1 for i, b in enumerate(self._source_blocks)}
+        self._sentences_by_block: dict[int, list[tuple[int, int, str]]] = {
+            b.index: split_sentences(b.text) for b in self._source_blocks
+        }
+        self._visible_blocks: set[int] = {
+            int(idx) for idx in visible_block_indices if int(idx) in self._block_map
+        }
+        self._populating_list = False
+
+        preset_valid = [int(idx) for idx in preset_block_indices if int(idx) in self._block_map]
+        self._checked_blocks = set(preset_valid)
+
+        self._checked_sentences: dict[int, set[int]] = {}
+        matched_sents = {
+            idx: set(indices) for idx, indices in (preset_sentences or {}).items()
+            if idx in preset_valid and indices and max(indices) < len(self._sentences_by_block[idx])
+        }
+        if matched_sents:
+            self._checked_sentences = matched_sents
+            initial_scope = "sentences"
+        elif preset_valid:
+            initial_scope = "paragraphs"
+        else:
+            initial_scope = "page"
+        self._scope = initial_scope
+
         self.setWindowTitle(f"Refine & Re-translate — {unit_label}")
         if not (icon := load_icon()).isNull():
             self.setWindowIcon(icon)
-        self.setMinimumSize(480, 390)
+        self.setMinimumSize(880, 600)
+        self.resize(940, 640)
         StyleSheet.AUXILIARY_WINDOW.apply(self)
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(20, 18, 20, 18)
-        outer.setSpacing(12)
-        outer.addWidget(SubtitleLabel(f"Refine & Re-translate {unit_label}", self))
+        outer.setContentsMargins(20, 16, 20, 16)
+        outer.setSpacing(10)
+        outer.addWidget(SubtitleLabel(f"Refine & Re-translate — {unit_label}", self))
 
         hint = CaptionLabel(
-            "Adjust translation engine, target language, newline spacing/reflow rules, or glossary locks, then re-translate this page/chapter.",
+            "Check one or more paragraphs or sentences to replace. Review the selected text below before translating.",
             self,
         )
         hint.setWordWrap(True)
         outer.addWidget(hint)
 
+        split_row = QHBoxLayout()
+        split_row.setSpacing(14)
+
+        # Left column: target scope selector, filter, target items, summary, and live source preview
+        left_col = QVBoxLayout()
+        left_col.setSpacing(8)
+
+        self.scope_seg = SegmentedWidget(self)
+        self.scope_seg.addItem("page", page_label or "Current Page", lambda: self._set_scope("page"))
+        self.scope_seg.addItem("paragraphs", "Paragraphs", lambda: self._set_scope("paragraphs"))
+        self.scope_seg.addItem("sentences", "Sentences", lambda: self._set_scope("sentences"))
+        if book.format == "epub":
+            self.scope_seg.addItem("chapter", "Whole Chapter", lambda: self._set_scope("chapter"))
+        left_col.addWidget(self.scope_seg)
+
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(6)
+        self.para_filter_combo = ComboBox(self)
+        self.para_filter_combo.addItem("Current Page Paragraphs", userData="page")
+        self.para_filter_combo.addItem("All Paragraphs", userData="all")
+        for b in self._source_blocks:
+            ord_num = self._block_ord[b.index]
+            snippet = " ".join(b.text.split())[:36]
+            self.para_filter_combo.addItem(f"P{ord_num}: {snippet}", userData=b.index)
+        if matched_sents and len(matched_sents) == 1:
+            only_blk = next(iter(matched_sents))
+            idx_m = self.para_filter_combo.findData(only_blk)
+            if idx_m >= 0:
+                self.para_filter_combo.setCurrentIndex(idx_m)
+        elif not self._visible_blocks or not set(matched_sents).issubset(self._visible_blocks):
+            self.para_filter_combo.setCurrentIndex(1)
+        self.para_filter_combo.currentIndexChanged.connect(lambda _i: self._populate_target_list())
+        filter_row.addWidget(self.para_filter_combo)
+
+        self.filter_edit = LineEdit(self)
+        self.filter_edit.setPlaceholderText("Filter text…")
+        self.filter_edit.setClearButtonEnabled(True)
+        self.filter_edit.textChanged.connect(self._apply_list_filter)
+        filter_row.addWidget(self.filter_edit, 1)
+
+        self.sel_page_btn = PushButton("This Page", self)
+        self.sel_page_btn.setAutoDefault(False)
+        self.sel_page_btn.clicked.connect(self._select_visible_page_blocks)
+        filter_row.addWidget(self.sel_page_btn)
+
+        self.sel_all_btn = PushButton("All", self)
+        self.sel_all_btn.setAutoDefault(False)
+        self.sel_all_btn.clicked.connect(lambda _c=False: self._set_visible_checks(True))
+        filter_row.addWidget(self.sel_all_btn)
+
+        self.sel_clear_btn = PushButton("Clear", self)
+        self.sel_clear_btn.setAutoDefault(False)
+        self.sel_clear_btn.clicked.connect(lambda _c=False: self._set_visible_checks(False))
+        filter_row.addWidget(self.sel_clear_btn)
+        left_col.addLayout(filter_row)
+
+        self.target_list = ListWidget(self)
+        self.target_list.setWordWrap(True)
+        self.target_list.setSpacing(2)
+        self.target_list.itemChanged.connect(self._on_target_item_changed)
+        left_col.addWidget(self.target_list, 1)
+
+        self.selection_summary_lbl = CaptionLabel("", self)
+        self.selection_summary_lbl.setWordWrap(True)
+        left_col.addWidget(self.selection_summary_lbl)
+
+        left_col.addWidget(StrongBodyLabel("Selected source text", self))
+        self.source_preview = TextEdit(self)
+        self.source_preview.setReadOnly(True)
+        self.source_preview.setAcceptRichText(False)
+        self.source_preview.setMaximumHeight(96)
+        left_col.addWidget(self.source_preview)
+
+        split_row.addLayout(left_col, 3)
+
+        # Right column: Engine, languages, spacing/reflow, glossary & options
+        opts_card = SimpleCardWidget(self)
+        opts_card.setMinimumWidth(315)
+        opts_card.setMaximumWidth(370)
+        opts_lay = QVBoxLayout(opts_card)
+        opts_lay.setContentsMargins(16, 14, 16, 14)
+        opts_lay.setSpacing(10)
+        opts_lay.addWidget(StrongBodyLabel("Translation Settings", opts_card))
+
         form = QFormLayout()
         form.setSpacing(10)
 
-        self.engine_combo = ComboBox(self)
+        self.engine_combo = ComboBox(opts_card)
         for name in controller.available_backend_names():
             if name != "None":
                 self.engine_combo.addItem(name, userData=name)
@@ -501,59 +629,362 @@ class RefineTranslationDialog(QDialog):
             self.engine_combo.setCurrentIndex(idx_e)
         form.addRow("Engine", self.engine_combo)
 
-        self.source_lang_combo = ComboBox(self)
-        self.target_lang_combo = ComboBox(self)
-        for combo in (self.source_lang_combo, self.target_lang_combo):
-            for code in ("auto", "en", "ja", "zh-CN", "zh-TW", "ko", "fr", "de", "es", "id", "ru", "ar"):
-                if combo is self.target_lang_combo and code == "auto":
-                    continue
-                combo.addItem(code, userData=code)
-        src_val = book.source_lang or "auto"
+        self.source_lang_combo = ComboBox(opts_card)
+        src_codes = ["auto", "en", "ja", "zh-CN", "zh-TW", "ko", "fr", "de", "es", "id", "ru", "ar"]
+        src_val = (book.source_lang or "auto").strip() or "auto"
+        if src_val not in src_codes:
+            src_codes.append(src_val)
+        for code in src_codes:
+            self.source_lang_combo.addItem(code, userData=code)
         self.source_lang_combo.setCurrentIndex(max(0, self.source_lang_combo.findData(src_val)))
-        self.target_lang_combo.setCurrentIndex(max(0, self.target_lang_combo.findData(current_target_lang)))
         form.addRow("Source Language", self.source_lang_combo)
+
+        self.target_lang_combo = ComboBox(opts_card)
+        dst_codes = ["en", "ja", "zh-CN", "zh-TW", "ko", "fr", "de", "es", "id", "ru", "ar"]
+        dst_val = (current_target_lang or "en").strip() or "en"
+        if dst_val not in dst_codes:
+            dst_codes.append(dst_val)
+        for code in dst_codes:
+            self.target_lang_combo.addItem(code, userData=code)
+        self._current_target = dst_val
+        self.target_lang_combo.setCurrentIndex(max(0, self.target_lang_combo.findData(dst_val)))
         form.addRow("Target Language", self.target_lang_combo)
 
-        self.reflow_combo = ComboBox(self)
-        self.reflow_combo.addItem("Auto Reflow (De-hyphenate & merge wraps)", userData="auto")
-        self.reflow_combo.addItem("Preserve Line Breaks (Poetry / Dialogue)", userData="preserve")
+        self.reflow_combo = ComboBox(opts_card)
+        self.reflow_combo.addItem("Auto reflow", userData="auto")
+        self.reflow_combo.addItem("Preserve line breaks", userData="preserve")
+        self.reflow_combo.addItem("Join all lines", userData="join")
         self.reflow_combo.addItem("Merge per Layout Block", userData="block")
         def_reflow = str(controller.settings.get("reader_reflow_mode", "auto") or "auto")
         self.reflow_combo.setCurrentIndex(max(0, self.reflow_combo.findData(def_reflow)))
+        self.reflow_combo.currentIndexChanged.connect(lambda _i: self._refresh_selection_summary_and_preview())
         form.addRow("Spacing & Reflow", self.reflow_combo)
+        opts_lay.addLayout(form)
 
-        self.strip_hf_chk = CheckBox("Strip repeating PDF headers & footers", self)
+        self.strip_hf_chk = CheckBox("Strip repeating PDF headers & footers", opts_card)
         self.strip_hf_chk.setChecked(bool(controller.settings.get("reader_strip_headers_footers", True)))
-        self.cross_page_chk = CheckBox("Join sentences split across page breaks", self)
+        opts_lay.addWidget(self.strip_hf_chk)
+
+        self.cross_page_chk = CheckBox("Join sentences split across page breaks", opts_card)
         self.cross_page_chk.setChecked(bool(controller.settings.get("reader_cross_page_merge", False)))
-        if book.format == "pdf":
-            form.addRow("", self.strip_hf_chk)
-            form.addRow("", self.cross_page_chk)
-        else:
-            self.strip_hf_chk.hide()
-            self.cross_page_chk.hide()
+        opts_lay.addWidget(self.cross_page_chk)
 
-        self.use_glossary_chk = CheckBox("Apply per-book Glossary term locks", self)
+        self.use_glossary_chk = CheckBox("Apply per-book Glossary term locks", opts_card)
         self.use_glossary_chk.setChecked(True)
-        form.addRow("", self.use_glossary_chk)
+        opts_lay.addWidget(self.use_glossary_chk)
 
-        self.preserve_edited_chk = CheckBox("Keep my manually edited paragraphs", self)
+        self.group_context_chk = CheckBox("Group adjacent sentences", opts_card)
+        self.group_context_chk.setChecked(True)
+        opts_lay.addWidget(self.group_context_chk)
+
+        self.preserve_edited_chk = CheckBox("Keep manually edited paragraphs", opts_card)
         self.preserve_edited_chk.setChecked(True)
-        form.addRow("", self.preserve_edited_chk)
-        outer.addLayout(form, 1)
+        self.preserve_edited_chk.toggled.connect(self._refresh_selection_summary_and_preview)
+        self.target_lang_combo.currentIndexChanged.connect(self._refresh_selection_summary_and_preview)
+        opts_lay.addWidget(self.preserve_edited_chk)
+
+        opts_lay.addStretch(1)
+        split_row.addWidget(opts_card, 2)
+        outer.addLayout(split_row, 1)
 
         buttons = QHBoxLayout()
         buttons.addStretch(1)
         cancel_btn = PushButton("Cancel", self)
+        cancel_btn.setAutoDefault(False)
         cancel_btn.clicked.connect(self.reject)
         buttons.addWidget(cancel_btn)
-        go_btn = PrimaryPushButton(load_primary_qta_icon("mdi6.refresh"), "Re-translate", self)
-        go_btn.clicked.connect(self.accept)
-        buttons.addWidget(go_btn)
+        self.go_btn = PrimaryPushButton(load_primary_qta_icon("mdi6.refresh"), "Re-translate", self)
+        self.go_btn.setAutoDefault(False)
+        self.go_btn.clicked.connect(self.accept)
+        buttons.addWidget(self.go_btn)
         outer.addLayout(buttons)
+
+        self.scope_seg.blockSignals(True)
+        self.scope_seg.setCurrentItem(initial_scope)
+        self.scope_seg.blockSignals(False)
+        self._set_scope(initial_scope)
+
+    def _blocks_for_page_scope(self) -> list[ReaderBlock]:
+        if self.book.format == "epub":
+            return [b for b in self._source_blocks if b.index in self._visible_blocks]
+        return list(self._source_blocks)
+
+    def _set_scope(self, scope: str) -> None:
+        self._scope = scope
+        is_sentences = scope == "sentences"
+        is_paragraphs = scope == "paragraphs"
+        is_partial = is_paragraphs or is_sentences
+        is_pdf_page = self.book.format == "pdf" and scope == "page"
+
+        # Partial edits must apply to the translation shown in the preview.
+        whole_unit = is_pdf_page or scope == "chapter"
+        self.target_lang_combo.setEnabled(whole_unit)
+        if not whole_unit:
+            self.target_lang_combo.setCurrentIndex(self.target_lang_combo.findData(self._current_target))
+        self.para_filter_combo.setVisible(is_sentences)
+        self.sel_page_btn.setVisible(is_paragraphs and bool(self._visible_blocks))
+        self.sel_all_btn.setVisible(is_partial)
+        self.sel_clear_btn.setVisible(is_partial)
+        self.group_context_chk.setText("Group adjacent sentences" if is_sentences else "Translate paragraphs together")
+        self.group_context_chk.setVisible(is_partial)
+        self.preserve_edited_chk.setVisible(not is_partial)
+        self.strip_hf_chk.setVisible(is_pdf_page)
+        self.cross_page_chk.setVisible(is_pdf_page)
+
+        self._populate_target_list()
+
+    def _populate_target_list(self) -> None:
+        self._populating_list = True
+        try:
+            self.target_list.clear()
+            scope = self._scope
+            if scope in {"page", "chapter"}:
+                blocks = self._blocks_for_page_scope() if scope == "page" else self._source_blocks
+                for b in blocks:
+                    ord_num = self._block_ord.get(b.index, b.index + 1)
+                    src_one = " ".join(b.text.split())
+                    tr_item = self._tr_map.get(b.index)
+                    tr_one = " ".join(tr_item.text.split()) if tr_item and tr_item.text.strip() else "(untranslated)"
+                    label = f"P{ord_num} · {src_one[:110]}\n↳ {tr_one[:110]}"
+                    item = QListWidgetItem(label)
+                    item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                    item.setData(Qt.ItemDataRole.UserRole, b.index)
+                    item.setData(Qt.ItemDataRole.UserRole + 1, f"{src_one} {tr_one}".casefold())
+                    item.setToolTip(f"Original:\n{b.text}\n\nTranslated:\n{tr_item.text if tr_item else ''}")
+                    self.target_list.addItem(item)
+            elif scope == "paragraphs":
+                for b in self._source_blocks:
+                    ord_num = self._block_ord.get(b.index, b.index + 1)
+                    src_one = " ".join(b.text.split())
+                    tr_item = self._tr_map.get(b.index)
+                    tr_one = " ".join(tr_item.text.split()) if tr_item and tr_item.text.strip() else "(untranslated)"
+                    tag_ed = " [edited]" if (tr_item and tr_item.edited) else ""
+                    label = f"P{ord_num}{tag_ed} · {src_one[:110]}\n↳ {tr_one[:110]}"
+                    item = QListWidgetItem(label)
+                    item.setFlags(
+                        Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable
+                    )
+                    item.setCheckState(
+                        Qt.CheckState.Checked if b.index in self._checked_blocks else Qt.CheckState.Unchecked
+                    )
+                    item.setData(Qt.ItemDataRole.UserRole, b.index)
+                    item.setData(Qt.ItemDataRole.UserRole + 1, f"{src_one} {tr_one}".casefold())
+                    item.setToolTip(f"Original:\n{b.text}\n\nTranslated:\n{tr_item.text if tr_item else ''}")
+                    self.target_list.addItem(item)
+            else:
+                mode_val = self.para_filter_combo.currentData()
+                if mode_val == "page" and self._visible_blocks:
+                    blocks = [b for b in self._source_blocks if b.index in self._visible_blocks]
+                elif isinstance(mode_val, int):
+                    blocks = [self._block_map[mode_val]] if mode_val in self._block_map else []
+                else:
+                    blocks = list(self._source_blocks)
+
+                for b in blocks:
+                    ord_num = self._block_ord.get(b.index, b.index + 1)
+                    src_sents = self._sentences_by_block.get(b.index, [])
+                    tr_item = self._tr_map.get(b.index)
+                    tr_sents = split_sentences(tr_item.text) if tr_item and tr_item.text.strip() else []
+                    aligned = len(src_sents) == len(tr_sents)
+                    sel_set = self._checked_sentences.get(b.index, set())
+                    for s_idx, (_s, _e, s_txt) in enumerate(src_sents):
+                        if not tr_sents:
+                            tr_hint = "(untranslated)"
+                        elif aligned:
+                            tr_hint = " ".join(tr_sents[s_idx][2].split())[:110]
+                        else:
+                            tr_hint = "Sentence counts differ. Select the whole paragraph to replace it."
+                        s_one = " ".join(s_txt.split())
+                        label = f"P{ord_num} · S{s_idx + 1}  {s_one[:110]}\n↳ {tr_hint}"
+                        item = QListWidgetItem(label)
+                        item.setFlags(
+                            Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable
+                        )
+                        item.setCheckState(
+                            Qt.CheckState.Checked if s_idx in sel_set else Qt.CheckState.Unchecked
+                        )
+                        item.setData(Qt.ItemDataRole.UserRole, (b.index, s_idx))
+                        item.setData(Qt.ItemDataRole.UserRole + 1, f"{s_one} {tr_hint}".casefold())
+                        item.setToolTip(f"Original sentence:\n{s_txt}\n\nParagraph translation:\n{tr_item.text if tr_item else ''}")
+                        self.target_list.addItem(item)
+        finally:
+            self._populating_list = False
+
+        self._apply_list_filter(self.filter_edit.text())
+        self._refresh_selection_summary_and_preview()
+
+    def _apply_list_filter(self, needle: str) -> None:
+        q = needle.strip().casefold()
+        for row in range(self.target_list.count()):
+            item = self.target_list.item(row)
+            if item is None:
+                continue
+            hay = str(item.data(Qt.ItemDataRole.UserRole + 1) or "")
+            item.setHidden(bool(q) and q not in hay)
+
+    def _on_target_item_changed(self, item: QListWidgetItem) -> None:
+        if self._populating_list:
+            return
+        data = item.data(Qt.ItemDataRole.UserRole)
+        checked = item.checkState() == Qt.CheckState.Checked
+        if self._scope == "paragraphs" and isinstance(data, int):
+            if checked:
+                self._checked_blocks.add(data)
+            else:
+                self._checked_blocks.discard(data)
+        elif self._scope == "sentences" and isinstance(data, tuple) and len(data) == 2:
+            b_idx, s_idx = int(data[0]), int(data[1])
+            bucket = self._checked_sentences.setdefault(b_idx, set())
+            if checked:
+                bucket.add(s_idx)
+            else:
+                bucket.discard(s_idx)
+                if not bucket:
+                    self._checked_sentences.pop(b_idx, None)
+        self._refresh_selection_summary_and_preview()
+
+    def _select_visible_page_blocks(self) -> None:
+        if not self._visible_blocks:
+            return
+        self._checked_blocks = set(self._visible_blocks)
+        self._populate_target_list()
+
+    def _set_visible_checks(self, checked: bool) -> None:
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        self._populating_list = True
+        try:
+            for row in range(self.target_list.count()):
+                item = self.target_list.item(row)
+                if item is None or item.isHidden():
+                    continue
+                if not (item.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+                    continue
+                item.setCheckState(state)
+                data = item.data(Qt.ItemDataRole.UserRole)
+                if self._scope == "paragraphs" and isinstance(data, int):
+                    if checked:
+                        self._checked_blocks.add(data)
+                    else:
+                        self._checked_blocks.discard(data)
+                elif self._scope == "sentences" and isinstance(data, tuple) and len(data) == 2:
+                    b_idx, s_idx = int(data[0]), int(data[1])
+                    if checked:
+                        self._checked_sentences.setdefault(b_idx, set()).add(s_idx)
+                    else:
+                        bucket = self._checked_sentences.get(b_idx)
+                        if bucket is not None:
+                            bucket.discard(s_idx)
+                            if not bucket:
+                                self._checked_sentences.pop(b_idx, None)
+        finally:
+            self._populating_list = False
+        self._refresh_selection_summary_and_preview()
+
+    def _selected_block_indices(self) -> list[int]:
+        if self._scope == "page":
+            return [b.index for b in self._blocks_for_page_scope()]
+        if self._scope == "chapter":
+            return [b.index for b in self._source_blocks]
+        if self._scope == "paragraphs":
+            return [b.index for b in self._source_blocks if b.index in self._checked_blocks]
+        return [b.index for b in self._source_blocks if self._checked_sentences.get(b.index)]
+
+    def _selected_sentence_map(self) -> dict[int, list[int]]:
+        out: dict[int, list[int]] = {}
+        for b in self._source_blocks:
+            s_set = self._checked_sentences.get(b.index)
+            if s_set:
+                out[b.index] = sorted(s_set)
+        return out
+
+    def _refresh_selection_summary_and_preview(self) -> None:
+        spacing = str(self.reflow_combo.currentData() or "auto")
+        total_paras = len(self._source_blocks)
+        preview_chunks: list[str] = []
+
+        if self._scope in {"page", "chapter"}:
+            blocks = self._blocks_for_page_scope() if self._scope == "page" else self._source_blocks
+            if self.preserve_edited_chk.isChecked() and self.target_lang_combo.currentData() == self._current_target:
+                blocks = [b for b in blocks if b.index not in self._tr_map or not self._tr_map[b.index].edited]
+            preview_chunks = [apply_spacing_mode(b.text, spacing) for b in blocks]
+            chars = sum(len(text) for text in preview_chunks)
+            noun = "paragraph" if len(blocks) == 1 else "paragraphs"
+            self.selection_summary_lbl.setText(
+                f"{len(blocks)} {noun} selected ({chars:,} characters)."
+                if blocks else "No paragraphs available with these settings."
+            )
+            self.go_btn.setEnabled(bool(blocks))
+            self.go_btn.setText(f"Re-translate {self._scope.title()}")
+        elif self._scope == "paragraphs":
+            sel_blocks = [b for b in self._source_blocks if b.index in self._checked_blocks]
+            for b in sel_blocks:
+                preview_chunks.append(apply_spacing_mode(b.text, spacing))
+            chars = sum(len(b.text) for b in sel_blocks)
+            untouched = max(0, total_paras - len(sel_blocks))
+            if not self._source_blocks:
+                self.selection_summary_lbl.setText("No extracted text paragraphs on this page.")
+                self.go_btn.setEnabled(False)
+                self.go_btn.setText("Re-translate")
+            elif not sel_blocks:
+                self.selection_summary_lbl.setText("Select at least 1 paragraph to re-translate.")
+                self.go_btn.setEnabled(False)
+                self.go_btn.setText("Re-translate (0)")
+            else:
+                self.selection_summary_lbl.setText(
+                    f"{len(sel_blocks)} paragraph(s) selected ({chars:,} chars) · {untouched} untouched."
+                )
+                self.go_btn.setEnabled(True)
+                self.go_btn.setText("Re-translate Selection")
+        else:
+            s_map = self._selected_sentence_map()
+            sent_count = sum(len(v) for v in s_map.values())
+            chars = 0
+            for b_idx, s_indices in s_map.items():
+                sents = self._sentences_by_block.get(b_idx, [])
+                if not sents:
+                    continue
+                for s_i in s_indices:
+                    if 0 <= s_i < len(sents):
+                        txt_s = apply_spacing_mode(sents[s_i][2], spacing)
+                        chars += len(txt_s)
+                        preview_chunks.append(txt_s)
+            unsafe = any(
+                len(indices) < len(self._sentences_by_block[idx])
+                and (idx not in self._tr_map
+                     or len(split_sentences(self._tr_map[idx].text)) != len(self._sentences_by_block[idx]))
+                for idx, indices in s_map.items()
+            )
+            if unsafe:
+                self.selection_summary_lbl.setText(
+                    "The sentences don't match the translation. Select all sentences in the affected paragraph."
+                )
+                self.go_btn.setEnabled(False)
+                self.go_btn.setText("Re-translate")
+            elif not self._source_blocks:
+                self.selection_summary_lbl.setText("No extracted sentences on this page.")
+                self.go_btn.setEnabled(False)
+                self.go_btn.setText("Re-translate")
+            elif sent_count == 0:
+                self.selection_summary_lbl.setText("Select 1 or more sentences (or a group of sentences) above.")
+                self.go_btn.setEnabled(False)
+                self.go_btn.setText("Re-translate (0)")
+            else:
+                self.selection_summary_lbl.setText(
+                    f"{sent_count} sentence(s) across {len(s_map)} paragraph(s) ({chars:,} chars)."
+                )
+                self.go_btn.setEnabled(True)
+                self.go_btn.setText("Re-translate Selection")
+
+        preview_txt = "\n\n".join(c for c in preview_chunks if c)
+        if not preview_txt:
+            preview_txt = "(Nothing selected)"
+        self.source_preview.setPlainText(preview_txt)
 
     def options(self) -> dict[str, object]:
         return {
+            "scope": self._scope,
+            "block_indices": self._selected_block_indices(),
+            "sentence_map": self._selected_sentence_map(),
             "engine": self.engine_combo.currentText() or self.controller.preferred_translation_backend_name(),
             "source_lang": str(self.source_lang_combo.currentData() or self.book.source_lang or "auto"),
             "target_lang": str(self.target_lang_combo.currentData() or "en"),
@@ -562,4 +993,5 @@ class RefineTranslationDialog(QDialog):
             "cross_page_merge": self.cross_page_chk.isChecked(),
             "use_glossary": self.use_glossary_chk.isChecked(),
             "preserve_edited": self.preserve_edited_chk.isChecked(),
+            "group_context": self.group_context_chk.isChecked(),
         }

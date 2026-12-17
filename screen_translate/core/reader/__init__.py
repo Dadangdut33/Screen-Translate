@@ -47,7 +47,10 @@ from screen_translate.core.reader.reflow import (
 from screen_translate.core.reader.store import ReaderStore
 from screen_translate.core.reader.translator import (
     apply_glossary_before,
+    apply_spacing_mode,
     restore_glossary_after,
+    retranslate_block_sentences,
+    split_sentences,
     translate_book_units,
     translate_toc_titles,
     translate_unit_blocks,
@@ -77,6 +80,7 @@ __all__ = [
     "TranslatedBlockItem",
     "TranslatedUnit",
     "apply_glossary_before",
+    "apply_spacing_mode",
     "compute_file_sha256",
     "detect_repeating_margin_lines",
     "export_notes_document",
@@ -92,6 +96,8 @@ __all__ = [
     "relink_book_file",
     "resolve_reader_root",
     "restore_glossary_after",
+    "retranslate_block_sentences",
+    "split_sentences",
     "translate_book_units",
     "translate_toc_titles",
     "translate_unit_blocks",

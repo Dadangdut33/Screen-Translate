@@ -7,19 +7,22 @@ from unittest.mock import Mock
 
 import pymupdf
 import pytest
-from PyQt6.QtCore import QThreadPool
+from PyQt6.QtCore import Qt, QThreadPool, QTimer
 from qfluentwidgets import Theme, qconfig, setTheme
 
 from screen_translate.config import settings as settings_module
 from screen_translate.config.settings import SettingsManager
 from screen_translate.core.reader import (
+    ReaderBlock,
     ReaderBook,
     ReaderNote,
     ReaderStore,
+    TranslatedBlockItem,
     is_book_missing,
 )
 from screen_translate.ui.controller import AppController
 from screen_translate.ui.pages.main_window import MainWindow
+from screen_translate.ui.pages.reader_dialogs import RefineTranslationDialog
 from screen_translate.ui.pages.reader_page import ReaderPage, _BookCardWidget
 
 
@@ -287,3 +290,145 @@ def test_reader_window_reopen_pdf_and_middle_click_autoscroll(app, monkeypatch, 
         page.close()
         ctrl.shutdown()
         app.processEvents()
+
+
+@pytest.mark.parametrize("theme", [Theme.LIGHT, Theme.DARK])
+def test_reader_retranslate(app, monkeypatch, tmp_path: Path, theme: Theme) -> None:
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.refresh_all", lambda _s: None)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.is_ready", lambda *_a: True)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.warmup_active_engine", lambda _s: None)
+
+    old_theme = qconfig.theme
+    setTheme(theme, save=False, lazy=False)
+    s = SettingsManager()
+    ctrl = AppController(s)
+    mock_backend = Mock()
+    mock_backend.name = "MockTranslator"
+    mock_backend.translate.side_effect = lambda txt, _s, _d: "\n".join(
+        ln if ln.startswith("[[[ST_BLK_") else (f"[TR] {ln}" if ln else "")
+        for ln in txt.splitlines()
+    )
+    ctrl._backends = {"MockTranslator": mock_backend}
+    ctrl._active_backend_name = "MockTranslator"
+
+    page = ReaderPage(ctrl)
+    pdf_path = _make_sample_pdf(tmp_path / "read_test.pdf")
+    book, = page.import_paths([pdf_path], storage_mode="copy")
+
+    win = page.open_book(book.id)
+    assert win is not None
+    try:
+        win.show()
+        app.processEvents()
+
+        # Side by Side initially shows untranslated prompt -> Translate This Page populates cache
+        win._apply_view_mode("side_by_side")
+        app.processEvents()
+        assert win.original_card.isVisible()
+        assert win.translated_card.isVisible()
+        assert win.translated_stack.currentWidget() is win.untranslated_panel
+
+        win.translate_page_btn.click()
+        _finish_qt_jobs(app)
+        assert win.translated_stack.currentWidget() is win.translated_pane
+        assert "[TR]" in win.translated_pane.toPlainText()
+
+        before = win.translated_pane.toPlainText()
+        original = win._target_lang
+        mock_backend.translate.reset_mock()
+        real_exec = RefineTranslationDialog.exec
+
+        def cancel(dlg):
+            assert "Paragraph one" in dlg.source_preview.toPlainText()
+            dlg.target_lang_combo.setCurrentIndex(dlg.target_lang_combo.findData("ja"))
+            QTimer.singleShot(25, dlg.reject)
+            return real_exec(dlg)
+
+        monkeypatch.setattr(RefineTranslationDialog, "exec", cancel)
+        win._open_retranslate_dialog()
+        mock_backend.translate.assert_not_called()
+        assert win._target_lang == original
+        assert win.translated_stack.currentWidget() is win.translated_pane
+        assert win.translated_pane.toPlainText() == before
+        win._jump_to_unit(1)
+        assert win.translated_stack.currentWidget() is win.untranslated_panel
+        win._jump_to_unit(0)
+        assert win.translated_stack.currentWidget() is win.translated_pane
+
+        def change_language(dlg):
+            dlg.target_lang_combo.setCurrentIndex(dlg.target_lang_combo.findData("ja"))
+            return 1
+
+        monkeypatch.setattr(RefineTranslationDialog, "exec", change_language)
+        mock_backend.translate.side_effect = RuntimeError("Offline")
+        win._open_retranslate_dialog()
+        _finish_qt_jobs(app)
+        assert mock_backend.translate.called
+        assert win._target_lang == original
+        assert win.translated_pane.toPlainText() == before
+        assert page.store.load_translation(book.id, 0, "ja") is None
+        mock_backend.translate.reset_mock()
+
+        win.translated_pane.setTextCursor(win.translated_pane.document().find("talks"))
+
+        def confirm(dlg):
+            assert dlg.options()["scope"] == "sentences"
+            assert dlg.source_preview.toPlainText() == "It talks about swords."
+            assert dlg.go_btn.isEnabled()
+            QTimer.singleShot(25, dlg.go_btn.click)
+            return real_exec(dlg)
+
+        monkeypatch.setattr(RefineTranslationDialog, "exec", confirm)
+        mock_backend.translate.side_effect = lambda *_: "New sentence."
+        win._open_retranslate_dialog()
+        _finish_qt_jobs(app)
+        mock_backend.translate.assert_called_once()
+        assert mock_backend.translate.call_args.args[0] == "It talks about swords."
+        assert win.translated_pane.toPlainText() == before.replace("It talks about swords.", "New sentence.")
+        win.reload_from_store()
+        assert "New sentence." in win.translated_pane.toPlainText()
+
+        # A repeated phrase after a non-BMP character must select only its second occurrence.
+        repeated = "\U0001f600 Again. Again."
+        assert page.store.update_single_translated_block(book.id, 0, original, 0, repeated)
+        win.reload_from_store()
+        doc = win.translated_pane.document()
+        win.translated_pane.setTextCursor(doc.find("Again", doc.find("Again")))
+        assert win.translated_pane.selected_unit_and_blocks() == (0, [0], {0: {1}})
+    finally:
+        page.shutdown()
+        page.close()
+        ctrl.shutdown()
+        app.processEvents()
+        setTheme(old_theme, save=False, lazy=False)
+
+
+def test_retranslate_epub_scope_and_preview(app) -> None:
+    controller = Mock(settings={})
+    controller.available_backend_names.return_value = ["Mock"]
+    controller.preferred_translation_backend_name.return_value = "Mock"
+    from PyQt6.QtWidgets import QWidget
+
+    parent = QWidget()
+    dlg = RefineTranslationDialog(
+        ReaderBook(id="sample", title="Sample", format="epub"), "Chapter 1",
+        controller=controller, current_target_lang="en",
+        source_blocks=[ReaderBlock(i, f"Text {i}.") for i in range(9)],
+        translated_blocks=[TranslatedBlockItem(2, "Edited.", edited=True)],
+        visible_block_indices=[2, 3], parent=parent,
+    )
+    try:
+        assert dlg.options()["scope"] == "page"
+        assert dlg.options()["block_indices"] == [2, 3]
+        assert dlg.source_preview.toPlainText() == "Text 3."
+        dlg.scope_seg.items["chapter"].click()
+        assert dlg.options()["block_indices"] == list(range(9))
+        assert "Text 8." in dlg.source_preview.toPlainText()
+        dlg.scope_seg.items["paragraphs"].click()
+        dlg.target_list.item(5).setCheckState(Qt.CheckState.Checked)
+        assert dlg.options()["block_indices"] == [5]
+        assert dlg.source_preview.toPlainText() == "Text 5."
+    finally:
+        dlg.close()
+        parent.close()

@@ -97,8 +97,12 @@ from screen_translate.core.reader import (
     ReaderSession,
     ReaderStore,
     TOCEntry,
+    TranslatedBlockItem,
     TranslatedUnit,
+    apply_spacing_mode,
     export_notes_document,
+    retranslate_block_sentences,
+    split_sentences,
     translate_unit_blocks,
     utc_now_iso,
 )
@@ -696,6 +700,7 @@ class _ReaderTextPane(DictionaryTextEdit):
     quote_note_requested = pyqtSignal(str, int)
     edit_paragraph_requested = pyqtSignal(int, int)  # unit_idx, block_idx
     retranslate_paragraph_requested = pyqtSignal(int, int, str)  # unit_idx, block_idx, engine
+    refine_retranslate_requested = pyqtSignal(int, object, object)  # unit, blocks, sentence indices
     near_top = pyqtSignal()
     near_bottom = pyqtSignal()
     zoom_requested = pyqtSignal(int)
@@ -1048,6 +1053,51 @@ class _ReaderTextPane(DictionaryTextEdit):
         key = self.unit_and_block_at_pos(pos)
         return self._block_texts.get(key, "")
 
+    def visible_block_indices(self, unit_index: int) -> list[int]:
+        """Return block indices in *unit_index* currently intersecting the viewport."""
+        doc = self.document()
+        vp = self.viewport()
+        if doc is None or vp is None or not self._block_spans:
+            return []
+        vp_h = max(1, vp.height())
+        max_pos = max(0, doc.characterCount() - 1)
+        visible: list[int] = []
+        for u_idx, b_idx, start, end in self._block_spans:
+            if u_idx != unit_index:
+                continue
+            cur_s = QTextCursor(doc)
+            cur_s.setPosition(min(start, max_pos))
+            cur_e = QTextCursor(doc)
+            cur_e.setPosition(min(end, max_pos))
+            r_top = self.cursorRect(cur_s).top()
+            r_bot = self.cursorRect(cur_e).bottom()
+            if r_bot >= 0 and r_top <= vp_h:
+                visible.append(b_idx)
+        return visible
+
+    def selected_unit_and_blocks(self) -> tuple[int, list[int], dict[int, set[int]]] | None:
+        """Map selection offsets to sentence positions, even when text repeats."""
+        cur = self.textCursor()
+        if not cur.hasSelection():
+            return None
+        unit = None
+        selected: dict[int, set[int]] = {}
+        for u, block, start, end in self._block_spans:
+            if start >= cur.selectionEnd() or end <= cur.selectionStart():
+                continue
+            if unit is not None and u != unit:
+                return None
+            text = self._block_texts[(u, block)]
+            # QTextCursor counts UTF-16 code units, Python counts code points.
+            encoded = text.encode("utf-16-le")
+            left = len(encoded[:2 * max(0, cur.selectionStart() - start)].decode("utf-16-le", "ignore"))
+            right = len(encoded[:2 * (cur.selectionEnd() - start)].decode("utf-16-le", "ignore"))
+            hits = {i for i, (a, b, _) in enumerate(split_sentences(text)) if a < right and b > left}
+            if hits:
+                unit = u
+                selected[block] = hits
+        return (unit, list(selected), selected) if unit is not None else None
+
     def top_anchor(self) -> tuple[int, int, float]:
         """Return ``(unit_index, block_index, fraction)`` at the top reading line of the viewport."""
         doc = self.document()
@@ -1162,6 +1212,7 @@ class _ReaderTextPane(DictionaryTextEdit):
             selected = cur.selectedText().replace("\u2029", "\n").strip()
             if selected:
                 menu.addSeparator()
+                sel_info = self.selected_unit_and_blocks()
                 hl_menu = menu.addMenu("Highlight")
                 if hl_menu is not None:
                     start_u, _ = self.unit_and_block_at_pos(cur.selectionStart())
@@ -1177,9 +1228,21 @@ class _ReaderTextPane(DictionaryTextEdit):
                 quote_act = menu.addAction("Add Note with Quote")
                 if quote_act is not None:
                     quote_act.triggered.connect(lambda: self.quote_note_requested.emit(selected, unit_idx))
+                if sel_info is not None:
+                    su, sb, st = sel_info
+                    re_sel_act = menu.addAction("Re-translate Selection…")
+                    if re_sel_act is not None:
+                        re_sel_act.triggered.connect(
+                            lambda _c=False, u=su, b=sb, t=st: self.refine_retranslate_requested.emit(u, b, t)
+                        )
 
         if self._is_translated_pane and (unit_idx, block_idx) in self._block_texts:
             menu.addSeparator()
+            refine_act = menu.addAction("Refine / Re-translate Paragraph…")
+            if refine_act is not None:
+                refine_act.triggered.connect(
+                    lambda _c=False, ui=unit_idx, bi=block_idx: self.refine_retranslate_requested.emit(ui, [bi], {})
+                )
             edit_act = menu.addAction("Edit Paragraph Translation…")
             if edit_act is not None:
                 edit_act.triggered.connect(
@@ -1250,10 +1313,15 @@ class ReaderWindow(QWidget):
         self._zoom = 1.0
         self._max_col_width = int(self.controller.settings.get("reader_max_width", 780))
         self._paper_theme = str(self.controller.settings.get("reader_paper_theme", "auto") or "auto")
+        cached_langs = self.store.list_book_target_langs(self.book_id)
         self._target_lang = (
             self._book.target_langs[0]
             if self._book.target_langs
-            else str(self.controller.settings.get("targetLang", "en") or "en")
+            else (
+                cached_langs[0]
+                if cached_langs
+                else str(self.controller.settings.get("targetLang", "en") or "en")
+            )
         )
         self._toc_entries: list[TOCEntry] = []
         self._tasks: set[_ReaderTask] = set()
@@ -1431,7 +1499,7 @@ class ReaderWindow(QWidget):
         view_lay.addWidget(self.sync_scroll_btn)
 
         self.retranslate_page_btn = PushButton(load_qta_icon("mdi6.refresh"), "Re-translate…", view_grp)
-        self.retranslate_page_btn.setToolTip("Refine engine, spacing/reflow, or glossary rules and re-translate this page/chapter")
+        self.retranslate_page_btn.setToolTip("Choose a page, paragraph, or sentences to re-translate")
         self.retranslate_page_btn.clicked.connect(lambda _c=False: self._open_retranslate_dialog())
         self.retranslate_page_btn.hide()
         view_lay.addWidget(self.retranslate_page_btn)
@@ -1636,6 +1704,9 @@ class ReaderWindow(QWidget):
         self.original_pane.near_top.connect(self._maybe_load_prev_unit)
         self.original_pane.near_bottom.connect(self._maybe_load_next_unit)
         self.original_pane.zoom_requested.connect(self._adjust_zoom)
+        self.original_pane.refine_retranslate_requested.connect(
+            lambda u, b, t: self._open_retranslate_dialog(preset_unit=u, preset_blocks=b, preset_sentences=t)
+        )
         self.original_stack.addWidget(self.original_pane)
 
         # High-performance Virtualized Multi-Page PDF Viewer (Page View & Lens Overlay)
@@ -1674,7 +1745,10 @@ class ReaderWindow(QWidget):
         opt_row = QHBoxLayout()
         opt_row.addStretch(1)
         self.prompt_target_combo = ComboBox(self.untranslated_panel)
-        for code in ("en", "ja", "zh-CN", "zh-TW", "ko", "fr", "de", "es", "id", "ru", "ar"):
+        prompt_codes = ["en", "ja", "zh-CN", "zh-TW", "ko", "fr", "de", "es", "id", "ru", "ar"]
+        if self._target_lang and self._target_lang not in prompt_codes:
+            prompt_codes.append(self._target_lang)
+        for code in prompt_codes:
             self.prompt_target_combo.addItem(code, userData=code)
         self.prompt_target_combo.setCurrentIndex(max(0, self.prompt_target_combo.findData(self._target_lang)))
         self.prompt_target_combo.currentIndexChanged.connect(self._on_target_lang_changed)
@@ -1730,6 +1804,9 @@ class ReaderWindow(QWidget):
         self.translated_pane.near_top.connect(self._maybe_load_prev_unit)
         self.translated_pane.near_bottom.connect(self._maybe_load_next_unit)
         self.translated_pane.zoom_requested.connect(self._adjust_zoom)
+        self.translated_pane.refine_retranslate_requested.connect(
+            lambda u, b, t: self._open_retranslate_dialog(preset_unit=u, preset_blocks=b, preset_sentences=t)
+        )
         self.translated_stack.addWidget(self.translated_pane)
 
         tr_layout.addWidget(self.translated_stack, 1)
@@ -1904,6 +1981,9 @@ class ReaderWindow(QWidget):
             self._target_lang = lang_cleaned
             self.prompt_target_combo.blockSignals(True)
             idx = self.prompt_target_combo.findData(lang_cleaned)
+            if idx < 0:
+                self.prompt_target_combo.addItem(lang_cleaned, userData=lang_cleaned)
+                idx = self.prompt_target_combo.findData(lang_cleaned)
             if idx >= 0:
                 self.prompt_target_combo.setCurrentIndex(idx)
             self.prompt_target_combo.blockSignals(False)
@@ -1995,7 +2075,11 @@ class ReaderWindow(QWidget):
         target_u, target_ratio = self._epub_unit_and_ratio_for_page(clamped_vp)
         self._current_vpage = clamped_vp
         self._current_unit_ratio = target_ratio
-        if target_u in self.original_pane._loaded_units and self.original_stack.currentWidget() is self.original_pane:
+        if (
+            target_u == self._current_unit
+            and target_u in self.original_pane._loaded_units
+            and self.original_stack.currentWidget() is self.original_pane
+        ):
             self._current_unit = target_u
             self._units_visited.add(target_u)
             self._apply_unit_ratio(target_u, target_ratio)
@@ -2027,8 +2111,8 @@ class ReaderWindow(QWidget):
         self._persist_current_progress()
         if self.original_stack.currentWidget() is self.pdf_canvas_scroll:
             self._source_blocks = self._extract_unit_blocks(clamped)
-            self._translated_unit = self.store.load_translation(self.book_id, clamped, self._target_lang)
             self.pdf_canvas_scroll.scroll_to_page(clamped)
+            self._sync_pdf_translated_pane(clamped)
             self._update_lens_banner()
             return
         self._render_stream_from(clamped)
@@ -2098,7 +2182,6 @@ class ReaderWindow(QWidget):
             return
         self._sync_unit_controls()
         self._source_blocks = self._extract_unit_blocks(start_unit)
-        self._translated_unit = self.store.load_translation(self.book_id, start_unit, self._target_lang)
 
         highlights = self.store.list_highlights(self.book_id, start_unit)
         images = self._doc.extract_epub_chapter_images(start_unit) if self._book.format == "epub" else []
@@ -2123,36 +2206,11 @@ class ReaderWindow(QWidget):
             else:
                 self.pdf_canvas_scroll.set_lens_mode(self._view_mode == "lens")
                 self.pdf_canvas_scroll.scroll_to_page(start_unit)
+            self._sync_pdf_translated_pane(start_unit)
             self._update_lens_banner()
-            if self._translated_unit is not None and self._translated_unit.translated_blocks:
-                tag_by_idx = {b.index: b.tag for b in self._source_blocks}
-                tr_tuples = [
-                    (tb.index, tb.text, tag_by_idx.get(tb.index, "p"))
-                    for tb in self._translated_unit.translated_blocks
-                ]
-                self.translated_pane.set_blocks(
-                    start_unit,
-                    tr_tuples,
-                    images=images,
-                    font_family=font_family,
-                    font_size=eff_font_size,
-                    line_height=line_h,
-                    max_col_width=eff_col_width,
-                )
-                self.translated_stack.setCurrentWidget(self.translated_pane)
-                self.retranslate_page_btn.setVisible(self._view_mode in {"translated", "side_by_side"})
-            else:
-                if self._is_epub:
-                    p_s, p_e = self._epub_unit_page_range(start_unit)
-                    self.prompt_title.setText(
-                        f"Chapter {start_unit + 1} (Pages {p_s}-{p_e} / {self._epub_total_pages}) hasn't been translated yet"
-                    )
-                else:
-                    self.prompt_title.setText(f"This page ({start_unit + 1}) hasn't been translated yet")
-                self.translated_stack.setCurrentWidget(self.untranslated_panel)
-                self.retranslate_page_btn.hide()
             return
 
+        self._translated_unit = self.store.load_translation(self.book_id, start_unit, self._target_lang)
         orig_tuples = [(b.index, b.text, b.tag) for b in self._source_blocks]
         self._syncing_scroll = True
         try:
@@ -2168,12 +2226,27 @@ class ReaderWindow(QWidget):
             )
 
             # Render translated stack OR untranslated prompt
-            if self._translated_unit is not None and self._translated_unit.translated_blocks:
+            has_translated_blocks = bool(
+                self._translated_unit is not None and self._translated_unit.translated_blocks
+            )
+            is_image_only_chapter = (
+                not self._source_blocks
+                and bool(images)
+                and (
+                    self._translated_unit is not None
+                    or (self._target_lang in (self._book.target_langs or ()))
+                )
+            )
+            if has_translated_blocks or is_image_only_chapter:
                 tag_by_idx = {b.index: b.tag for b in self._source_blocks}
-                tr_tuples = [
-                    (tb.index, tb.text, tag_by_idx.get(tb.index, "p"))
-                    for tb in self._translated_unit.translated_blocks
-                ]
+                tr_tuples = (
+                    [
+                        (tb.index, tb.text, tag_by_idx.get(tb.index, "p"))
+                        for tb in self._translated_unit.translated_blocks
+                    ]
+                    if self._translated_unit is not None
+                    else []
+                )
                 self.translated_pane.set_blocks(
                     start_unit,
                     tr_tuples,
@@ -2184,7 +2257,9 @@ class ReaderWindow(QWidget):
                     max_col_width=eff_col_width,
                 )
                 self.translated_stack.setCurrentWidget(self.translated_pane)
-                self.retranslate_page_btn.setVisible(self._view_mode in {"translated", "side_by_side"})
+                self.retranslate_page_btn.setVisible(
+                    self._view_mode in {"translated", "side_by_side"} and bool(self._source_blocks)
+                )
             else:
                 if self._is_epub:
                     p_s, p_e = self._epub_unit_page_range(start_unit)
@@ -2200,7 +2275,44 @@ class ReaderWindow(QWidget):
 
         self.scanned_lens_banner.hide()
         self.original_stack.setCurrentWidget(self.original_pane)
+        if hasattr(self, "toolbar_host"):
+            self.toolbar_host.updateGeometry()
         QTimer.singleShot(0, self._ensure_scrollable_fill)
+
+    def _sync_pdf_translated_pane(self, page_idx: int) -> None:
+        """Keep ``translated_pane`` and toolbar state synced to *page_idx* in Virtual PDF Page View."""
+        if self._doc is None or self._book is None:
+            return
+        self._translated_unit = self.store.load_translation(self.book_id, page_idx, self._target_lang)
+        font_family = str(self.controller.settings.get("reader_font_family", "") or "")
+        line_h = float(self.controller.settings.get("reader_line_height", 1.65))
+        eff_font_size = max(4, round(self._font_size * self._zoom))
+        eff_col_width = max(140, round(self._max_col_width * self._zoom))
+
+        if self._translated_unit is not None and self._translated_unit.translated_blocks:
+            src_for_tags = self._translated_unit.source_blocks or self._source_blocks
+            tag_by_idx = {b.index: b.tag for b in src_for_tags}
+            tr_tuples = [
+                (tb.index, tb.text, tag_by_idx.get(tb.index, "p"))
+                for tb in self._translated_unit.translated_blocks
+            ]
+            self.translated_pane.set_blocks(
+                page_idx,
+                tr_tuples,
+                images=[],
+                font_family=font_family,
+                font_size=eff_font_size,
+                line_height=line_h,
+                max_col_width=eff_col_width,
+            )
+            self.translated_stack.setCurrentWidget(self.translated_pane)
+            self.retranslate_page_btn.setVisible(self._view_mode in {"translated", "side_by_side"})
+        else:
+            self.prompt_title.setText(f"This page ({page_idx + 1}) hasn't been translated yet")
+            self.translated_stack.setCurrentWidget(self.untranslated_panel)
+            self.retranslate_page_btn.hide()
+        if hasattr(self, "toolbar_host"):
+            self.toolbar_host.updateGeometry()
 
     def _ensure_scrollable_fill(self) -> None:
         """Pre-append upcoming chapters/pages until the continuous stream fills the viewport."""
@@ -2324,12 +2436,13 @@ class ReaderWindow(QWidget):
             self._loading_prev_unit = False
 
     def _on_pane_scrolled(self, *, source_is_orig: bool) -> None:
-        if self._syncing_scroll:
+        if self._syncing_scroll or self.original_stack.currentWidget() is self.pdf_canvas_scroll:
             return
         src_pane = self.original_pane if source_is_orig else self.translated_pane
         top_u, blk_idx, frac = src_pane.top_anchor()
         ratio = src_pane.unit_scroll_fraction(top_u)
         vpage = self._epub_virtual_page_for(top_u, ratio) if self._is_epub else top_u
+        prev_unit = self._current_unit
         if (
             top_u != self._current_unit
             or vpage != self._current_vpage
@@ -2339,6 +2452,25 @@ class ReaderWindow(QWidget):
             self._current_unit_ratio = ratio
             self._current_vpage = vpage
             self._units_visited.add(top_u)
+            if top_u != prev_unit:
+                self._translated_unit = self.store.load_translation(self.book_id, top_u, self._target_lang)
+                if (
+                    self._view_mode in {"translated", "side_by_side"}
+                    and self.translated_stack.currentWidget() is self.untranslated_panel
+                    and self._translated_unit is not None
+                    and self._translated_unit.translated_blocks
+                ):
+                    self._render_stream_from(top_u)
+                    if self._is_epub and ratio > 0.0:
+                        QTimer.singleShot(25, lambda u=top_u, r=ratio: self._apply_unit_ratio(u, r))
+                    return
+                self.retranslate_page_btn.setVisible(
+                    self._view_mode in {"translated", "side_by_side"}
+                    and self._translated_unit is not None
+                    and bool(self._translated_unit.translated_blocks)
+                )
+                if hasattr(self, "toolbar_host"):
+                    self.toolbar_host.updateGeometry()
             self._sync_unit_controls()
             self._progress_save_timer.start()
 
@@ -2357,13 +2489,17 @@ class ReaderWindow(QWidget):
             self._syncing_scroll = False
 
     def _on_virtual_pdf_page_changed(self, page_idx: int) -> None:
-        if self._doc is None or page_idx == self._current_unit:
+        if (
+            self._doc is None or page_idx == self._current_unit
+            or self.original_stack.currentWidget() is not self.pdf_canvas_scroll
+        ):
             return
         self._current_unit = page_idx
+        self._current_vpage = page_idx
         self._units_visited.add(page_idx)
         self._source_blocks = self._extract_unit_blocks(page_idx)
-        self._translated_unit = self.store.load_translation(self.book_id, page_idx, self._target_lang)
         self._sync_unit_controls()
+        self._sync_pdf_translated_pane(page_idx)
         self._update_lens_banner()
         self._progress_save_timer.start()
         if (
@@ -2642,39 +2778,99 @@ class ReaderWindow(QWidget):
         self.pdf_canvas_scroll.invalidate_page(self._current_unit)
         self._render_stream_from(self._current_unit)
 
-    def _open_retranslate_dialog(self) -> None:
+    def _open_retranslate_dialog(
+        self,
+        *,
+        preset_unit: int | None = None,
+        preset_blocks: Sequence[int] = (),
+        preset_sentences: dict[int, set[int]] | None = None,
+    ) -> None:
         if self._book is None or self._doc is None:
             return
-        if self._is_epub:
-            p_s, p_e = self._epub_unit_page_range(self._current_unit)
-            pg_str = f"Page {p_s}" if p_s >= p_e else f"Pages {p_s}-{p_e}"
-            unit_lbl = f"Chapter {self._current_unit + 1} ({pg_str})"
+
+        if not self.retranslate_page_btn.isEnabled():
+            return
+        unit_idx = self._current_unit if preset_unit is None else preset_unit
+        eff_preset_blocks = list(preset_blocks)
+        selected_sentences = preset_sentences
+        if not eff_preset_blocks and not selected_sentences:
+            sel_orig = self.original_pane.selected_unit_and_blocks() if self.original_pane.isVisible() else None
+            sel_tr = self.translated_pane.selected_unit_and_blocks() if self.translated_pane.isVisible() else None
+            chosen_sel = sel_orig or sel_tr
+            if chosen_sel is not None:
+                unit_idx, eff_preset_blocks, selected_sentences = chosen_sel
+
+        cached_tr = self.store.load_translation(self.book_id, unit_idx, self._target_lang)
+        if cached_tr is None or not cached_tr.translated_blocks:
+            InfoBar.warning(
+                title="No translation to refine",
+                content="Translate this page or chapter first, then select the text you want to change.",
+                parent=self,
+                isClosable=True,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=4000,
+            )
+            return
+        if cached_tr.source_blocks:
+            source_blocks = list(cached_tr.source_blocks)
         else:
-            unit_lbl = f"Page {self._current_unit + 1}"
+            source_blocks = self._extract_unit_blocks(unit_idx)
+        translated_blocks = list(cached_tr.translated_blocks)
+
+        if self._is_epub:
+            visible_blocks = (
+                self.original_pane.visible_block_indices(unit_idx)
+                if self.original_pane.isVisible()
+                else self.translated_pane.visible_block_indices(unit_idx)
+            )
+            p_s, p_e = self._epub_unit_page_range(unit_idx)
+            pg_str = f"Page {p_s}" if p_s >= p_e else f"Pages {p_s}-{p_e}"
+            unit_lbl = f"Chapter {unit_idx + 1} ({pg_str})"
+            page_lbl = "Visible Page"
+        else:
+            visible_blocks = [b.index for b in source_blocks]
+            unit_lbl = f"Page {unit_idx + 1}"
+            page_lbl = f"Page {unit_idx + 1}"
+
         dlg = RefineTranslationDialog(
             self._book,
             unit_lbl,
             controller=self.controller,
             current_target_lang=self._target_lang,
+            source_blocks=source_blocks,
+            translated_blocks=translated_blocks,
+            visible_block_indices=visible_blocks,
+            preset_block_indices=eff_preset_blocks,
+            preset_sentences=selected_sentences,
+            page_label=page_lbl,
             parent=self,
         )
-        if not dlg.exec():
-            return
-        opts = dlg.options()
-        chosen_dst = str(opts.get("target_lang") or self._target_lang or "en")
-        chosen_eng = str(opts.get("engine") or "")
-        if chosen_dst != self._target_lang:
-            self._target_lang = chosen_dst
+        try:
+            if not dlg.exec():
+                return
+            opts = dlg.options()
+        finally:
+            dlg.deleteLater()
+        scope = str(opts.get("scope") or "page")
+        if scope == "chapter" or (not self._is_epub and scope == "page"):
+            self._translate_current_page(options=opts, unit_index=unit_idx)
+        else:
+            self._execute_partial_retranslate(unit_idx=unit_idx, options=opts)
+
+    def _apply_successful_target_lang(self, dst_lang: str) -> None:
+        if dst_lang and dst_lang != self._target_lang:
+            self._target_lang = dst_lang
             self.prompt_target_combo.blockSignals(True)
-            if (idx_t := self.prompt_target_combo.findData(chosen_dst)) >= 0:
+            if (idx_t := self.prompt_target_combo.findData(dst_lang)) < 0:
+                self.prompt_target_combo.addItem(dst_lang, userData=dst_lang)
+                idx_t = self.prompt_target_combo.findData(dst_lang)
+            if idx_t >= 0:
                 self.prompt_target_combo.setCurrentIndex(idx_t)
             self.prompt_target_combo.blockSignals(False)
-        if chosen_eng:
-            if (idx_e := self.prompt_engine_combo.findText(chosen_eng)) >= 0:
-                self.prompt_engine_combo.setCurrentIndex(idx_e)
-        self._translate_current_page(options=opts)
 
-    def _translate_current_page(self, *, options: dict[str, object] | None = None) -> None:
+    def _translate_current_page(
+        self, *, options: dict[str, object] | None = None, unit_index: int | None = None
+    ) -> None:
         if self._book is None or self._doc is None:
             return
         opts = options or {}
@@ -2702,6 +2898,7 @@ class ReaderWindow(QWidget):
         reflow_mode = str(
             opts.get("reflow_mode") or self.controller.settings.get("reader_reflow_mode", "auto") or "auto"
         )
+        extract_reflow = "auto" if reflow_mode == "join" else reflow_mode
         strip_hf = bool(
             opts.get(
                 "strip_headers_footers",
@@ -2716,14 +2913,16 @@ class ReaderWindow(QWidget):
         )
         use_glossary = bool(opts.get("use_glossary", True))
         preserve_edited = bool(opts.get("preserve_edited", False))
-        unit_idx = self._current_unit
+        unit_idx = self._current_unit if unit_index is None else unit_index
 
         blocks = self._doc.extract_unit_blocks(
             unit_idx,
-            reflow_mode=reflow_mode,
+            reflow_mode=extract_reflow,
             strip_headers_footers=strip_hf,
             cross_page_merge=cross_merge,
         )
+        if reflow_mode == "join":
+            blocks = [replace(b, text=apply_spacing_mode(b.text, "join")) for b in blocks]
         if not blocks:
             InfoBar.warning(
                 title="Nothing to translate",
@@ -2737,13 +2936,11 @@ class ReaderWindow(QWidget):
             return
 
         glossary = self.store.list_glossary(self.book_id) if use_glossary else []
-        existing_edited: dict[int, tuple[str, str]] = {}
+        existing_edited: dict[int, TranslatedBlockItem] = {}
         if preserve_edited:
             prev_unit = self.store.load_translation(self.book_id, unit_idx, dst_lang)
             if prev_unit is not None:
-                for tb in prev_unit.translated_blocks:
-                    if tb.edited and tb.text.strip():
-                        existing_edited[tb.index] = (tb.text, tb.engine)
+                existing_edited = {tb.index: tb for tb in prev_unit.translated_blocks if tb.edited and tb.text.strip()}
 
         self.translate_page_btn.setEnabled(False)
         self.retranslate_page_btn.setEnabled(False)
@@ -2758,23 +2955,19 @@ class ReaderWindow(QWidget):
         self.lens_tr_btn.setText("Translating…")
 
         def work() -> TranslatedUnit:
-            items = translate_unit_blocks(
-                blocks,
+            pending = [block for block in blocks if block.index not in existing_edited]
+            translated = translate_unit_blocks(
+                pending,
                 translate_fn=lambda txt, s, d: str(backend.translate(txt, s, d) or ""),
                 source_lang=src_lang,
                 target_lang=dst_lang,
                 glossary=glossary,
                 engine_name=backend.name,
             )
-            if existing_edited:
-                merged_items = []
-                for it in items:
-                    if it.index in existing_edited:
-                        ed_text, ed_eng = existing_edited[it.index]
-                        merged_items.append(replace(it, text=ed_text, edited=True, engine=ed_eng or it.engine))
-                    else:
-                        merged_items.append(it)
-                items = merged_items
+            by_index = {**existing_edited, **{item.index: item for item in translated}}
+            items = [by_index[block.index] for block in blocks]
+            if any(block.text.strip() and not item.text.strip() for block, item in zip(blocks, items, strict=True)):
+                raise ValueError("The translator returned an empty paragraph.")
             unit = TranslatedUnit(
                 book_id=self.book_id,
                 unit_index=unit_idx,
@@ -2812,6 +3005,7 @@ class ReaderWindow(QWidget):
                     parent=self,
                 )
                 return
+            self._apply_successful_target_lang(dst_lang)
             self._book = self.store.get_book(self.book_id)
             self.pdf_canvas_scroll.invalidate_page(unit_idx)
             saved_ratio = self._current_unit_ratio
@@ -2829,6 +3023,194 @@ class ReaderWindow(QWidget):
                     duration=3500,
                     parent=self,
                 )
+
+        task.signals.finished.connect(done)
+        self._tasks.add(task)
+        pool = QThreadPool.globalInstance()
+        if pool is not None:
+            pool.start(task)
+        else:
+            task.run()
+
+    def _execute_partial_retranslate(self, *, unit_idx: int, options: dict[str, object]) -> None:
+        if self._book is None or self._doc is None:
+            return
+        engine_name = (
+            str(options.get("engine") or "").strip()
+            or self.prompt_engine_combo.currentText()
+            or self.controller.preferred_translation_backend_name()
+        )
+        backend = self.controller._backends.get(engine_name)
+        if backend is None:
+            InfoBar.warning(
+                title="No engine ready",
+                content="Select an active translation engine in Settings before translating.",
+                orient=Qt.Orientation.Horizontal,
+                isClosable=True,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=4500,
+                parent=self,
+            )
+            return
+        self.controller.ensure_backend_ready(backend.name)
+
+        scope = str(options.get("scope") or "paragraphs")
+        raw_blocks = options.get("block_indices")
+        block_indices = [int(i) for i in raw_blocks] if isinstance(raw_blocks, (list, tuple, set)) else []
+        raw_smap = options.get("sentence_map")
+        sentence_map: dict[int, list[int]] = (
+            {int(k): [int(si) for si in v] for k, v in raw_smap.items() if isinstance(v, (list, tuple, set))}
+            if isinstance(raw_smap, dict)
+            else {}
+        )
+        src_lang = str(options.get("source_lang") or self._book.source_lang or "auto")
+        dst_lang = str(options.get("target_lang") or self._target_lang or "en")
+        reflow_mode = str(options.get("reflow_mode") or "auto")
+        use_glossary = bool(options.get("use_glossary", True))
+        preserve_edited = bool(options.get("preserve_edited", False))
+        group_context = bool(options.get("group_context", True))
+
+        existing_dst = self.store.load_translation(self.book_id, unit_idx, dst_lang)
+        if existing_dst is not None and existing_dst.source_blocks:
+            base_blocks = list(existing_dst.source_blocks)
+        else:
+            base_blocks = self._extract_unit_blocks(unit_idx)
+        if not base_blocks:
+            InfoBar.warning(
+                title="Nothing to translate",
+                content="This page/chapter contains no extracted text.",
+                orient=Qt.Orientation.Horizontal,
+                isClosable=True,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=4500,
+                parent=self,
+            )
+            return
+
+        glossary = self.store.list_glossary(self.book_id) if use_glossary else []
+        block_by_idx = {b.index: b for b in base_blocks}
+        existing_map: dict[int, TranslatedBlockItem] = (
+            {tb.index: tb for tb in existing_dst.translated_blocks} if existing_dst is not None else {}
+        )
+
+        self.retranslate_page_btn.setEnabled(False)
+        self.retranslate_page_btn.setText("Re-translating…")
+
+        def work() -> int:
+            updated_count = 0
+            if scope == "sentences":
+                for blk_idx, sent_indices in sentence_map.items():
+                    src_blk = block_by_idx.get(blk_idx)
+                    if src_blk is None or not src_blk.text.strip() or not sent_indices:
+                        continue
+                    cur_tr = existing_map[blk_idx].text if blk_idx in existing_map else ""
+                    new_tr = retranslate_block_sentences(
+                        src_blk.text,
+                        cur_tr,
+                        sent_indices,
+                        translate_fn=lambda txt, s, d: str(backend.translate(txt, s, d) or ""),
+                        source_lang=src_lang,
+                        target_lang=dst_lang,
+                        glossary=glossary,
+                        spacing_mode=reflow_mode,
+                        group_context=group_context,
+                    )
+                    existing_map[blk_idx] = TranslatedBlockItem(
+                        index=blk_idx,
+                        text=new_tr,
+                        edited=blk_idx in existing_map and existing_map[blk_idx].edited,
+                        engine=backend.name,
+                    )
+                    updated_count += len(sent_indices)
+            else:
+                target_set = set(block_indices)
+                prepared: list[ReaderBlock] = []
+                for b in base_blocks:
+                    if b.index not in target_set or not b.text.strip():
+                        continue
+                    if scope == "page" and preserve_edited and (ex := existing_map.get(b.index)) and ex.edited:
+                        continue
+                    prepared.append(replace(b, text=apply_spacing_mode(b.text, reflow_mode) or b.text))
+                if prepared:
+                    tr_items = translate_unit_blocks(
+                        prepared,
+                        translate_fn=lambda txt, s, d: str(backend.translate(txt, s, d) or ""),
+                        source_lang=src_lang,
+                        target_lang=dst_lang,
+                        glossary=glossary,
+                        engine_name=backend.name,
+                        chunk_char_limit=2800 if group_context else 1,
+                    )
+                    for item in tr_items:
+                        if not item.text.strip():
+                            raise ValueError("The translator returned an empty paragraph.")
+                        existing_map[item.index] = item
+                        updated_count += 1
+
+            if not updated_count:
+                return 0
+            if self.store.load_translation(self.book_id, unit_idx, dst_lang) != existing_dst:
+                raise ValueError("The translation changed while you were working. Please select the text again.")
+            merged_items = [
+                existing_map.get(
+                    b.index,
+                    TranslatedBlockItem(index=b.index, text="", edited=False, engine=""),
+                )
+                for b in base_blocks
+            ]
+            unit = TranslatedUnit(
+                book_id=self.book_id,
+                unit_index=unit_idx,
+                target_lang=dst_lang,
+                engine=backend.name,
+                source_blocks=tuple(base_blocks),
+                translated_blocks=tuple(merged_items),
+                updated_at=utc_now_iso(),
+            )
+            self.store.save_translation(unit)
+            latest = self.store.get_book(self.book_id)
+            if latest is not None and dst_lang not in latest.target_langs:
+                self.store.upsert_book(replace(latest, target_langs=(*latest.target_langs, dst_lang)))
+            return updated_count
+
+        task = _ReaderTask(work)
+
+        def done(res: object, err: str) -> None:
+            self._tasks.discard(task)
+            self.retranslate_page_btn.setEnabled(True)
+            self.retranslate_page_btn.setText("Re-translate…")
+            if err:
+                InfoBar.warning(
+                    title="Translation failed",
+                    content=err,
+                    orient=Qt.Orientation.Horizontal,
+                    isClosable=True,
+                    position=InfoBarPosition.TOP_RIGHT,
+                    duration=5000,
+                    parent=self,
+                )
+                return
+            self._apply_successful_target_lang(dst_lang)
+            self._book = self.store.get_book(self.book_id)
+            self.pdf_canvas_scroll.invalidate_page(unit_idx)
+            saved_ratio = self._current_unit_ratio
+            self._render_stream_from(self._current_unit)
+            if self._is_epub and saved_ratio > 0.0:
+                QTimer.singleShot(25, lambda u=self._current_unit, r=saved_ratio: self._apply_unit_ratio(u, r))
+            self.book_data_changed.emit(self.book_id)
+            count = int(res) if isinstance(res, int) else 0
+            noun = "sentence" if scope == "sentences" else "paragraph"
+            if count != 1:
+                noun += "s"
+            InfoBar.success(
+                title="Re-translated",
+                content=f"Updated {count} {noun}.",
+                orient=Qt.Orientation.Horizontal,
+                isClosable=True,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=3500,
+                parent=self,
+            )
 
         task.signals.finished.connect(done)
         self._tasks.add(task)
