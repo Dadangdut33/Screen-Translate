@@ -1147,6 +1147,16 @@ class ReaderPage(QWidget):
         )
         self.mica_chk.switchButton.setEnabled(mica_supported)
         grp_appearance.addSettingCard(self.mica_chk)
+
+        self.status_bar_chk = make_switch_setting_card(
+            icon=load_qta_icon("mdi6.dock-bottom"),
+            title="Show bottom status bar",
+            content="Display chapter or page, reading progress, translation status, and estimated time left.",
+            checked=bool(self.settings.get("reader_status_bar_visible", True)),
+            on_changed=self._on_status_bar_toggled,
+            parent=grp_appearance,
+        )
+        grp_appearance.addSettingCard(self.status_bar_chk)
         outer.addWidget(grp_appearance)
 
         # Group 3: Reading, Reflow & OCR Behavior
@@ -1306,6 +1316,18 @@ class ReaderPage(QWidget):
         for win in list(self._open_windows.values()):
             win.setMicaEffectEnabled(bool(enabled))
             win.setBackgroundColor(win._normalBackgroundColor())
+
+    def _on_status_bar_toggled(self, enabled: bool) -> None:
+        self.settings.set("reader_status_bar_visible", bool(enabled))
+        for win in list(self._open_windows.values()):
+            win.set_status_bar_visible(bool(enabled))
+
+    def _sync_status_bar_setting(self, visible: bool) -> None:
+        self.status_bar_chk.blockSignals(True)
+        try:
+            self.status_bar_chk.setChecked(bool(visible))
+        finally:
+            self.status_bar_chk.blockSignals(False)
 
     def _set_status(self, text: str, *, level: str = "info") -> None:
         cleaned = str(text or "").strip()
@@ -1979,6 +2001,7 @@ class ReaderPage(QWidget):
             win.progress_saved.connect(lambda _bid: self.refresh_library())
             win.book_data_changed.connect(lambda _bid: self.refresh_library())
             win.sentence_hover_changed.connect(self.sentence_hover_chk.setChecked)
+            win.status_bar_changed.connect(self._sync_status_bar_setting)
             win.queue_whole_book_requested.connect(self._on_queue_whole_book)
             win.window_closed.connect(lambda bid: self._open_windows.pop(bid, None))
             win.destroyed.connect(lambda _obj=None, bid=book_id: self._open_windows.pop(bid, None))

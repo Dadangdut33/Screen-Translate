@@ -59,6 +59,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QListWidgetItem,
     QMenu,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QTextBrowser,
@@ -71,7 +72,6 @@ from qfluentwidgets import (
     CaptionLabel,
     ComboBox,
     CompactSpinBox,
-    FlowLayout,
     FluentWidget,
     FluentWidgetTitleBar,
     InfoBar,
@@ -1518,6 +1518,7 @@ class ReaderWindow(FluentWidget):
     progress_saved = pyqtSignal(str)
     book_data_changed = pyqtSignal(str)
     sentence_hover_changed = pyqtSignal(bool)
+    status_bar_changed = pyqtSignal(bool)
     queue_whole_book_requested = pyqtSignal(str, str)
     window_closed = pyqtSignal(str)
 
@@ -1595,6 +1596,10 @@ class ReaderWindow(FluentWidget):
         self._units_visited: set[int] = {self._current_unit}
         self._loading_prev_unit = False
         self._loading_next_unit = False
+        self._retranslate_applicable = False
+        self._overflowed_controls: list[str] = []
+        self._translating_count = 0
+        self._status_bar_visible = bool(self.controller.settings.get("reader_status_bar_visible", True))
 
         self._rlog.info("Reader", f"open format={self._book.format} units={self._doc.unit_count()}")
         self._rlog.debug(
@@ -1639,6 +1644,9 @@ class ReaderWindow(FluentWidget):
         self._load_notes()
         self._apply_reader_styles()
         self._apply_view_mode(self._view_mode)
+        self._relayout_toolbar()
+        self._update_status_bar()
+        QTimer.singleShot(0, self._relayout_toolbar)
         if self._pending_initial_ratio > 0.0:
             QTimer.singleShot(40, self._apply_initial_scroll_ratio)
 
@@ -1705,32 +1713,37 @@ class ReaderWindow(FluentWidget):
         outer.setContentsMargins(10, 8, 10, 8)
         outer.setSpacing(6)
 
-        # Responsive auto-wrapping toolbar (automatically wraps groups onto a 2nd row when narrow)
+        # Responsive grouped two-row toolbar with priority-based overflow menu
         self.toolbar_host = QWidget(self)
         self.toolbar_host.setStyleSheet("background: transparent;")
-        self.toolbar_flow = FlowLayout(self.toolbar_host, needAni=False, isTight=True)
-        self.toolbar_flow.setContentsMargins(0, 0, 0, 0)
-        self.toolbar_flow.setHorizontalSpacing(10)
-        self.toolbar_flow.setVerticalSpacing(6)
+        self.toolbar_host.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.toolbar_layout = QVBoxLayout(self.toolbar_host)
+        self.toolbar_layout.setContentsMargins(0, 0, 0, 0)
+        self.toolbar_layout.setSpacing(4)
 
-        def _make_tb_group() -> tuple[QWidget, QHBoxLayout]:
-            grp = QWidget(self.toolbar_host)
-            grp.setStyleSheet("background: transparent;")
-            lay = QHBoxLayout(grp)
-            lay.setContentsMargins(0, 0, 0, 0)
-            lay.setSpacing(6)
-            return grp, lay
+        self.toolbar_row1 = QHBoxLayout()
+        self.toolbar_row1.setContentsMargins(0, 0, 0, 0)
+        self.toolbar_row1.setSpacing(6)
+        self.toolbar_row2 = QHBoxLayout()
+        self.toolbar_row2.setContentsMargins(0, 0, 0, 0)
+        self.toolbar_row2.setSpacing(6)
 
-        nav_grp, nav_lay = _make_tb_group()
-        self.toc_btn = ToggleToolButton(load_qta_icon("mdi6.format-list-bulleted"), nav_grp)
-        self.toc_btn.setToolTip("Toggle Contents / Bookmarks / Highlights")
+        self.nav_grp = QWidget(self.toolbar_host)
+        self.nav_grp.setStyleSheet("background: transparent;")
+        nav_lay = QHBoxLayout(self.nav_grp)
+        nav_lay.setContentsMargins(0, 0, 0, 0)
+        nav_lay.setSpacing(4)
+        self.toc_btn = ToggleToolButton(load_qta_icon("mdi6.format-list-bulleted"), self.nav_grp)
+        self.toc_btn.setToolTip("Toggle Contents & Marks sidebar")
+        self.toc_btn.setAccessibleName("Toggle Contents and Marks sidebar")
         self.toc_btn.setChecked(True)
         bind_toggle_qta_icon(self.toc_btn, "mdi6.format-list-bulleted")
         self.toc_btn.toggled.connect(lambda c: self.toc_panel.setVisible(c))
         nav_lay.addWidget(self.toc_btn)
 
-        self.prev_btn = ToolButton(load_qta_icon("mdi6.chevron-left"), nav_grp)
+        self.prev_btn = ToolButton(load_qta_icon("mdi6.chevron-left"), self.nav_grp)
         self.prev_btn.setToolTip("Previous page")
+        self.prev_btn.setAccessibleName("Previous page")
         self.prev_btn.clicked.connect(lambda _c=False: self._step_page(-1))
         nav_lay.addWidget(self.prev_btn)
 
@@ -1738,153 +1751,198 @@ class ReaderWindow(FluentWidget):
             max(1, self._epub_total_pages) if self._is_epub else max(1, self._doc.unit_count())
         )
         initial_page = (self._current_vpage + 1) if self._is_epub else (self._current_unit + 1)
-        self.unit_spin = CompactSpinBox(nav_grp)
+        self.unit_spin = CompactSpinBox(self.nav_grp)
         self.unit_spin.setRange(1, total_pages)
         self.unit_spin.setValue(min(total_pages, initial_page))
-        self.unit_spin.setMinimumWidth(82)
-        self.unit_spin.setMaximumWidth(108)
+        self.unit_spin.setMinimumWidth(78)
+        self.unit_spin.setMaximumWidth(104)
+        self.unit_spin.setToolTip("Current page number")
+        self.unit_spin.setAccessibleName("Current page")
         self.unit_spin.valueChanged.connect(lambda val: self._jump_to_page_spinner(val - 1))
         nav_lay.addWidget(self.unit_spin)
 
-        self.unit_total_lbl = CaptionLabel(f"/ {total_pages}", nav_grp)
+        self.unit_total_lbl = CaptionLabel(f"/ {total_pages}", self.nav_grp)
         nav_lay.addWidget(self.unit_total_lbl)
 
-        self.chapter_badge_lbl = CaptionLabel("", nav_grp)
+        self.chapter_badge_lbl = CaptionLabel("", self.nav_grp)
         if self._is_epub:
             self.chapter_badge_lbl.setText(f"Ch {self._current_unit + 1}/{self._doc.unit_count()}")
         else:
             self.chapter_badge_lbl.hide()
         nav_lay.addWidget(self.chapter_badge_lbl)
 
-        self.next_btn = ToolButton(load_qta_icon("mdi6.chevron-right"), nav_grp)
+        self.next_btn = ToolButton(load_qta_icon("mdi6.chevron-right"), self.nav_grp)
         self.next_btn.setToolTip("Next page")
+        self.next_btn.setAccessibleName("Next page")
         self.next_btn.clicked.connect(lambda _c=False: self._step_page(1))
         nav_lay.addWidget(self.next_btn)
-        self.toolbar_flow.addWidget(nav_grp)
+        self.toolbar_row1.addWidget(self.nav_grp)
 
-        view_grp, view_lay = _make_tb_group()
-        self.view_mode_seg = SegmentedWidget(view_grp)
+        self.view_mode_seg = SegmentedWidget(self.toolbar_host)
+        self.view_mode_seg.setAccessibleName("Reading view mode")
+        self.view_mode_seg.setToolTip("Switch between Original, Translated, Side by Side, and Lens views")
         self.view_mode_seg.addItem("original", "Original", lambda: self._apply_view_mode("original"))
         self.view_mode_seg.addItem("translated", "Translated", lambda: self._apply_view_mode("translated"))
         self.view_mode_seg.addItem("side_by_side", "Side by Side", lambda: self._apply_view_mode("side_by_side"))
         if self._book.format == "pdf":
             self.view_mode_seg.addItem("lens", "Lens Overlay", lambda: self._apply_view_mode("lens"))
-        view_lay.addWidget(self.view_mode_seg)
+        self.toolbar_row1.addWidget(self.view_mode_seg)
 
-        self.sync_scroll_btn = ToggleToolButton(load_qta_icon("mdi6.sync"), view_grp)
+        self.view_mode_combo = ComboBox(self.toolbar_host)
+        self.view_mode_combo.setAccessibleName("Compact reading view mode")
+        self.view_mode_combo.setToolTip("Switch reading view mode")
+        self.view_mode_combo.setMaximumWidth(132)
+        for key, label in (("original", "Original"), ("translated", "Translated"), ("side_by_side", "Side by Side")):
+            self.view_mode_combo.addItem(label, userData=key)
+        if self._book.format == "pdf":
+            self.view_mode_combo.addItem("Lens Overlay", userData="lens")
+        self.view_mode_combo.currentIndexChanged.connect(
+            lambda _i: self._apply_view_mode(str(self.view_mode_combo.currentData() or "original"))
+        )
+        self.view_mode_combo.hide()
+        self.toolbar_row1.addWidget(self.view_mode_combo)
+
+        self.sync_scroll_btn = ToggleToolButton(load_qta_icon("mdi6.sync"), self.toolbar_host)
         self.sync_scroll_btn.setToolTip("Sync scrolling between Original and Translated")
+        self.sync_scroll_btn.setAccessibleName("Sync scrolling")
         self.sync_scroll_btn.setChecked(bool(self.controller.settings.get("reader_sync_scroll", True)))
         bind_toggle_qta_icon(self.sync_scroll_btn, "mdi6.sync-off", checked_icon_name="mdi6.sync")
-        view_lay.addWidget(self.sync_scroll_btn)
+        self.toolbar_row1.addWidget(self.sync_scroll_btn)
 
-        self.retranslate_page_btn = PushButton(load_qta_icon("mdi6.refresh"), "Re-translate…", view_grp)
+        self.retranslate_page_btn = PushButton(load_qta_icon("mdi6.refresh"), "Re-translate…", self.toolbar_host)
         self.retranslate_page_btn.setToolTip("Choose a page, paragraph, or sentences to re-translate")
+        self.retranslate_page_btn.setAccessibleName("Re-translate")
         self.retranslate_page_btn.clicked.connect(lambda _c=False: self._open_retranslate_dialog())
         self.retranslate_page_btn.hide()
-        view_lay.addWidget(self.retranslate_page_btn)
+        self.toolbar_row1.addWidget(self.retranslate_page_btn)
 
         if self._book.format == "pdf":
-            self.pdf_canvas_btn = PushButton("Page View", view_grp)
+            self.pdf_canvas_btn = PushButton("Page View", self.toolbar_host)
             self.pdf_canvas_btn.setCheckable(True)
             self.pdf_canvas_btn.setChecked(True)
             self.pdf_canvas_btn.setToolTip("Toggle PDF pane between Rendered Pages and Reflowed Text")
+            self.pdf_canvas_btn.setAccessibleName("PDF Page View")
             self.pdf_canvas_btn.toggled.connect(self._toggle_pdf_canvas)
-            view_lay.addWidget(self.pdf_canvas_btn)
-        self.toolbar_flow.addWidget(view_grp)
+            self.toolbar_row1.addWidget(self.pdf_canvas_btn)
 
-        type_grp, type_lay = _make_tb_group()
-        self.font_dec_btn = ToolButton(load_qta_icon("mdi6.format-font-size-decrease"), type_grp)
+        self.toolbar_row1.addStretch(1)
+
+        self.toolbar_overflow_btn = ToolButton(load_qta_icon("mdi6.dots-horizontal"), self.toolbar_host)
+        self.toolbar_overflow_btn.setToolTip("More reader actions")
+        self.toolbar_overflow_btn.setAccessibleName("More reader actions")
+        self.toolbar_overflow_btn.clicked.connect(self._show_toolbar_overflow_menu)
+        self.toolbar_row1.addWidget(self.toolbar_overflow_btn)
+
+        self.font_dec_btn = ToolButton(load_qta_icon("mdi6.format-font-size-decrease"), self.toolbar_host)
         self.font_dec_btn.setToolTip("Decrease base font size")
+        self.font_dec_btn.setAccessibleName("Decrease font size")
         self.font_dec_btn.clicked.connect(lambda _c=False: self._adjust_font_size(-1))
-        type_lay.addWidget(self.font_dec_btn)
+        self.toolbar_row2.addWidget(self.font_dec_btn)
 
-        self.font_inc_btn = ToolButton(load_qta_icon("mdi6.format-font-size-increase"), type_grp)
+        self.font_inc_btn = ToolButton(load_qta_icon("mdi6.format-font-size-increase"), self.toolbar_host)
         self.font_inc_btn.setToolTip("Increase base font size")
+        self.font_inc_btn.setAccessibleName("Increase font size")
         self.font_inc_btn.clicked.connect(lambda _c=False: self._adjust_font_size(1))
-        type_lay.addWidget(self.font_inc_btn)
+        self.toolbar_row2.addWidget(self.font_inc_btn)
 
-        self.zoom_out_btn = ToolButton(load_qta_icon("mdi6.magnify-minus-outline"), type_grp)
+        self.zoom_out_btn = ToolButton(load_qta_icon("mdi6.magnify-minus-outline"), self.toolbar_host)
         self.zoom_out_btn.setToolTip("Zoom out (Ctrl+- or Ctrl+Wheel)")
+        self.zoom_out_btn.setAccessibleName("Zoom out")
         self.zoom_out_btn.clicked.connect(lambda _c=False: self._adjust_zoom(-1))
-        type_lay.addWidget(self.zoom_out_btn)
+        self.toolbar_row2.addWidget(self.zoom_out_btn)
 
-        self.zoom_reset_btn = PushButton("100%", type_grp)
+        self.zoom_reset_btn = PushButton("100%", self.toolbar_host)
         self.zoom_reset_btn.setFixedWidth(56)
         self.zoom_reset_btn.setToolTip("Reset zoom to 100% (Ctrl+0)")
+        self.zoom_reset_btn.setAccessibleName("Reset zoom")
         self.zoom_reset_btn.clicked.connect(lambda _c=False: self._set_zoom(1.0))
-        type_lay.addWidget(self.zoom_reset_btn)
+        self.toolbar_row2.addWidget(self.zoom_reset_btn)
 
-        self.zoom_in_btn = ToolButton(load_qta_icon("mdi6.magnify-plus-outline"), type_grp)
+        self.zoom_in_btn = ToolButton(load_qta_icon("mdi6.magnify-plus-outline"), self.toolbar_host)
         self.zoom_in_btn.setToolTip("Zoom in (Ctrl++ or Ctrl+Wheel)")
+        self.zoom_in_btn.setAccessibleName("Zoom in")
         self.zoom_in_btn.clicked.connect(lambda _c=False: self._adjust_zoom(1))
-        type_lay.addWidget(self.zoom_in_btn)
+        self.toolbar_row2.addWidget(self.zoom_in_btn)
 
-        self.paper_combo = ComboBox(type_grp)
+        self.paper_combo = ComboBox(self.toolbar_host)
         for label, key in (("App Theme", "auto"), ("Light", "light"), ("Sepia", "sepia"), ("Dark", "dark")):
             self.paper_combo.addItem(label, userData=key)
         self.paper_combo.setCurrentIndex(max(0, self.paper_combo.findData(self._paper_theme)))
         self.paper_combo.setMaximumWidth(115)
+        self.paper_combo.setToolTip("Reading paper color palette")
+        self.paper_combo.setAccessibleName("Paper theme")
         self.paper_combo.currentIndexChanged.connect(self._on_paper_changed)
-        type_lay.addWidget(self.paper_combo)
-        self.toolbar_flow.addWidget(type_grp)
+        self.toolbar_row2.addWidget(self.paper_combo)
 
-        tools_grp, tools_lay = _make_tb_group()
-        self.speech_btn = ToggleToolButton(tools_grp)
+        self.toolbar_row2.addStretch(1)
+
+        self.speech_btn = ToggleToolButton(self.toolbar_host)
         bind_toggle_qta_icon(self.speech_btn, "mdi6.volume-high")
         self.speech_btn.setToolTip("Read aloud")
-        tools_lay.addWidget(self.speech_btn)
+        self.speech_btn.setAccessibleName("Read aloud")
+        self.toolbar_row2.addWidget(self.speech_btn)
 
-        self.search_btn = ToggleToolButton(load_qta_icon("mdi6.magnify"), tools_grp)
+        self.search_btn = ToggleToolButton(load_qta_icon("mdi6.magnify"), self.toolbar_host)
         self.search_btn.setToolTip("Search book (Ctrl+F)")
+        self.search_btn.setAccessibleName("Search book")
         bind_toggle_qta_icon(self.search_btn, "mdi6.magnify")
         self.search_btn.toggled.connect(self._toggle_search_bar)
-        tools_lay.addWidget(self.search_btn)
+        self.toolbar_row2.addWidget(self.search_btn)
 
-        self.bookmark_btn = ToolButton(load_qta_icon("mdi6.bookmark-outline"), tools_grp)
+        self.bookmark_btn = ToolButton(load_qta_icon("mdi6.bookmark-outline"), self.toolbar_host)
         self.bookmark_btn.setToolTip("Toggle bookmark on this page")
+        self.bookmark_btn.setAccessibleName("Toggle bookmark")
         self.bookmark_btn.clicked.connect(lambda _c=False: self._toggle_bookmark())
-        tools_lay.addWidget(self.bookmark_btn)
+        self.toolbar_row2.addWidget(self.bookmark_btn)
 
-        self.match_btn = ToggleToolButton(tools_grp)
+        self.match_btn = ToggleToolButton(self.toolbar_host)
         bind_toggle_qta_icon(self.match_btn, "mdi6.text-search")
         self.match_btn.setToolTip("Highlight matching sentences on hover")
+        self.match_btn.setAccessibleName("Match sentences on hover")
         self.match_btn.setChecked(bool(self.controller.settings.get("reader_sentence_hover", True)))
         self.match_btn.toggled.connect(self._toggle_sentence_hover)
-        tools_lay.addWidget(self.match_btn)
+        self.toolbar_row2.addWidget(self.match_btn)
 
-        self.history_btn = ToolButton(load_qta_icon("mdi6.history"), tools_grp)
+        self.history_btn = ToolButton(load_qta_icon("mdi6.history"), self.toolbar_host)
         self.history_btn.setToolTip("Translation history for this page or chapter")
+        self.history_btn.setAccessibleName("Translation history")
         self.history_btn.clicked.connect(self._show_history)
-        tools_lay.addWidget(self.history_btn)
+        self.toolbar_row2.addWidget(self.history_btn)
 
-        self.cards_btn = ToggleToolButton(tools_grp)
+        self.cards_btn = ToggleToolButton(self.toolbar_host)
         bind_toggle_qta_icon(self.cards_btn, "mdi6.cards-outline")
         self.cards_btn.setToolTip("Anki cards · This book and Collection")
-        tools_lay.addWidget(self.cards_btn)
+        self.cards_btn.setAccessibleName("Anki cards")
+        self.toolbar_row2.addWidget(self.cards_btn)
 
-        self.vocab_btn = ToggleToolButton(tools_grp)
+        self.vocab_btn = ToggleToolButton(self.toolbar_host)
         bind_toggle_qta_icon(self.vocab_btn, "mdi6.format-list-bulleted-square")
         self.vocab_btn.setToolTip("Vocabulary across books")
-        tools_lay.addWidget(self.vocab_btn)
+        self.vocab_btn.setAccessibleName("Vocabulary")
+        self.toolbar_row2.addWidget(self.vocab_btn)
 
-        self.glossary_btn = ToggleToolButton(tools_grp)
+        self.glossary_btn = ToggleToolButton(self.toolbar_host)
         bind_toggle_qta_icon(self.glossary_btn, "mdi6.book-alphabet")
         self.glossary_btn.setToolTip("Per-book Glossary")
-        tools_lay.addWidget(self.glossary_btn)
+        self.glossary_btn.setAccessibleName("Glossary")
+        self.toolbar_row2.addWidget(self.glossary_btn)
 
-        self.notes_btn = ToggleToolButton(load_qta_icon("mdi6.note-text-outline"), tools_grp)
+        self.notes_btn = ToggleToolButton(load_qta_icon("mdi6.note-text-outline"), self.toolbar_host)
         self.notes_btn.setToolTip("Toggle Book Markdown Notes")
+        self.notes_btn.setAccessibleName("Notes")
         bind_toggle_qta_icon(self.notes_btn, "mdi6.note-text-outline")
-        tools_lay.addWidget(self.notes_btn)
+        self.toolbar_row2.addWidget(self.notes_btn)
 
-        self.dict_btn = ToggleToolButton(load_qta_icon("mdi6.book-search-outline"), tools_grp)
+        self.dict_btn = ToggleToolButton(load_qta_icon("mdi6.book-search-outline"), self.toolbar_host)
         self.dict_btn.setToolTip("Enable / Disable Dictionary Word Lookup")
+        self.dict_btn.setAccessibleName("Dictionary lookup")
         self.dict_btn.setChecked(bool(self.controller.settings.get("reader_dict_enabled", True)))
         bind_toggle_qta_icon(self.dict_btn, "mdi6.book-search-outline")
         self.dict_btn.toggled.connect(self._on_dict_toggled)
-        tools_lay.addWidget(self.dict_btn)
-        self.toolbar_flow.addWidget(tools_grp)
+        self.toolbar_row2.addWidget(self.dict_btn)
 
+        self.toolbar_layout.addLayout(self.toolbar_row1)
+        self.toolbar_layout.addLayout(self.toolbar_row2)
         outer.addWidget(self.toolbar_host)
 
         # Collapsible Ctrl+F Search bar
@@ -1938,7 +1996,7 @@ class ReaderWindow(FluentWidget):
 
         # Left TOC / Bookmarks / Highlights drawer
         self.toc_panel = SimpleCardWidget(self)
-        self.toc_panel.setMinimumWidth(198)
+        self.toc_panel.setMinimumWidth(140)
         toc_layout = QVBoxLayout(self.toc_panel)
         toc_layout.setContentsMargins(10, 10, 10, 10)
         toc_layout.setSpacing(6)
@@ -2172,7 +2230,7 @@ class ReaderWindow(FluentWidget):
 
         # Right docked Markdown Notes panel
         self.notes_panel = SimpleCardWidget(self)
-        self.notes_panel.setMinimumWidth(285)
+        self.notes_panel.setMinimumWidth(190)
         n_lay = QVBoxLayout(self.notes_panel)
         n_lay.setContentsMargins(10, 10, 10, 10)
         n_lay.setSpacing(6)
@@ -2249,6 +2307,34 @@ class ReaderWindow(FluentWidget):
         body.splitterMoved.connect(self._remember_widths)
         self.toc_btn.toggled.connect(self._restore_widths)
         outer.addWidget(body, 1)
+
+        # Optional bottom status bar
+        self.status_bar = QFrame(self)
+        self.status_bar.setObjectName("ReaderStatusBar")
+        self.status_bar.setFixedHeight(26)
+        sb_lay = QHBoxLayout(self.status_bar)
+        sb_lay.setContentsMargins(6, 2, 6, 0)
+        sb_lay.setSpacing(14)
+
+        self.status_location_lbl = CaptionLabel("", self.status_bar)
+        self.status_location_lbl.setMinimumWidth(60)
+        self.status_progress_lbl = CaptionLabel("", self.status_bar)
+        self.status_translation_lbl = CaptionLabel("", self.status_bar)
+        self.status_eta_lbl = CaptionLabel("", self.status_bar)
+
+        sb_lay.addWidget(self.status_location_lbl, 1)
+        sb_lay.addWidget(self.status_progress_lbl)
+        sb_lay.addWidget(self.status_translation_lbl)
+        sb_lay.addWidget(self.status_eta_lbl)
+        outer.addWidget(self.status_bar)
+
+        self._status_timer = QTimer(self)
+        self._status_timer.setInterval(30000)
+        self._status_timer.timeout.connect(self._update_status_bar)
+        self.status_bar.setVisible(self._status_bar_visible)
+        if self._status_bar_visible:
+            self._status_timer.start()
+
         self._restore_widths()
 
     def _remember_widths(self, _pos: int, _index: int) -> None:
@@ -2259,9 +2345,320 @@ class ReaderWindow(FluentWidget):
             self._right_width = right
 
     def _restore_widths(self) -> None:
+        avail = max(320, self.width() - 38)
         left = self._left_width if self.toc_btn.isChecked() else 0
         right = 0 if self.tools_stack.isHidden() else self._right_width
-        self.workspace.setSizes([left, max(180, self.width() - left - right - 32), right])
+        min_center = 180
+        if left + right > avail - min_center and left + right > 0:
+            budget = max(120, avail - min_center)
+            scale = budget / (left + right)
+            if left and right:
+                left = max(140, min(budget - 160, round(left * scale)))
+                right = max(160, budget - left)
+            elif left:
+                left = max(140, budget)
+            elif right:
+                right = max(160, budget)
+        center = max(min_center, avail - left - right)
+        self.workspace.setSizes([left, center, right])
+
+    def _set_retranslate_applicable(self, applicable: bool) -> None:
+        self._retranslate_applicable = bool(applicable)
+        self._relayout_toolbar()
+
+    def _toolbar_collapsible_entries(self) -> list[tuple[str, QWidget]]:
+        row1: list[tuple[str, QWidget]] = [("sync_scroll", self.sync_scroll_btn)]
+        if hasattr(self, "pdf_canvas_btn"):
+            row1.append(("pdf_canvas", self.pdf_canvas_btn))
+        row1.append(("retranslate", self.retranslate_page_btn))
+        row2: list[tuple[str, QWidget]] = [
+            ("dict", self.dict_btn),
+            ("history", self.history_btn),
+            ("match", self.match_btn),
+            ("speech", self.speech_btn),
+            ("paper", self.paper_combo),
+            ("font_inc", self.font_inc_btn),
+            ("font_dec", self.font_dec_btn),
+            ("zoom_in", self.zoom_in_btn),
+            ("zoom_reset", self.zoom_reset_btn),
+            ("zoom_out", self.zoom_out_btn),
+            ("glossary", self.glossary_btn),
+            ("vocab", self.vocab_btn),
+            ("notes", self.notes_btn),
+            ("cards", self.cards_btn),
+            ("bookmark", self.bookmark_btn),
+            ("search", self.search_btn),
+        ]
+        return row1 + row2
+
+    def _relayout_toolbar(self) -> None:
+        if not hasattr(self, "toolbar_host"):
+            return
+        avail = self.toolbar_host.width()
+        if avail <= 0:
+            avail = max(320, self.width() - 20)
+        if self._is_epub:
+            self.chapter_badge_lbl.setVisible(avail >= 700)
+        else:
+            self.chapter_badge_lbl.hide()
+
+        def _req_width(widget: QWidget) -> int:
+            hint = widget.sizeHint().width()
+            if widget is self.paper_combo:
+                hint = max(hint, 108)
+            return max(hint, widget.minimumWidth())
+
+        # Swap segmented view switch for compact combo when narrow so controls never clip
+        use_compact_view = avail < 860
+        self.view_mode_seg.setVisible(not use_compact_view)
+        self.view_mode_combo.setVisible(use_compact_view)
+        active_view_widget = self.view_mode_combo if use_compact_view else self.view_mode_seg
+
+        spacing1 = self.toolbar_row1.spacing()
+        core1: list[QWidget] = [self.nav_grp, active_view_widget, self.toolbar_overflow_btn]
+        used1 = sum(_req_width(w) for w in core1) + spacing1 * (len(core1) - 1)
+
+        row1_entries: list[tuple[str, QWidget]] = [("sync_scroll", self.sync_scroll_btn)]
+        if hasattr(self, "pdf_canvas_btn"):
+            row1_entries.append(("pdf_canvas", self.pdf_canvas_btn))
+        if self._retranslate_applicable:
+            row1_entries.append(("retranslate", self.retranslate_page_btn))
+        else:
+            self.retranslate_page_btn.hide()
+
+        row2_entries: list[tuple[str, QWidget]] = [
+            ("dict", self.dict_btn),
+            ("history", self.history_btn),
+            ("match", self.match_btn),
+            ("speech", self.speech_btn),
+            ("paper", self.paper_combo),
+            ("font_inc", self.font_inc_btn),
+            ("font_dec", self.font_dec_btn),
+            ("zoom_in", self.zoom_in_btn),
+            ("zoom_reset", self.zoom_reset_btn),
+            ("zoom_out", self.zoom_out_btn),
+            ("glossary", self.glossary_btn),
+            ("vocab", self.vocab_btn),
+            ("notes", self.notes_btn),
+            ("cards", self.cards_btn),
+            ("bookmark", self.bookmark_btn),
+            ("search", self.search_btn),
+        ]
+
+        def _fit_row(
+            entries: list[tuple[str, QWidget]], base_used: int, spacing: int
+        ) -> tuple[set[QWidget], list[str]]:
+            costs = [(k, w, _req_width(w) + spacing) for k, w in entries]
+            total = base_used + sum(c for _, _, c in costs)
+            hidden: set[QWidget] = set()
+            overflow: list[str] = []
+            for k, w, cost in costs:
+                if total <= avail:
+                    break
+                hidden.add(w)
+                overflow.append(k)
+                total -= cost
+            return hidden, overflow
+
+        # Drop retranslate first on Row 1 before pdf_canvas / sync_scroll if cramped
+        row1_drop_order = list(reversed(row1_entries))
+        hidden1, over1 = _fit_row(row1_drop_order, used1, spacing1)
+        for _k, w in row1_entries:
+            w.setVisible(w not in hidden1)
+
+        spacing2 = self.toolbar_row2.spacing()
+        hidden2, over2 = _fit_row(row2_entries, 0, spacing2)
+        for _k, w in row2_entries:
+            w.setVisible(w not in hidden2)
+
+        self._overflowed_controls = over1 + over2
+        self.toolbar_host.updateGeometry()
+
+    def _show_toolbar_overflow_menu(self) -> None:
+        menu = QMenu(self)
+        overflow = set(self._overflowed_controls)
+
+        def _add_toggle_action(label: str, icon_name: str, btn: Any) -> None:
+            act = menu.addAction(load_qta_icon(icon_name), label)
+            if act is not None:
+                act.setCheckable(True)
+                act.setChecked(bool(btn.isChecked()))
+                act.setEnabled(bool(btn.isEnabled()))
+                act.triggered.connect(btn.click)
+
+        def _add_click_action(label: str, icon_name: str, btn: Any) -> None:
+            act = menu.addAction(load_qta_icon(icon_name), label)
+            if act is not None:
+                act.setEnabled(bool(btn.isEnabled()))
+                act.triggered.connect(btn.click)
+
+        if "search" in overflow:
+            _add_toggle_action("Search book (Ctrl+F)", "mdi6.magnify", self.search_btn)
+        if "bookmark" in overflow:
+            _add_click_action("Toggle bookmark", "mdi6.bookmark-outline", self.bookmark_btn)
+        if "cards" in overflow:
+            _add_toggle_action("Anki cards", "mdi6.cards-outline", self.cards_btn)
+        if "notes" in overflow:
+            _add_toggle_action("Book notes", "mdi6.note-text-outline", self.notes_btn)
+        if "vocab" in overflow:
+            _add_toggle_action("Vocabulary", "mdi6.format-list-bulleted-square", self.vocab_btn)
+        if "glossary" in overflow:
+            _add_toggle_action("Glossary", "mdi6.book-alphabet", self.glossary_btn)
+        if "retranslate" in overflow and self._retranslate_applicable:
+            _add_click_action("Re-translate…", "mdi6.refresh", self.retranslate_page_btn)
+        if "pdf_canvas" in overflow and hasattr(self, "pdf_canvas_btn"):
+            _add_toggle_action("PDF Page View", "mdi6.file-pdf-box", self.pdf_canvas_btn)
+        if "sync_scroll" in overflow:
+            _add_toggle_action("Sync side-by-side scroll", "mdi6.sync", self.sync_scroll_btn)
+
+        if overflow & {"zoom_out", "zoom_reset", "zoom_in"}:
+            zoom_menu = menu.addMenu(load_qta_icon("mdi6.magnify-plus-outline"), f"Zoom ({round(self._zoom * 100)}%)")
+            if zoom_menu is not None:
+                if act := zoom_menu.addAction("Zoom in (Ctrl++)"):
+                    act.triggered.connect(lambda: self._adjust_zoom(1))
+                if act := zoom_menu.addAction("Reset 100% (Ctrl+0)"):
+                    act.triggered.connect(lambda: self._set_zoom(1.0))
+                if act := zoom_menu.addAction("Zoom out (Ctrl+-)"):
+                    act.triggered.connect(lambda: self._adjust_zoom(-1))
+
+        if overflow & {"font_dec", "font_inc"}:
+            font_menu = menu.addMenu(load_qta_icon("mdi6.format-size"), f"Font size ({self._font_size}pt)")
+            if font_menu is not None:
+                if act := font_menu.addAction("Increase font size"):
+                    act.triggered.connect(lambda: self._adjust_font_size(1))
+                if act := font_menu.addAction("Decrease font size"):
+                    act.triggered.connect(lambda: self._adjust_font_size(-1))
+
+        if "paper" in overflow:
+            paper_menu = menu.addMenu(load_qta_icon("mdi6.palette-outline"), "Paper theme")
+            if paper_menu is not None:
+                for label, key in (("App Theme", "auto"), ("Light", "light"), ("Sepia", "sepia"), ("Dark", "dark")):
+                    if act := paper_menu.addAction(label):
+                        act.setCheckable(True)
+                        act.setChecked(self._paper_theme == key)
+                        act.triggered.connect(
+                            lambda _c=False, k=key: self.paper_combo.setCurrentIndex(
+                                max(0, self.paper_combo.findData(k))
+                            )
+                        )
+
+        if "speech" in overflow:
+            _add_toggle_action("Read aloud", "mdi6.volume-high", self.speech_btn)
+        if "match" in overflow:
+            _add_toggle_action("Match sentences on hover", "mdi6.text-search", self.match_btn)
+        if "history" in overflow:
+            _add_click_action("Translation history", "mdi6.history", self.history_btn)
+        if "dict" in overflow:
+            _add_toggle_action("Dictionary lookup", "mdi6.book-search-outline", self.dict_btn)
+
+        if menu.actions():
+            menu.addSeparator()
+
+        status_act = menu.addAction(load_qta_icon("mdi6.dock-bottom"), "Show status bar")
+        if status_act is not None:
+            status_act.setCheckable(True)
+            status_act.setChecked(self._status_bar_visible)
+            status_act.triggered.connect(lambda checked: self.set_status_bar_visible(bool(checked)))
+        diag_act = menu.addAction(load_qta_icon("mdi6.clipboard-text-outline"), "Copy Reader Diagnostics")
+        if diag_act is not None:
+            diag_act.triggered.connect(self.copy_diagnostics_to_clipboard)
+        settings_act = menu.addAction(load_qta_icon("mdi6.cog-outline"), "Open Reader Settings…")
+        if settings_act is not None:
+            settings_act.setEnabled(getattr(self.controller, "main_window", None) is not None)
+            settings_act.triggered.connect(self._open_reader_settings)
+
+        _apply_fluent_menu_style(menu)
+        btn = self.toolbar_overflow_btn
+        menu.exec(btn.mapToGlobal(QPoint(max(0, btn.width() - menu.sizeHint().width()), btn.height())))
+        menu.deleteLater()
+
+    def set_status_bar_visible(self, visible: bool) -> None:
+        new_visible = bool(visible)
+        changed = new_visible != self._status_bar_visible
+        self._status_bar_visible = new_visible
+        self.controller.settings.set("reader_status_bar_visible", self._status_bar_visible)
+        if hasattr(self, "status_bar"):
+            self.status_bar.setVisible(self._status_bar_visible)
+        if hasattr(self, "_status_timer"):
+            if self._status_bar_visible:
+                self._update_status_bar()
+                self._status_timer.start()
+            else:
+                self._status_timer.stop()
+        if hasattr(self, "_rlog"):
+            self._rlog.debug("Reader.UI", f"status_bar={self._status_bar_visible}")
+        if changed:
+            self.status_bar_changed.emit(self._status_bar_visible)
+
+    def _active_toc_title(self) -> str:
+        if not self._toc_entries:
+            return ""
+        toc_map = self.store.load_translated_toc(self.book_id, self._target_lang)
+        chosen: TOCEntry | None = None
+        for entry in self._toc_entries:
+            if entry.unit_index <= self._current_unit:
+                chosen = entry
+            else:
+                break
+        if chosen is None:
+            return ""
+        keys = toc_title_keys(self._toc_entries)
+        idx = self._toc_entries.index(chosen)
+        key = keys[idx]
+        return (toc_map.get(key, toc_map.get(chosen.title, "")) or chosen.title).strip()
+
+    def _update_status_bar(self) -> None:
+        if not hasattr(self, "status_bar") or self._doc is None:
+            return
+        total_units = max(1, self._doc.unit_count())
+        toc_title = self._active_toc_title()
+        if self._is_epub:
+            base = f"Ch {self._current_unit + 1}/{total_units}"
+            full_loc = f"{toc_title} ({base})" if toc_title else f"Chapter {self._current_unit + 1} / {total_units}"
+        else:
+            base = f"Page {self._current_unit + 1} / {total_units}"
+            full_loc = (
+                f"{base} · {toc_title}"
+                if toc_title and toc_title.casefold() != f"page {self._current_unit + 1}"
+                else base
+            )
+        avail_loc = max(120, self.status_location_lbl.width() if self.status_location_lbl.width() > 20 else 280)
+        elided_loc = self.status_location_lbl.fontMetrics().elidedText(
+            full_loc, Qt.TextElideMode.ElideRight, avail_loc
+        )
+        self.status_location_lbl.setText(elided_loc)
+        self.status_location_lbl.setToolTip(full_loc)
+
+        position = min(float(total_units), self._current_unit + self._current_unit_ratio)
+        pct = max(0, min(100, round(100.0 * position / total_units)))
+        self.status_progress_lbl.setText(f"{pct}%")
+
+        if self._translating_count > 0:
+            tr_state = "Translating…"
+        elif self._translated_unit is not None and self._translated_unit.translated_blocks:
+            lang_code = self._target_lang.upper() if self._target_lang else ""
+            tr_state = f"Translated ({lang_code})" if lang_code else "Translated"
+        elif self._book is not None and self._book.format == "pdf" and not any(
+            b.bbox is not None for b in self._source_blocks
+        ):
+            tr_state = "OCR needed"
+        else:
+            tr_state = "Untranslated"
+        self.status_translation_lbl.setText(tr_state)
+
+        from .reader_tools import format_duration
+
+        elapsed = max(0, int(time.monotonic() - self._session_started))
+        pace = self.store.reading_pace(self.book_id, elapsed, len(self._units_visited))
+        if pace > 0.0:
+            remaining_sec = max(0, int(pace * max(0.0, total_units - position)))
+            self.status_eta_lbl.setText(f"{format_duration(remaining_sec)} left")
+            self.status_eta_lbl.setToolTip(
+                f"Estimated time remaining based on your pace ({format_duration(round(pace))} per unit)"
+            )
+        else:
+            self.status_eta_lbl.setText("Estimating time left…")
+            self.status_eta_lbl.setToolTip("Read a little longer to gather enough pace data for a time estimate.")
 
     def _register_side_tool(self, button: ToggleToolButton, panel: QWidget) -> None:
         self.tools_stack.addWidget(panel)
@@ -2311,14 +2708,21 @@ class ReaderWindow(FluentWidget):
 
     def _show_title_menu(self) -> None:
         menu = QMenu(self)
+        status_act = menu.addAction(load_qta_icon("mdi6.dock-bottom"), "Show status bar")
+        if status_act is not None:
+            status_act.setCheckable(True)
+            status_act.setChecked(self._status_bar_visible)
         diag_act = menu.addAction(load_qta_icon("mdi6.clipboard-text-outline"), "Copy Reader Diagnostics")
         settings_act = menu.addAction(load_qta_icon("mdi6.cog-outline"), "Open Reader Settings…")
-        settings_act.setEnabled(getattr(self.controller, "main_window", None) is not None)
+        if settings_act is not None:
+            settings_act.setEnabled(getattr(self.controller, "main_window", None) is not None)
         _apply_fluent_menu_style(menu)
         btn = self._reader_title_bar.settings_btn
         chosen = menu.exec(btn.mapToGlobal(QPoint(0, btn.height())))
         menu.deleteLater()
-        if chosen is diag_act:
+        if chosen is status_act:
+            self.set_status_bar_visible(not self._status_bar_visible)
+        elif chosen is diag_act:
             self.copy_diagnostics_to_clipboard()
         elif chosen is settings_act:
             self._open_reader_settings()
@@ -2350,6 +2754,8 @@ class ReaderWindow(FluentWidget):
         if not hasattr(self, "controller"):
             return
         self._sync_title_bar_margins()
+        self._relayout_toolbar()
+        self._update_status_bar()
 
     def resizeEvent(self, a0: QResizeEvent | None) -> None:
         super().resizeEvent(a0)
@@ -2360,7 +2766,11 @@ class ReaderWindow(FluentWidget):
         if self.isVisible() and not self.isMaximized() and not self.isFullScreen():
             self._last_normal_size = QSize(self.size())
         if hasattr(self, "toolbar_host"):
-            self.toolbar_host.updateGeometry()
+            self._relayout_toolbar()
+        if hasattr(self, "workspace"):
+            self._restore_widths()
+        if hasattr(self, "status_bar") and self.status_bar.isVisible():
+            self._update_status_bar()
         if hasattr(self, "_rlog") and self.isVisible():
             self._rlog.log_throttled("resize", 1.0, "DEBUG", "Reader.UI", f"resize w={self.width()} h={self.height()}")
 
@@ -2378,6 +2788,8 @@ class ReaderWindow(FluentWidget):
         self._pdf_autoscroll.stop()
         self._tr_autoscroll.stop()
         self.stats_timer.stop()
+        if hasattr(self, "_status_timer"):
+            self._status_timer.stop()
         self._note_save_timer.stop()
         self._progress_save_timer.stop()
         self.pdf_canvas_scroll.dispose()
@@ -2507,6 +2919,7 @@ class ReaderWindow(FluentWidget):
             it.setData(Qt.ItemDataRole.UserRole, ("highlight", hl.unit_index))
             self.marks_list.addItem(it)
         self._sync_active_toc_row()
+        self._update_status_bar()
 
     def _edit_toc_at(self, pos: QPoint) -> None:
         if item := self.toc_list.itemAt(pos):
@@ -2642,6 +3055,7 @@ class ReaderWindow(FluentWidget):
             else load_qta_icon("mdi6.bookmark-outline")
         )
         self._sync_active_toc_row()
+        self._update_status_bar()
 
     def _extract_unit_blocks(self, unit_index: int) -> list[ReaderBlock]:
         if self._doc is None:
@@ -2741,7 +3155,7 @@ class ReaderWindow(FluentWidget):
                     max_col_width=eff_col_width,
                 )
                 self.translated_stack.setCurrentWidget(self.translated_pane)
-                self.retranslate_page_btn.setVisible(
+                self._set_retranslate_applicable(
                     self._view_mode in {"translated", "side_by_side"} and bool(self._source_blocks)
                 )
             else:
@@ -2753,14 +3167,14 @@ class ReaderWindow(FluentWidget):
                 else:
                     self.prompt_title.setText(f"This page ({start_unit + 1}) hasn't been translated yet")
                 self.translated_stack.setCurrentWidget(self.untranslated_panel)
-                self.retranslate_page_btn.hide()
+                self._set_retranslate_applicable(False)
         finally:
             self._syncing_scroll = False
 
         self.scanned_lens_banner.hide()
         self.original_stack.setCurrentWidget(self.original_pane)
-        if hasattr(self, "toolbar_host"):
-            self.toolbar_host.updateGeometry()
+        self._relayout_toolbar()
+        self._update_status_bar()
         tr_cache = "hit" if (self._translated_unit is not None and self._translated_unit.translated_blocks) else "miss"
         self._rlog.complete_op(
             "Reader.Render",
@@ -2799,13 +3213,13 @@ class ReaderWindow(FluentWidget):
                 max_col_width=eff_col_width,
             )
             self.translated_stack.setCurrentWidget(self.translated_pane)
-            self.retranslate_page_btn.setVisible(self._view_mode in {"translated", "side_by_side"})
+            self._set_retranslate_applicable(self._view_mode in {"translated", "side_by_side"})
         else:
             self.prompt_title.setText(f"This page ({page_idx + 1}) hasn't been translated yet")
             self.translated_stack.setCurrentWidget(self.untranslated_panel)
-            self.retranslate_page_btn.hide()
-        if hasattr(self, "toolbar_host"):
-            self.toolbar_host.updateGeometry()
+            self._set_retranslate_applicable(False)
+        self._relayout_toolbar()
+        self._update_status_bar()
 
     def _ensure_scrollable_fill(self) -> None:
         """Pre-append upcoming chapters/pages until the continuous stream fills the viewport."""
@@ -2963,13 +3377,11 @@ class ReaderWindow(FluentWidget):
                     if self._is_epub and ratio > 0.0:
                         QTimer.singleShot(25, lambda u=top_u, r=ratio: self._apply_unit_ratio(u, r))
                     return
-                self.retranslate_page_btn.setVisible(
+                self._set_retranslate_applicable(
                     self._view_mode in {"translated", "side_by_side"}
                     and self._translated_unit is not None
                     and bool(self._translated_unit.translated_blocks)
                 )
-                if hasattr(self, "toolbar_host"):
-                    self.toolbar_host.updateGeometry()
             self._sync_unit_controls()
             self._progress_save_timer.start()
             self._rlog.log_throttled(
@@ -3111,6 +3523,8 @@ class ReaderWindow(FluentWidget):
 
         self.ocr_lens_btn.setEnabled(False)
         self.ocr_lens_btn.setText("Running OCR & Translation…")
+        self._translating_count += 1
+        self._update_status_bar()
         job_id = self._rlog.start_op(
             "Reader.OCR",
             f"lens_ocr unit={unit_idx} lang={dst_lang} engine={backend.name} ocr={ocr_engine} dpi={dpi}",
@@ -3164,10 +3578,12 @@ class ReaderWindow(FluentWidget):
 
         def done(res: object, err: str) -> None:
             self._tasks.discard(task)
+            self._translating_count = max(0, self._translating_count - 1)
             self.ocr_lens_btn.setEnabled(True)
             self.ocr_lens_btn.setText("Run OCR & Translate Page")
             if err:
                 self._rlog.fail_op("Reader.OCR", job_id, task.error_exc or err, f"lens_ocr unit={unit_idx}")
+                self._update_status_bar()
                 return
             if isinstance(res, TranslatedUnit) and res.source_blocks:
                 self._rlog.complete_op(
@@ -3184,6 +3600,7 @@ class ReaderWindow(FluentWidget):
                 self.book_data_changed.emit(self.book_id)
             else:
                 self._rlog.complete_op("Reader.OCR", job_id, f"lens_ocr unit={unit_idx} blocks=0", slow_ms=20000)
+            self._update_status_bar()
 
         task.signals.finished.connect(done)
         self._tasks.add(task)
@@ -3203,6 +3620,10 @@ class ReaderWindow(FluentWidget):
         self.view_mode_seg.blockSignals(True)
         self.view_mode_seg.setCurrentItem(mode)
         self.view_mode_seg.blockSignals(False)
+        if hasattr(self, "view_mode_combo"):
+            self.view_mode_combo.blockSignals(True)
+            self.view_mode_combo.setCurrentIndex(max(0, self.view_mode_combo.findData(mode)))
+            self.view_mode_combo.blockSignals(False)
 
         if mode == "original":
             self.original_card.show()
@@ -3275,6 +3696,14 @@ class ReaderWindow(FluentWidget):
         qss = f"QTextEdit {{ background-color: {bg}; color: {fg}; border: none; }}"
         self.original_pane.setStyleSheet(qss)
         self.translated_pane.setStyleSheet(qss)
+        if hasattr(self, "status_bar"):
+            app_dark = isDarkTheme()
+            border_c = "rgba(255, 255, 255, 0.08)" if app_dark else "rgba(0, 0, 0, 0.08)"
+            fg_c = "rgba(244, 244, 244, 0.72)" if app_dark else "rgba(32, 32, 32, 0.72)"
+            self.status_bar.setStyleSheet(
+                f"QFrame#ReaderStatusBar {{ border-top: 1px solid {border_c}; background: transparent; }}"
+                f"QFrame#ReaderStatusBar QLabel {{ color: {fg_c}; }}"
+            )
         self._sync_unit_controls()
         if hasattr(self, "_reader_title_bar"):
             self._reader_title_bar._elide_title()
@@ -3618,6 +4047,8 @@ class ReaderWindow(FluentWidget):
             self.translate_page_btn.setText("Translating…")
         self.lens_tr_btn.setEnabled(False)
         self.lens_tr_btn.setText("Translating…")
+        self._translating_count += 1
+        self._update_status_bar()
         job_id = self._rlog.start_op(
             "Reader.Translate",
             f"unit={unit_idx} blocks={len(blocks)} lang={dst_lang} engine={backend.name}",
@@ -3657,6 +4088,7 @@ class ReaderWindow(FluentWidget):
 
         def done(_res: object, err: str) -> None:
             self._tasks.discard(task)
+            self._translating_count = max(0, self._translating_count - 1)
             self.translate_page_btn.setEnabled(True)
             self.translate_page_btn.setText("Translate This Page")
             self.retranslate_page_btn.setEnabled(True)
@@ -3665,6 +4097,7 @@ class ReaderWindow(FluentWidget):
             self.lens_tr_btn.setText("Translate Page (Lens)")
             if err:
                 self._rlog.fail_op("Reader.Translate", job_id, task.error_exc or err, f"unit={unit_idx}")
+                self._update_status_bar()
                 InfoBar.warning(
                     title="Translation failed",
                     content=err,
@@ -3689,6 +4122,7 @@ class ReaderWindow(FluentWidget):
             if self._is_epub and saved_ratio > 0.0:
                 QTimer.singleShot(25, lambda u=self._current_unit, r=saved_ratio: self._apply_unit_ratio(u, r))
             self.book_data_changed.emit(self.book_id)
+            self._update_status_bar()
             if is_refine:
                 InfoBar.success(
                     title="Re-translated",
@@ -3771,6 +4205,8 @@ class ReaderWindow(FluentWidget):
 
         self.retranslate_page_btn.setEnabled(False)
         self.retranslate_page_btn.setText("Re-translating…")
+        self._translating_count += 1
+        self._update_status_bar()
         job_id = self._rlog.start_op(
             "Reader.Translate",
             f"partial scope={scope} unit={unit_idx} lang={dst_lang} engine={backend.name}",
@@ -3857,6 +4293,7 @@ class ReaderWindow(FluentWidget):
 
         def done(res: object, err: str) -> None:
             self._tasks.discard(task)
+            self._translating_count = max(0, self._translating_count - 1)
             self.retranslate_page_btn.setEnabled(True)
             self.retranslate_page_btn.setText("Re-translate…")
             if err:
@@ -3866,6 +4303,7 @@ class ReaderWindow(FluentWidget):
                     task.error_exc or err,
                     f"partial scope={scope} unit={unit_idx}",
                 )
+                self._update_status_bar()
                 InfoBar.warning(
                     title="Translation failed",
                     content=err,
@@ -3891,6 +4329,7 @@ class ReaderWindow(FluentWidget):
             if self._is_epub and saved_ratio > 0.0:
                 QTimer.singleShot(25, lambda u=self._current_unit, r=saved_ratio: self._apply_unit_ratio(u, r))
             self.book_data_changed.emit(self.book_id)
+            self._update_status_bar()
             noun = "sentence" if scope == "sentences" else "paragraph"
             if count != 1:
                 noun += "s"
@@ -3946,6 +4385,8 @@ class ReaderWindow(FluentWidget):
         glossary = self.store.list_glossary(self.book_id)
         src_lang = self._book.source_lang or "auto"
         dst_lang = self._target_lang
+        self._translating_count += 1
+        self._update_status_bar()
         job_id = self._rlog.start_op(
             "Reader.Translate",
             f"paragraph unit={unit_index} block={block_index} lang={dst_lang} engine={backend.name}",
@@ -3966,6 +4407,7 @@ class ReaderWindow(FluentWidget):
 
         def done(res: object, err: str) -> None:
             self._tasks.discard(task)
+            self._translating_count = max(0, self._translating_count - 1)
             if err:
                 self._rlog.fail_op(
                     "Reader.Translate",
@@ -3973,6 +4415,7 @@ class ReaderWindow(FluentWidget):
                     task.error_exc or err,
                     f"paragraph unit={unit_index} block={block_index}",
                 )
+                self._update_status_bar()
                 return
             if isinstance(res, str) and res.strip():
                 self._rlog.complete_op(
@@ -4000,6 +4443,7 @@ class ReaderWindow(FluentWidget):
                     f"paragraph unit={unit_index} block={block_index} empty=true",
                     slow_ms=8000,
                 )
+            self._update_status_bar()
 
         task.signals.finished.connect(done)
         self._tasks.add(task)

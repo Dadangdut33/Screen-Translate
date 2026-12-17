@@ -74,6 +74,15 @@ class RevisionDialog(ReaderToolDialog):
         self.body.addLayout(self.actions)
 
 
+def format_duration(value: int) -> str:
+    """Format a duration in seconds into a compact human-readable label."""
+    secs = max(0, int(value))
+    if secs < 60:
+        return f"{secs}s"
+    hours, minutes = divmod(secs // 60, 60)
+    return f"{hours}h {minutes}m" if hours else f"{minutes}m"
+
+
 class ReadingStats(QWidget):
     """Compact seven-day chart for the Reader sidebar."""
 
@@ -114,16 +123,10 @@ class ReadingStats(QWidget):
     ) -> None:
         from qfluentwidgets import themeColor
 
-        def duration(value: int) -> str:
-            if value < 60:
-                return f"{value}s"
-            hours, minutes = divmod(value // 60, 60)
-            return f"{hours}h {minutes}m" if hours else f"{minutes}m"
-
         visits = "session" if sessions == 1 else "sessions"
-        self.summary.setText(f"{fraction:.0%} read  ·  {duration(seconds)}  ·  {sessions} {visits}")
+        self.summary.setText(f"{fraction:.0%} read  ·  {format_duration(seconds)}  ·  {sessions} {visits}")
         self.progress.setValue(round(100 * fraction))
-        self.week.setText(f"Last 7 days  ·  {duration(sum(n for _, n in week))}")
+        self.week.setText(f"Last 7 days  ·  {format_duration(sum(n for _, n in week))}")
         peak = max(1, max(n for _, n in week))
         for (bar, label), (day, value) in zip(self.days, week, strict=True):
             bar.setFixedHeight(max(3, round(46 * value / peak)))
@@ -131,8 +134,8 @@ class ReadingStats(QWidget):
             bar.setStyleSheet(f"background-color: {color}; border-radius: 2px;")
             label.setText(day.strftime("%a")[:2])
             for widget in (bar, label):
-                widget.setToolTip(f"{day:%a, %d %b} · {duration(value)}")
-        estimate = duration(remaining) if remaining is not None else "Learning pace"
+                widget.setToolTip(f"{day:%a, %d %b} · {format_duration(value)}")
+        estimate = format_duration(remaining) if remaining is not None else "Learning pace"
         days = "day" if streak == 1 else "days"
         self.details.setText(
             f"Time left   {estimate}\nLibrary streak   {streak} {days}\nMastered   {mastered} / {tracked} words"

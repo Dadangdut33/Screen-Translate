@@ -1180,3 +1180,123 @@ def test_fluent_reader_window_geometry_states_titlebar_and_themes(
         ctrl.shutdown()
         app.processEvents()
         setTheme(old_theme, save=False, lazy=False)
+
+
+@pytest.mark.parametrize("theme", [Theme.LIGHT, Theme.DARK])
+def test_reader_responsive_toolbar_overflow_and_status_bar(
+    app, monkeypatch, tmp_path: Path, theme: Theme
+) -> None:
+    from screen_translate.core.reader import ReaderSession
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.refresh_all", lambda _s: None)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.is_ready", lambda *_a: True)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.warmup_active_engine", lambda _s: None)
+
+    old_theme = qconfig.theme
+    setTheme(theme, save=False, lazy=False)
+
+    s = SettingsManager()
+    ctrl = AppController(s)
+    mock_backend = Mock()
+    mock_backend.name = "MockTranslator"
+    mock_backend.translate.side_effect = lambda txt, _s, _d: "\n".join(
+        ln if ln.startswith("[[[ST_BLK_") else (f"[TR] {ln}" if ln else "")
+        for ln in txt.splitlines()
+    )
+    ctrl._backends = {"MockTranslator": mock_backend}
+    ctrl._active_backend_name = "MockTranslator"
+
+    page = ReaderPage(ctrl)
+    pdf_path = _make_sample_pdf(tmp_path / "responsive_toolbar.pdf")
+    book, = page.import_paths([pdf_path], storage_mode="copy")
+
+    win = page.open_book(book.id)
+    assert win is not None
+    try:
+        # Wide window: all controls visible directly on toolbar
+        win.resize(1280, 800)
+        win.show()
+        app.processEvents()
+        assert not win._overflowed_controls
+        assert win.dict_btn.isVisible()
+        assert win.paper_combo.isVisible()
+        assert win.cards_btn.isVisible()
+        assert win.status_bar.isVisible()
+        assert "Page 1 / 2" in win.status_location_lbl.text()
+        assert win.status_translation_lbl.text() == "Untranslated"
+        assert "Estimating" in win.status_eta_lbl.text()
+
+        # Check accessible names & tooltips on key toolbar controls
+        for w in (
+            win.toc_btn,
+            win.prev_btn,
+            win.next_btn,
+            win.search_btn,
+            win.bookmark_btn,
+            win.toolbar_overflow_btn,
+            win.cards_btn,
+            win.notes_btn,
+        ):
+            assert w.accessibleName()
+            assert w.toolTip()
+
+        # Narrow window with both sidebars open: lower-priority controls overflow without clipping
+        win.toc_btn.setChecked(True)
+        win.notes_btn.setChecked(True)
+        win.resize(560, 500)
+        app.processEvents()
+        assert win.width() <= 580
+        assert win.toolbar_overflow_btn.isVisible()
+        assert win.toolbar_overflow_btn.geometry().right() <= win.toolbar_host.width()
+        assert len(win._overflowed_controls) >= 4
+        assert not win.dict_btn.isVisible()
+        assert min(win.workspace.sizes()) > 0
+        assert win.workspace.sizes()[1] >= 75
+        assert not win.grab().isNull()
+
+        win.resize(720, 500)
+        app.processEvents()
+        assert win.workspace.sizes()[1] >= 180
+
+        win.resize(560, 500)
+        app.processEvents()
+
+        # Overflow menu includes overflowed toggle actions with synced state and works when triggered
+        orig_dict = win.dict_btn.isChecked()
+
+        def click_dict_action(menu, _pos):
+            act = next(a for a in menu.actions() if a.text() == "Dictionary lookup")
+            assert act.isCheckable() and act.isChecked() == orig_dict
+            act.trigger()
+            return act
+
+        with monkeypatch.context() as patch:
+            patch.setattr("PyQt6.QtWidgets.QMenu.exec", click_dict_action)
+            win._show_toolbar_overflow_menu()
+        assert win.dict_btn.isChecked() != orig_dict
+
+        # Translate current page -> status bar reflects Translated state
+        win._apply_view_mode("side_by_side")
+        win.translate_page_btn.click()
+        _finish_qt_jobs(app)
+        assert "Translated" in win.status_translation_lbl.text()
+
+        # Once enough reading pace exists, ETA becomes concrete
+        page.store.record_session(ReaderSession.create(book.id, 120, 2))
+        win._update_status_bar()
+        assert "left" in win.status_eta_lbl.text() and "Estimating" not in win.status_eta_lbl.text()
+
+        # Toggle status bar off via window and back on via ReaderPage settings switch
+        win.set_status_bar_visible(False)
+        assert not win.status_bar.isVisible()
+        assert s.get("reader_status_bar_visible") is False
+        page.status_bar_chk.setChecked(True)
+        assert win.status_bar.isVisible()
+        assert s.get("reader_status_bar_visible") is True
+    finally:
+        page.shutdown()
+        page.close()
+        ctrl.shutdown()
+        app.processEvents()
+        setTheme(old_theme, save=False, lazy=False)
