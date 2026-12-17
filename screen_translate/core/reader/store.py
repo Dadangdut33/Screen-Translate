@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import closing
+from datetime import date, timedelta
 from pathlib import Path
 
 from screen_translate.config.database import READER_SCHEMA_STATEMENTS
@@ -919,6 +920,34 @@ class ReaderStore:
                         max(0, int(session.units_read)),
                     ),
                 )
+
+    def reading_streak(self, *, active_today: bool = False) -> int:
+        """Count consecutive local calendar days across the library, allowing today to be unfinished."""
+        with closing(self._connect()) as conn:
+            days = {row[0] for row in conn.execute(
+                "SELECT DISTINCT date(started_at, 'localtime') FROM reader_sessions WHERE duration_seconds > 0"
+            )}
+        today = date.today()
+        if active_today:
+            days.add(today.isoformat())
+        day = today if today.isoformat() in days else today - timedelta(days=1)
+        streak = 0
+        while day.isoformat() in days:
+            streak += 1
+            day -= timedelta(days=1)
+        return streak
+
+    def reading_pace(self, book_id: str, elapsed: int, visited: int) -> float:
+        """Estimate seconds per visited page or chapter, including the open session."""
+        with closing(self._connect()) as conn:
+            seconds, units = conn.execute(
+                """SELECT SUM(duration_seconds), SUM(units_read) FROM reader_sessions
+                   WHERE book_id=? AND duration_seconds > 0 AND units_read > 0""", (book_id,),
+            ).fetchone()
+        total_units = (units or 0) + visited
+        if total_units < 2 or (seconds or 0) + elapsed < 30:
+            return 0.0
+        return ((seconds or 0) + elapsed) / total_units
 
     def get_book_reading_stats(self, book_id: str) -> tuple[int, int]:
         """Return ``(total_seconds, session_count)`` for *book_id*."""

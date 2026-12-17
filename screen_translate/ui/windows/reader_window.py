@@ -1787,6 +1787,9 @@ class ReaderWindow(QWidget):
         secs, sessions = self.store.get_book_reading_stats(self.book_id)
         self.stats_lbl = CaptionLabel(f"Read {max(0, secs // 60)} min · {sessions} session(s)", self.toc_panel)
         toc_layout.addWidget(self.stats_lbl)
+        self.stats_btn = PushButton(load_qta_icon("mdi6.chart-bar"), "Reading stats", self.toc_panel)
+        self.stats_btn.clicked.connect(self._show_stats)
+        toc_layout.addWidget(self.stats_btn)
         body.addWidget(self.toc_panel)
 
         # Center reading splitter (no distracting "Original"/"Translated" headers)
@@ -3549,6 +3552,24 @@ class ReaderWindow(QWidget):
         self.store.track_word(self._pane_language(pane), term, state)
         for view in (self.original_pane, self.translated_pane):
             self._refresh_words(view)
+
+    def _show_stats(self) -> None:
+        from .reader_tools import StatisticsDialog
+
+        if not self._doc:
+            return
+        elapsed = max(0, int(time.monotonic() - self._session_started))
+        seconds, sessions = self.store.get_book_reading_stats(self.book_id)
+        pace = self.store.reading_pace(self.book_id, elapsed, len(self._units_visited))
+        total = max(1, self._doc.unit_count())
+        position = min(total, self._current_unit + self._current_unit_ratio)
+        words = self.store.vocabulary(self._pane_language(self.original_pane))
+        StatisticsDialog(
+            self, seconds + elapsed, sessions + 1, position / total,
+            int(pace * (total - position)) if pace else None,
+            self.store.reading_streak(active_today=elapsed > 0),
+            sum(state == "mastered" for state in words.values()), len(words),
+        ).exec()
 
     def _show_words(self) -> None:
         from .reader_tools import VocabularyDialog

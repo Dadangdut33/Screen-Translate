@@ -811,7 +811,7 @@ def test_reader_tools(app, tmp_path: Path, theme: Theme) -> None:
     from PyQt6.QtWidgets import QWidget
 
     from screen_translate.core.reader import ReaderBook, TranslatedBlockItem, TranslatedUnit
-    from screen_translate.ui.windows.reader_tools import RevisionDialog, VocabularyDialog
+    from screen_translate.ui.windows.reader_tools import RevisionDialog, StatisticsDialog, VocabularyDialog
 
     old_theme = qconfig.theme
     setTheme(theme, save=False, lazy=False)
@@ -826,7 +826,8 @@ def test_reader_tools(app, tmp_path: Path, theme: Theme) -> None:
     try:
         history = RevisionDialog(current, [previous], parent)
         assert history.preview.toPlainText() == "Old"
-        for dialog in (history, VocabularyDialog(store, ["es", "en"], parent)):
+        stats = StatisticsDialog(parent, 300, 2, 0.25, 900, 3, 4, 8)
+        for dialog in (history, stats, VocabularyDialog(store, ["es", "en"], parent)):
             dialog.show()
             app.processEvents()
             assert not dialog.grab().isNull()

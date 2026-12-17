@@ -106,3 +106,42 @@ class VocabularyDialog(ReaderToolDialog):
         search.textChanged.connect(refresh)
         language.currentIndexChanged.connect(refresh)
         refresh()
+
+
+class StatisticsDialog(ReaderToolDialog):
+    def __init__(
+        self, parent: QWidget, seconds: int, sessions: int, fraction: float, remaining: int | None,
+        streak: int, mastered: int, tracked: int,
+    ) -> None:
+        from qfluentwidgets import ProgressBar, SimpleCardWidget, StrongBodyLabel
+
+        super().__init__("Reading stats", parent)
+        self.resize(460, 420)
+        self.body.addWidget(CaptionLabel(f"This book  ·  {fraction:.0%} through", self))
+        progress = ProgressBar(self)
+        progress.setValue(round(100 * fraction))
+        self.body.addWidget(progress)
+
+        def duration(value: int) -> str:
+            if value < 60:
+                return f"{value} sec"
+            hours, minutes = divmod(value // 60, 60)
+            return f"{hours} h {minutes} min" if hours else f"{minutes} min"
+
+        for label, value in (
+            ("Reading time", duration(seconds)),
+            ("Sessions", str(sessions)),
+            ("Estimated time left", duration(remaining) if remaining is not None else "Learning your pace"),
+            ("Library streak", f"{streak} day" if streak == 1 else f"{streak} days"),
+            ("Mastered in source language", f"{mastered} of {tracked} words"),
+        ):
+            card = SimpleCardWidget(self)
+            row = QHBoxLayout(card)
+            row.addWidget(CaptionLabel(label, card))
+            row.addStretch()
+            row.addWidget(StrongBodyLabel(value, card))
+            self.body.addWidget(card)
+        hint = CaptionLabel("Estimate based on time spent per page or chapter, including this session.", self)
+        hint.setWordWrap(True)
+        self.body.addWidget(hint)
+        self.body.addLayout(self.actions)

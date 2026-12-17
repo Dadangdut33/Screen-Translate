@@ -35,3 +35,20 @@ def test_protected_batch_merge(tmp_path: Path) -> None:
         store.save_translation(replace(unit, source_blocks=()), protect_edits=True)
     store.save_translation(unit, protect_edits=False)
     assert store.load_translation("b", 0, "en").translated_blocks == unit.translated_blocks
+
+
+def test_reading_streak_and_pace(tmp_path: Path) -> None:
+    from datetime import date, datetime, time, timedelta
+
+    from screen_translate.core.reader import ReaderSession
+
+    store = ReaderStore(tmp_path / "reader.db")
+    store.upsert_book(ReaderBook("b", "Demo"))
+    assert store.reading_pace("b", 15, 1) == 0
+    for i, ago in enumerate((1, 1, 2, 4)):
+        day = date.today() - timedelta(days=ago)
+        started = datetime.combine(day, time(12)).astimezone().isoformat()
+        store.record_session(ReaderSession(str(i), "b", started, 120, 2))
+    assert store.reading_streak() == 2
+    assert store.reading_streak(active_today=True) == 3
+    assert store.reading_pace("b", 60, 1) == 60
