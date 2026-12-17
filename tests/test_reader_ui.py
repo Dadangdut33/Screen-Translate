@@ -2046,3 +2046,102 @@ def test_reader_focus_mode_enter_exit_restore_and_close_geometry(
         ctrl.shutdown()
         app.processEvents()
         setTheme(old_theme, save=False, lazy=False)
+
+
+def test_reader_restores_view_mode_and_scroll_position_in_translated_mode(
+    app, monkeypatch, tmp_path: Path
+) -> None:
+    """Reopening a book restores its last active reading tab (e.g. Translated) and scroll position."""
+    from ebooklib import epub
+
+    from screen_translate.core.reader import ReaderBlock, TranslatedBlockItem, TranslatedUnit
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.refresh_all", lambda _s: None)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.is_ready", lambda *_a: True)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.warmup_active_engine", lambda _s: None)
+
+    epub_path = tmp_path / "long_chapter.epub"
+    eb = epub.EpubBook()
+    eb.set_identifier("scroll-restore-test")
+    eb.set_title("Scroll Restore Test")
+    eb.set_language("en")
+    paragraphs = "".join(
+        f"<p>Paragraph {i}: This is a long enough sentence to force vertical scrolling inside the chapter.</p>"
+        for i in range(60)
+    )
+    ch = epub.EpubHtml(title="Chapter 1", file_name="ch1.xhtml", lang="en")
+    ch.set_content(f"<html><body><h1>Chapter 1</h1>{paragraphs}</body></html>")
+    eb.add_item(ch)
+    eb.toc = (epub.Link("ch1.xhtml", "Chapter 1", "c1"),)
+    eb.add_item(epub.EpubNcx())
+    eb.add_item(epub.EpubNav())
+    eb.spine = [ch]
+    epub.write_epub(str(epub_path), eb)
+
+    s = SettingsManager()
+    s.set("reader_library_dir", str(tmp_path / "lib"))
+    ctrl = AppController(s)
+    page = ReaderPage(ctrl)
+    try:
+        (book,) = page.import_paths([epub_path], storage_mode="link")
+        src_blocks = [
+            ReaderBlock(index=i, text=f"Original paragraph {i} " * 4, tag="p") for i in range(60)
+        ]
+        tr_blocks = [
+            TranslatedBlockItem(index=i, text=f"Translated paragraph {i} " * 4) for i in range(60)
+        ]
+        page.store.save_translation(
+            TranslatedUnit(
+                book_id=book.id,
+                unit_index=0,
+                target_lang="en",
+                engine="MockTranslator",
+                source_blocks=src_blocks,
+                translated_blocks=tr_blocks,
+            )
+        )
+
+        win = page.open_book(book.id)
+        assert win is not None
+        win.resize(760, 420)
+        app.processEvents()
+
+        win._apply_view_mode("translated")
+        app.processEvents()
+        assert win._view_mode == "translated"
+        assert s.get(f"reader_books/{book.id}/view_mode") == "translated"
+
+        win.translated_pane.scroll_to_unit_fraction(0, 0.55)
+        app.processEvents()
+        sb1 = win.translated_pane.verticalScrollBar()
+        assert sb1 is not None and sb1.value() > 0
+
+        win.close()
+        app.processEvents()
+
+        saved_book = page.store.get_book(book.id)
+        assert saved_book is not None
+        assert saved_book.scroll_ratio > 0.3
+
+        win2 = page.open_book(book.id)
+        assert win2 is not None
+        win2.resize(760, 420)
+        app.processEvents()
+        win2._apply_initial_scroll_ratio()
+        app.processEvents()
+
+        assert win2._view_mode == "translated"
+        assert win2.translated_card.isVisible()
+        assert not win2.original_card.isVisible()
+        sb2 = win2.translated_pane.verticalScrollBar()
+        assert sb2 is not None and sb2.value() > 0
+        assert win2.translated_pane.unit_scroll_fraction(0) > 0.3
+
+        win2.close()
+        app.processEvents()
+    finally:
+        page.shutdown()
+        page.close()
+        ctrl.shutdown()
+        app.processEvents()

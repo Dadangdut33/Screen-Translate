@@ -1641,9 +1641,15 @@ class ReaderWindow(FluentWidget):
         )
         self._source_blocks: list[ReaderBlock] = []
         self._translated_unit: TranslatedUnit | None = None
-        self._view_mode = str(self.controller.settings.get("reader_default_view_mode", "original") or "original")
+        saved_book_mode = str(
+            self.controller.settings.get(f"reader_books/{self.book_id}/view_mode", "") or ""
+        ).strip()
+        default_view_mode = str(self.controller.settings.get("reader_default_view_mode", "original") or "original")
+        self._view_mode = saved_book_mode or default_view_mode
         if self._view_mode not in {"original", "translated", "side_by_side", "lens"}:
             self._view_mode = "original"
+        if self._view_mode == "lens" and self._book.format != "pdf":
+            self._view_mode = "side_by_side"
         self._pdf_show_page_image = self._book.format == "pdf"
         self._syncing_scroll = False
         self._font_size = int(self.controller.settings.get("reader_font_size", 15))
@@ -1741,7 +1747,7 @@ class ReaderWindow(FluentWidget):
         self._load_notes()
         self._load_toc_and_sidebar()
         self._apply_reader_styles()
-        self._apply_view_mode(self._view_mode)
+        self._apply_view_mode(self._view_mode, persist=False)
         self._relayout_toolbar()
         self._update_status_bar()
         QTimer.singleShot(0, self._relayout_toolbar)
@@ -1787,18 +1793,44 @@ class ReaderWindow(FluentWidget):
         ratio = max(0.0, min(1.0, (clamped_vp - base) / (ch_pages - 1)))
         return (unit_idx, ratio)
 
+    def _active_text_pane(self) -> _ReaderTextPane | None:
+        """Return the currently active scrollable text pane for reading position tracking."""
+        if self._view_mode == "translated":
+            if self.translated_stack.currentWidget() is self.translated_pane:
+                return self.translated_pane
+            return None
+        if self.original_stack.currentWidget() is self.original_pane:
+            return self.original_pane
+        if self._view_mode == "side_by_side" and self.translated_stack.currentWidget() is self.translated_pane:
+            return self.translated_pane
+        return None
+
     def _apply_initial_scroll_ratio(self) -> None:
         ratio = self._pending_initial_ratio
-        self._pending_initial_ratio = 0.0
-        if ratio <= 0.0 or not self._is_epub:
+        if ratio <= 0.0:
             return
-        self._apply_unit_ratio(self._current_unit, ratio)
+        if not self.isVisible():
+            return
+        pane = self._active_text_pane()
+        if pane is None:
+            self._pending_initial_ratio = 0.0
+            return
+        self._pending_initial_ratio = 0.0
+        unit_idx = self._current_unit
+        self._apply_unit_ratio(unit_idx, ratio)
+        # Re-apply once after deferred layout/stream fill completes so viewport height is final.
+        QTimer.singleShot(60, lambda u=unit_idx, r=ratio: self._reapply_initial_ratio_if_unchanged(u, r))
+
+    def _reapply_initial_ratio_if_unchanged(self, unit_idx: int, ratio: float) -> None:
+        if self._current_unit == unit_idx and abs(self._current_unit_ratio - ratio) < 0.02:
+            self._apply_unit_ratio(unit_idx, ratio)
 
     def _apply_unit_ratio(self, unit_idx: int, ratio: float) -> None:
         self._current_unit_ratio = max(0.0, min(1.0, float(ratio)))
         self._syncing_scroll = True
         try:
-            self.original_pane.scroll_to_unit_fraction(unit_idx, self._current_unit_ratio)
+            if self.original_stack.currentWidget() is self.original_pane:
+                self.original_pane.scroll_to_unit_fraction(unit_idx, self._current_unit_ratio)
             if self.translated_stack.currentWidget() is self.translated_pane:
                 self.translated_pane.scroll_to_unit_fraction(unit_idx, self._current_unit_ratio)
         finally:
@@ -3083,6 +3115,8 @@ class ReaderWindow(FluentWidget):
         self._sync_title_bar_margins()
         self._relayout_toolbar()
         self._update_status_bar()
+        if self._pending_initial_ratio > 0.0:
+            QTimer.singleShot(0, self._apply_initial_scroll_ratio)
 
     def resizeEvent(self, a0: QResizeEvent | None) -> None:
         super().resizeEvent(a0)
@@ -3160,12 +3194,15 @@ class ReaderWindow(FluentWidget):
     def _persist_current_progress(self) -> None:
         if self._book is None:
             return
-        if self._is_epub:
+        if self._pending_initial_ratio > 0.0:
+            ratio = self._pending_initial_ratio
+        elif (pane := self._active_text_pane()) is not None:
+            ratio = pane.unit_scroll_fraction(self._current_unit)
+            self._current_unit_ratio = ratio
+        elif self._is_epub:
             ratio = self._current_unit_ratio
-        elif self.original_stack.currentWidget() is self.pdf_canvas_scroll:
-            ratio = 0.0
         else:
-            ratio = self.original_pane.unit_scroll_fraction(self._current_unit)
+            ratio = 0.0
         self.store.update_book_progress(self.book_id, self._current_unit, ratio, mark_opened=True)
         self.progress_saved.emit(self.book_id)
 
@@ -3910,7 +3947,9 @@ class ReaderWindow(FluentWidget):
         self._rlog.complete_op("Reader.Render", job_id, f"prepend unit={prev_unit}", slow_ms=1200)
 
     def _on_pane_scrolled(self, *, source_is_orig: bool) -> None:
-        if self._syncing_scroll or self.original_stack.currentWidget() is self.pdf_canvas_scroll:
+        if self._syncing_scroll or self._pending_initial_ratio > 0.0:
+            return
+        if source_is_orig and self.original_stack.currentWidget() is self.pdf_canvas_scroll:
             return
         src_pane = self.original_pane if source_is_orig else self.translated_pane
         top_u, blk_idx, frac = src_pane.top_anchor()
@@ -4171,13 +4210,20 @@ class ReaderWindow(FluentWidget):
         else:
             task.run()
 
-    def _apply_view_mode(self, mode: str) -> None:
+    def _apply_view_mode(self, mode: str, *, persist: bool = True) -> None:
         if mode == "lens" and self._book is not None and self._book.format != "pdf":
             mode = "side_by_side"
         old_mode = self._view_mode
+        saved_ratio = self._pending_initial_ratio if self._pending_initial_ratio > 0.0 else self._current_unit_ratio
+        if persist and self._pending_initial_ratio <= 0.0:
+            if active_pane := self._active_text_pane():
+                saved_ratio = active_pane.unit_scroll_fraction(self._current_unit)
+                self._current_unit_ratio = saved_ratio
         self._view_mode = mode
         if old_mode != mode:
             self._rlog.debug("Reader", f"view {old_mode} -> {mode}")
+        if persist and self._book is not None:
+            self.controller.settings.set(f"reader_books/{self.book_id}/view_mode", mode)
         self.view_mode_seg.blockSignals(True)
         self.view_mode_seg.setCurrentItem(mode)
         self.view_mode_seg.blockSignals(False)
@@ -4203,6 +4249,10 @@ class ReaderWindow(FluentWidget):
             self.translated_card.show()
             self.sync_scroll_btn.setEnabled(True)
         self._render_stream_from(self._current_unit)
+        if persist and saved_ratio > 0.0:
+            unit_idx = self._current_unit
+            self._apply_unit_ratio(unit_idx, saved_ratio)
+            QTimer.singleShot(25, lambda u=unit_idx, r=saved_ratio: self._apply_unit_ratio(u, r))
 
     def _toggle_pdf_canvas(self, checked: bool) -> None:
         self._pdf_show_page_image = checked
