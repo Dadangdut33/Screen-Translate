@@ -1260,11 +1260,24 @@ class ReaderPage(QWidget):
             parent=grp_behavior,
         )
         grp_behavior.addSettingCard(self.skip_ocr_chk)
+        speech = PushButton("Voice settings…", grp_behavior)
+        speech.clicked.connect(self._speech_settings)
+        grp_behavior.addSettingCard(WidgetSettingCard(
+            load_qta_icon("mdi6.volume-high"), "Read aloud",
+            "Choose a speech service, voice, sound and audio storage.", speech, grp_behavior,
+        ))
         outer.addWidget(grp_behavior)
         outer.addStretch(1)
 
         scroll.setWidget(host)
         return scroll
+
+    def _speech_settings(self) -> None:
+        from screen_translate.ui.windows.reader_tools import SpeechSettings
+
+        dialog = SpeechSettings(self.settings, self.window())
+        dialog.exec()
+        dialog.deleteLater()
 
     def _show_section(self, route: str) -> None:
         self.sections.setCurrentItem(route)

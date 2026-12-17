@@ -199,7 +199,9 @@ Screen Translate is built around a few simple workflows depending on what you ar
    - In **Side by Side**, hover over a sentence to see its counterpart. Use the **Highlight matching sentences** toolbar button to toggle this. If the sentence counts differ, Reader highlights the matching paragraph. For scanned PDFs, run OCR and switch off **Page View** to work with the text.
    - Right-click selected text and choose **Vocabulary** to mark a word as unknown, learning, or mastered across books in that language. Click **Vocabulary** in the sidebar to search your list, switch languages, or update a word's status.
    - Expand **Reading stats** in the sidebar for a seven-day graph, streak, estimated time left, and mastered word count. Hover over a bar for that day's reading time.
-   - Use **Read aloud** to listen to the original or translation. Choose a speed and play the current page or chapter, or right-click a selection to hear just that passage. Playback uses installed system voices and highlights each sentence.
+   - Use **Read aloud** to listen to the original or translation. Choose a speed and play the current page or chapter, or right-click a selection to hear just that passage. Playback highlights each sentence.
+   - Open **Reader → Settings → Voice settings…** or use **Voice settings…** in the playback bar. **Play only** uses Qt system speech without saving files. Pick a service to select an installed voice and adjust pitch where supported.
+   - **Save and reuse sentences locally** stores spoken passages as WAV files in the Reader library's `speech` folder. It uses Windows Speech, macOS Say, or eSpeak NG/eSpeak on Linux. The settings show the folder, file count, and size. **Clear audio** removes saved passages. Switching back to **Play only** leaves existing files intact.
 
 ---
 

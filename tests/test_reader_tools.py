@@ -52,3 +52,27 @@ def test_reading_streak_and_pace(tmp_path: Path) -> None:
     assert store.reading_streak() == 2
     assert store.reading_streak(active_today=True) == 3
     assert store.reading_pace("b", 60, 1) == 60
+
+
+def test_speech_storage(tmp_path: Path, monkeypatch) -> None:
+    from screen_translate.core.reader import speech
+
+    calls = []
+
+    def render(**params: str) -> str:
+        calls.append(params["text"])
+        Path(params["path"]).write_bytes(b"RIFF" + bytes(80))
+        return ""
+
+    monkeypatch.setattr(speech.sys, "platform", "win32")
+    monkeypatch.setattr(speech, "_windows", render)
+    unrelated = tmp_path / "personal.wav"
+    unrelated.write_bytes(b"unrelated")
+    path = speech.render_audio(tmp_path, "Hello", "demo")
+    assert speech.render_audio(tmp_path, "Hello", "demo") == path
+    assert calls == ["Hello"]
+    assert speech.render_audio(tmp_path, "Hello", "another") != path
+    assert speech.audio_usage(tmp_path) == (168, 2)
+    speech.audio_usage(tmp_path, clear=True)
+    assert unrelated.is_file()
+    assert speech.audio_usage(tmp_path) == (0, 0)

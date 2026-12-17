@@ -1746,7 +1746,7 @@ class ReaderWindow(QWidget):
         # Collapsible Ctrl+F Search bar
         from .reader_tools import ReadAloudBar
 
-        self.speech_bar = ReadAloudBar(self)
+        self.speech_bar = ReadAloudBar(self, self.controller.settings)
         self.speech_bar.hide()
         self.speech_btn.toggled.connect(self._toggle_speech)
         self.speech_bar.requested.connect(self._read_aloud)

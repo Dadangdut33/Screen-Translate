@@ -908,3 +908,50 @@ def test_read_aloud_queue(app, monkeypatch) -> None:
     bar.start(pane, 0, "ja")
     assert warn.called and not bar.queue
     pane.close()
+
+
+@pytest.mark.parametrize("theme", [Theme.LIGHT, Theme.DARK])
+def test_voice_settings_and_saved_playback(app, tmp_path: Path, monkeypatch, theme: Theme) -> None:
+    from PyQt6.QtWidgets import QWidget
+
+    from screen_translate.ui.windows import reader_tools
+    from screen_translate.ui.windows.reader_window import _ReaderTextPane
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    settings = SettingsManager()
+    settings.set("reader_library_dir", str(tmp_path))
+    monkeypatch.setattr(reader_tools, "local_voices", lambda: [("en-US", "English demo")])
+    old = qconfig.theme
+    setTheme(theme, save=False, lazy=False)
+    parent = QWidget()
+    try:
+        dialog = reader_tools.SpeechSettings(settings, parent)
+        dialog.show()
+        assert not dialog.storage.currentIndex()
+        dialog.storage.setCurrentIndex(1)
+        _finish_qt_jobs(app)
+        assert dialog.voice.count() == 2
+        dialog.voice.setCurrentIndex(1)
+        assert not dialog.grab().isNull()
+        dialog.save_btn.click()
+        assert settings.get("reader_speech_voice") == "en-US|English demo"
+        assert settings.get("reader_speech_service") == "local"
+        pane = _ReaderTextPane(parent=parent)
+        pane.set_blocks(0, [(1, "A lighthouse.", "p")])
+        bar = reader_tools.ReadAloudBar(parent, settings)
+        player = Mock()
+        bar.audio = player
+        render = Mock(return_value=tmp_path / "demo.wav")
+        monkeypatch.setattr(reader_tools, "render_audio", render)
+        bar.start(pane, 0, "en")
+        _finish_qt_jobs(app)
+        render.assert_called_once_with(tmp_path / "speech", "A lighthouse.", "English demo")
+        player.play.assert_called_once()
+        bar.stop()
+        bar.start(pane, 0, "en")
+        bar.stop()
+        _finish_qt_jobs(app)
+        player.play.assert_called_once()
+    finally:
+        parent.close()
+        setTheme(old, save=False, lazy=False)

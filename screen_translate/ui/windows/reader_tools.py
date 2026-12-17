@@ -2,18 +2,22 @@
 from __future__ import annotations
 
 from datetime import date
+from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import QLocale, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QTextCursor
+from PyQt6.QtCore import QLocale, Qt, QThreadPool, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QShowEvent, QTextCursor
 from PyQt6.QtWidgets import QDialog, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import CaptionLabel, ComboBox, PrimaryPushButton, PushButton, SubtitleLabel, TextEdit
 
-from screen_translate.core.reader import ReaderStore, TranslatedUnit
+from screen_translate.config.settings import SettingsManager
+from screen_translate.core.reader import ReaderStore, TranslatedUnit, resolve_reader_root
+from screen_translate.core.reader.speech import audio_usage, local_voices, render_audio
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
 
 if TYPE_CHECKING:
+    from PyQt6.QtMultimedia import QMediaPlayer
     from PyQt6.QtTextToSpeech import QTextToSpeech
 
     from .reader_window import _ReaderTextPane
@@ -189,11 +193,199 @@ class ReadingStats(QWidget):
         )
 
 
+def service_name(name: str) -> str:
+    from screen_translate.core.reader.speech import local_service
+
+    return {
+        "": "Automatic · Qt system speech", "sapi": "Windows SAPI", "winrt": "Windows Runtime",
+        "darwin": "Apple Speech", "speechd": "Speech Dispatcher", "local": local_service(),
+    }.get(name, name)
+
+
+class SpeechSettings(ReaderToolDialog):
+    def __init__(self, settings: SettingsManager, parent: QWidget) -> None:
+        from PyQt6.QtWidgets import QFormLayout
+        from qfluentwidgets import StrongBodyLabel
+
+        super().__init__("Read aloud", parent)
+        self.settings = settings
+        self.folder = resolve_reader_root(settings) / "speech"
+        self.resize(560, 460)
+        self.engine: QTextToSpeech | None = None
+        self.voice_generation = 0
+        self.body.addWidget(CaptionLabel("Uses installed voices. No text is sent to an online service.", self))
+        form = QFormLayout()
+        form.setSpacing(10)
+        self.body.addLayout(form)
+        self.storage = ComboBox(self)
+        self.storage.addItems(["Play only · no audio files", "Save and reuse sentences locally"])
+        self.service = ComboBox(self)
+        self.voice = ComboBox(self)
+        self.style = ComboBox(self)
+        self.style.addItems(["Lower pitch", "Natural pitch", "Higher pitch"])
+        self.style.setCurrentIndex(int(settings.get("reader_speech_pitch", 1)))
+        for title, combo in (("Audio storage", self.storage), ("Service", self.service),
+                             ("Voice", self.voice), ("Sound", self.style)):
+            combo.setMinimumWidth(320)
+            form.addRow(title, combo)
+        self.hint = CaptionLabel(self)
+        self.hint.setWordWrap(True)
+        self.body.addWidget(self.hint)
+        self.body.addWidget(StrongBodyLabel("Saved audio", self))
+        self.location = CaptionLabel(str(self.folder), self)
+        self.location.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.location.setWordWrap(True)
+        self.body.addWidget(self.location)
+        self.usage = CaptionLabel("Checking storage…", self)
+        row = QHBoxLayout()
+        row.addWidget(self.usage, 1)
+        show = PushButton("Open folder", self)
+        show.clicked.connect(self._open_folder)
+        row.addWidget(show)
+        self.clear_btn = PushButton("Clear audio", self)
+        self.clear_btn.setEnabled(False)
+        self.clear_btn.clicked.connect(self._clear)
+        row.addWidget(self.clear_btn)
+        self.body.addLayout(row)
+        self.body.addStretch()
+        self.save_btn = PrimaryPushButton("Save", self)
+        self.save_btn.clicked.connect(self._save)
+        self.actions.addWidget(self.save_btn)
+        self.body.addLayout(self.actions)
+        self.storage.setCurrentIndex(int(settings.get("reader_speech_service", "") == "local"))
+        self.storage.currentIndexChanged.connect(self._services)
+        self.service.currentIndexChanged.connect(self._voices)
+        self._services()
+        self._measure()
+
+    def _services(self) -> None:
+        self.service.blockSignals(True)
+        self.service.clear()
+        if self.storage.currentIndex():
+            names = ["local"]
+        else:
+            names = [""]
+            try:
+                from PyQt6.QtTextToSpeech import QTextToSpeech
+                names.extend(n for n in QTextToSpeech.availableEngines() if n != "mock")
+            except ImportError:
+                pass
+        for name in names:
+            self.service.addItem(service_name(name), userData=name)
+        saved = self.settings.get("reader_speech_service", "")
+        self.service.setCurrentIndex(names.index(saved) if saved in names else 0)
+        self.service.blockSignals(False)
+        self._voices()
+
+    def _voices(self) -> None:
+        from .reader_window import _ReaderTask
+
+        name = self.service.currentData()
+        self.voice_generation += 1
+        self.voice.clear()
+        self.voice.addItem("Automatic · match reading language", userData="")
+        self.style.setEnabled(name != "local")
+        self.style.setToolTip("Local WAV files use the natural pitch of the installed voice." if name == "local" else "")
+        self.voice.setEnabled(bool(name))
+        self.save_btn.setEnabled(True)
+        self.hint.setText("Choose a specific service to select a voice. Installed voices are managed by your OS.")
+        if self.engine:
+            self.engine.deleteLater()
+            self.engine = None
+        if name == "local":
+            self.hint.setText("Checking installed voices…")
+            self.save_btn.setEnabled(False)
+            generation = self.voice_generation
+            task = _ReaderTask(lambda: (generation, local_voices()))
+            task.setAutoDelete(True)
+            task.signals.finished.connect(self._local_ready)
+            QThreadPool.globalInstance().start(task)
+        elif name:
+            from PyQt6.QtTextToSpeech import QTextToSpeech
+
+            self.engine = engine = QTextToSpeech(name, self)
+            voices: list[tuple[str, str]] = []
+            for locale in engine.availableLocales():
+                engine.setLocale(locale)
+                voices.extend((v.locale().name(), v.name()) for v in engine.availableVoices())
+            self._fill(voices)
+
+    def _local_ready(self, result: object, error: str) -> None:
+        if self.service.currentData() == "local":
+            if isinstance(result, tuple) and result[0] == self.voice_generation:
+                self._fill(result[1])
+            elif error:
+                self._fill([])
+
+    def _fill(self, voices: list[tuple[str, str]]) -> None:
+        self.voice.clear()
+        self.voice.addItem("Automatic · match reading language", userData="")
+        for lang, voice in sorted(set(voices)):
+            self.voice.addItem(f"{voice} · {lang}", userData=f"{lang}|{voice}")
+        saved = self.settings.get("reader_speech_voice", "")
+        self.voice.setCurrentIndex(max(0, self.voice.findData(saved)))
+        self.save_btn.setEnabled(bool(voices))
+        if not voices:
+            self.hint.setText("No voices found for this service. Install a voice or choose a different service.")
+        elif self.storage.currentIndex():
+            self.hint.setText("Saves spoken passages as WAV files. Switching to play only leaves existing files intact.")
+        else:
+            self.hint.setText("A specific voice overrides automatic language matching. Pitch support varies by service.")
+
+    def _save(self) -> None:
+        self.settings.set("reader_speech_service", self.service.currentData() or "")
+        self.settings.set("reader_speech_voice", self.voice.currentData() or "")
+        self.settings.set("reader_speech_pitch", self.style.currentIndex())
+        self.accept()
+
+    def _open_folder(self) -> None:
+        from PyQt6.QtGui import QDesktopServices
+        from qfluentwidgets import InfoBar
+
+        try:
+            self.folder.mkdir(parents=True, exist_ok=True)
+            if QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.folder))):
+                return
+        except OSError:
+            pass
+        InfoBar.warning("Saved audio", "Could not open the audio folder.", parent=self)
+
+    def _clear(self) -> None:
+        from qfluentwidgets import MessageBox
+
+        if MessageBox("Clear saved audio?", "Remove all Reader sentence audio from this folder?", self).exec():
+            self._measure(clear=True)
+
+    def _measure(self, clear: bool = False) -> None:
+        from .reader_window import _ReaderTask
+
+        self.clear_btn.setEnabled(False)
+        folder = self.folder
+        task = _ReaderTask(lambda: audio_usage(folder, clear=clear))
+        task.setAutoDelete(True)
+        task.signals.finished.connect(self._measured)
+        QThreadPool.globalInstance().start(task)
+
+    def _measured(self, result: object, error: str) -> None:
+        if error or not isinstance(result, tuple):
+            self.usage.setText("Storage unavailable or in use")
+            return
+        size, count = result
+        self.usage.setText(f"{count} files · {size / 1048576:.2f} MB")
+        self.clear_btn.setEnabled(count > 0)
+
+
 class ReadAloudBar(QWidget):
     requested = pyqtSignal(bool)
 
-    def __init__(self, parent: QWidget) -> None:
+    def __init__(self, parent: QWidget, settings: SettingsManager | None = None) -> None:
         super().__init__(parent)
+        self.settings = settings
+        self.service = ""
+        self.preference = ""
+        self.audio: QMediaPlayer | None = None
+        self.local_voice = ""
+        self.generation = 0
         self.speaker: QTextToSpeech | None = None
         self.pane: _ReaderTextPane | None = None
         self.queue: list[QTextCursor] = []
@@ -216,11 +408,39 @@ class ReadAloudBar(QWidget):
         self.speed = ComboBox(self)
         for name, rate in (("Slower", -0.5), ("Slow", -0.25), ("Normal", 0.0), ("Fast", 0.25), ("Faster", 0.5)):
             self.speed.addItem(name, userData=rate)
-        self.speed.setCurrentIndex(2)
+        self.speed.setCurrentIndex(int(settings.get("reader_speech_speed", 2)) if settings else 2)
+        if settings:
+            self.speed.currentIndexChanged.connect(lambda i: settings.set("reader_speech_speed", i))
         self.speed.setToolTip("Reading speed from the next sentence")
         row.addWidget(self.speed)
+        self.configure = PushButton("Voice settings…", self)
+        self.configure.clicked.connect(self._settings)
+        row.addWidget(self.configure)
         self.status = CaptionLabel("Current page, chapter or selection", self)
         row.addWidget(self.status, 1)
+
+    def _settings(self) -> None:
+        if self.settings:
+            self.stop()
+            dialog = SpeechSettings(self.settings, self)
+            dialog.exec()
+            dialog.deleteLater()
+            self._preferences()
+
+    def _preferences(self) -> None:
+        if self.settings:
+            name = str(self.settings.get("reader_speech_service", ""))
+            voice = str(self.settings.get("reader_speech_voice", ""))
+            if (name, voice) != (self.service, self.preference) and self.speaker:
+                self.speaker.deleteLater()
+                self.speaker = None
+            self.service, self.preference = name, voice
+        self.status.setText(service_name(self.service))
+
+    def showEvent(self, event: QShowEvent | None) -> None:
+        super().showEvent(event)
+        if self.pane is None:
+            self._preferences()
 
     def _engine(self) -> QTextToSpeech | None:
         try:
@@ -229,7 +449,7 @@ class ReadAloudBar(QWidget):
             return None
         if self.speaker is None:
             for name in QTextToSpeech.availableEngines():
-                if name == "mock":
+                if name == "mock" or (self.service and self.service != name):
                     continue
                 engine = QTextToSpeech(name, self)
                 if engine.state() == engine.State.Ready and engine.availableVoices():
@@ -258,11 +478,25 @@ class ReadAloudBar(QWidget):
         if not self.queue:
             self._warn("No readable text here. Scanned pages may need OCR.")
             return
+        self._preferences()
+        lang, _, voice = self.preference.partition("|")
+        if self.service == "local":
+            self.local_voice = voice
+            self.language = language
+            self._begin(pane)
+            return
         engine = self._engine()
         if engine is None:
             self._warn("Install a system speech engine and voice to read aloud.")
             return
-        if language and language != "auto":
+        if voice:
+            engine.setLocale(QLocale(lang))
+            chosen = next((v for v in engine.availableVoices() if v.name() == voice), None)
+            if chosen is None:
+                self._warn("This voice is unavailable. Choose another in Voice settings.")
+                return
+            engine.setVoice(chosen)
+        elif language and language != "auto":
             target = QLocale(language)
             locales = [loc for loc in engine.availableLocales() if loc.language() == target.language()]
             if not locales:
@@ -271,6 +505,11 @@ class ReadAloudBar(QWidget):
             engine.setLocale(target if target in locales else locales[0])
         elif QLocale.system() in engine.availableLocales():
             engine.setLocale(QLocale.system())
+        if self.settings:
+            engine.setPitch((int(self.settings.get("reader_speech_pitch", 1)) - 1) * 0.3)
+        self._begin(pane)
+
+    def _begin(self, pane: _ReaderTextPane) -> None:
         self.pane = pane
         self.stop_btn.setEnabled(True)
         self.play.setEnabled(False)
@@ -278,7 +517,7 @@ class ReadAloudBar(QWidget):
         self._speak()
 
     def _speak(self) -> None:
-        if not self.pane or not self.speaker or self.index >= len(self.queue):
+        if not self.pane or self.index >= len(self.queue):
             self.stop()
             return
         cursor = self.queue[self.index]
@@ -287,9 +526,82 @@ class ReadAloudBar(QWidget):
         if not self.pane.viewport().rect().contains(rect):
             bar = self.pane.verticalScrollBar()
             bar.setValue(bar.value() + rect.top() - self.pane.viewport().height() // 2)
-        self.status.setText(f"Sentence {self.index + 1} of {len(self.queue)}")
-        self.speaker.setRate(float(self.speed.currentData()))
-        self.speaker.say(cursor.selectedText())
+        progress = f"{self.index + 1} / {len(self.queue)}"
+        if self.service == "local":
+            self.status.setText(f"{service_name(self.service)} · {progress}")
+            self._render(cursor.selectedText())
+        elif self.speaker:
+            self.status.setText(f"{service_name(self.speaker.engine())} · {progress}")
+            self.speaker.setRate(float(self.speed.currentData()))
+            self.speaker.say(cursor.selectedText())
+
+    def _render(self, text: str) -> None:
+        from .reader_window import _ReaderTask
+
+        folder = resolve_reader_root(self.settings) / "speech"
+        voice = self.local_voice
+        language = self.language
+        generation = self.generation
+
+        def work() -> tuple[int, str, Path | None]:
+            selected = voice
+            if not selected:
+                voices = local_voices()
+                target = QLocale(language) if language and language != "auto" else QLocale.system()
+                choices = [name for code, name in voices if QLocale(code).language() == target.language()]
+                if not choices and language in ("", "auto"):
+                    choices = [name for _, name in voices]
+                if not choices:
+                    return generation, "", None
+                selected = choices[0]
+            return generation, selected, render_audio(folder, text, selected)
+
+        def render() -> tuple[int, str, Path | None]:
+            try:
+                return work()
+            except Exception:
+                return generation, "", None
+
+        task = _ReaderTask(render)
+        task.setAutoDelete(True)
+        task.signals.finished.connect(self._rendered)
+        QThreadPool.globalInstance().start(task)
+
+    def _rendered(self, result: object, error: str) -> None:
+        if not self.pane:
+            return
+        if error or not isinstance(result, tuple):
+            self._warn("Unable to save audio. Check the voice and storage folder.")
+            return
+        generation, voice, path = result
+        if generation != self.generation:
+            return
+        if not path:
+            self._warn("Could not render audio. Check the language, installed voices and storage folder.")
+            return
+        self.local_voice = voice
+        if self.audio is None:
+            try:
+                from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
+            except ImportError:
+                self._warn("Qt audio playback is unavailable. Choose play only in Voice settings.")
+                return
+            self.audio = QMediaPlayer(self)
+            self.audio.setAudioOutput(QAudioOutput(self.audio))
+            self.audio.mediaStatusChanged.connect(self._media_status)
+            self.audio.errorOccurred.connect(self._playback_error)
+        self.audio.setSource(QUrl.fromLocalFile(str(path)))
+        self.audio.setPlaybackRate(1.0 + float(self.speed.currentData()))
+        self.audio.play()
+
+    def _playback_error(self) -> None:
+        if self.pane:
+            self._warn("Unable to play the saved audio. Check your output device.")
+
+    def _media_status(self, status: QMediaPlayer.MediaStatus) -> None:
+        if self.audio and self.pane and status == self.audio.MediaStatus.EndOfMedia:
+            self.index += 1
+            self.advance.start(0)
 
     def _state_changed(self, state: QTextToSpeech.State) -> None:
         if not self.pane or not self.speaker:
@@ -308,14 +620,18 @@ class ReadAloudBar(QWidget):
 
     def stop(self) -> None:
         self.advance.stop()
+        self.generation += 1
         if self.pane:
             self.pane.set_layer("speech", [])
             self.pane = None
             if self.speaker:
                 self.speaker.stop()
+        if self.audio:
+            self.audio.stop()
+            self.audio.setSource(QUrl())
         self.queue.clear()
         self.index = 0
-        self.status.setText("Current page, chapter or selection")
+        self.status.setText(service_name(self.service))
         self.stop_btn.setEnabled(False)
         self.play.setEnabled(True)
         self.side.setEnabled(True)
