@@ -14,17 +14,20 @@ from pathlib import Path
 from typing import Any
 
 from PyQt6.QtCore import (
+    QEasingCurve,
     QEvent,
     QObject,
     QPoint,
     QPointF,
     QRect,
+    QRectF,
     QRunnable,
     QSize,
     Qt,
     QThreadPool,
     QTimer,
     QUrl,
+    QVariantAnimation,
     pyqtSignal,
     pyqtSlot,
 )
@@ -33,6 +36,8 @@ from PyQt6.QtGui import (
     QColor,
     QContextMenuEvent,
     QCursor,
+    QFont,
+    QFontMetricsF,
     QImage,
     QKeyEvent,
     QKeySequence,
@@ -839,6 +844,16 @@ class _ReaderTextPane(DictionaryTextEdit):
         self._sentences: dict[tuple[int, int], list[tuple[int, int, str]]] = {}
         self._custom_highlight_entries: list[tuple[str, QTextEdit.ExtraSelection]] = []
         self._custom_highlights: list[QTextEdit.ExtraSelection] = []
+        self._last_read_target: tuple[int, int] | None = None
+        self._last_read_opacity: float = 0.0
+        self._last_read_hold_timer = QTimer(self)
+        self._last_read_hold_timer.setSingleShot(True)
+        self._last_read_hold_timer.timeout.connect(self._start_last_read_fade)
+        self._last_read_anim = QVariantAnimation(self)
+        self._last_read_anim.setDuration(850)
+        self._last_read_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._last_read_anim.valueChanged.connect(self._on_last_read_opacity)
+        self._last_read_anim.finished.connect(self._on_last_read_fade_done)
 
         self.setReadOnly(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
@@ -913,6 +928,7 @@ class _ReaderTextPane(DictionaryTextEdit):
         max_col_width: int = 780,
     ) -> None:
         """Reset the continuous stream cleanly starting at *unit_index*."""
+        self.clear_last_read_marker()
         self._loaded_units.clear()
         self._unit_spans.clear()
         self._block_spans.clear()
@@ -1165,6 +1181,145 @@ class _ReaderTextPane(DictionaryTextEdit):
         if sb is not None:
             added_h = max(0, round(doc.size().height() - old_height))
             sb.setValue(prev_scroll + added_h)
+
+    def show_last_read_marker(self, unit_idx: int, block_idx: int, *, hold_ms: int = 3000) -> None:
+        """Display a refined bookmark band and 'Last read' ribbon anchored to *(unit_idx, block_idx)*."""
+        self._last_read_hold_timer.stop()
+        self._last_read_anim.stop()
+        self._last_read_target = (int(unit_idx), int(block_idx))
+        self._last_read_opacity = 1.0
+        if vp := self.viewport():
+            vp.update()
+        self._last_read_hold_timer.start(max(400, int(hold_ms)))
+
+    def clear_last_read_marker(self) -> None:
+        self._last_read_hold_timer.stop()
+        self._last_read_anim.stop()
+        had = self._last_read_target is not None or self._last_read_opacity > 0.0
+        self._last_read_target = None
+        self._last_read_opacity = 0.0
+        if had and (vp := self.viewport()) is not None:
+            vp.update()
+
+    def _start_last_read_fade(self) -> None:
+        if self._last_read_target is None:
+            return
+        self._last_read_anim.stop()
+        self._last_read_anim.setStartValue(1.0)
+        self._last_read_anim.setEndValue(0.0)
+        self._last_read_anim.start()
+
+    def _on_last_read_opacity(self, value: object) -> None:
+        try:
+            self._last_read_opacity = max(0.0, min(1.0, float(value)))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            self._last_read_opacity = 0.0
+        if vp := self.viewport():
+            vp.update()
+
+    def _on_last_read_fade_done(self) -> None:
+        if self._last_read_opacity <= 0.01:
+            self._last_read_target = None
+            self._last_read_opacity = 0.0
+            if vp := self.viewport():
+                vp.update()
+
+    def paintEvent(self, event: QPaintEvent | None) -> None:
+        super().paintEvent(event)
+        if self._last_read_target is None or self._last_read_opacity <= 0.01:
+            return
+        doc = self.document()
+        vp = self.viewport()
+        if doc is None or vp is None:
+            return
+        span = next(
+            ((s, e) for u, b, s, e in self._block_spans if (u, b) == self._last_read_target),
+            None,
+        )
+        if span is None:
+            return
+        max_pos = max(0, doc.characterCount() - 1)
+        cur_s = QTextCursor(doc)
+        cur_s.setPosition(max(0, min(max_pos, span[0])))
+        cur_e = QTextCursor(doc)
+        cur_e.setPosition(max(0, min(max_pos, max(span[0], span[1] - 1))))
+        r_start = self.cursorRect(cur_s)
+        r_end = self.cursorRect(cur_e)
+        top_y = float(min(r_start.top(), r_end.top()))
+        bot_y = float(max(r_start.bottom(), r_end.bottom()))
+        if bot_y < -20.0 or top_y > vp.height() + 20.0:
+            return
+
+        root_fmt = doc.rootFrame().frameFormat()
+        left_margin = float(root_fmt.leftMargin())
+        right_margin = float(root_fmt.rightMargin())
+        band_left = max(8.0, left_margin - 14.0)
+        band_right = min(float(vp.width()) - 8.0, float(vp.width()) - right_margin + 14.0)
+        if band_right <= band_left + 40.0:
+            band_left = 8.0
+            band_right = float(vp.width()) - 8.0
+
+        band_top = max(2.0, top_y - 6.0)
+        band_bottom = bot_y + 6.0
+        band_rect = QRectF(band_left, band_top, band_right - band_left, max(20.0, band_bottom - band_top))
+
+        accent = themeColor()
+        alpha_scale = self._last_read_opacity
+        dark = isDarkTheme()
+
+        painter = QPainter(vp)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        # 1. Soft rounded reading band wash + crisp hairline border
+        fill_col = QColor(accent)
+        fill_col.setAlpha(round((28 if dark else 18) * alpha_scale))
+        border_col = QColor(accent)
+        border_col.setAlpha(round((80 if dark else 65) * alpha_scale))
+        painter.setBrush(fill_col)
+        painter.setPen(QPen(border_col, 1.0))
+        painter.drawRoundedRect(band_rect, 8.0, 8.0)
+
+        # 2. Solid left bookmark rail
+        rail_col = QColor(accent)
+        rail_col.setAlpha(round(235 * alpha_scale))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(rail_col)
+        rail_rect = QRectF(band_rect.left() + 1.0, band_rect.top() + 4.0, 3.5, max(12.0, band_rect.height() - 8.0))
+        painter.drawRoundedRect(rail_rect, 1.75, 1.75)
+
+        # 3. Floating 'Last read' ribbon pill tucked on the top-right border (or bottom-right if flush at top)
+        pill_font = QFont(self.font())
+        pill_font.setPointSizeF(8.5)
+        pill_font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(pill_font)
+        fm = QFontMetricsF(pill_font)
+        label = "Last read"
+        pill_h = 18.0
+        pill_w = fm.horizontalAdvance(label) + 22.0
+        pill_x = max(band_rect.left() + 12.0, band_rect.right() - pill_w - 10.0)
+        if band_rect.top() >= pill_h + 4.0:
+            pill_y = band_rect.top() - (pill_h * 0.5)
+        else:
+            pill_y = min(float(vp.height()) - pill_h - 4.0, band_rect.bottom() - (pill_h * 0.5))
+        pill_rect = QRectF(pill_x, pill_y, pill_w, pill_h)
+
+        pill_bg = QColor(accent)
+        pill_bg.setAlpha(round(235 * alpha_scale))
+        painter.setBrush(pill_bg)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawRoundedRect(pill_rect, pill_h * 0.5, pill_h * 0.5)
+
+        lum = 0.299 * accent.red() + 0.587 * accent.green() + 0.114 * accent.blue()
+        text_col = QColor("#111111" if lum > 150 else "#ffffff")
+        text_col.setAlpha(round(255 * alpha_scale))
+        # Tiny bookmark dot inside the pill
+        painter.setBrush(text_col)
+        painter.drawEllipse(QRectF(pill_rect.left() + 7.5, pill_rect.center().y() - 2.25, 4.5, 4.5))
+        painter.setPen(text_col)
+        text_rect = QRectF(pill_rect.left() + 15.0, pill_rect.top(), pill_rect.width() - 19.0, pill_rect.height())
+        painter.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
+
+        painter.end()
 
     def setExtraSelections(self, selections: list[QTextEdit.ExtraSelection]) -> None:  # type: ignore[override]
         self.set_layer("dictionary", selections)
@@ -1818,29 +1973,12 @@ class ReaderWindow(FluentWidget):
 
     def _highlight_last_read_block(self) -> None:
         pane = self._active_text_pane()
-        if pane is None or (doc := pane.document()) is None:
+        if pane is None:
             return
         top_u, blk_idx, _frac = pane.top_anchor()
-        span = next(((s, e) for u, b, s, e in pane._block_spans if (u, b) == (top_u, blk_idx)), None)
-        if span is None:
-            return
-        max_pos = max(0, doc.characterCount() - 1)
-        s = max(0, min(max_pos, span[0]))
-        e = max(s, min(max_pos, span[1]))
-        if e <= s:
-            return
-        mark = QTextEdit.ExtraSelection()
-        mark.cursor = QTextCursor(doc)
-        mark.cursor.setPosition(s)
-        mark.cursor.setPosition(e, QTextCursor.MoveMode.KeepAnchor)
-        col = themeColor()
-        col.setAlpha(75)
-        mark.format.setBackground(col)
         other = self.translated_pane if pane is self.original_pane else self.original_pane
-        other.set_layer("emphasis", [])
-        pane.set_layer("emphasis", [mark])
-        self._emphasis_timer.stop()
-        self._emphasis_timer.start(2200)
+        other.clear_last_read_marker()
+        pane.show_last_read_marker(top_u, blk_idx)
 
     def _show_last_read_indicator(self) -> None:
         if not self._pending_resume_indicator or not self.isVisible() or self._doc is None:
@@ -3206,6 +3344,8 @@ class ReaderWindow(FluentWidget):
         self._note_save_timer.stop()
         self._progress_save_timer.stop()
         self._emphasis_timer.stop()
+        self.original_pane.clear_last_read_marker()
+        self.translated_pane.clear_last_read_marker()
         self._search_debounce_timer.stop()
         self._row2_collapse_timer.stop()
         self._search_cancel_event.set()

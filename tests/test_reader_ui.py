@@ -2139,9 +2139,10 @@ def test_reader_restores_view_mode_and_scroll_position_in_translated_mode(
         sb2 = win2.translated_pane.verticalScrollBar()
         assert sb2 is not None and sb2.value() > 0
         assert win2.translated_pane.unit_scroll_fraction(0) > 0.3
-        # Last-read indicator and resumed paragraph highlight should be shown
+        # Last-read indicator and custom painted bookmark band should be shown
         assert win2._resume_info_bar is not None
-        assert len(win2.translated_pane._layers.get("emphasis", [])) == 1
+        assert win2.translated_pane._last_read_target is not None
+        assert win2.translated_pane._last_read_opacity > 0.0
 
         win2.close()
         app.processEvents()
