@@ -114,7 +114,9 @@ Inspired by software such as Visual Novel Reader (VNR), [Visual Novel OCR](https
   </p>
   </details>
 - **PDF &amp; EPUB Reader** — Read the original and translation side by side in a Fluent Reader window with `F11` Focus Mode, categorized Marks (bookmarks, highlights, notes), scoped document search (`Ctrl+F` / `Ctrl+Shift+F`), inline sentence editing/re-translation, and an integrated Anki study sidebar.
-  - **Read Aloud** uses system voices by default. In **Reader → Settings → Text-to-Speech**, you can optionally install Kokoro-ONNX or Piper-TTS. Choose a device, runtime folder and version, install with uv, then download a Kokoro model and voice pack or select Piper voices. Under **Voice preview**, pick a language preset or type a sentence, then select **Test voice**. Switch tabs to compare voices with the same text. Set **Active speech service** to choose the one Reader uses. Each engine runs in a separate Python environment. Changing folders leaves existing files in place.
+  - **Read Aloud** uses system voices by default. Under **Reader → Settings → Text-to-Speech**, hover over a disabled sample language to see why it’s unavailable. After installing speech voices in your operating system, select **Refresh voices**.
+  - **Kokoro-ONNX and Piper-TTS** each use an isolated Python environment. Choose a device and version, install the runtime, then download a Kokoro model and voice pack or select Piper voices. GPU setup can take several GB. Under **Voice preview**, pick a language preset or edit the text, then select **Test voice**. Switch tabs to compare voices. **Active speech service** determines which engine Reader uses.
+  - **Speech folders** default to `runtimes` and `models` under your custom uv directory. Without a custom uv directory, they live in `tts` beside the app settings. Per-engine folder overrides take precedence. Changing folders leaves existing files in place.
   - Speech setup is optional during onboarding and only affects the Reader. Runtime installation and voice downloads require internet access. Speech synthesis runs locally.
   <details open>
   <summary>Preview — Bilingual reading and sentence editing</summary>
@@ -207,7 +209,7 @@ Screen Translate is built around a few simple workflows depending on what you ar
   - **Tesseract** (lightweight local CPU OCR — easiest starting point), **PaddleOCR**, **EasyOCR**, **Unlimited OCR**, or **LLM vision**.
   - Typing, pasting, or using Quick Translate on selected text works **without** any OCR setup.
 - **Internet connection** *(optional)*: Needed for online translation engines, dictionary lookup, or hosted LLM/vision endpoints. For offline use, pair local OCR (**Tesseract / PaddleOCR / EasyOCR**) with **Argos Translate**, a local **LibreTranslate** server, or a local **OpenAI-compatible** LLM server.
-- **`uv`** *(optional, for managed neural OCR)*: [uv](https://docs.astral.sh/uv/getting-started/installation/) is used to install isolated **PaddleOCR**, **EasyOCR**, and local **Unlimited OCR** environments. The app can download a private copy of `uv` automatically inside its data folder if you don't already have it.
+- **[uv](https://docs.astral.sh/uv/getting-started/installation/)** installs optional isolated runtimes for OCR, Argos Translate and Reader speech. **Settings → OCR → uv source mode** defaults to **App-managed only**. The app can download its own copy. Select a mode with system PATH access to allow an existing system installation.
 
 ---
 

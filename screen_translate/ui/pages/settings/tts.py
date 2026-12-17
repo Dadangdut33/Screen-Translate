@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import Qt, QThreadPool, QUrl
+from PyQt6.QtCore import QLocale, Qt, QThreadPool, QUrl
 from PyQt6.QtGui import QDesktopServices, QShowEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -37,7 +37,7 @@ from qfluentwidgets import (
 
 from screen_translate.config.settings import DEFAULTS
 from screen_translate.core.ocr.download_progress import DownloadProgress
-from screen_translate.core.ocr.uv_runtime import find_uv
+from screen_translate.core.ocr.uv_runtime import find_app_uv, find_uv, uv_directory
 from screen_translate.core.reader.documents import resolve_reader_root
 from screen_translate.core.reader.speech import audio_usage, local_service, local_voices
 from screen_translate.core.tts import (
@@ -219,7 +219,6 @@ class NeuralTTSSettings(QWidget):
 
         self.runtime_dir = LineEdit(rt_group)
         self.runtime_dir.setText(str(self.s.get(f"reader_speech_{self.key}_runtime_directory", "") or ""))
-        self.runtime_dir.setPlaceholderText("Default app data (tts/runtimes)")
         self.runtime_dir.editingFinished.connect(lambda: self._apply_runtime_dir_change(self.runtime_dir.text()))
         self.browse_runtime_btn = PushButton("Browse…", rt_group)
         self.browse_runtime_btn.clicked.connect(self._browse_runtime_dir)
@@ -281,7 +280,6 @@ class NeuralTTSSettings(QWidget):
         mdir_form = QFormLayout()
         self.model_dir = LineEdit(models_group)
         self.model_dir.setText(str(self.s.get(f"reader_speech_{self.key}_model_directory", "") or ""))
-        self.model_dir.setPlaceholderText(f"Default app data (tts/models/{self.key})")
         self.model_dir.editingFinished.connect(lambda: self._apply_model_dir_change(self.model_dir.text()))
         self.browse_model_btn = PushButton("Browse…", models_group)
         self.browse_model_btn.clicked.connect(self._browse_model_dir)
@@ -651,10 +649,13 @@ class NeuralTTSSettings(QWidget):
     def _install_runtime(self) -> None:
         allow_uv = False
         if find_uv() is None:
+            if self.s.get("uv_mode", "app_only") == "system":
+                InfoBar.warning("System uv missing", "Choose app-managed uv in Settings → OCR.", parent=self.window())
+                return
             box = MessageBox(
                 "Install uv runtime manager?",
                 f"{self.engine} uses an isolated Python runtime managed by Astral uv.\n"
-                "uv was not found on this machine. Download and install an app-managed copy of uv now?",
+                f"Install the app-managed copy of uv in {uv_directory()}?",
                 self.window(),
             )
             box.yesButton.setText("Install uv & runtime")
@@ -882,9 +883,15 @@ class NeuralTTSSettings(QWidget):
         self.runtime_path_lbl.setText(st.runtime_dir)
         self.model_path_lbl.setText(st.model_dir)
         uv_path = find_uv()
-        self.uv_status_lbl.setText(
-            f"Available ({uv_path})" if uv_path else "Not installed (can be auto-installed on click)"
-        )
+        if uv_path:
+            source = "App-managed" if uv_path == find_app_uv() else "System PATH"
+            self.uv_status_lbl.setText(f"{source} · {uv_path}")
+        elif self.s.get("uv_mode", "app_only") == "system":
+            self.uv_status_lbl.setText("System uv not found on PATH")
+        else:
+            self.uv_status_lbl.setText(f"Not installed · App-managed folder: {uv_directory()}")
+        self.runtime_dir.setPlaceholderText(str(tts_runtime_directory(self.engine).parent))
+        self.model_dir.setPlaceholderText(str(tts_model_directory(self.engine)))
 
         models_ok = st.kokoro_ready if self.engine == KOKORO_ENGINE else st.piper_ready
         self.flow_banner.set_steps(
@@ -934,23 +941,29 @@ class NeuralTTSSettings(QWidget):
 class SystemSpeechSettings(QWidget):
     """Built-in Qt system speech & OS local WAV settings."""
 
-    def __init__(self, settings: Any, parent: QWidget | None = None) -> None:
+    def __init__(self, settings: Any, preview: SpeechPreview, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.s = settings
+        self.preview = preview
+        self.voices: list[tuple[str, str]] = []
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(12)
 
         grp = SettingsCardGroup("Built-in System & Qt Speech", self)
         self.voice_combo = ComboBox(grp)
-        self.voice_combo.currentIndexChanged.connect(
-            lambda: self.s.set("reader_speech_voice", str(self.voice_combo.currentData() or ""))
+        self.voice_combo.currentIndexChanged.connect(self._voice_changed)
+        self.refresh_voices = PushButton(load_qta_icon("mdi6.refresh"), "Refresh voices", grp)
+        self.refresh_voices.clicked.connect(self._reload_voices)
+        self.language_card = WidgetSettingCard(
+            load_qta_icon("mdi6.translate"), "Installed speech languages", "Checking voices…", self.refresh_voices, grp
         )
+        grp.addSettingCard(self.language_card)
         grp.addSettingCard(
             WidgetSettingCard(
                 load_qta_icon("mdi6.account-tie-voice"),
                 "System voice",
-                "Automatic matches the active reading pane language whenever possible.",
+                "Automatic matches the sample or reading language. A specific voice limits previews to its language.",
                 self.voice_combo,
                 grp,
             )
@@ -995,53 +1008,67 @@ class SystemSpeechSettings(QWidget):
         lay.addStretch(1)
         self._reload_voices()
 
-    def _local_ready(self, result: object, error: str) -> None:
-        if self.s.get("reader_speech_service") != "local":
-            return
-        self.voice_combo.setEnabled(True)
-        self.voice_combo.blockSignals(True)
-        if isinstance(result, list):
-            for lang, voice in result:
-                self.voice_combo.addItem(f"{voice} · {lang}", userData=f"{lang}|{voice}")
-        if error or not result:
-            self.voice_combo.setEnabled(False)
-            self.voice_combo.setItemText(0, "No local voices available")
-        saved = self.s.get("reader_speech_voice", "")
-        self.voice_combo.setCurrentIndex(max(0, self.voice_combo.findData(saved)))
-        self.voice_combo.blockSignals(False)
+    def _voice_changed(self) -> None:
+        self.s.set("reader_speech_voice", str(self.voice_combo.currentData() or ""))
+        self.preview.set_system_voices(self.voices)
 
-    def _reload_voices(self) -> None:
-        srv = str(self.s.get("reader_speech_service", "") or "")
-        self.voice_combo.setEnabled(srv not in ("kokoro", "piper", "local"))
-        saved = str(self.s.get("reader_speech_voice", "") or "")
+    def _local_ready(self, result: object, error: str) -> None:
+        if self.s.get("reader_speech_service") == "local":
+            self._set_voices(result if isinstance(result, list) and not error else [])
+
+    def _set_voices(self, voices: list[tuple[str, str]]) -> None:
+        service = self.s.get("reader_speech_service", "")
+        neural = service in ("kokoro", "piper")
+        self.voices = sorted(set(voices))
+        self.refresh_voices.setEnabled(True)
         self.voice_combo.blockSignals(True)
         self.voice_combo.clear()
-        self.voice_combo.addItem("Automatic · match reading language", userData="")
-        if srv == "local":
+        self.voice_combo.addItem("Automatic · match language", userData="")
+        for lang, voice in self.voices:
+            self.voice_combo.addItem(f"{voice} · {lang}", userData=f"{lang}|{voice}")
+        saved = self.s.get("reader_speech_voice", "") if not neural else ""
+        idx = self.voice_combo.findData(saved)
+        self.voice_combo.setCurrentIndex(max(0, idx))
+        self.voice_combo.blockSignals(False)
+        if saved and idx < 0 and voices:
+            self.s.set("reader_speech_voice", "")
+        self.voice_combo.setEnabled(bool(voices) and not neural)
+        self.pitch_combo.setEnabled(service != "local" and not neural and bool(voices))
+        names = sorted({QLocale.languageToString(QLocale(code).language()) for code, _ in voices})
+        if names:
+            detail = ", ".join(names) + ". Install more speech languages in your OS, then refresh."
+        else:
+            detail = "No voices found. Install a system speech language or choose another speech service."
+        self.language_card.setContent(detail)
+        self.preview.set_system_voices(self.voices)
+
+    def _reload_voices(self) -> None:
+        service = str(self.s.get("reader_speech_service", "") or "")
+        if service == "local":
             from screen_translate.ui.windows.reader_window import _ReaderTask
 
-            self.pitch_combo.setEnabled(False)
+            self._set_voices([])
+            self.language_card.setContent("Checking local voices…")
+            self.refresh_voices.setEnabled(False)
             task = _ReaderTask(local_voices)
             task.setAutoDelete(True)
             task.signals.finished.connect(self._local_ready)
             QThreadPool.globalInstance().start(task)
-        elif srv in ("kokoro", "piper"):
-            self.pitch_combo.setEnabled(False)
-            self.voice_combo.setItemText(0, "Select a system service above")
-        else:
-            self.pitch_combo.setEnabled(True)
-            if _QTextToSpeech is not None:
-                try:
-                    speaker = _QTextToSpeech(srv) if srv else _QTextToSpeech()
-                    for voice in speaker.availableVoices():
-                        loc = voice.locale().bcp47Name()
-                        key = f"{loc}|{voice.name()}"
-                        self.voice_combo.addItem(f"{voice.name()} ({loc})", userData=key)
-                except Exception:
-                    pass
-        idx = self.voice_combo.findData(saved)
-        self.voice_combo.setCurrentIndex(max(0, idx))
-        self.voice_combo.blockSignals(False)
+            return
+
+        voices: list[tuple[str, str]] = []
+        if _QTextToSpeech is not None:
+            try:
+                if service in ("kokoro", "piper"):
+                    service = ""
+                speaker = _QTextToSpeech(service) if service else _QTextToSpeech()
+                # Qt lists voices only for the current locale on Windows.
+                for locale in speaker.availableLocales():
+                    speaker.setLocale(locale)
+                    voices.extend((v.locale().bcp47Name(), v.name()) for v in speaker.availableVoices())
+            except RuntimeError:
+                voices = []
+        self._set_voices(voices)
 
 
 class TTSSettingsPage(QWidget):
@@ -1181,7 +1208,7 @@ class TTSSettingsPage(QWidget):
         current_w = self.engine_stack.widget(idx)
         if current_w is not None and type(current_w) is QWidget:
             if route == "system":
-                real: QWidget = SystemSpeechSettings(self.s, self.engine_stack)
+                real: QWidget = SystemSpeechSettings(self.s, self.preview, self.engine_stack)
             elif route == "kokoro":
                 real = NeuralTTSSettings(self.s, self.tts, KOKORO_ENGINE, self.engine_stack)
             else:

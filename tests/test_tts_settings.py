@@ -166,7 +166,7 @@ def test_tts_setup_cancel(app, monkeypatch, tmp_path):
         raise RuntimeError("Installation cancelled.")
 
     monkeypatch.setattr("screen_translate.ui.tts_controller.install_tts_runtime", install)
-    monkeypatch.setattr("screen_translate.core.tts.catalog.default_tts_directory", lambda: tmp_path)
+    monkeypatch.setattr("screen_translate.core.tts.runtime.default_tts_directory", lambda: tmp_path)
     ctrl = TTSController(_MemSettings())
     finished = QSignalSpy(ctrl.operation_finished)
     try:
@@ -279,6 +279,7 @@ def test_tts_preview_uses_edited_preset_and_stops(app, monkeypatch, route):
 
         preview.test_btn.click()
         assert preview.test_btn.text() == "Stop"
+        assert preview.activity.isVisible() and "Preparing" in preview.hint.text()
         assert QThreadPool.globalInstance().waitForDone(3000)
         if route == "system":
             speaker.say.assert_called_once_with(text)
@@ -294,6 +295,7 @@ def test_tts_preview_uses_edited_preset_and_stops(app, monkeypatch, route):
         preview.test_btn.click()
         app.processEvents()
         assert preview.test_btn.text() == "Test voice"
+        assert preview.activity.isHidden()
         assert preview._player is None
         preview.select_method("piper")
         assert preview.text.text() == text
@@ -302,3 +304,94 @@ def test_tts_preview_uses_edited_preset_and_stops(app, monkeypatch, route):
         parent.deleteLater()
         ctrl.shutdown()
         app.processEvents()
+
+
+def test_system_presets_follow_installed_voices_and_explain_disabled_rows(app, monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    from PyQt6.QtCore import QLocale
+    from PyQt6.QtGui import QHelpEvent
+    from PyQt6.QtWidgets import QToolTip
+
+    from screen_translate.ui.pages.settings import tts
+
+    locales = [QLocale("en_US"), QLocale("ja_JP")]
+    speaker = Mock()
+    speaker.availableLocales.return_value = locales
+
+    def change_locale(locale):
+        voice = Mock()
+        voice.name.return_value = locale.name()
+        voice.locale.return_value = locale
+        speaker.availableVoices.return_value = [voice]
+
+    speaker.setLocale.side_effect = change_locale
+    factory = Mock(return_value=speaker)
+    factory.availableEngines.return_value = []
+    monkeypatch.setattr(tts, "_QTextToSpeech", factory)
+    monkeypatch.setattr("screen_translate.core.tts.runtime.default_tts_directory", lambda: tmp_path)
+    settings = _MemSettings({"reader_library_dir": str(tmp_path)})
+    ctrl = TTSController(settings)
+    page = TTSSettingsPage(settings, ctrl)
+    page.show()
+    try:
+        system = page._tabs_built["system"]
+        preview = page.preview
+        preset = preview.preset
+        assert len(system.voices) == 2
+        assert preset.items[preset.findData("en-US")].isEnabled
+        ja = preset.findData("ja-JP")
+        assert preset.items[ja].isEnabled
+        missing = preset.findData("id-ID")
+        assert not preset.items[missing].isEnabled
+        preset._showComboMenu()
+        menu = preset.dropMenu
+        assert not menu.actions()[missing].isEnabled()
+        item = menu.view.item(missing)
+        assert "Indonesian" in item.toolTip()
+        show = Mock()
+        monkeypatch.setattr(QToolTip, "showText", show)
+        viewport = menu.view.viewport()
+        pos = menu.view.visualItemRect(item).center()
+        app.sendEvent(viewport, QHelpEvent(QEvent.Type.ToolTip, pos, viewport.mapToGlobal(pos)))
+        assert show.call_args.args[1] == item.toolTip()
+        menu.close()
+        system.voice_combo.setCurrentIndex(2)
+        assert preset.currentIndex() == ja
+        assert not preset.items[0].isEnabled
+        system.voice_combo.setCurrentIndex(0)
+        locales.append(QLocale("id_ID"))
+        system.refresh_voices.click()
+        assert preset.items[missing].isEnabled
+        preview.select_method("kokoro")
+        assert all(item.isEnabled for item in preset.items)
+    finally:
+        page.close()
+        page.deleteLater()
+        ctrl.shutdown()
+        app.processEvents()
+
+
+def test_tts_managed_paths_and_uv_priority(tmp_path, monkeypatch):
+    from screen_translate.core.ocr import uv_runtime
+    from screen_translate.core.tts import catalog, tts_model_directory
+
+    monkeypatch.setattr(uv_runtime, "_UV_CUSTOM_DIR", "")
+    monkeypatch.setattr(uv_runtime, "_UV_MODE", DEFAULTS["uv_mode"])
+    monkeypatch.setattr(uv_runtime, "find_system_uv", lambda: "system-uv")
+    monkeypatch.setattr(catalog, "resolve_settings_directory", lambda: tmp_path)
+    assert DEFAULTS["uv_mode"] == "app_only"
+    assert tts_model_directory(KOKORO_ENGINE) == tmp_path / "tts/models/kokoro"
+    root = tmp_path / "private"
+    root.mkdir()
+    uv_runtime.configure_uv_runtime(custom_directory=str(root))
+    assert uv_runtime.find_uv() is None
+    app_uv = root / uv_runtime._uv_executable_name()
+    app_uv.touch(mode=0o755)
+    assert uv_runtime.find_uv() == str(app_uv)
+    assert uv_runtime.find_uv(mode="auto") == str(app_uv)
+    assert uv_runtime.find_uv(mode="system") == "system-uv"
+    assert tts_runtime_directory(KOKORO_ENGINE, device="cuda") == root / "runtimes/kokoro-gpu"
+    assert tts_model_directory(KOKORO_ENGINE) == root / "models/kokoro"
+    assert tts_model_directory(KOKORO_ENGINE, str(tmp_path)) == tmp_path
+    assert tts_runtime_directory(KOKORO_ENGINE, str(tmp_path)) == tmp_path / "kokoro-cpu"

@@ -7,10 +7,10 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QLocale, QThreadPool, QUrl
-from PyQt6.QtGui import QHideEvent
-from PyQt6.QtWidgets import QGroupBox, QHBoxLayout, QVBoxLayout, QWidget
-from qfluentwidgets import CaptionLabel, ComboBox, InfoBar, LineEdit, PushButton
+from PyQt6.QtCore import QEvent, QLocale, QObject, QThreadPool, QUrl
+from PyQt6.QtGui import QHelpEvent, QHideEvent
+from PyQt6.QtWidgets import QGroupBox, QHBoxLayout, QToolTip, QVBoxLayout, QWidget
+from qfluentwidgets import CaptionLabel, ComboBox, IndeterminateProgressRing, InfoBar, LineEdit, PushButton
 
 from screen_translate.core.reader.speech import local_service, local_voices, render_audio
 from screen_translate.core.tts import SERVICE_TO_TTS_ENGINE
@@ -35,6 +35,32 @@ _PRESETS = (
 )
 
 
+class _PresetComboBox(ComboBox):
+    """Fluent ComboBox does not propagate per-item tooltips to its popup."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.reasons: dict[int, str] = {}
+
+    def _showComboMenu(self) -> None:
+        super()._showComboMenu()
+        if self.dropMenu is not None:
+            self.dropMenu.view.viewport().installEventFilter(self)
+            for index, reason in self.reasons.items():
+                self.dropMenu.view.item(index).setToolTip(reason)
+
+    def eventFilter(self, watched: QObject | None, event: QEvent | None) -> bool:
+        # Qt suppresses its default help event for disabled menu rows.
+        if isinstance(event, QHelpEvent) and event.type() == QEvent.Type.ToolTip:
+            menu = self.dropMenu
+            if menu is not None and watched is menu.view.viewport():
+                item = menu.view.itemAt(event.pos())
+                if item is not None and item.toolTip():
+                    QToolTip.showText(event.globalPos(), item.toolTip(), watched, menu.view.visualItemRect(item))
+                    return True
+        return super().eventFilter(watched, event)
+
+
 class SpeechPreview(QGroupBox):
     def __init__(self, settings: Any, tts: TTSController, parent: QWidget) -> None:
         super().__init__("Voice preview", parent)
@@ -49,13 +75,20 @@ class SpeechPreview(QGroupBox):
 
         layout = QVBoxLayout(self)
         row = QHBoxLayout()
-        self.preset = ComboBox(self)
+        self._system_voices: list[tuple[str, str]] | None = None
+        self.preset = _PresetComboBox(self)
         self.preset.setAccessibleName("Sample language")
         for label, code, _ in _PRESETS:
             self.preset.addItem(label, userData=code)
         self.preset.currentIndexChanged.connect(self._load_preset)
         self.preset.activated.connect(self._load_preset)
         row.addWidget(self.preset)
+        self.activity = IndeterminateProgressRing(self, start=False)
+        self.activity.setFixedSize(18, 18)
+        self.activity.setStrokeWidth(2)
+        self.activity.hide()
+        self._stage = ""
+        row.addWidget(self.activity)
         self.hint = CaptionLabel(self)
         self.hint.setWordWrap(True)
         row.addWidget(self.hint, 1)
@@ -86,9 +119,40 @@ class SpeechPreview(QGroupBox):
         self.text.setText(_PRESETS[index][2])
         self.text.setCursorPosition(0)
 
+    def set_system_voices(self, voices: list[tuple[str, str]]) -> None:
+        self._system_voices = voices
+        if self.route == "system":
+            self.select_method("system")
+
     def select_method(self, route: str) -> None:
         self.route = route
         self.stop()
+        self.preset.reasons.clear()
+        selected = self.settings.get("reader_speech_voice", "")
+        if self.settings.get("reader_speech_service", "") in SERVICE_TO_TTS_ENGINE:
+            selected = ""
+        languages = {QLocale(code).language() for code, _ in self._system_voices or []}
+        first = -1
+        for index, (label, code, _) in enumerate(_PRESETS):
+            reason = ""
+            if route == "system" and self._system_voices is not None:
+                language = QLocale(code).language()
+                if language not in languages:
+                    reason = f"No {label} system voice is installed. Install it in your OS speech settings and refresh voices."
+                elif selected and QLocale(selected.partition("|")[0]).language() != language:
+                    reason = f"Select Automatic or a {label} voice under System voice."
+            self.preset.setItemEnabled(index, not reason)
+            if reason:
+                self.preset.reasons[index] = reason
+            elif first == -1:
+                first = index
+        if self.preset.currentIndex() in self.preset.reasons and first >= 0:
+            current = self.text.text()
+            custom = current != _PRESETS[self.preset.currentIndex()][2]
+            self.preset.setCurrentIndex(first)
+            if custom:
+                self.text.setText(current)
+        self.refresh()
 
     def refresh(self) -> None:
         playing = self._cancel is not None
@@ -108,7 +172,10 @@ class SpeechPreview(QGroupBox):
                 if service not in SERVICE_TO_TTS_ENGINE
                 else "Tests automatic Qt system speech."
             )
-        self.hint.setText(hint)
+        if self.preset.currentIndex() in self.preset.reasons:
+            ready = False
+            hint = "No matching system voices. Install a speech language and refresh voices below."
+        self.hint.setText(self._stage if playing else hint)
         self.test_btn.setText("Stop" if playing else "Test voice")
         self.test_btn.setIcon(load_qta_icon("mdi6.stop" if playing else "mdi6.play-circle-outline"))
         self.test_btn.setEnabled(playing or (ready and bool(self.text.text().strip())))
@@ -129,6 +196,8 @@ class SpeechPreview(QGroupBox):
             self._player.stop()
             self._player.setSource(QUrl())
         self._folder = None
+        self.activity.stop()
+        self.activity.hide()
         self.refresh()
 
     def _error(self, message: str) -> None:
@@ -142,6 +211,9 @@ class SpeechPreview(QGroupBox):
         if not self.test_btn.isEnabled():
             return
         self._cancel = cancel = threading.Event()
+        self._stage = "Preparing audio…"
+        self.activity.show()
+        self.activity.start()
         self.refresh()
         text = self.text.text().strip()
         language = str(self.preset.currentData())
@@ -211,10 +283,16 @@ class SpeechPreview(QGroupBox):
             self._player = QMediaPlayer(self)
             self._player.setAudioOutput(self._audio)
             self._player.mediaStatusChanged.connect(self._media_status)
+            self._player.playbackStateChanged.connect(self._playback_state)
             self._player.errorOccurred.connect(self._playback_error)
         self._player.setSource(QUrl.fromLocalFile(str(path)))
         self._player.setPlaybackRate(0.5 + 0.25 * int(self.settings.get("reader_speech_speed", 2)))
         self._player.play()
+
+    def _playback_state(self, state: Any) -> None:
+        if self._cancel is not None and state == self._player.PlaybackState.PlayingState:
+            self._stage = "Playing preview"
+            self.refresh()
 
     def _media_status(self, status: Any) -> None:
         if status == self._player.MediaStatus.EndOfMedia:
@@ -256,7 +334,10 @@ class SpeechPreview(QGroupBox):
     def _speech_state(self, state: Any) -> None:
         if self._cancel is None or self.sender() is not self._speaker:
             return
-        if state == self._speaker.State.Ready:
+        if state == self._speaker.State.Speaking:
+            self._stage = "Playing preview"
+            self.refresh()
+        elif state == self._speaker.State.Ready:
             self.stop()
         elif state == self._speaker.State.Error:
             self._error("The system voice could not read the preview.")

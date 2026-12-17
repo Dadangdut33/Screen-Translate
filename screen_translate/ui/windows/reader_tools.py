@@ -9,7 +9,15 @@ from typing import TYPE_CHECKING
 from PyQt6.QtCore import QLocale, Qt, QThreadPool, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QShowEvent, QTextCursor
 from PyQt6.QtWidgets import QDialog, QHBoxLayout, QVBoxLayout, QWidget
-from qfluentwidgets import CaptionLabel, ComboBox, PrimaryPushButton, PushButton, SubtitleLabel, TextEdit
+from qfluentwidgets import (
+    CaptionLabel,
+    ComboBox,
+    IndeterminateProgressRing,
+    PrimaryPushButton,
+    PushButton,
+    SubtitleLabel,
+    TextEdit,
+)
 
 from screen_translate.config.settings import SettingsManager
 from screen_translate.core.reader import ReaderLogger, TranslatedUnit, resolve_reader_root, sanitize_error
@@ -374,6 +382,11 @@ class ReadAloudBar(QWidget):
         self.configure = PushButton("Voice settings…", self)
         self.configure.clicked.connect(self._settings)
         row.addWidget(self.configure)
+        self.activity = IndeterminateProgressRing(self, start=False)
+        self.activity.setFixedSize(18, 18)
+        self.activity.setStrokeWidth(2)
+        self.activity.hide()
+        row.addWidget(self.activity)
         self.status = CaptionLabel("Current page, chapter or selection", self)
         row.addWidget(self.status, 1)
 
@@ -490,6 +503,11 @@ class ReadAloudBar(QWidget):
         self.side.setEnabled(False)
         self._speak()
 
+    def _speech_status(self, stage: str) -> None:
+        if self.pane is not None:
+            label = service_name(self.speaker.engine() if self.speaker else self.service)
+            self.status.setText(f"{stage} · {self.index + 1} / {len(self.queue)} · {label}")
+
     def _speak(self) -> None:
         if not self.pane or self.index >= len(self.queue):
             self.stop()
@@ -500,15 +518,14 @@ class ReadAloudBar(QWidget):
         if not self.pane.viewport().rect().contains(rect):
             bar = self.pane.verticalScrollBar()
             bar.setValue(bar.value() + rect.top() - self.pane.viewport().height() // 2)
-        progress = f"{self.index + 1} / {len(self.queue)}"
+        self._speech_status("Preparing audio…")
+        self.activity.show()
+        self.activity.start()
         if self.service == "local":
-            self.status.setText(f"{service_name(self.service)} · {progress}")
             self._render(cursor.selectedText())
         elif self.service in ("kokoro", "piper"):
-            self.status.setText(f"{service_name(self.service)} · {progress}")
             self._render_neural(cursor.selectedText())
         elif self.speaker:
-            self.status.setText(f"{service_name(self.speaker.engine())} · {progress}")
             self.speaker.setRate(float(self.speed.currentData()))
             self.speaker.say(cursor.selectedText())
 
@@ -618,10 +635,15 @@ class ReadAloudBar(QWidget):
             self.audio = QMediaPlayer(self)
             self.audio.setAudioOutput(QAudioOutput(self.audio))
             self.audio.mediaStatusChanged.connect(self._media_status)
+            self.audio.playbackStateChanged.connect(self._audio_state)
             self.audio.errorOccurred.connect(self._playback_error)
         self.audio.setSource(QUrl.fromLocalFile(str(path)))
         self.audio.setPlaybackRate(1.0 + float(self.speed.currentData()))
         self.audio.play()
+
+    def _audio_state(self, state: QMediaPlayer.PlaybackState) -> None:
+        if self.audio and state == self.audio.PlaybackState.PlayingState:
+            self._speech_status("Playing")
 
     def _playback_error(self) -> None:
         if self.pane:
@@ -635,7 +657,9 @@ class ReadAloudBar(QWidget):
     def _state_changed(self, state: QTextToSpeech.State) -> None:
         if not self.pane or not self.speaker:
             return
-        if state == self.speaker.State.Ready:
+        if state == self.speaker.State.Speaking:
+            self._speech_status("Playing")
+        elif state == self.speaker.State.Ready:
             self.index += 1
             self.advance.start(0)
         elif state == self.speaker.State.Error:
@@ -651,6 +675,8 @@ class ReadAloudBar(QWidget):
 
     def stop(self) -> None:
         was_active = self.pane is not None
+        self.activity.stop()
+        self.activity.hide()
         self.advance.stop()
         self._speech_cancel.set()
         self._speech_cancel = threading.Event()
