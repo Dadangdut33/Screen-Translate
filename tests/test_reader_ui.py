@@ -170,6 +170,15 @@ def test_reader_window_split_sync_on_demand_translate_edit_notes_and_dict(app, m
         assert draft.args[1:] == ("swords", "[TR] swords")
         assert "page_1" in draft.kwargs["tags"] and "swords" in draft.kwargs["sentence"]
 
+        win.notes_btn.click()
+        app.processEvents()
+        assert win.notes_panel.isVisible()
+        assert win.workspace.count() == 3
+        win.workspace.setSizes([215, 490, 315])
+        assert min(win.workspace.sizes()) > 0
+        win.notes_btn.click()
+        assert not win.notes_panel.isVisible()
+
         toc = win.toc_list
         assert toc.count() >= 2
         with monkeypatch.context() as patch:

@@ -157,6 +157,8 @@ DEFAULTS: dict[str, Any] = {
     "main_window_size": "",
     "main_window_state": "normal",
     "reader_window_size": "",
+    "reader_left_width": 220,
+    "reader_right_width": 340,
     "reader_window_state": "normal",
     "notify_on_minimize_to_tray": True,
     "run_at_startup": False,

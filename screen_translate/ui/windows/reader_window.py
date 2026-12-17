@@ -1731,7 +1731,6 @@ class ReaderWindow(QWidget):
         self.notes_btn = ToggleToolButton(load_qta_icon("mdi6.note-text-outline"), tools_grp)
         self.notes_btn.setToolTip("Toggle Book Markdown Notes")
         bind_toggle_qta_icon(self.notes_btn, "mdi6.note-text-outline")
-        self.notes_btn.toggled.connect(lambda c: self.notes_panel.setVisible(c))
         tools_lay.addWidget(self.notes_btn)
 
         self.dict_btn = ToggleToolButton(load_qta_icon("mdi6.book-search-outline"), tools_grp)
@@ -1787,12 +1786,14 @@ class ReaderWindow(QWidget):
         self._zoom_reset_shortcut.activated.connect(lambda: self._set_zoom(1.0))
 
         # Main workspace row: [TOC Panel] | [Distraction-Free Split Reading Surface] | [Notes Panel]
-        body = QHBoxLayout()
-        body.setSpacing(8)
+        self.workspace = body = QSplitter(Qt.Orientation.Horizontal, self)
+        body.setChildrenCollapsible(False)
+        body.setHandleWidth(8)
+        body.setStyleSheet("QSplitter::handle:hover { background: rgba(128,128,128,65); border-radius: 4px; }")
 
         # Left TOC / Bookmarks / Highlights drawer
         self.toc_panel = SimpleCardWidget(self)
-        self.toc_panel.setFixedWidth(220)
+        self.toc_panel.setMinimumWidth(198)
         toc_layout = QVBoxLayout(self.toc_panel)
         toc_layout.setContentsMargins(10, 10, 10, 10)
         toc_layout.setSpacing(6)
@@ -2002,7 +2003,7 @@ class ReaderWindow(QWidget):
         tr_layout.addWidget(self.translated_stack, 1)
         self.splitter.addWidget(self.translated_card)
         self.splitter.setSizes([520, 520])
-        body.addWidget(self.splitter, 1)
+        body.addWidget(self.splitter)
 
         # Synchronized scrollbars + continuous unit position tracking
         if sb_orig := self.original_pane.verticalScrollBar():
@@ -2027,7 +2028,7 @@ class ReaderWindow(QWidget):
 
         # Right docked Markdown Notes panel
         self.notes_panel = SimpleCardWidget(self)
-        self.notes_panel.setFixedWidth(295)
+        self.notes_panel.setMinimumWidth(285)
         n_lay = QVBoxLayout(self.notes_panel)
         n_lay.setContentsMargins(10, 10, 10, 10)
         n_lay.setSpacing(6)
@@ -2079,10 +2080,47 @@ class ReaderWindow(QWidget):
         self.note_stack.addWidget(self.note_preview)
         n_lay.addWidget(self.note_stack, 1)
 
-        self.notes_panel.hide()
-        body.addWidget(self.notes_panel)
+        self.tools_stack = QStackedWidget(self)
+        self.side_tools: dict[ToggleToolButton, QWidget] = {}
+        self._register_side_tool(self.notes_btn, self.notes_panel)
+        body.addWidget(self.tools_stack)
+        body.setStretchFactor(1, 1)
+        self.tools_stack.hide()
+        self._left_width = int(self.controller.settings.get("reader_left_width", 220))
+        self._right_width = int(self.controller.settings.get("reader_right_width", 340))
+        body.splitterMoved.connect(self._remember_widths)
+        self.toc_btn.toggled.connect(self._restore_widths)
+        outer.addWidget(body, 1)
+        self._restore_widths()
 
-        outer.addLayout(body, 1)
+    def _remember_widths(self, _pos: int, _index: int) -> None:
+        left, _, right = self.workspace.sizes()
+        if left:
+            self._left_width = left
+        if right:
+            self._right_width = right
+
+    def _restore_widths(self) -> None:
+        left = self._left_width if self.toc_btn.isChecked() else 0
+        right = 0 if self.tools_stack.isHidden() else self._right_width
+        self.workspace.setSizes([left, max(180, self.width() - left - right - 32), right])
+
+    def _register_side_tool(self, button: ToggleToolButton, panel: QWidget) -> None:
+        self.tools_stack.addWidget(panel)
+        self.side_tools[button] = panel
+        button.toggled.connect(lambda checked: self._toggle_side_tool(button, checked))
+
+    def _toggle_side_tool(self, button: ToggleToolButton, checked: bool) -> None:
+        if not checked:
+            if self.tools_stack.currentWidget() is self.side_tools[button]:
+                self.tools_stack.hide()
+            return
+        self.tools_stack.setCurrentWidget(self.side_tools[button])
+        for other in self.side_tools:
+            if other is not button:
+                other.setChecked(False)
+        self.tools_stack.show()
+        self._restore_widths()
 
     def _disconnect_theme(self) -> None:
         try:
@@ -2097,6 +2135,8 @@ class ReaderWindow(QWidget):
 
     def closeEvent(self, event: QCloseEvent | None) -> None:
         save_window(self, self.controller.settings, "reader_window")
+        self.controller.settings.set("reader_left_width", self._left_width)
+        self.controller.settings.set("reader_right_width", self._right_width)
         self.speech_bar.stop()
         self._orig_autoscroll.stop()
         self._pdf_autoscroll.stop()
