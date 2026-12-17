@@ -345,7 +345,7 @@ class ReaderStore:
             return {}
         lang_key = target_lang.strip()
         selected = payload.get(lang_key) if lang_key else None
-        if not isinstance(selected, dict):
+        if not lang_key and not isinstance(selected, dict):
             for candidate in payload.values():
                 if isinstance(candidate, dict) and candidate:
                     selected = candidate

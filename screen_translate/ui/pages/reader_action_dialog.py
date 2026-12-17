@@ -102,7 +102,7 @@ class ReaderActionDialog(QDialog):
         scroll.setWidget(host)
         outer.addWidget(scroll, 1)
 
-        preview = SimpleCardWidget(host)
+        self.preview_card = preview = SimpleCardWidget(host)
         preview.setFixedWidth(218)
         self.sidebar = QVBoxLayout(preview)
         self.sidebar.setContentsMargins(12, 16, 12, 16)
@@ -127,7 +127,7 @@ class ReaderActionDialog(QDialog):
         footer.setObjectName("readerActionFooter")
         tint = "rgba(0,0,0,30)" if isDarkTheme() else "rgba(0,0,0,8)"
         footer.setStyleSheet(f"#readerActionFooter {{background: {tint}; border-top: 1px solid rgba(128,128,128,45);}}")
-        buttons = QHBoxLayout(footer)
+        self.actions = buttons = QHBoxLayout(footer)
         buttons.setContentsMargins(24, 14, 24, 14)
         buttons.setSpacing(10)
         self.note = CaptionLabel("", footer)
@@ -135,6 +135,7 @@ class ReaderActionDialog(QDialog):
         buttons.addWidget(self.note, 1)
         cancel = PushButton("Cancel", footer)
         cancel.setMinimumWidth(94)
+        cancel.setAutoDefault(False)
         cancel.clicked.connect(self.reject)
         buttons.addWidget(cancel)
         self.submit = PrimaryPushButton(load_primary_qta_icon(icon), action, footer)

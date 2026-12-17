@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import csv
+import threading
 from collections.abc import Callable, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -27,13 +28,14 @@ from qfluentwidgets import (
     CheckBox,
     ComboBox,
     EditableComboBox,
+    InfoBar,
+    InfoBarPosition,
     LineEdit,
     ListWidget,
     PrimaryPushButton,
     PushButton,
     SegmentedWidget,
     SimpleCardWidget,
-    StrongBodyLabel,
     SubtitleLabel,
     TableWidget,
     TextEdit,
@@ -46,10 +48,17 @@ from screen_translate.core.reader.models import (
     ReaderBlock,
     ReaderBook,
     ReaderCategory,
+    TOCEntry,
     TranslatedBlockItem,
+    toc_title_keys,
 )
 from screen_translate.core.reader.store import ReaderStore
-from screen_translate.core.reader.translator import apply_spacing_mode, split_sentences
+from screen_translate.core.reader.translator import (
+    apply_spacing_mode,
+    sentence_edit_ranges,
+    split_sentences,
+    translate_unit_blocks,
+)
 from screen_translate.ui.pages.reader_action_dialog import ReaderActionDialog, section_heading
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
@@ -676,7 +685,274 @@ class ParagraphEditDialog(QDialog):
         return self.editor.toPlainText().strip()
 
 
-class RefineTranslationDialog(QDialog):
+@dataclass(frozen=True)
+class ReviewEntry:
+    label: str
+    original: str
+    saved: str
+
+
+class TranslationReviewDialog(ReaderActionDialog):
+    """Review translations as drafts, with no store writes until the caller accepts."""
+
+    def __init__(
+        self, entries: list[ReviewEntry], *, controller: Any, store: ReaderStore | None, book: ReaderBook,
+        source_lang: str, target_lang: str, parent: QWidget, toc: bool = False, initial_row: int = 0,
+        engine: str = "", use_glossary: bool = True,
+    ) -> None:
+        super().__init__(
+            "Edit table of contents" if toc else "Edit translation",
+            "Rename headings or translate them again. Page links and the original file stay unchanged." if toc
+            else "Edit the selected passages directly or review a new translation before saving.",
+            "Save changes", "mdi6.content-save-outline", parent,
+        )
+        self.entries = entries
+        self.drafts = [entry.saved for entry in entries]
+        self._controller = controller
+        self._store = store
+        self._book_id = book.id
+        self._src = source_lang
+        self._dst = target_lang
+        self._glossary = use_glossary
+        self._task: _DialogTask | None = None
+        self._cancel = threading.Event()
+        self._changed: set[int] = set()
+        self._empty: set[int] = set()
+        self.cover.hide()
+        self.book_name.hide()
+        self.summary.hide()
+        noun = "Headings" if toc else "Passages"
+        self.sidebar.addLayout(section_heading(f"{noun} ({len(entries)})", "mdi6.format-list-bulleted", self))
+        self.search = LineEdit(self)
+        self.search.setPlaceholderText("Find text…")
+        self.search.setAccessibleName("Find original or translated text")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._filter)
+        self.search.setVisible(len(entries) > 1)
+        self.sidebar.addWidget(self.search)
+        self.items = ListWidget(self)
+        self.items.setAccessibleName(noun)
+        self.items.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.items.setMinimumHeight(150)
+        self.sidebar.addWidget(self.items, 1)
+        for row in range(len(entries)):
+            self.items.addItem(QListWidgetItem())
+            self._update_item(row)
+
+        original = SimpleCardWidget(self)
+        top = QVBoxLayout(original)
+        top.setContentsMargins(16, 12, 16, 14)
+        self.position = CaptionLabel("", original)
+        heading = section_heading(f"Original · {source_lang.upper()}", "mdi6.text-box-outline", original)
+        heading.addWidget(self.position)
+        top.addLayout(heading)
+        self.source = TextEdit(original)
+        self.source.setAccessibleName("Original text")
+        self.source.setReadOnly(True)
+        self.source.setMinimumHeight(70)
+        self.source.setMaximumHeight(94 if toc else 142)
+        top.addWidget(self.source)
+        self.content.addWidget(original, 1)
+
+        target = SimpleCardWidget(self)
+        bottom = QVBoxLayout(target)
+        bottom.setContentsMargins(16, 12, 16, 14)
+        heading = section_heading(f"Translation · {target_lang.upper()}", "mdi6.pencil-outline", target)
+        self.reset_btn = PushButton(load_qta_icon("mdi6.restore"), "Revert", target)
+        self.reset_btn.clicked.connect(self._revert)
+        heading.addWidget(self.reset_btn)
+        bottom.addLayout(heading)
+        self.editor = TextEdit(target)
+        self.editor.setAccessibleName("Editable translation")
+        self.editor.setAcceptRichText(False)
+        self.editor.setMinimumHeight(88)
+        self.editor.textChanged.connect(self._edited)
+        bottom.addWidget(self.editor, 1)
+        self.content.addWidget(target, 2)
+
+        actions = SimpleCardWidget(self)
+        bar = QVBoxLayout(actions)
+        bar.setContentsMargins(16, 12, 16, 14)
+        settings = section_heading("Engine", "mdi6.translate", actions)
+        self.engine = ComboBox(actions)
+        self.engine.setAccessibleName("Translation engine")
+        for name in controller.available_backend_names():
+            if name and name != "None":
+                self.engine.addItem(name)
+        self.engine.setCurrentIndex(max(0, self.engine.findText(engine or controller.preferred_translation_backend_name())))
+        settings.addWidget(self.engine, 1)
+        bar.addLayout(settings)
+        buttons = QHBoxLayout()
+        self.translate_btn = PushButton(load_qta_icon("mdi6.refresh"), "Re-translate current", actions)
+        self.translate_btn.clicked.connect(lambda: self._translate(False))
+        self.all_btn = PushButton(load_qta_icon("mdi6.playlist-edit"), "Re-translate all", actions)
+        self.all_btn.clicked.connect(lambda: self._translate(True))
+        self.all_btn.setVisible(len(entries) > 1)
+        buttons.addWidget(self.translate_btn)
+        buttons.addWidget(self.all_btn)
+        bar.addLayout(buttons)
+        self.content.addWidget(actions)
+        for button in (self.reset_btn, self.translate_btn, self.all_btn, self.submit):
+            button.setAutoDefault(False)
+        self.items.currentRowChanged.connect(self._select)
+        self.items.setCurrentRow(max(0, min(initial_row, len(entries) - 1)))
+        self.editor.setFocus()
+
+    def _update_item(self, row: int) -> None:
+        entry = self.entries[row]
+        item = self.items.item(row)
+        if item is not None:
+            prefix = "Edited · " if row in self._changed else ""
+            text = " ".join((self.drafts[row] or entry.original).split())
+            item.setText(f"{prefix}{entry.label}\n{text[:120]}")
+            item.setToolTip(entry.original + "\n" + self.drafts[row])
+
+    def _filter(self, text: str) -> None:
+        needle = text.strip().casefold()
+        for row, entry in enumerate(self.entries):
+            if item := self.items.item(row):
+                item.setHidden(needle not in f"{entry.label} {entry.original} {self.drafts[row]}".casefold())
+
+    def _select(self, row: int) -> None:
+        if row < 0:
+            return
+        self.position.setText(self.entries[row].label)
+        self.source.setPlainText(self.entries[row].original)
+        self.editor.blockSignals(True)
+        self.editor.setPlainText(self.drafts[row])
+        self.editor.blockSignals(False)
+        self._refresh()
+
+    def _revert(self) -> None:
+        self.editor.setPlainText(self.entries[self.items.currentRow()].saved)
+
+    def _edited(self) -> None:
+        row = self.items.currentRow()
+        if row < 0:
+            return
+        self._set_draft(row, self.editor.toPlainText())
+        self._refresh()
+
+    def _set_draft(self, row: int, text: str) -> None:
+        self.drafts[row] = text
+        if text != self.entries[row].saved:
+            self._changed.add(row)
+        else:
+            self._changed.discard(row)
+        if row in self._changed and not text.strip():
+            self._empty.add(row)
+        else:
+            self._empty.discard(row)
+        self._update_item(row)
+
+    def _refresh(self) -> None:
+        busy = self._task is not None
+        current = self.items.currentRow()
+        ready = bool(self.engine.currentText()) and not busy
+        self.engine.setEnabled(not busy)
+        self.editor.setReadOnly(busy)
+        self.submit.setEnabled(not busy and bool(self._changed) and not self._empty)
+        self.reset_btn.setEnabled(not busy and current in self._changed)
+        self.translate_btn.setEnabled(ready and current >= 0)
+        self.translate_btn.setToolTip("Replace this draft with a new translation of the original.")
+        self.all_btn.setEnabled(ready and not self._changed)
+        self.all_btn.setToolTip("Save or revert pending edits first." if self._changed else "Translate every listed entry")
+        if busy:
+            self.note.setText("Translating… The saved version is unchanged.")
+        elif self._empty:
+            self.note.setText("A draft is empty. Enter text or revert the edit.")
+        elif self._changed:
+            count = len(self._changed)
+            self.note.setText(f"{count} unsaved change" + ("s" if count != 1 else ""))
+        elif not ready:
+            self.note.setText("Manual editing is available without a translation engine.")
+        else:
+            self.note.setText("Changes stay in this dialog until you save.")
+
+    def _translate(self, all_entries: bool) -> None:
+        name = self.engine.currentText()
+        controller, store, book_id = self._controller, self._store, self._book_id
+        src, dst, glossary = self._src, self._dst, self._glossary
+        cancel = self._cancel
+        rows = list(range(len(self.entries))) if all_entries else [self.items.currentRow()]
+        blocks = [ReaderBlock(i, self.entries[i].original) for i in rows]
+
+        def work() -> list[TranslatedBlockItem]:
+            backend = controller._backends.get(name)
+            if backend is None or not controller.ensure_backend_ready(name):
+                raise RuntimeError("The selected engine is unavailable.")
+            result = translate_unit_blocks(
+                blocks, translate_fn=lambda txt, s, d: str(backend.translate(txt, s, d) or ""),
+                source_lang=src, target_lang=dst, engine_name=name,
+                glossary=store.list_glossary(book_id) if glossary and store is not None else [],
+                cancel_event=cancel,
+            )
+            if any(not item.text.strip() for item in result):
+                raise ValueError("The engine returned an empty translation.")
+            return result
+
+        self._task = _DialogTask(work)
+        self._task.signals.finished.connect(self._translated)
+        self._refresh()
+        pool = QThreadPool.globalInstance()
+        if pool is not None:
+            pool.start(self._task)
+        else:
+            self._task.run()
+
+    @pyqtSlot(object, str)
+    def _translated(self, result: object, error: str) -> None:
+        self._task = None
+        if self._cancel.is_set():
+            return
+        if error or not isinstance(result, list):
+            self._refresh()
+            InfoBar.warning(title="Translation failed", content=error, parent=self,
+                            position=InfoBarPosition.TOP_RIGHT, isClosable=True, duration=4500)
+            return
+        for item in result:
+            self._set_draft(item.index, item.text)
+        self._select(self.items.currentRow())
+
+    def reject(self) -> None:
+        self._cancel.set()
+        super().reject()
+
+    def changes(self) -> dict[int, str]:
+        return {row: self.drafts[row] for row in sorted(self._changed)}
+
+
+def edit_toc_titles(
+    book: ReaderBook, entries: Sequence[TOCEntry], store: ReaderStore, controller: Any,
+    target_lang: str, parent: QWidget, initial_row: int = 0,
+) -> bool:
+    if not entries:
+        InfoBar.info(title="No table of contents", content="This document has no headings to edit.",
+                     parent=parent, isClosable=True, position=InfoBarPosition.TOP_RIGHT, duration=3500)
+        return False
+    saved = store.load_translated_toc(book.id, target_lang)
+    keys = toc_title_keys(entries)
+    unit = "Page" if book.format == "pdf" else "Chapter"
+    rows = [
+        ReviewEntry(f"{unit} {entry.unit_index + 1}", entry.title, saved.get(key, saved.get(entry.title, entry.title)))
+        for key, entry in zip(keys, entries, strict=True)
+    ]
+    dlg = TranslationReviewDialog(
+        rows, controller=controller, store=store, book=book, source_lang=book.source_lang,
+        target_lang=target_lang, parent=parent, toc=True, initial_row=initial_row,
+    )
+    try:
+        if not dlg.exec():
+            return False
+        changes = {keys[i]: text for i, text in dlg.changes().items()}
+        if changes:
+            store.save_translated_toc(book.id, target_lang, changes)
+        return bool(changes)
+    finally:
+        dlg.deleteLater()
+
+
+class RefineTranslationDialog(ReaderActionDialog):
     """Precision Re-translate dialog: target page, paragraphs, sentences/groups, or whole chapter."""
 
     def __init__(
@@ -686,6 +962,7 @@ class RefineTranslationDialog(QDialog):
         *,
         controller: Any,
         current_target_lang: str,
+        store: ReaderStore | None = None,
         source_blocks: Sequence[ReaderBlock] = (),
         translated_blocks: Sequence[TranslatedBlockItem] = (),
         visible_block_indices: Sequence[int] = (),
@@ -694,9 +971,19 @@ class RefineTranslationDialog(QDialog):
         page_label: str = "",
         parent: QWidget,
     ) -> None:
-        super().__init__(parent)
+        super().__init__(
+            f"Refine translation · {unit_label}",
+            "Select text to edit manually or re-translate with the settings below.",
+            "Re-translate", "mdi6.refresh", parent,
+        )
+        self.preview_card.hide()
+        screen = self.screen()
+        if screen is not None:
+            self.resize(min(980, screen.availableGeometry().width() - 32), self.height())
         self.book = book
         self.controller = controller
+        self.store = store
+        self.manual_changes: dict[int, str] = {}
         self._source_blocks = [b for b in source_blocks if b.text.strip()]
         self._tr_map: dict[int, TranslatedBlockItem] = {tb.index: tb for tb in translated_blocks}
         self._block_map: dict[int, ReaderBlock] = {b.index: b for b in self._source_blocks}
@@ -726,31 +1013,12 @@ class RefineTranslationDialog(QDialog):
             initial_scope = "page"
         self._scope = initial_scope
 
-        self.setWindowTitle(f"Refine & Re-translate — {unit_label}")
-        if not (icon := load_icon()).isNull():
-            self.setWindowIcon(icon)
-        self.setMinimumSize(880, 600)
-        self.resize(940, 640)
-        StyleSheet.AUXILIARY_WINDOW.apply(self)
-
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(20, 16, 20, 16)
-        outer.setSpacing(10)
-        outer.addWidget(SubtitleLabel(f"Refine & Re-translate — {unit_label}", self))
-
-        hint = CaptionLabel(
-            "Check one or more paragraphs or sentences to replace. Review the selected text below before translating.",
-            self,
-        )
-        hint.setWordWrap(True)
-        outer.addWidget(hint)
-
         split_row = QHBoxLayout()
         split_row.setSpacing(14)
-
-        # Left column: target scope selector, filter, target items, summary, and live source preview
-        left_col = QVBoxLayout()
-        left_col.setSpacing(8)
+        selection = SimpleCardWidget(self)
+        left_col = QVBoxLayout(selection)
+        left_col.setContentsMargins(12, 12, 12, 12)
+        left_col.setSpacing(10)
 
         self.scope_seg = SegmentedWidget(self)
         self.scope_seg.addItem("page", page_label or "Current Page", lambda: self._set_scope("page"))
@@ -763,7 +1031,8 @@ class RefineTranslationDialog(QDialog):
         filter_row = QHBoxLayout()
         filter_row.setSpacing(6)
         self.para_filter_combo = ComboBox(self)
-        self.para_filter_combo.addItem("Current Page Paragraphs", userData="page")
+        self.para_filter_combo.setMaximumWidth(166)
+        self.para_filter_combo.addItem("Current page", userData="page")
         self.para_filter_combo.addItem("All Paragraphs", userData="all")
         for b in self._source_blocks:
             ord_num = self._block_ord[b.index]
@@ -807,27 +1076,25 @@ class RefineTranslationDialog(QDialog):
         self.target_list.itemChanged.connect(self._on_target_item_changed)
         left_col.addWidget(self.target_list, 1)
 
-        self.selection_summary_lbl = CaptionLabel("", self)
-        self.selection_summary_lbl.setWordWrap(True)
-        left_col.addWidget(self.selection_summary_lbl)
+        self.selection_summary_lbl = self.note
 
-        left_col.addWidget(StrongBodyLabel("Selected source text", self))
+        left_col.addLayout(section_heading("Selected source text", "mdi6.text-box-outline", selection))
         self.source_preview = TextEdit(self)
         self.source_preview.setReadOnly(True)
         self.source_preview.setAcceptRichText(False)
         self.source_preview.setMaximumHeight(96)
         left_col.addWidget(self.source_preview)
 
-        split_row.addLayout(left_col, 3)
+        split_row.addWidget(selection, 3)
 
         # Right column: Engine, languages, spacing/reflow, glossary & options
         opts_card = SimpleCardWidget(self)
-        opts_card.setMinimumWidth(315)
-        opts_card.setMaximumWidth(370)
+        opts_card.setMinimumWidth(274)
+        opts_card.setMaximumWidth(326)
         opts_lay = QVBoxLayout(opts_card)
         opts_lay.setContentsMargins(16, 14, 16, 14)
         opts_lay.setSpacing(10)
-        opts_lay.addWidget(StrongBodyLabel("Translation Settings", opts_card))
+        opts_lay.addLayout(section_heading("Translation settings", "mdi6.translate", opts_card))
 
         form = QFormLayout()
         form.setSpacing(10)
@@ -870,18 +1137,20 @@ class RefineTranslationDialog(QDialog):
         def_reflow = str(controller.settings.get("reader_reflow_mode", "auto") or "auto")
         self.reflow_combo.setCurrentIndex(max(0, self.reflow_combo.findData(def_reflow)))
         self.reflow_combo.currentIndexChanged.connect(lambda _i: self._refresh_selection_summary_and_preview())
-        form.addRow("Spacing & Reflow", self.reflow_combo)
+        form.addRow("Line breaks", self.reflow_combo)
         opts_lay.addLayout(form)
+        opts_lay.addSpacing(6)
+        opts_lay.addLayout(section_heading("Options", "mdi6.tune-variant", opts_card))
 
-        self.strip_hf_chk = CheckBox("Strip repeating PDF headers & footers", opts_card)
+        self.strip_hf_chk = CheckBox("Remove headers and footers", opts_card)
         self.strip_hf_chk.setChecked(bool(controller.settings.get("reader_strip_headers_footers", True)))
         opts_lay.addWidget(self.strip_hf_chk)
 
-        self.cross_page_chk = CheckBox("Join sentences split across page breaks", opts_card)
+        self.cross_page_chk = CheckBox("Join text across page breaks", opts_card)
         self.cross_page_chk.setChecked(bool(controller.settings.get("reader_cross_page_merge", False)))
         opts_lay.addWidget(self.cross_page_chk)
 
-        self.use_glossary_chk = CheckBox("Apply per-book Glossary term locks", opts_card)
+        self.use_glossary_chk = CheckBox("Use book glossary", opts_card)
         self.use_glossary_chk.setChecked(True)
         opts_lay.addWidget(self.use_glossary_chk)
 
@@ -897,19 +1166,13 @@ class RefineTranslationDialog(QDialog):
 
         opts_lay.addStretch(1)
         split_row.addWidget(opts_card, 2)
-        outer.addLayout(split_row, 1)
-
-        buttons = QHBoxLayout()
-        buttons.addStretch(1)
-        cancel_btn = PushButton("Cancel", self)
-        cancel_btn.setAutoDefault(False)
-        cancel_btn.clicked.connect(self.reject)
-        buttons.addWidget(cancel_btn)
-        self.go_btn = PrimaryPushButton(load_primary_qta_icon("mdi6.refresh"), "Re-translate", self)
+        self.content.addLayout(split_row, 1)
+        self.manual_btn = PushButton(load_qta_icon("mdi6.pencil-outline"), "Edit manually…", self)
+        self.manual_btn.setAutoDefault(False)
+        self.manual_btn.clicked.connect(self._manual_edit)
+        self.actions.insertWidget(1, self.manual_btn)
+        self.go_btn = self.submit
         self.go_btn.setAutoDefault(False)
-        self.go_btn.clicked.connect(self.accept)
-        buttons.addWidget(self.go_btn)
-        outer.addLayout(buttons)
 
         self.scope_seg.blockSignals(True)
         self.scope_seg.setCurrentItem(initial_scope)
@@ -957,7 +1220,7 @@ class RefineTranslationDialog(QDialog):
                     src_one = " ".join(b.text.split())
                     tr_item = self._tr_map.get(b.index)
                     tr_one = " ".join(tr_item.text.split()) if tr_item and tr_item.text.strip() else "(untranslated)"
-                    label = f"P{ord_num} · {src_one[:110]}\n↳ {tr_one[:110]}"
+                    label = f"P{ord_num} · {src_one[:110]}\n→ {tr_one[:110]}"
                     item = QListWidgetItem(label)
                     item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                     item.setData(Qt.ItemDataRole.UserRole, b.index)
@@ -971,7 +1234,7 @@ class RefineTranslationDialog(QDialog):
                     tr_item = self._tr_map.get(b.index)
                     tr_one = " ".join(tr_item.text.split()) if tr_item and tr_item.text.strip() else "(untranslated)"
                     tag_ed = " [edited]" if (tr_item and tr_item.edited) else ""
-                    label = f"P{ord_num}{tag_ed} · {src_one[:110]}\n↳ {tr_one[:110]}"
+                    label = f"P{ord_num}{tag_ed} · {src_one[:110]}\n→ {tr_one[:110]}"
                     item = QListWidgetItem(label)
                     item.setFlags(
                         Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable
@@ -1007,7 +1270,7 @@ class RefineTranslationDialog(QDialog):
                         else:
                             tr_hint = "Sentence counts differ. Select the whole paragraph to replace it."
                         s_one = " ".join(s_txt.split())
-                        label = f"P{ord_num} · S{s_idx + 1}  {s_one[:110]}\n↳ {tr_hint}"
+                        label = f"P{ord_num} · S{s_idx + 1}  {s_one[:110]}\n→ {tr_hint}"
                         item = QListWidgetItem(label)
                         item.setFlags(
                             Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable
@@ -1143,10 +1406,10 @@ class RefineTranslationDialog(QDialog):
                 self.go_btn.setText("Re-translate (0)")
             else:
                 self.selection_summary_lbl.setText(
-                    f"{len(sel_blocks)} paragraph(s) selected ({chars:,} chars) · {untouched} untouched."
+                    f"{len(sel_blocks)} selected · {chars:,} characters · {untouched} untouched"
                 )
                 self.go_btn.setEnabled(True)
-                self.go_btn.setText("Re-translate Selection")
+                self.go_btn.setText("Re-translate selection")
         else:
             s_map = self._selected_sentence_map()
             sent_count = sum(len(v) for v in s_map.values())
@@ -1182,15 +1445,66 @@ class RefineTranslationDialog(QDialog):
                 self.go_btn.setText("Re-translate (0)")
             else:
                 self.selection_summary_lbl.setText(
-                    f"{sent_count} sentence(s) across {len(s_map)} paragraph(s) ({chars:,} chars)."
+                    f"{sent_count} {'sentence' if sent_count == 1 else 'sentences'} · {chars:,} characters"
                 )
                 self.go_btn.setEnabled(True)
-                self.go_btn.setText("Re-translate Selection")
+                self.go_btn.setText("Re-translate selection")
 
         preview_txt = "\n\n".join(c for c in preview_chunks if c)
         if not preview_txt:
             preview_txt = "(Nothing selected)"
         self.source_preview.setPlainText(preview_txt)
+
+        same_language = self.target_lang_combo.currentData() == self._current_target
+        can_edit = bool(self._selected_block_indices()) and (self._scope != "sentences" or self.go_btn.isEnabled())
+        self.manual_btn.setEnabled(can_edit and same_language)
+        if not self.engine_combo.currentText():
+            self.go_btn.setEnabled(False)
+            self.go_btn.setToolTip("Select a translation engine in Settings or edit manually.")
+        self.manual_btn.setToolTip(
+            "Review and edit the saved translation, including previous manual edits." if same_language
+            else f"Choose {self._current_target} to edit the displayed translation."
+        )
+
+    def _manual_edit(self) -> None:
+        entries: list[ReviewEntry] = []
+        spans: list[tuple[int, int, int]] = []
+        selected = self._selected_sentence_map()
+        for idx in self._selected_block_indices():
+            item = self._tr_map.get(idx)
+            if item is None:
+                continue
+            original = self._block_map[idx].text
+            ranges = [(0, len(item.text), original)]
+            if self._scope == "sentences":
+                ranges = sentence_edit_ranges(
+                    original, item.text, selected[idx], group_context=self.group_context_chk.isChecked()
+                )
+            for part, (start, end, src) in enumerate(ranges, 1):
+                label = f"Paragraph {self._block_ord[idx]}"
+                if len(ranges) > 1:
+                    label += f" · Part {part}"
+                entries.append(ReviewEntry(label, src, item.text[start:end]))
+                spans.append((idx, start, end))
+        if not entries:
+            return
+        dlg = TranslationReviewDialog(
+            entries, controller=self.controller, store=self.store, book=self.book,
+            source_lang=str(self.source_lang_combo.currentData() or "auto"), target_lang=self._current_target,
+            engine=self.engine_combo.currentText(), use_glossary=self.use_glossary_chk.isChecked(), parent=self,
+        )
+        try:
+            if not dlg.exec():
+                return
+            # Apply edits in reverse document order to keep offsets in the original translation valid.
+            for row, text in reversed(dlg.changes().items()):
+                idx, start, end = spans[row]
+                current = self.manual_changes.get(idx, self._tr_map[idx].text)
+                self.manual_changes[idx] = current[:start] + text + current[end:]
+            if self.manual_changes:
+                self.accept()
+        finally:
+            dlg.deleteLater()
 
     def options(self) -> dict[str, object]:
         return {

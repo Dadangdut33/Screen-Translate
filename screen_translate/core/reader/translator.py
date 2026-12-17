@@ -135,26 +135,17 @@ def apply_spacing_mode(text: str, spacing_mode: str) -> str:
     return join_reflow_lines(lines) if len(lines) > 1 else re.sub(r"[ \t]+", " ", norm).strip()
 
 
-def retranslate_block_sentences(
-    source_text: str,
-    current_translated_text: str,
-    selected_indices: Sequence[int],
-    *,
-    translate_fn: Callable[[str, str, str], str],
-    source_lang: str,
-    target_lang: str,
-    glossary: Sequence[GlossaryEntry] = (),
-    spacing_mode: str = "auto",
-    group_context: bool = True,
-) -> str:
-    """Re-translate selected sentence indices/groups inside one block and splice them back cleanly."""
+def sentence_edit_ranges(
+    source_text: str, current_translated_text: str, selected_indices: Sequence[int], *, group_context: bool = True
+) -> list[tuple[int, int, str]]:
+    """Return replacement offsets in the translation and corresponding original text."""
     src_sents = split_sentences(source_text)
     if not src_sents:
-        return current_translated_text
+        return []
 
     sel = sorted({int(i) for i in selected_indices if 0 <= int(i) < len(src_sents)})
     if not sel:
-        return current_translated_text
+        return []
 
     tr_sents = split_sentences(current_translated_text)
     if len(sel) != len(src_sents) and len(tr_sents) != len(src_sents):
@@ -170,10 +161,38 @@ def retranslate_block_sentences(
     else:
         runs = [[idx] for idx in sel]
 
+    if len(tr_sents) != len(src_sents):
+        return [(0, len(current_translated_text), source_text)]
+
+    return [
+        (tr_sents[run[0]][0], tr_sents[run[-1]][1], source_text[src_sents[run[0]][0]:src_sents[run[-1]][1]])
+        for run in runs
+    ]
+
+
+def retranslate_block_sentences(
+    source_text: str,
+    current_translated_text: str,
+    selected_indices: Sequence[int],
+    *,
+    translate_fn: Callable[[str, str, str], str],
+    source_lang: str,
+    target_lang: str,
+    glossary: Sequence[GlossaryEntry] = (),
+    spacing_mode: str = "auto",
+    group_context: bool = True,
+) -> str:
+    """Re-translate selected sentence indices/groups inside one block and splice them back cleanly."""
+    result = current_translated_text
+    if not group_context:
+        # A full replacement can translate independently even if the old text merged sentences.
+        source_count = len(split_sentences(source_text))
+        if source_count and set(selected_indices) == set(range(source_count)) and len(split_sentences(result)) != source_count:
+            result = source_text
+    ranges = sentence_edit_ranges(source_text, result, selected_indices, group_context=group_context)
     glossary_list = list(glossary)
     translated_runs: list[tuple[int, int, str]] = []
-    for run in runs:
-        raw_slice = source_text[src_sents[run[0]][0] : src_sents[run[-1]][1]]
+    for start, end, raw_slice in ranges:
         prepared = apply_spacing_mode(raw_slice, spacing_mode) or raw_slice.strip()
         tr_piece = _translate_single_with_glossary(
             prepared,
@@ -184,14 +203,10 @@ def retranslate_block_sentences(
         )
         if not tr_piece:
             raise ValueError("The translator returned an empty sentence.")
-        translated_runs.append((run[0], run[-1], tr_piece))
+        translated_runs.append((start, end, tr_piece))
 
-    # Splice backwards to preserve offsets and whitespace outside the selection.
-    result = current_translated_text
-    if len(tr_sents) != len(src_sents):
-        result, tr_sents = source_text, src_sents
-    for first, last, piece in reversed(translated_runs):
-        result = result[:tr_sents[first][0]] + piece + result[tr_sents[last][1]:]
+    for start, end, piece in reversed(translated_runs):
+        result = result[:start] + piece + result[end:]
     return result
 
 

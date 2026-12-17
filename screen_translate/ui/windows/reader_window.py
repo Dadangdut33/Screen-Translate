@@ -107,10 +107,12 @@ from screen_translate.core.reader import (
     translate_unit_blocks,
     utc_now_iso,
 )
+from screen_translate.core.reader.models import toc_title_keys
 from screen_translate.ui.pages.reader_dialogs import (
     GlossaryDialog,
     ParagraphEditDialog,
     RefineTranslationDialog,
+    edit_toc_titles,
 )
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
@@ -1650,6 +1652,8 @@ class ReaderWindow(QWidget):
         self.toc_list.setUniformItemSizes(False)
         self.toc_list.itemClicked.connect(self._on_toc_clicked)
         self.toc_stack.addWidget(self.toc_list)
+        self.toc_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.toc_list.customContextMenuRequested.connect(self._edit_toc_at)
 
         self.marks_list = ListWidget(self.toc_panel)
         self.marks_list.setStyleSheet("background: transparent;")
@@ -1660,6 +1664,11 @@ class ReaderWindow(QWidget):
         self.marks_list.itemClicked.connect(self._on_mark_clicked)
         self.toc_stack.addWidget(self.marks_list)
         toc_layout.addWidget(self.toc_stack, 1)
+        self.edit_toc_btn = PushButton(load_qta_icon("mdi6.playlist-edit"), "Edit contents…", self.toc_panel)
+        self.edit_toc_btn.setToolTip("Edit or re-translate table of contents headings")
+        self.edit_toc_btn.clicked.connect(lambda: self._edit_toc(self.toc_list.currentRow()))
+        self.toc_stack.currentChanged.connect(lambda index: self.edit_toc_btn.setVisible(index == 0))
+        toc_layout.addWidget(self.edit_toc_btn)
 
         secs, sessions = self.store.get_book_reading_stats(self.book_id)
         self.stats_lbl = CaptionLabel(f"Read {max(0, secs // 60)} min · {sessions} session(s)", self.toc_panel)
@@ -2031,9 +2040,10 @@ class ReaderWindow(QWidget):
         self._toc_entries = self._doc.toc()
         self.toc_list.blockSignals(True)
         self.toc_list.clear()
-        for entry in self._toc_entries:
+        self.edit_toc_btn.setEnabled(bool(self._toc_entries))
+        for key, entry in zip(toc_title_keys(self._toc_entries), self._toc_entries, strict=True):
             indent = "  " * min(3, entry.level)
-            display_title = toc_map.get(entry.title, "").strip() or entry.title
+            display_title = toc_map.get(key, toc_map.get(entry.title, "")).strip() or entry.title
             it = QListWidgetItem(f"{indent}{display_title}")
             if display_title != entry.title:
                 it.setToolTip(f"{display_title}\nOriginal: {entry.title}")
@@ -2053,6 +2063,17 @@ class ReaderWindow(QWidget):
             it.setData(Qt.ItemDataRole.UserRole, ("highlight", hl.unit_index))
             self.marks_list.addItem(it)
         self._sync_active_toc_row()
+
+    def _edit_toc_at(self, pos: QPoint) -> None:
+        if item := self.toc_list.itemAt(pos):
+            self._edit_toc(self.toc_list.row(item))
+
+    def _edit_toc(self, row: int) -> None:
+        if self._book is not None and edit_toc_titles(
+            self._book, self._toc_entries, self.store, self.controller, self._target_lang, self, row
+        ):
+            self._load_toc_and_sidebar()
+            self.book_data_changed.emit(self.book_id)
 
     def _on_toc_clicked(self, item: QListWidgetItem) -> None:
         idx = item.data(Qt.ItemDataRole.UserRole)
@@ -2846,6 +2867,7 @@ class ReaderWindow(QWidget):
             unit_lbl,
             controller=self.controller,
             current_target_lang=self._target_lang,
+            store=self.store,
             source_blocks=source_blocks,
             translated_blocks=translated_blocks,
             visible_block_indices=visible_blocks,
@@ -2857,6 +2879,9 @@ class ReaderWindow(QWidget):
         try:
             if not dlg.exec():
                 return
+            if dlg.manual_changes:
+                self._save_manual_changes(cached_tr, dlg.manual_changes)
+                return
             opts = dlg.options()
         finally:
             dlg.deleteLater()
@@ -2865,6 +2890,28 @@ class ReaderWindow(QWidget):
             self._translate_current_page(options=opts, unit_index=unit_idx)
         else:
             self._execute_partial_retranslate(unit_idx=unit_idx, options=opts)
+
+    def _save_manual_changes(self, original: TranslatedUnit, changes: dict[int, str]) -> None:
+        latest = self.store.load_translation(self.book_id, original.unit_index, original.target_lang)
+        previous = {item.index: item for item in original.translated_blocks}
+        current = {item.index: item for item in latest.translated_blocks} if latest else {}
+        if latest is None or any(current.get(idx) != previous.get(idx) for idx in changes):
+            InfoBar.warning(
+                title="Translation changed", content="Another job updated this text. Reopen it to review the new version.",
+                parent=self, isClosable=True, position=InfoBarPosition.TOP_RIGHT, duration=5000,
+            )
+            return
+        updated = tuple(
+            replace(item, text=changes[item.index], edited=True) if item.index in changes else item
+            for item in latest.translated_blocks
+        )
+        self.store.save_translation(replace(latest, translated_blocks=updated, updated_at=utc_now_iso()))
+        self.pdf_canvas_scroll.invalidate_page(original.unit_index)
+        ratio = self._current_unit_ratio
+        self._render_stream_from(self._current_unit)
+        if self._is_epub and ratio > 0.0:
+            QTimer.singleShot(25, lambda u=self._current_unit, r=ratio: self._apply_unit_ratio(u, r))
+        self.book_data_changed.emit(self.book_id)
 
     def _apply_successful_target_lang(self, dst_lang: str) -> None:
         if dst_lang and dst_lang != self._target_lang:
@@ -2876,6 +2923,7 @@ class ReaderWindow(QWidget):
             if idx_t >= 0:
                 self.prompt_target_combo.setCurrentIndex(idx_t)
             self.prompt_target_combo.blockSignals(False)
+            self._load_toc_and_sidebar()
 
     def _translate_current_page(
         self, *, options: dict[str, object] | None = None, unit_index: int | None = None

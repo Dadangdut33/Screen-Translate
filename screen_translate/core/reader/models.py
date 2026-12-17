@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -307,6 +309,15 @@ class TOCEntry:
     title: str
     unit_index: int
     level: int = 0
+
+
+def toc_title_keys(entries: Sequence[TOCEntry]) -> list[str]:
+    """Keep legacy title keys for unique entries and distinguish repeated headings."""
+    counts = Counter(entry.title for entry in entries)
+    return [
+        entry.title if counts[entry.title] == 1 else f"\0toc:{row}:{entry.unit_index}:{entry.title}"
+        for row, entry in enumerate(entries)
+    ]
 
 
 @dataclass(frozen=True)

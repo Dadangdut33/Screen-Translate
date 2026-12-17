@@ -30,6 +30,7 @@ from screen_translate.ui.pages.reader_dialogs import (
     ExportBookDialog,
     ImportBooksDialog,
     RefineTranslationDialog,
+    TranslationReviewDialog,
 )
 from screen_translate.ui.pages.reader_page import ReaderPage, _BookCardWidget
 
@@ -43,6 +44,7 @@ def _make_sample_pdf(path: Path) -> Path:
             f"Paragraph one on page {idx + 1}. It talks about swords.\n\nParagraph two continues cleanly.",
             fontsize=12,
         )
+    doc.set_toc([[1, "Introduction", 1], [1, "Introduction", 2]])
     doc.save(str(path))
     doc.close()
     return path
@@ -397,6 +399,71 @@ def test_reader_retranslate(app, monkeypatch, tmp_path: Path, theme: Theme) -> N
         win.reload_from_store()
         assert "New sentence." in win.translated_pane.toPlainText()
 
+        mock_backend.translate.reset_mock()
+        win.translated_pane.setTextCursor(win.translated_pane.document().find("New sentence."))
+
+        def manual(refine):
+            assert refine.manual_btn.isEnabled()
+            refine._manual_edit()
+            return refine.result()
+
+        def review_passage(editor):
+            assert editor.editor.toPlainText() == "New sentence."
+            assert editor.source.toPlainText() == "It talks about swords."
+            editor.editor.setPlainText("My correction.")
+            assert editor.submit.isEnabled()
+            editor.submit.click()
+            return editor.result()
+
+        monkeypatch.setattr(RefineTranslationDialog, "exec", manual)
+        monkeypatch.setattr(TranslationReviewDialog, "exec", review_passage)
+        win._open_retranslate_dialog()
+        mock_backend.translate.assert_not_called()
+        win.reload_from_store()
+        assert win.translated_pane.toPlainText() == before.replace("It talks about swords.", "My correction.")
+        cached = page.store.load_translation(book.id, 0, original)
+        assert cached and cached.translated_blocks[0].edited
+
+        # Repeated headings share the old fallback but allow independent edits.
+        page.store.save_translated_toc(book.id, original, {"Introduction": "Legacy"})
+        win.reload_from_store()
+        assert win.toc_list.item(0).text() == win.toc_list.item(1).text() == "Legacy"
+
+        def review_toc(editor):
+            assert editor.items.currentRow() == 1
+            editor.translate_btn.click()
+            _finish_qt_jobs(app)
+            assert editor.editor.toPlainText() == "New sentence."
+            editor.editor.setPlainText("Second introduction")
+            editor.items.setCurrentRow(0)
+            assert editor.editor.toPlainText() == "Legacy"
+            editor.submit.click()
+            return editor.result()
+
+        monkeypatch.setattr(TranslationReviewDialog, "exec", review_toc)
+        win._edit_toc(1)
+        mock_backend.translate.assert_called_once()
+        assert mock_backend.translate.call_args.args[0] == "Introduction"
+        win.reload_from_store()
+        assert win.toc_list.item(0).text() == "Legacy"
+        assert win.toc_list.item(1).text() == "Second introduction"
+        assert win.toc_list.item(1).data(Qt.ItemDataRole.UserRole) == 1
+        assert not page.store.load_translated_toc(book.id, "other-language")
+
+        def cancel_toc(editor):
+            editor.all_btn.click()
+            _finish_qt_jobs(app)
+            assert editor.changes()
+            editor.editor.setPlainText("Discard")
+            editor.reject()
+            return editor.result()
+
+        monkeypatch.setattr(TranslationReviewDialog, "exec", cancel_toc)
+        win._edit_toc(0)
+        win.reload_from_store()
+        assert win.toc_list.item(1).text() == "Second introduction"
+        assert win.toc_list.item(0).text() == "Legacy"
+
         # A repeated phrase after a non-BMP character must select only its second occurrence.
         repeated = "\U0001f600 Again. Again."
         assert page.store.update_single_translated_block(book.id, 0, original, 0, repeated)
@@ -621,3 +688,43 @@ def test_reader_drop_indicator(app, monkeypatch, tmp_path: Path, theme: Theme) -
         controller.shutdown()
         app.processEvents()
         setTheme(old_theme, save=False, lazy=False)
+
+
+def test_manual_review_offline_keeps_unselected_text_and_drafts(app, monkeypatch) -> None:
+    from PyQt6.QtWidgets import QWidget
+
+    parent = QWidget()
+    controller = Mock(settings={})
+    controller.available_backend_names.return_value = ["None"]
+    controller.preferred_translation_backend_name.return_value = "None"
+    dlg = RefineTranslationDialog(
+        ReaderBook(id="offline", title="Offline"), "Page 1", controller=controller, current_target_lang="fr",
+        source_blocks=[ReaderBlock(0, "One. Two. Three. Four.")],
+        translated_blocks=[TranslatedBlockItem(0, "Un.  Deux.\nTrois. Quatre.")],
+        preset_block_indices=[0], preset_sentences={0: {0, 2, 3}}, parent=parent,
+    )
+
+    def review(editor):
+        assert not editor.translate_btn.isEnabled()
+        assert [e.original for e in editor.entries] == ["One.", "Three. Four."]
+        editor.editor.setPlainText("Premier.")
+        editor.items.setCurrentRow(1)
+        editor.editor.clear()
+        assert not editor.submit.isEnabled()
+        editor.reset_btn.click()
+        assert editor.editor.toPlainText() == "Trois. Quatre."
+        editor.editor.setPlainText("Fin.")
+        editor.items.setCurrentRow(0)
+        assert editor.editor.toPlainText() == "Premier."
+        editor.submit.click()
+        return editor.result()
+
+    try:
+        monkeypatch.setattr(TranslationReviewDialog, "exec", review)
+        assert dlg.manual_btn.isEnabled() and not dlg.go_btn.isEnabled()
+        dlg._manual_edit()
+        assert dlg.manual_changes == {0: "Premier.  Deux.\nFin."}
+        controller.ensure_backend_ready.assert_not_called()
+    finally:
+        dlg.close()
+        parent.close()

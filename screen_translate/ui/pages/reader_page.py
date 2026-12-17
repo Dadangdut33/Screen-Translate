@@ -83,6 +83,7 @@ from screen_translate.core.reader import (
     ReaderHighlight,
     ReaderNote,
     ReaderStore,
+    TOCEntry,
     export_notes_document,
     export_translated_epub,
     export_translated_pdf,
@@ -100,6 +101,7 @@ from screen_translate.ui.pages.reader_dialogs import (
     ExportBookDialog,
     GlossaryDialog,
     ImportBooksDialog,
+    edit_toc_titles,
 )
 from screen_translate.ui.widgets import (
     SettingsCardGroup,
@@ -1674,6 +1676,7 @@ class ReaderPage(QWidget):
         menu = QMenu(self)
         read_act = menu.addAction("Read")
         edit_act = menu.addAction("Edit Details & Tags…")
+        toc_act = menu.addAction(load_qta_icon("mdi6.playlist-edit"), "Edit table of contents…")
         tr_meta_act = menu.addAction(load_qta_icon("mdi6.translate"), "Translate Title, Author & TOC")
         gloss_act = menu.addAction("Per-Book Glossary…")
         notes_act = menu.addAction("Open Notes")
@@ -1727,6 +1730,11 @@ class ReaderPage(QWidget):
                 if win := self._open_windows.get(book.id):
                     win.reload_from_store()
             dlg.deleteLater()
+        elif chosen is toc_act:
+            if win := self._open_windows.get(book.id):
+                win._edit_toc(win.toc_list.currentRow())
+            else:
+                self._edit_book_contents(book)
         elif chosen is tr_meta_act:
             self._translate_book_metadata(book)
         elif chosen is gloss_act:
@@ -1804,6 +1812,18 @@ class ReaderPage(QWidget):
 
         if self._run_file_task("Exporting document…", export):
             self._set_status(f"Exported {dest.name}", level="success")
+
+    def _edit_book_contents(self, book: ReaderBook) -> None:
+        entries: list[TOCEntry] = []
+
+        def read() -> None:
+            with DocumentReader(book) as doc:
+                entries.extend(doc.toc())
+
+        if self._run_file_task("Reading table of contents…", read):
+            langs = book.target_langs or self.store.list_book_target_langs(book.id)
+            target = langs[0] if langs else str(self.settings.get("targetLang", "en") or "en")
+            edit_toc_titles(book, entries, self.store, self.controller, target, self.window())
 
     def _translate_book_metadata(self, book: ReaderBook) -> None:
         engine_name = self.controller.preferred_translation_backend_name()
