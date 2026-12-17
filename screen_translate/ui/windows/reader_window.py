@@ -124,7 +124,7 @@ from screen_translate.ui.widgets import (
     load_qta_icon,
 )
 from screen_translate.ui.widgets.dictionary_text_edit import DictionaryTextEdit
-from screen_translate.ui.widgets.reader_panels import WORD_COLORS, GlossaryPanel, VocabularyPanel, dot_icon
+from screen_translate.ui.widgets.reader_panels import WORD_COLORS, AnkiPanel, GlossaryPanel, VocabularyPanel, dot_icon
 from screen_translate.ui.window_geometry import fit_window, restore_state, save_window
 from screen_translate.ui.windows.lens_overlay import (
     LensStyle,
@@ -707,6 +707,7 @@ class _ReaderTextPane(DictionaryTextEdit):
     blocks_changed = pyqtSignal(object)
     read_requested = pyqtSignal()
     card_requested = pyqtSignal(str, int)
+    card_search_requested = pyqtSignal(str)
     quote_note_requested = pyqtSignal(str, int)
     edit_paragraph_requested = pyqtSignal(int, int)  # unit_idx, block_idx
     retranslate_paragraph_requested = pyqtSignal(int, int, str)  # unit_idx, block_idx, engine
@@ -1339,6 +1340,9 @@ class _ReaderTextPane(DictionaryTextEdit):
                 card = menu.addAction("Make Anki card…")
                 if card:
                     card.triggered.connect(lambda: self.card_requested.emit(selected, cur.selectionStart()))
+                find_card = menu.addAction("Find in Anki collection…")
+                if find_card:
+                    find_card.triggered.connect(lambda: self.card_search_requested.emit(selected))
                 sel_info = self.selected_unit_and_blocks()
                 hl_menu = menu.addMenu("Highlight")
                 if hl_menu is not None:
@@ -1725,6 +1729,11 @@ class ReaderWindow(QWidget):
         self.history_btn.clicked.connect(self._show_history)
         tools_lay.addWidget(self.history_btn)
 
+        self.cards_btn = ToggleToolButton(tools_grp)
+        bind_toggle_qta_icon(self.cards_btn, "mdi6.cards-outline")
+        self.cards_btn.setToolTip("Anki cards · This book and Collection")
+        tools_lay.addWidget(self.cards_btn)
+
         self.vocab_btn = ToggleToolButton(tools_grp)
         bind_toggle_qta_icon(self.vocab_btn, "mdi6.format-list-bulleted-square")
         self.vocab_btn.setToolTip("Vocabulary across books")
@@ -1992,6 +2001,7 @@ class ReaderWindow(QWidget):
             pane.vocabulary_requested.connect(lambda term, state, p=pane: self._track_word(p, term, state))
             pane.blocks_changed.connect(lambda spans, p=pane: self._refresh_words(p, spans))
             pane.viewport().installEventFilter(self)
+            pane.card_search_requested.connect(self._find_card)
             pane.card_requested.connect(lambda text, pos, p=pane: self._make_card(p, text, pos))
         self.translated_pane.quote_note_requested.connect(self._add_note_with_quote)
         self.translated_pane.edit_paragraph_requested.connect(self._edit_translated_paragraph)
@@ -2095,6 +2105,12 @@ class ReaderWindow(QWidget):
         self.glossary_panel = GlossaryPanel(self.book_id, self.store, self)
         self._register_side_tool(self.glossary_btn, self.glossary_panel)
         self.glossary_panel.close_requested.connect(self.glossary_btn.click)
+        self.cards_panel = AnkiPanel(self.book_id, self.store, self.controller.settings, self._is_epub, self)
+        self._register_side_tool(self.cards_btn, self.cards_panel)
+        self.cards_btn.toggled.connect(lambda on: self.cards_panel.refresh() if on else None)
+        self.cards_panel.close_requested.connect(self.cards_btn.click)
+        self.cards_panel.create_requested.connect(self._card_from_selection)
+        self.cards_panel.jump_requested.connect(self._go_unit)
         body.addWidget(self.tools_stack)
         body.setStretchFactor(1, 1)
         self.tools_stack.hide()
@@ -3027,6 +3043,17 @@ class ReaderWindow(QWidget):
             help_text += " Turn off Page View to select original PDF text."
         InfoBar.info("Make Anki card", help_text, parent=self, isClosable=True)
 
+    def _find_card(self, text: str) -> None:
+        self.cards_btn.setChecked(True)
+        self.cards_panel.browse(True, text)
+        self.cards_panel.search.setFocus()
+
+    def _link_saved_card(self, card_id: str, unit: int) -> None:
+        self.store.link_card(self.book_id, card_id, unit)
+        self.cards_btn.setChecked(True)
+        self.cards_panel.browse(False)
+        self.cards_panel.refresh(card_id)
+
     def _make_card(self, pane: _ReaderTextPane, text: str, pos: int) -> None:
         from screen_translate.core.anki import extract_sentence_context
 
@@ -3047,6 +3074,7 @@ class ReaderWindow(QWidget):
             if self._doc is not None:
                 main.save_translation_for_review(
                     self, text, answer, sentence=sentence, tags=f"{title} {location}_{unit + 1}", audio_language=src,
+                    on_card_saved=lambda card_id: self._link_saved_card(card_id, unit),
                 )
 
         # Prefer the reviewed text, including corrections, when the selection is already aligned.
@@ -3772,6 +3800,8 @@ class ReaderWindow(QWidget):
                 and hasattr(self, "translated_pane")):
             self.match_btn.setChecked(bool(self.controller.settings.get("reader_sentence_hover", True)))
             self._show_words()
+            if self.cards_btn.isChecked():
+                self.cards_panel.refresh()
             for pane in (self.original_pane, self.translated_pane):
                 self._refresh_words(pane)
 

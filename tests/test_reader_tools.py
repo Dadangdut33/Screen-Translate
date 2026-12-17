@@ -76,3 +76,28 @@ def test_speech_storage(tmp_path: Path, monkeypatch) -> None:
     speech.audio_usage(tmp_path, clear=True)
     assert unrelated.is_file()
     assert speech.audio_usage(tmp_path) == (0, 0)
+
+
+@pytest.mark.parametrize("sqlite", [True, False])
+def test_reader_card_links_follow_ids(tmp_path: Path, monkeypatch, sqlite: bool) -> None:
+    from screen_translate.config import settings as config
+    from screen_translate.core.anki import Flashcard, load_collection_cards, save_collection_cards
+
+    monkeypatch.setattr(config, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    settings = config.SettingsManager(auto_upgrade=sqlite)
+    assert (settings.storage_mode == "sqlite") == sqlite
+    store = ReaderStore(settings)
+    card = Flashcard.create("isla", "island")
+    save_collection_cards(settings, [card])
+    for book_id in ("one", "two"):
+        store.upsert_book(ReaderBook(book_id, "Same title"))
+        store.link_card(book_id, card.id, 3)
+    store.upsert_book(ReaderBook("one", "Renamed"))
+    save_collection_cards(settings, [replace(card, front="la isla", deck="Travel")])
+    assert store.book_cards("one") == {card.id: 3}
+    store.delete_book("one")
+    assert not store.book_cards("one")
+    assert load_collection_cards(settings)[0].front == "la isla"
+    assert store.book_cards("two") == {card.id: 3}
+    save_collection_cards(settings, [])
+    assert store.get_book("two") and not store.book_cards("two")

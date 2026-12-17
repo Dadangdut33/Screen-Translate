@@ -18,15 +18,19 @@ from qfluentwidgets import (
     ListWidget,
     PrimaryPushButton,
     PushButton,
+    SegmentedWidget,
     SimpleCardWidget,
     StrongBodyLabel,
     SubtitleLabel,
+    TextEdit,
     TransparentToolButton,
     isDarkTheme,
     themeColor,
 )
 from qfluentwidgets.components.widgets.list_view import ListItemDelegate
 
+from screen_translate.config.settings import SettingsManager
+from screen_translate.core.anki import Flashcard, load_collection_cards
 from screen_translate.core.reader import GlossaryEntry, ReaderStore
 from screen_translate.ui.pages.reader_languages import language_name, reader_flag
 from screen_translate.ui.widgets.icons import load_qta_icon
@@ -402,3 +406,168 @@ class GlossaryPanel(ToolPanel):
             writer.writerow(["source", "target", "case_sensitive"])
             for entry in self.store.list_glossary(self.book_id):
                 writer.writerow([entry.source_term, entry.target_term, "1" if entry.case_sensitive else "0"])
+
+
+class AnkiPanel(ToolPanel):
+    create_requested = pyqtSignal()
+    jump_requested = pyqtSignal(int)
+    PAGE_SIZE = 80
+
+    def __init__(
+        self, book_id: str, store: ReaderStore, settings: SettingsManager, is_epub: bool, parent: QWidget,
+    ) -> None:
+        super().__init__("Anki cards", parent)
+        self.settings = settings
+        self.store = store
+        self.book_id = book_id
+        self.unit_name = "Chapter" if is_epub else "Page"
+        self.cards: list[Flashcard] = []
+        self.matches: list[Flashcard] = []
+        self.links: dict[str, int | None] = {}
+        self.page = 0
+        self.collection = False
+        self.tabs = SegmentedWidget(self)
+        self.tabs.addItem("book", "This book", lambda: self.browse(False))
+        self.tabs.addItem("all", "Collection", lambda: self.browse(True))
+        self.tabs.setCurrentItem("book")
+        self.body.addWidget(self.tabs)
+        self.search = LineEdit(self)
+        self.search.setPlaceholderText("Search cards, examples and tags")
+        self.search.setClearButtonEnabled(True)
+        self.body.addWidget(self.search)
+        self.deck = ComboBox(self)
+        self.deck.setVisible(False)
+        self.body.addWidget(self.deck)
+        controls = QHBoxLayout()
+        self.count = CaptionLabel(self)
+        controls.addWidget(self.count, 1)
+        self.prev = TransparentToolButton(load_qta_icon("mdi6.chevron-left"), self)
+        self.next = TransparentToolButton(load_qta_icon("mdi6.chevron-right"), self)
+        self.prev.clicked.connect(lambda: self._page(self.page - 1))
+        self.next.clicked.connect(lambda: self._page(self.page + 1))
+        controls.addWidget(self.prev)
+        controls.addWidget(self.next)
+        self.body.addLayout(controls)
+        self.rows = EntryList(self)
+        self.body.addWidget(self.rows, 1)
+        self.empty = CaptionLabel(self)
+        self.empty.setWordWrap(True)
+        self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.body.addWidget(self.empty, 1)
+        self.preview = TextEdit(self)
+        self.preview.setReadOnly(True)
+        self.preview.setMinimumHeight(70)
+        self.preview.setMaximumHeight(126)
+        self.preview.setPlaceholderText("Select a card to preview it")
+        self.body.addWidget(self.preview)
+        actions = QHBoxLayout()
+        self.jump = PushButton(self)
+        self.jump.clicked.connect(self._jump)
+        actions.addWidget(self.jump)
+        self.link = PushButton("Link to book", self)
+        self.link.clicked.connect(self._toggle_link)
+        actions.addWidget(self.link, 1)
+        self.body.addLayout(actions)
+        self.create_btn = PrimaryPushButton("Make card from selection…", self)
+        self.create_btn.clicked.connect(self.create_requested)
+        self.body.addWidget(self.create_btn)
+        self.search.textChanged.connect(self._filter)
+        self.deck.currentIndexChanged.connect(self._filter)
+        self.rows.currentRowChanged.connect(self._preview)
+
+    def refresh(self, focus_id: str = "") -> None:
+        old = self._current()
+        self.cards = load_collection_cards(self.settings)
+        self.links = self.store.book_cards(self.book_id)
+        deck = self.deck.currentData()
+        self.deck.blockSignals(True)
+        self.deck.clear()
+        self.deck.addItem("All decks", userData="")
+        for name in sorted({c.deck for c in self.cards}, key=str.casefold):
+            self.deck.addItem(name, userData=name)
+        self.deck.setCurrentIndex(max(0, self.deck.findData(deck)))
+        self.deck.blockSignals(False)
+        self._filter()
+        target = focus_id or (old.id if old else "")
+        for i, card in enumerate(self.matches):
+            if card.id == target:
+                self._page(i // self.PAGE_SIZE)
+                self.rows.setCurrentRow(i % self.PAGE_SIZE)
+                break
+
+    def browse(self, collection: bool, query: str = "") -> None:
+        self.collection = collection
+        self.tabs.setCurrentItem("all" if collection else "book")
+        self.deck.setVisible(collection)
+        self.deck.setCurrentIndex(0)
+        self.search.setText(query)
+        self._filter()
+
+    def _filter(self) -> None:
+        query = self.search.text().strip().casefold()
+        deck = self.deck.currentData() if self.collection else ""
+        self.matches = [
+            c for c in self.cards if (self.collection or c.id in self.links) and (not deck or c.deck == deck)
+            and (not query or query in " ".join((c.front, c.back, c.sentence, *c.tags)).casefold())
+        ]
+        self._page(0)
+
+    def _page(self, number: int) -> None:
+        self.page = number
+        self.rows.clear()
+        start = number * self.PAGE_SIZE
+        total = len(self.matches)
+        for card in self.matches[start:start + self.PAGE_SIZE]:
+            detail = " ".join(card.back.split())
+            if self.collection and card.id in self.links:
+                detail = "Linked  ·  " + detail
+            self.rows.add_entry(" ".join(card.front.split()), detail)
+        self.prev.setVisible(total > self.PAGE_SIZE)
+        self.next.setVisible(total > self.PAGE_SIZE)
+        self.prev.setEnabled(number > 0)
+        self.next.setEnabled(start + self.PAGE_SIZE < total)
+        self.count.setText(f"{start + 1}-{start + self.rows.count()} of {total}" if total > self.PAGE_SIZE else
+                           f"{total} {'card' if total == 1 else 'cards'}  ·  " +
+                           ("Local collection" if self.collection else "Linked to this book"))
+        self.empty.setVisible(not total)
+        self.empty.setText("Select text in the reader to make a card, or link an existing card from Collection."
+                           if not self.collection and not self.links else "No matching cards")
+        for widget in (self.rows, self.link, self.preview):
+            widget.setVisible(bool(total))
+        self.rows.setCurrentRow(0 if total else -1)
+        self._preview()
+
+    def _current(self) -> Flashcard | None:
+        row = self.rows.currentRow()
+        index = self.page * self.PAGE_SIZE + row
+        return self.matches[index] if row >= 0 and index < len(self.matches) else None
+
+    def _preview(self) -> None:
+        card = self._current()
+        unit = self.links.get(card.id) if card else None
+        self.jump.setVisible(unit is not None)
+        if unit is not None:
+            self.jump.setText(f"{self.unit_name} {unit + 1}")
+        if not card:
+            self.preview.clear()
+            return
+        self.preview.setPlainText("\n".join(filter(None, (
+            f"{card.deck}  ·  {card.study_status.title()}", card.front, card.back, card.sentence,
+            "  ".join(f"#{tag}" for tag in card.tags),
+        ))))
+        linked = card.id in self.links
+        self.link.setText("Unlink from book" if linked else "Link to book")
+        self.link.setToolTip("Keep the card in Collection" if linked else "Show in This book without copying the card")
+
+    def _toggle_link(self) -> None:
+        if card := self._current():
+            if card.id in self.links:
+                self.store.unlink_card(self.book_id, card.id)
+            else:
+                self.store.link_card(self.book_id, card.id)
+            self.refresh()
+
+    def _jump(self) -> None:
+        card = self._current()
+        if card and (unit := self.links.get(card.id)) is not None:
+            self.jump_requested.emit(unit)

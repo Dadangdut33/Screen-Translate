@@ -1967,6 +1967,7 @@ class MainWindow(FluentWindow):
         audio_url: str = "",
         audio_language: str = "auto",
         tags: str = "",
+        on_card_saved: Callable[[str], None] | None = None,
     ) -> bool:
         del as_card, languages
         if not (source.strip() or target.strip()):
@@ -1993,6 +1994,16 @@ class MainWindow(FluentWindow):
         if card is None:
             return False
         added = add_collection_cards(self.controller.settings, [card])
+        if on_card_saved is not None:
+            from screen_translate.core.anki import load_collection_cards
+
+            # The editor may change the deck, text or ID. A duplicate keeps the existing ID.
+            saved = card if added else next((
+                row for row in load_collection_cards(self.controller.settings)
+                if (row.deck, row.front, row.back) == (card.deck, card.front, card.back)
+            ), None)
+            if saved:
+                on_card_saved(saved.id)
         if (item := self._anki_host.itemAt(0)) is not None and isinstance(anki_page := item.widget(), AnkiPage):
             anki_page.refresh_collection()
         host = self if self.isVisible() else parent.window()

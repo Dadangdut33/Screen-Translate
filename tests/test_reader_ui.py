@@ -198,6 +198,32 @@ def test_reader_window_split_sync_on_demand_translate_edit_notes_and_dict(app, m
             win._edit_toc_at(toc.visualItemRect(toc.item(1)).center())
             edit.assert_called_once_with(1)
 
+        from screen_translate.core.anki import Flashcard, load_collection_cards, save_collection_cards
+
+        first = Flashcard.create("swords", "espadas", sentence="Two swords.")
+        second = Flashcard.create("ship", "barco", deck="Travel")
+        save_collection_cards(s, [first, second])
+        draft.kwargs["on_card_saved"](first.id)
+        panel = win.cards_panel
+        assert panel.isVisible() and panel.matches == [first]
+        assert page.store.book_cards(book.id) == {first.id: 0}
+        win.original_pane.card_search_requested.emit("barco")
+        assert panel.collection and panel.matches == [second]
+        panel.link.click()
+        assert second.id in page.store.book_cards(book.id)
+        panel.link.click()
+        assert len(load_collection_cards(s)) == 2
+        panel.browse(False)
+        assert panel.matches == [first]
+        save_collection_cards(s, [replace(first, front="edited")])
+        panel.refresh()
+        assert panel.matches[0].front == "edited"
+        save_collection_cards(s, [])
+        panel.refresh()
+        assert not panel.matches and not page.store.book_cards(book.id)
+        assert page.store.get_book(book.id)
+        win.cards_btn.click()
+
         win.stats_btn.click()
         assert win.stats_panel.isVisible()
         win.stats_btn.click()
@@ -1010,3 +1036,24 @@ def test_voice_settings_and_saved_playback(app, tmp_path: Path, monkeypatch, the
     finally:
         parent.close()
         setTheme(old, save=False, lazy=False)
+
+
+def test_reader_saved_card_id_including_duplicates(app, tmp_path: Path, monkeypatch) -> None:
+    from PyQt6.QtWidgets import QWidget
+
+    from screen_translate.core.anki import load_collection_cards
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    settings = SettingsManager()
+    main = Mock()
+    main.controller.settings = settings
+    main.isVisible.return_value = False
+    main._anki_host.itemAt.return_value = None
+    parent = QWidget()
+    monkeypatch.setattr("screen_translate.ui.pages.main_window.edit_flashcard", lambda _, draft, **kw: draft)
+    saved: list[str] = []
+    for _ in range(2):
+        assert MainWindow.save_translation_for_review(main, parent, "faro", "lighthouse", on_card_saved=saved.append)
+    card, = load_collection_cards(settings)
+    assert saved == [card.id, card.id]
+    parent.close()

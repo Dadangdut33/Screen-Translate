@@ -276,6 +276,16 @@ def load_drafts(settings: SettingsManager) -> list[Flashcard]:
 
 def save_drafts(settings: SettingsManager, drafts: list[Flashcard]) -> None:
     settings.set("anki_drafts", [asdict(card) for card in drafts])
+    # INI collections and Reader books live in different files.
+    if getattr(settings, "storage_mode", None) == "legacy_fallback":
+        db_path = resolve_settings_directory() / "reader.db"
+        if db_path.is_file():
+            with closing(sqlite3.connect(db_path)) as conn, conn:
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE name='reader_card_links'").fetchone():
+                    keep = {card.id for card in drafts}
+                    stale = [(cid,) for cid, in conn.execute("SELECT DISTINCT card_id FROM reader_card_links")
+                             if cid not in keep]
+                    conn.executemany("DELETE FROM reader_card_links WHERE card_id=?", stale)
 
 
 def add_drafts(settings: SettingsManager, drafts: list[Flashcard]) -> int:

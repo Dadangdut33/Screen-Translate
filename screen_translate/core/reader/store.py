@@ -323,6 +323,26 @@ class ReaderStore:
             with conn:
                 conn.execute("DELETE FROM reader_books WHERE id = ?", (book_id,))
 
+    def book_cards(self, book_id: str) -> dict[str, int | None]:
+        with closing(self._connect()) as conn:
+            return dict(conn.execute(
+                "SELECT card_id, unit_index FROM reader_card_links WHERE book_id=?", (book_id,),
+            ))
+
+    def link_card(self, book_id: str, card_id: str, unit_index: int | None = None) -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """INSERT INTO reader_card_links (book_id, card_id, unit_index)
+                   SELECT id, ?, ? FROM reader_books WHERE id=?
+                   ON CONFLICT(book_id, card_id) DO UPDATE SET
+                   unit_index=COALESCE(reader_card_links.unit_index, excluded.unit_index)""",
+                (card_id, unit_index, book_id),
+            )
+
+    def unlink_card(self, book_id: str, card_id: str) -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("DELETE FROM reader_card_links WHERE book_id=? AND card_id=?", (book_id, card_id))
+
     def list_all_tags(self) -> list[str]:
         tags: set[str] = set()
         for book in self.list_books():

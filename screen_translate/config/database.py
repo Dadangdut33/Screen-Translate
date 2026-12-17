@@ -298,6 +298,14 @@ READER_SCHEMA_STATEMENTS: tuple[str, ...] = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS reader_card_links (
+        book_id TEXT NOT NULL REFERENCES reader_books(id) ON DELETE CASCADE,
+        card_id TEXT NOT NULL,
+        unit_index INTEGER,
+        PRIMARY KEY (book_id, card_id)
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS reader_vocabulary (
         language TEXT NOT NULL,
         term TEXT NOT NULL,
@@ -597,6 +605,7 @@ class AppDatabase:
                 conn.execute("DELETE FROM custom_action_steps")
                 conn.execute("DELETE FROM custom_actions")
                 conn.execute("DELETE FROM capture_presets")
+                conn.execute("DELETE FROM reader_card_links")
                 conn.execute("DELETE FROM anki_cards")
                 conn.execute("DELETE FROM anki_decks")
                 conn.execute("DELETE FROM provider_profiles")
@@ -1300,6 +1309,8 @@ class AppDatabase:
                         """,
                         card_rows,
                     )
+                # Collection saves rewrite all rows. Prune only after reinsertion so edits keep links.
+                conn.execute("DELETE FROM reader_card_links WHERE card_id NOT IN (SELECT id FROM anki_cards)")
                 self._seed_meta(conn, "anki_drafts")
 
     def delete_anki_deck(self, deck_name: str) -> int:
