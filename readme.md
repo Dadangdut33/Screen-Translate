@@ -113,7 +113,7 @@ Inspired by software such as Visual Novel Reader (VNR), [Visual Novel OCR](https
     <img src="user_manual/2_6_dictionary_2.png" width="700" alt="Translated Dictionary Definition">
   </p>
   </details>
-- **PDF &amp; EPUB Reader** — Read the original and translation side by side. If a sentence sounds off, edit it yourself or translate it again without changing the rest of the chapter.
+- **PDF &amp; EPUB Reader** — Read the original and translation side by side in a Fluent Reader window with `F11` Focus Mode, categorized Marks (bookmarks, highlights, notes), scoped document search (`Ctrl+F` / `Ctrl+Shift+F`), inline sentence editing/re-translation, and an integrated Anki study sidebar.
   <details open>
   <summary>Preview — Bilingual reading and sentence editing</summary>
   <p align="center">
@@ -184,13 +184,16 @@ Screen Translate is built around a few simple workflows depending on what you ar
 
 7. **Anki Flashcards**
    - Use **Make Anki card…** from **Quick Translate**, **History**, the Dictionary popup, or right-click selected text on **Translate** or in the **Reader**. Reader includes the surrounding sentence and tags the card with the book and page or chapter.
+   - In the Reader's **Anki** sidebar, switch between **Browse** and **Study** modes for **This book** or the full local **Collection**—flip cards before rating (**Again** / **Good** with SM-2 scheduling), filter due cards, shuffle, play pronunciation audio, jump back to the book source, or expand into the floating **Card Window** synced with the main Anki page.
    - In **Anki → Open Deck / Collection…**, open an `.apkg`, `.colpkg`, CSV, TSV, or Anki text export offline, or study cards directly from your local **Collection** and custom decks (inside the Study tab or in a dedicated **Card Window**). Search cards, flip to reveal the answer, rate **Again** / **Good**, or save package cards into your Collection. Text files also import their first two note fields into your Collection, and local decks can be exported as an Anki-compatible TSV.
    - For your live Anki Desktop profile, install [AnkiConnect](https://ankiweb.net/shared/info/2055492159) using add-on code `2055492159`, restart Anki Desktop, then use the **Anki Desktop** tab to connect. **Study in Viewer** loads cards into the in-app viewer. Anki Desktop handles full templates, media, spaced repetition, and native package import and export.
 
 8. **PDF & EPUB Reader**
-   - Translate individual pages or whole books, including scanned PDFs with OCR.
-   - Read the original and translation side by side. Edit or retranslate just the sentences you choose.
-   - Highlight passages, take notes, and turn unfamiliar words into Anki flashcards.
+   - Import PDFs and EPUBs, translate individual pages or whole books (including scanned PDFs with OCR), and read side by side in the Fluent Reader window with an optional **Mica** backdrop (**Reader → Settings**), responsive overflow toolbar, and toggleable bottom status bar showing location, progress, translation status, and pace-based ETA.
+   - Press `F11` to enter distraction-free **Focus Mode** with a bottom-right progress pill and hover/keyboard top exit bar (`Escape` dismisses search first, then exits Focus Mode).
+   - Organize annotations in the categorized **Marks** sidebar (bookmarks, color highlights, and anchored or book-level notes grouped by chapter or page) with search, category/color/pane/language filters, quick actions, and filtered `.md` / `.txt` / `.json` export.
+   - Press `Ctrl+F` (compact bar) or `Ctrl+Shift+F` (expandable grouped occurrence list) to search **Original**, **Translated**, or **Both** across the entire book or current unit, with match-case, whole-word, and safe regex options (`Enter` / `Shift+Enter` to step, `Escape` to dismiss).
+   - Highlight passages, take notes, build a per-book glossary, edit or re-translate selected sentences, study linked Anki flashcards, and copy a sanitized summary via **Copy Reader Diagnostics** in the title or overflow menu.
 
 ---
 
