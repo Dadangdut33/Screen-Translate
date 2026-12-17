@@ -702,6 +702,7 @@ class _ReaderTextPane(DictionaryTextEdit):
     """Read-only dictionary-enabled continuous text pane with centered max width, highlights, and edit hooks."""
 
     highlight_requested = pyqtSignal(str, int, int, int, int, str)  # color, unit_idx, block_idx, start, end, text
+    card_requested = pyqtSignal(str, int)
     quote_note_requested = pyqtSignal(str, int)
     edit_paragraph_requested = pyqtSignal(int, int)  # unit_idx, block_idx
     retranslate_paragraph_requested = pyqtSignal(int, int, str)  # unit_idx, block_idx, engine
@@ -1217,6 +1218,9 @@ class _ReaderTextPane(DictionaryTextEdit):
             selected = cur.selectedText().replace("\u2029", "\n").strip()
             if selected:
                 menu.addSeparator()
+                card = menu.addAction("Make Anki card…")
+                if card:
+                    card.triggered.connect(lambda: self.card_requested.emit(selected, cur.selectionStart()))
                 sel_info = self.selected_unit_and_blocks()
                 hl_menu = menu.addMenu("Highlight")
                 if hl_menu is not None:
@@ -1811,6 +1815,8 @@ class ReaderWindow(QWidget):
             lambda w, p: self._on_word_lookup(self.translated_pane, w, p, is_orig=False)
         )
         self.translated_pane.highlight_requested.connect(self._on_highlight_requested)
+        for pane in (self.original_pane, self.translated_pane):
+            pane.card_requested.connect(lambda text, pos, p=pane: self._make_card(p, text, pos))
         self.translated_pane.quote_note_requested.connect(self._add_note_with_quote)
         self.translated_pane.edit_paragraph_requested.connect(self._edit_translated_paragraph)
         self.translated_pane.retranslate_paragraph_requested.connect(self._retranslate_single_paragraph)
@@ -2762,6 +2768,59 @@ class ReaderWindow(QWidget):
         self.original_pane.set_dictionary_hover_mode(enabled)
         self.translated_pane.set_dictionary_hover_mode(enabled)
         self.controller.settings.set("reader_dict_enabled", enabled)
+
+    def _make_card(self, pane: _ReaderTextPane, text: str, pos: int) -> None:
+        from screen_translate.core.anki import extract_sentence_context
+
+        main = self.controller.main_window
+        if main is None or not self._book:
+            return
+        unit, block = pane.unit_and_block_at_pos(pos)
+        location = "chapter" if self._is_epub else "page"
+        title = re.sub(r"[^\w-]+", "_", self._book.title).strip("_")
+        sentence = extract_sentence_context(pane.sentence_for_word(pos), text)
+        src, dst = self._book.source_lang or "auto", self._target_lang
+        if pane is self.translated_pane:
+            src, dst = dst, src
+        name = self.prompt_engine_combo.currentText() or self.controller.preferred_translation_backend_name()
+        backend = self.controller._backends.get(name)
+
+        def review(answer: str) -> None:
+            if self._doc is not None:
+                main.save_translation_for_review(
+                    self, text, answer, sentence=sentence, tags=f"{title} {location}_{unit + 1}", audio_language=src,
+                )
+
+        # Prefer the reviewed text, including corrections, when the selection is already aligned.
+        cached = self.store.load_translation(self.book_id, unit, self._target_lang)
+        if cached:
+            original = next((b.text for b in cached.source_blocks if b.index == block), "")
+            translated = next((b.text for b in cached.translated_blocks if b.index == block), "")
+            if pane is self.translated_pane:
+                original, translated = translated, original
+            if original == pane.sentence_for_word(pos) and translated:
+                if original.strip() == text:
+                    review(translated)
+                    return
+                sentences = split_sentences(original)
+                answers = split_sentences(translated)
+                matches = [i for i, (_, _, part) in enumerate(sentences) if part == text]
+                if len(sentences) == len(answers) and len(matches) == 1:
+                    review(answers[matches[0]][2])
+                    return
+
+        if not backend or not dst or dst == "auto" or src == dst:
+            review("")
+            return
+        task = _ReaderTask(lambda: backend.translate(text, src, dst))
+
+        def done(result: object, error: str) -> None:
+            self._tasks.discard(task)
+            review(str(result or "") if not error else "")
+
+        task.signals.finished.connect(done)
+        self._tasks.add(task)
+        QThreadPool.globalInstance().start(task)
 
     def _on_word_lookup(self, pane: _ReaderTextPane, word: str, global_pos: QPoint, *, is_orig: bool) -> None:
         if not self.dict_btn.isChecked() or not word.strip():

@@ -160,6 +160,14 @@ def test_reader_window_split_sync_on_demand_translate_edit_notes_and_dict(app, m
         assert win.translated_stack.currentWidget() is win.translated_pane
         assert "[TR]" in win.translated_pane.toPlainText()
 
+        main = Mock()
+        monkeypatch.setattr(ctrl, "main_window", main)
+        win.original_pane.card_requested.emit("swords", 0)
+        _finish_qt_jobs(app)
+        draft = main.save_translation_for_review.call_args
+        assert draft.args[1:] == ("swords", "[TR] swords")
+        assert "page_1" in draft.kwargs["tags"]
+
         # Inline edit / store update persists
         assert page.store.update_single_translated_block(book.id, 0, win._target_lang, 0, "Custom edited line")
         win.reload_from_store()
