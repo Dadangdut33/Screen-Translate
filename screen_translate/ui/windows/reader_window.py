@@ -3246,6 +3246,8 @@ class ReaderWindow(FluentWidget):
 
     def _load_toc_and_sidebar(self) -> None:
         assert self._doc is not None
+        if self.speech_bar.isVisible():
+            self.speech_bar.sync_book()
         toc_map = self.store.load_translated_toc(self.book_id, self._target_lang)
         self._toc_entries = self._doc.toc()
         self.toc_list.blockSignals(True)
@@ -5159,6 +5161,7 @@ class ReaderWindow(FluentWidget):
         if not pane.isVisible():
             InfoBar.warning("Read aloud", "Translate this page first.", parent=self)
             return
+        self.speech_bar.sync_book()
         self.speech_bar.start(pane, self._current_unit, self._pane_language(pane))
 
     def _pane_language(self, pane: _ReaderTextPane) -> str:

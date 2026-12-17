@@ -448,3 +448,62 @@ def test_kokoro_mixed_pronunciation(monkeypatch):
     assert runtime_worker._kokoro_phonemes(model, "今日はHelloです", "ja") == "ja hello ja"
     model.tokenizer.phonemize.assert_called_once_with("Hello", "en-us")
     assert runtime_worker._kokoro_phonemes(model, "你好", "cmn") == "cmn"
+
+
+@pytest.mark.parametrize("theme", [Theme.LIGHT, Theme.DARK])
+def test_book_voice_and_speed_follow_metadata_and_stay_separate(app, theme):
+    from unittest.mock import Mock
+
+    from PyQt6.QtWidgets import QWidget
+
+    from screen_translate.core.tts import PIPER_ENGINE
+    from screen_translate.ui.tts_controller import TTSEngineStatus
+    from screen_translate.ui.windows.reader_tools import ReadAloudBar
+
+    previous = qconfig.theme
+    setTheme(theme, save=False, lazy=False)
+    parent = QWidget()
+    parent.book_id = "book-one"
+    parent._book = Mock(source_lang="ja")
+    parent._target_lang = "en"
+    parent.controller = Mock()
+    statuses = {
+        KOKORO_ENGINE: TTSEngineStatus(
+            KOKORO_ENGINE, runtime_ready=True, kokoro_ready=True, kokoro_voices=["af_heart", "jf_alpha"]
+        ),
+        PIPER_ENGINE: TTSEngineStatus(
+            PIPER_ENGINE, runtime_ready=True, piper_ready=True, piper_voices=[Mock(language="ja_JP", key="ja_JP-demo")]
+        ),
+    }
+    parent.controller.tts.status.side_effect = statuses.__getitem__
+    settings = _MemSettings({"reader_speech_service": "kokoro"})
+    bar = ReadAloudBar(parent, settings)
+    try:
+        bar.sync_book()
+        picker = bar.picker
+        assert bar._prefs["reader_speech_kokoro_voice"] == "jf_alpha"
+        picker.choice.setCurrentIndex(picker.choice.findData("piper:ja_JP-demo"))
+        bar.speed.setCurrentIndex(4)
+        assert bar.service == "piper" and bar._prefs["reader_speech_piper_voice"] == "ja_JP-demo"
+        assert not bar.grab().isNull()
+        bar.side.setCurrentIndex(1)
+        assert bar.service == "kokoro" and bar._prefs["reader_speech_kokoro_voice"] == "af_heart"
+        assert bar.speed.currentIndex() == 2
+        bar.side.setCurrentIndex(0)
+        assert bar.service == "piper" and bar.speed.currentIndex() == 4
+        picker.bind("book-two", False, "ja")
+        assert bar.service == "kokoro" and bar.speed.currentIndex() == 2
+        bar.sync_book()
+        assert bar.service == "piper"
+        statuses[PIPER_ENGINE].piper_voices.clear()
+        picker.refresh()
+        assert bar.service == "kokoro"
+        assert "unavailable" in picker.choice.toolTip()
+        picker.reset.click()
+        assert bar.speed.currentIndex() == 2
+        assert settings.get("reader_speech_service") == "kokoro"
+        assert settings.get("reader_speech_speed") == 2
+    finally:
+        parent.close()
+        parent.deleteLater()
+        setTheme(previous, save=False, lazy=False)

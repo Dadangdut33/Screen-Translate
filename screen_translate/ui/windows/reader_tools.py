@@ -24,6 +24,7 @@ from screen_translate.core.reader import ReaderLogger, TranslatedUnit, resolve_r
 from screen_translate.core.reader.speech import audio_usage, local_voices, render_audio
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
+from screen_translate.ui.widgets.book_speech import BookSpeechPicker
 
 if TYPE_CHECKING:
     from PyQt6.QtMultimedia import QMediaPlayer
@@ -359,8 +360,11 @@ class ReadAloudBar(QWidget):
         self.advance = QTimer(self)
         self.advance.setSingleShot(True)
         self.advance.timeout.connect(self._speak)
-        row = QHBoxLayout(self)
-        row.setContentsMargins(4, 2, 4, 2)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 2, 4, 2)
+        layout.setSpacing(4)
+        row = QHBoxLayout()
+        layout.addLayout(row)
         self.side = ComboBox(self)
         self.side.addItems(["Original", "Translation"])
         row.addWidget(self.side)
@@ -376,7 +380,7 @@ class ReadAloudBar(QWidget):
             self.speed.addItem(name, userData=rate)
         self.speed.setCurrentIndex(int(settings.get("reader_speech_speed", 2)) if settings else 2)
         if settings:
-            self.speed.currentIndexChanged.connect(lambda i: settings.set("reader_speech_speed", i))
+            self.speed.currentIndexChanged.connect(self._save_speed)
         self.speed.setToolTip("Reading speed from the next sentence")
         row.addWidget(self.speed)
         self.configure = PushButton("Voice settings…", self)
@@ -389,6 +393,33 @@ class ReadAloudBar(QWidget):
         row.addWidget(self.activity)
         self.status = CaptionLabel("Current page, chapter or selection", self)
         row.addWidget(self.status, 1)
+        self.picker: BookSpeechPicker | None = None
+        self.book_id = str(getattr(parent, "book_id", ""))
+        if self.book_id and settings:
+            tts = getattr(getattr(parent, "controller", None), "tts", None)
+            self.picker = BookSpeechPicker(settings, tts, self)
+            layout.addWidget(self.picker)
+            self.side.currentIndexChanged.connect(self.sync_book)
+            self.picker.changed.connect(self._sync_idle)
+
+    def sync_book(self) -> None:
+        if self.picker:
+            window = self.parent()
+            translated = self.side.currentIndex() == 1
+            language = getattr(window, "_target_lang", "en") if translated else getattr(
+                getattr(window, "_book", None), "source_lang", "auto"
+            )
+            self.picker.bind(self.book_id, translated, language or "auto")
+
+    def _sync_idle(self) -> None:
+        if self.pane is None:
+            self._preferences()
+
+    def _save_speed(self, index: int) -> None:
+        if self.picker and self.picker.key:
+            self.picker.set_speed(index)
+        elif self.settings:
+            self.settings.set("reader_speech_speed", index)
 
     def set_logger(self, rlog: ReaderLogger | None) -> None:
         self.rlog = rlog
@@ -407,18 +438,25 @@ class ReadAloudBar(QWidget):
 
     def _preferences(self) -> None:
         if self.settings:
-            name = str(self.settings.get("reader_speech_service", ""))
-            voice = str(self.settings.get("reader_speech_voice", ""))
+            from screen_translate.ui.tts_controller import speech_preferences
+
+            self._prefs = self.picker.preferences() if self.picker else speech_preferences(self.settings)
+            name = str(self._prefs["reader_speech_service"])
+            voice = str(self._prefs["reader_speech_voice"])
             if (name, voice) != (self.service, self.preference) and self.speaker:
                 self.speaker.deleteLater()
                 self.speaker = None
             self.service, self.preference = name, voice
-            self.speed.setCurrentIndex(int(self.settings.get("reader_speech_speed", 2)))
+            self.speed.blockSignals(True)
+            self.speed.setCurrentIndex(int(self._prefs["reader_speech_speed"]))
+            self.speed.blockSignals(False)
         self.status.setText(service_name(self.service))
 
     def showEvent(self, event: QShowEvent | None) -> None:
         super().showEvent(event)
-        if self.pane is None:
+        if self.picker:
+            self.sync_book()
+        elif self.pane is None:
             self._preferences()
 
     def _engine(self) -> QTextToSpeech | None:
@@ -501,6 +539,8 @@ class ReadAloudBar(QWidget):
         self.stop_btn.setEnabled(True)
         self.play.setEnabled(False)
         self.side.setEnabled(False)
+        if self.picker:
+            self.picker.setEnabled(False)
         self._speak()
 
     def _speech_status(self, stage: str) -> None:
@@ -531,7 +571,6 @@ class ReadAloudBar(QWidget):
 
     def _render_neural(self, text: str) -> None:
         from screen_translate.core.tts import SERVICE_TO_TTS_ENGINE, NeuralTTSService
-        from screen_translate.ui.tts_controller import speech_preferences
 
         from .reader_window import _ReaderTask
 
@@ -549,7 +588,7 @@ class ReadAloudBar(QWidget):
             if not hasattr(self, "_fallback_neural_tts"):
                 self._fallback_neural_tts = NeuralTTSService()
             svc = self._fallback_neural_tts
-        settings = speech_preferences(self.settings)
+        settings = self._prefs
         cancel = self._speech_cancel
 
         def render() -> tuple[int, str, Path | None, str]:
@@ -695,5 +734,7 @@ class ReadAloudBar(QWidget):
         self.stop_btn.setEnabled(False)
         self.play.setEnabled(True)
         self.side.setEnabled(True)
+        if self.picker:
+            self.picker.setEnabled(True)
         if was_active and self.rlog is not None:
             self.rlog.debug("Reader.Speech", "stop")
