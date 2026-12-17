@@ -1407,6 +1407,7 @@ class ReaderWindow(QWidget):
 
     progress_saved = pyqtSignal(str)
     book_data_changed = pyqtSignal(str)
+    sentence_hover_changed = pyqtSignal(bool)
     queue_whole_book_requested = pyqtSignal(str, str)
     window_closed = pyqtSignal(str)
 
@@ -1708,6 +1709,13 @@ class ReaderWindow(QWidget):
         self.bookmark_btn.setToolTip("Toggle bookmark on this page")
         self.bookmark_btn.clicked.connect(lambda _c=False: self._toggle_bookmark())
         tools_lay.addWidget(self.bookmark_btn)
+
+        self.match_btn = ToggleToolButton(tools_grp)
+        bind_toggle_qta_icon(self.match_btn, "mdi6.text-search")
+        self.match_btn.setToolTip("Highlight matching sentences on hover")
+        self.match_btn.setChecked(bool(self.controller.settings.get("reader_sentence_hover", True)))
+        self.match_btn.toggled.connect(self._toggle_sentence_hover)
+        tools_lay.addWidget(self.match_btn)
 
         self.history_btn = ToolButton(load_qta_icon("mdi6.history"), tools_grp)
         self.history_btn.setToolTip("Translation history for this page or chapter")
@@ -2945,6 +2953,13 @@ class ReaderWindow(QWidget):
         self.translated_pane.set_dictionary_hover_mode(enabled)
         self.controller.settings.set("reader_dict_enabled", enabled)
 
+    def _toggle_sentence_hover(self, enabled: bool) -> None:
+        self.controller.settings.set("reader_sentence_hover", enabled)
+        self.sentence_hover_changed.emit(enabled)
+        if not enabled:
+            for pane in (self.original_pane, self.translated_pane):
+                pane.set_layer("match", [])
+
     def _remember_selection(self, pane: _ReaderTextPane) -> None:
         if pane.textCursor().hasSelection():
             self._selected_pane = pane
@@ -3708,6 +3723,7 @@ class ReaderWindow(QWidget):
         super().changeEvent(event)
         if (event and event.type() == QEvent.Type.ActivationChange and self.isActiveWindow()
                 and hasattr(self, "translated_pane")):
+            self.match_btn.setChecked(bool(self.controller.settings.get("reader_sentence_hover", True)))
             for pane in (self.original_pane, self.translated_pane):
                 self._refresh_words(pane)
 

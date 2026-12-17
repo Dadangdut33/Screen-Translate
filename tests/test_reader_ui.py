@@ -174,6 +174,9 @@ def test_reader_window_split_sync_on_demand_translate_edit_notes_and_dict(app, m
         assert win.stats_panel.isVisible()
         win.stats_btn.click()
         assert not win.stats_panel.isVisible()
+        win.match_btn.setChecked(False)
+        assert not s.get("reader_sentence_hover")
+        win.match_btn.setChecked(True)
 
         translated = win.translated_pane
         cursor = translated.document().find("swords")
