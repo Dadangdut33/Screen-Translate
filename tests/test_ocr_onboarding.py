@@ -667,11 +667,12 @@ def test_settings_page_defers_heavy_tabs_until_opened(controller, app, monkeypat
     page = SettingsPage(controller)
     try:
         # Non-General heavy pages (including OCR) are deferred on initial open
-        assert 2 in page._lazy_page_builders
+        ocr_index = next(i for i, label in page._lazy_page_labels.items() if label == "OCR")
+        assert ocr_index in page._lazy_page_builders
         assert not hasattr(page, "_ocr_stack")
 
         page.open_ocr_setup("EasyOCR")
-        assert 2 not in page._lazy_page_builders
+        assert ocr_index not in page._lazy_page_builders
         assert page._ocr_stack.currentWidget().engine == "EasyOCR"
         # Non-selected OCR engine sub-tabs remain deferred until clicked
         assert len(page._ocr_lazy_builders) >= 3

@@ -187,6 +187,7 @@ DEFAULTS: dict[str, Any] = {
     "log_word_wrap": True,
     "log_font_family": "Courier New",
     "settings_sidebar_mode": "auto",
+    "reader_settings_sidebar_mode": "auto",
     # Capture window offsets
     "offSetX": 0,
     "offSetY": 0,

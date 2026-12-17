@@ -112,6 +112,7 @@ from screen_translate.ui.widgets import (
     load_qta_icon,
     make_switch_setting_card,
 )
+from screen_translate.ui.widgets.settings_navigation import SettingsNavigation
 from screen_translate.ui.windows.reader_window import ReaderWindow
 
 
@@ -992,38 +993,28 @@ class ReaderPage(QWidget):
         return scroll
 
     def _build_settings_tab(self) -> QWidget:
-        container = QWidget(self.pages)
-        container.setStyleSheet("background: transparent;")
+        sections = (
+            ("storage", "Library & Storage", "mdi6.bookshelf"),
+            ("appearance", "Appearance", "mdi6.palette-outline"),
+            ("behavior", "Reading & OCR", "mdi6.book-open-page-variant-outline"),
+            ("tts", "Text-to-Speech", "mdi6.volume-high"),
+        )
+        icons = {label: icon for _, label, icon in sections}
+        container = SettingsNavigation(self.settings, icons, "reader_settings_sidebar_mode", self.pages)
+        self.settings_navigation = container
         root_row = QHBoxLayout(container)
         root_row.setContentsMargins(0, 6, 0, 0)
         root_row.setSpacing(12)
-
-        # Left sidebar separating Reader settings into dedicated pages
-        nav_panel = QFrame(container)
-        nav_panel.setObjectName("ReaderSettingsNavPanel")
-        nav_panel.setFixedWidth(200)
-        nav_panel.setStyleSheet("background: transparent; border: none;")
-        nav_lay = QVBoxLayout(nav_panel)
-        nav_lay.setContentsMargins(0, 0, 0, 0)
-        nav_lay.setSpacing(4)
-        self.settings_nav = ListWidget(nav_panel)
-        self.settings_nav.setObjectName("ReaderSettingsNav")
-        self.settings_nav.setIconSize(QSize(16, 16))
-        self.settings_nav.setSpacing(2)
-        self._settings_nav_keys: list[str] = []
-        for key, label, icon_name in (
-            ("storage", "Library & Storage", "mdi6.bookshelf"),
-            ("appearance", "Reading Appearance", "mdi6.palette-outline"),
-            ("behavior", "Reading & OCR", "mdi6.book-open-page-variant-outline"),
-            ("tts", "Text-to-Speech (TTS)", "mdi6.volume-high"),
-        ):
+        self.settings_nav = container._nav_list
+        self._settings_nav_keys = [key for key, _, _ in sections]
+        for _, label, icon_name in sections:
             item = QListWidgetItem(load_qta_icon(icon_name), label)
-            item.setData(Qt.ItemDataRole.UserRole, key)
-            item.setSizeHint(QSize(188, 36))
+            item.setData(Qt.ItemDataRole.UserRole, label)
+            item.setToolTip(label)
+            item.setSizeHint(QSize(0, 38))
             self.settings_nav.addItem(item)
-            self._settings_nav_keys.append(key)
-        nav_lay.addWidget(self.settings_nav, 1)
-        root_row.addWidget(nav_panel)
+        root_row.addWidget(container._nav_panel)
+        container._update_responsive_nav()
 
         self.settings_subpages = QStackedWidget(container)
         self.settings_subpages.setStyleSheet("background: transparent;")

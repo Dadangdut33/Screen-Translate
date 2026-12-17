@@ -114,6 +114,15 @@ def test_reader_hub_categories_missing_overlay_notes_and_settings(app, monkeypat
         app.processEvents()
         assert page.settings_nav.currentRow() == page.settings_subpages.currentIndex() == 3
         assert page.tts_settings_page.tts is ctrl.tts
+        nav = page.settings_navigation
+        nav._btn_toggle_nav.click()
+        assert nav._nav_panel.width() == 56
+        assert page.settings_nav.item(3).text() == ""
+        assert page.settings_nav.item(3).toolTip() == "Text-to-Speech"
+        assert s.get("reader_settings_sidebar_mode") == "collapsed"
+        assert s.get("settings_sidebar_mode") == "auto"
+        nav._btn_toggle_nav.click()
+        assert page.settings_nav.item(3).text() == "Text-to-Speech"
         page.open_settings_section("appearance")
         assert page.settings_subpages.currentIndex() == 1
         # Verify Reader settings persist via Tab 3
