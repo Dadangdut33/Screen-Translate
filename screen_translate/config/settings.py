@@ -210,6 +210,7 @@ DEFAULTS: dict[str, Any] = {
     "reader_paper_theme": "auto",
     "reader_mica_effect": False,
     "reader_status_bar_visible": True,
+    "reader_collapsible_toolbar_row2": False,
     "reader_search_scope": "both",
     "reader_search_range": "document",
     "reader_search_case": False,

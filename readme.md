@@ -189,11 +189,11 @@ Screen Translate is built around a few simple workflows depending on what you ar
    - For your live Anki Desktop profile, install [AnkiConnect](https://ankiweb.net/shared/info/2055492159) using add-on code `2055492159`, restart Anki Desktop, then use the **Anki Desktop** tab to connect. **Study in Viewer** loads cards into the in-app viewer. Anki Desktop handles full templates, media, spaced repetition, and native package import and export.
 
 8. **PDF & EPUB Reader**
-   - Import PDFs and EPUBs, translate individual pages or whole books (including scanned PDFs with OCR), and read side by side in the Fluent Reader window with an optional **Mica** backdrop (**Reader → Settings**), responsive overflow toolbar, and toggleable bottom status bar showing location, progress, translation status, and pace-based ETA.
+   - Import PDFs and EPUBs, translate individual pages or whole books (including scanned PDFs with OCR), and read side by side in the Fluent Reader window with an optional **Mica** backdrop (**Reader → Settings**), responsive overflow toolbar, optional hover-expanding collapsible secondary toolbar, and toggleable bottom status bar showing location, progress, translation status, and pace-based ETA.
    - Press `F11` to enter distraction-free **Focus Mode** with a bottom-right progress pill and hover/keyboard top exit bar (`Escape` dismisses search first, then exits Focus Mode).
    - Organize annotations in the categorized **Marks** sidebar (bookmarks, color highlights, and anchored or book-level notes grouped by chapter or page) with search, category/color/pane/language filters, quick actions, and filtered `.md` / `.txt` / `.json` export.
    - Press `Ctrl+F` (compact bar) or `Ctrl+Shift+F` (expandable grouped occurrence list) to search **Original**, **Translated**, or **Both** across the entire book or current unit, with match-case, whole-word, and safe regex options (`Enter` / `Shift+Enter` to step, `Escape` to dismiss).
-   - Highlight passages, take notes, build a per-book glossary, edit or re-translate selected sentences, study linked Anki flashcards, and copy a sanitized summary via **Copy Reader Diagnostics** in the title or overflow menu.
+   - Highlight passages, take notes, build a per-book glossary, edit or re-translate selected sentences, and study linked Anki flashcards.
 
 ---
 

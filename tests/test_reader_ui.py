@@ -1294,6 +1294,19 @@ def test_reader_responsive_toolbar_overflow_and_status_bar(
         page.status_bar_chk.setChecked(True)
         assert win.status_bar.isVisible()
         assert s.get("reader_status_bar_visible") is True
+
+        # Ribbon-style collapsible Row 2 setting syncs live & expands on hover
+        assert win.toolbar_row2_widget.isVisible() and not win.toolbar_ribbon_hint.isVisible()
+        page.collapsible_row2_chk.setChecked(True)
+        assert s.get("reader_collapsible_toolbar_row2") is True
+        assert not win.toolbar_row2_widget.isVisible() and win.toolbar_ribbon_hint.isVisible()
+        win.expand_toolbar_row2()
+        assert win.toolbar_row2_widget.isVisible() and not win.toolbar_ribbon_hint.isVisible()
+        win.collapse_toolbar_row2()
+        assert not win.toolbar_row2_widget.isVisible() and win.toolbar_ribbon_hint.isVisible()
+        win.set_collapsible_toolbar_row2(False)
+        assert not page.collapsible_row2_chk.isChecked()
+        assert win.toolbar_row2_widget.isVisible() and not win.toolbar_ribbon_hint.isVisible()
     finally:
         page.shutdown()
         page.close()
@@ -1759,6 +1772,12 @@ def test_reader_anki_study_sidebar_modes_sm2_sync_and_storage_modes(
         # Missing image / audio fallbacks stay safe without crashes
         assert not sc._answer_visible
         assert not sc.again_btn.isEnabled() and not sc.good_btn.isEnabled()
+        sc.more_btn.click()
+        app.processEvents()
+        assert sc._active_menu is not None and sc._active_menu.isVisible()
+        assert any("Edit card" in a.text() for a in sc._active_menu.actions())
+        sc._active_menu.close()
+        app.processEvents()
         sc.reveal_btn.click()
         assert sc._answer_visible
         assert sc.media_fallback_lbl.isVisible() and "not found" in sc.media_fallback_lbl.text()

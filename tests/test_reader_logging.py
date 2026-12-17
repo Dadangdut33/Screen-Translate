@@ -125,7 +125,6 @@ def test_reader_window_logging_render_failure_cancelled_search_multi_book_and_pr
 
         win1._on_highlight_requested("yellow", 0, 0, 0, 10, "SECRET_HIGHLIGHT_444")
         win1._add_note_with_quote("SECRET_NOTE_555", 0)
-        diag = win1.copy_diagnostics_to_clipboard()
         app.processEvents()
 
         # Verify correlation & boundedness
@@ -138,7 +137,7 @@ def test_reader_window_logging_render_failure_cancelled_search_multi_book_and_pr
         assert any("Reader.Search" in line and "cancelled" in line for line in s1_lines)
         assert any("Reader.Search" in line and "complete" in line for line in s1_lines)
 
-        # Verify sensitive sentinels never appear in logs or diagnostics
+        # Verify sensitive sentinels never appear in logs
         joined_logs = "\n".join(records)
         sentinels = (
             "SECRET_BOOK_TITLE_991",
@@ -151,10 +150,7 @@ def test_reader_window_logging_render_failure_cancelled_search_multi_book_and_pr
         )
         for secret in sentinels:
             assert secret not in joined_logs
-            assert secret not in diag
         assert str(tmp_path) not in joined_logs
-        assert str(tmp_path) not in diag
-        assert "Screen Translate Reader Diagnostics" in diag
     finally:
         logger.remove(sink_id)
         page.shutdown()

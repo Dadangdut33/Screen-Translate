@@ -112,7 +112,6 @@ from screen_translate.core.reader import (
     TranslatedUnit,
     apply_spacing_mode,
     export_notes_document,
-    format_diagnostics_summary,
     retranslate_block_sentences,
     search_book,
     split_sentences,
@@ -1594,6 +1593,7 @@ class ReaderWindow(FluentWidget):
     book_data_changed = pyqtSignal(str)
     sentence_hover_changed = pyqtSignal(bool)
     status_bar_changed = pyqtSignal(bool)
+    collapsible_row2_changed = pyqtSignal(bool)
     anki_collection_changed = pyqtSignal()
     queue_whole_book_requested = pyqtSignal(str, str)
     window_closed = pyqtSignal(str)
@@ -1678,6 +1678,8 @@ class ReaderWindow(FluentWidget):
         self._overflowed_controls: list[str] = []
         self._translating_count = 0
         self._status_bar_visible = bool(self.controller.settings.get("reader_status_bar_visible", True))
+        self._collapsible_row2 = bool(self.controller.settings.get("reader_collapsible_toolbar_row2", False))
+        self._row2_expanded = not self._collapsible_row2
         self._local_card_window: Any = None
         self._focus_mode: bool = False
         self._focus_snapshot: dict[str, Any] | None = None
@@ -1710,6 +1712,11 @@ class ReaderWindow(FluentWidget):
         self._search_debounce_timer.setSingleShot(True)
         self._search_debounce_timer.setInterval(220)
         self._search_debounce_timer.timeout.connect(self._run_search)
+
+        self._row2_collapse_timer = QTimer(self)
+        self._row2_collapse_timer.setSingleShot(True)
+        self._row2_collapse_timer.setInterval(260)
+        self._row2_collapse_timer.timeout.connect(self._maybe_collapse_toolbar_row2)
 
         self.setWindowTitle(f"{self._book.display_title} — Screen Translate Reader")
         if not (icon := load_icon()).isNull():
@@ -1812,10 +1819,15 @@ class ReaderWindow(FluentWidget):
         self.toolbar_layout.setContentsMargins(0, 0, 0, 0)
         self.toolbar_layout.setSpacing(4)
 
-        self.toolbar_row1 = QHBoxLayout()
+        self.toolbar_row1_widget = QWidget(self.toolbar_host)
+        self.toolbar_row1_widget.setStyleSheet("background: transparent;")
+        self.toolbar_row1 = QHBoxLayout(self.toolbar_row1_widget)
         self.toolbar_row1.setContentsMargins(0, 0, 0, 0)
         self.toolbar_row1.setSpacing(6)
-        self.toolbar_row2 = QHBoxLayout()
+
+        self.toolbar_row2_widget = QWidget(self.toolbar_host)
+        self.toolbar_row2_widget.setStyleSheet("background: transparent;")
+        self.toolbar_row2 = QHBoxLayout(self.toolbar_row2_widget)
         self.toolbar_row2.setContentsMargins(0, 0, 0, 0)
         self.toolbar_row2.setSpacing(6)
 
@@ -2032,8 +2044,30 @@ class ReaderWindow(FluentWidget):
         self.dict_btn.toggled.connect(self._on_dict_toggled)
         self.toolbar_row2.addWidget(self.dict_btn)
 
-        self.toolbar_layout.addLayout(self.toolbar_row1)
-        self.toolbar_layout.addLayout(self.toolbar_row2)
+        self.toolbar_layout.addWidget(self.toolbar_row1_widget)
+        self.toolbar_layout.addWidget(self.toolbar_row2_widget)
+
+        self.toolbar_ribbon_hint = QFrame(self.toolbar_host)
+        self.toolbar_ribbon_hint.setObjectName("ReaderRibbonHandle")
+        self.toolbar_ribbon_hint.setFixedHeight(8)
+        self.toolbar_ribbon_hint.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toolbar_ribbon_hint.setToolTip("Hover or click to expand secondary toolbar")
+        self.toolbar_ribbon_hint.setAccessibleName("Expand secondary toolbar")
+        hint_lay = QHBoxLayout(self.toolbar_ribbon_hint)
+        hint_lay.setContentsMargins(0, 2, 0, 2)
+        hint_pill = QFrame(self.toolbar_ribbon_hint)
+        hint_pill.setObjectName("ReaderRibbonPill")
+        hint_pill.setFixedSize(44, 4)
+        hint_lay.addStretch(1)
+        hint_lay.addWidget(hint_pill)
+        hint_lay.addStretch(1)
+        self.toolbar_layout.addWidget(self.toolbar_ribbon_hint)
+
+        self.toolbar_host.setMouseTracking(True)
+        self.toolbar_host.installEventFilter(self)
+        self.toolbar_ribbon_hint.setMouseTracking(True)
+        self.toolbar_ribbon_hint.installEventFilter(self)
+        self._sync_row2_visibility()
         outer.addWidget(self.toolbar_host)
 
         # Collapsible Ctrl+F Search bar
@@ -2704,14 +2738,16 @@ class ReaderWindow(FluentWidget):
             status_act.setCheckable(True)
             status_act.setChecked(self._status_bar_visible)
             status_act.triggered.connect(lambda checked: self.set_status_bar_visible(bool(checked)))
+        ribbon_act = menu.addAction(load_qta_icon("mdi6.dock-top"), "Auto-collapse secondary toolbar")
+        if ribbon_act is not None:
+            ribbon_act.setCheckable(True)
+            ribbon_act.setChecked(self._collapsible_row2)
+            ribbon_act.triggered.connect(lambda checked: self.set_collapsible_toolbar_row2(bool(checked)))
         focus_act = menu.addAction(load_qta_icon("mdi6.fullscreen"), "Focus Mode (F11)")
         if focus_act is not None:
             focus_act.setCheckable(True)
             focus_act.setChecked(self._focus_mode)
             focus_act.triggered.connect(lambda _checked: self.toggle_focus_mode())
-        diag_act = menu.addAction(load_qta_icon("mdi6.clipboard-text-outline"), "Copy Reader Diagnostics")
-        if diag_act is not None:
-            diag_act.triggered.connect(self.copy_diagnostics_to_clipboard)
         settings_act = menu.addAction(load_qta_icon("mdi6.cog-outline"), "Open Reader Settings…")
         if settings_act is not None:
             settings_act.setEnabled(getattr(self.controller, "main_window", None) is not None)
@@ -2739,6 +2775,63 @@ class ReaderWindow(FluentWidget):
             self._rlog.debug("Reader.UI", f"status_bar={self._status_bar_visible}")
         if changed:
             self.status_bar_changed.emit(self._status_bar_visible)
+
+    def set_collapsible_toolbar_row2(self, enabled: bool) -> None:
+        new_val = bool(enabled)
+        changed = new_val != self._collapsible_row2
+        self._collapsible_row2 = new_val
+        self.controller.settings.set("reader_collapsible_toolbar_row2", self._collapsible_row2)
+        self._row2_collapse_timer.stop()
+        self._row2_expanded = not self._collapsible_row2
+        self._sync_row2_visibility()
+        if hasattr(self, "_rlog"):
+            self._rlog.debug("Reader.UI", f"collapsible_row2={self._collapsible_row2}")
+        if changed:
+            self.collapsible_row2_changed.emit(self._collapsible_row2)
+
+    def _sync_row2_visibility(self) -> None:
+        if not hasattr(self, "toolbar_row2_widget"):
+            return
+        if getattr(self, "_focus_mode", False):
+            self.toolbar_row2_widget.hide()
+            self.toolbar_ribbon_hint.hide()
+            return
+        if not self._collapsible_row2:
+            self.toolbar_row2_widget.show()
+            self.toolbar_ribbon_hint.hide()
+        else:
+            self.toolbar_row2_widget.setVisible(self._row2_expanded)
+            self.toolbar_ribbon_hint.setVisible(not self._row2_expanded)
+        if self.toolbar_row2_widget.isVisible():
+            self._relayout_toolbar()
+
+    def expand_toolbar_row2(self) -> None:
+        if not self._collapsible_row2 or getattr(self, "_focus_mode", False):
+            return
+        self._row2_collapse_timer.stop()
+        if not self._row2_expanded:
+            self._row2_expanded = True
+            self._sync_row2_visibility()
+
+    def collapse_toolbar_row2(self) -> None:
+        if not self._collapsible_row2:
+            return
+        self._row2_collapse_timer.stop()
+        if self._row2_expanded:
+            self._row2_expanded = False
+            self._sync_row2_visibility()
+
+    def _maybe_collapse_toolbar_row2(self) -> None:
+        if not self._collapsible_row2 or not self._row2_expanded:
+            return
+        if QApplication.activePopupWidget() is not None:
+            self._row2_collapse_timer.start()
+            return
+        if hasattr(self, "toolbar_host"):
+            local_pos = self.toolbar_host.mapFromGlobal(QCursor.pos())
+            if self.toolbar_host.rect().contains(local_pos):
+                return
+        self.collapse_toolbar_row2()
 
     def _active_toc_title(self) -> str:
         if not self._toc_entries:
@@ -2873,7 +2966,10 @@ class ReaderWindow(FluentWidget):
         if status_act is not None:
             status_act.setCheckable(True)
             status_act.setChecked(self._status_bar_visible)
-        diag_act = menu.addAction(load_qta_icon("mdi6.clipboard-text-outline"), "Copy Reader Diagnostics")
+        ribbon_act = menu.addAction(load_qta_icon("mdi6.dock-top"), "Auto-collapse secondary toolbar")
+        if ribbon_act is not None:
+            ribbon_act.setCheckable(True)
+            ribbon_act.setChecked(self._collapsible_row2)
         settings_act = menu.addAction(load_qta_icon("mdi6.cog-outline"), "Open Reader Settings…")
         if settings_act is not None:
             settings_act.setEnabled(getattr(self.controller, "main_window", None) is not None)
@@ -2885,8 +2981,8 @@ class ReaderWindow(FluentWidget):
             self.toggle_focus_mode()
         elif chosen is status_act:
             self.set_status_bar_visible(not self._status_bar_visible)
-        elif chosen is diag_act:
-            self.copy_diagnostics_to_clipboard()
+        elif chosen is ribbon_act:
+            self.set_collapsible_toolbar_row2(not self._collapsible_row2)
         elif chosen is settings_act:
             self._open_reader_settings()
 
@@ -2975,6 +3071,7 @@ class ReaderWindow(FluentWidget):
         self._progress_save_timer.stop()
         self._emphasis_timer.stop()
         self._search_debounce_timer.stop()
+        self._row2_collapse_timer.stop()
         self._search_cancel_event.set()
         self._search_token += 1
         if self._local_card_window is not None:
@@ -4112,6 +4209,15 @@ class ReaderWindow(FluentWidget):
                 f"QFrame#ReaderFocusPill {{ background-color: {pill_bg}; border: 1px solid {bar_bd}; border-radius: 12px; }}"
                 f"QFrame#ReaderFocusPill QLabel {{ color: {text_c}; background: transparent; }}"
             )
+        if hasattr(self, "toolbar_ribbon_hint"):
+            app_dark = isDarkTheme()
+            pill_c = "rgba(255, 255, 255, 0.24)" if app_dark else "rgba(0, 0, 0, 0.20)"
+            hover_c = "rgba(255, 255, 255, 0.42)" if app_dark else "rgba(0, 0, 0, 0.36)"
+            self.toolbar_ribbon_hint.setStyleSheet(
+                "QFrame#ReaderRibbonHandle { background: transparent; border: none; }"
+                f"QFrame#ReaderRibbonPill {{ background-color: {pill_c}; border-radius: 2px; border: none; }}"
+                f"QFrame#ReaderRibbonHandle:hover QFrame#ReaderRibbonPill {{ background-color: {hover_c}; }}"
+            )
         self._sync_unit_controls()
         if hasattr(self, "_reader_title_bar"):
             self._reader_title_bar._elide_title()
@@ -5220,6 +5326,7 @@ class ReaderWindow(FluentWidget):
 
         self.titleBar.show()
         self.toolbar_host.show()
+        self._sync_row2_visibility()
 
         toc_visible = bool(snap.get("toc_visible", True))
         self.toc_btn.blockSignals(True)
@@ -5682,57 +5789,21 @@ class ReaderWindow(FluentWidget):
             fmt=fmt,
         )
 
-    def diagnostics_summary(self) -> str:
-        """Return a sanitized diagnostics report safe to copy or inspect."""
-        tool_names = {
-            getattr(self, "notes_btn", None): "notes",
-            getattr(self, "vocab_btn", None): "vocabulary",
-            getattr(self, "glossary_btn", None): "glossary",
-            getattr(self, "cards_btn", None): "anki",
-        }
-        active_tool = ""
-        if hasattr(self, "tools_stack") and not self.tools_stack.isHidden():
-            for btn, name in tool_names.items():
-                if btn is not None and btn.isChecked():
-                    active_tool = name
-                    break
-        return format_diagnostics_summary(
-            session_id=self._rlog.session_id,
-            book_format=self._book.format if self._book else "unknown",
-            unit_count=self._doc.unit_count() if self._doc else 0,
-            current_unit=self._current_unit,
-            view_mode=self._view_mode,
-            pdf_page_view=self._pdf_show_page_image,
-            zoom=self._zoom,
-            font_size=self._font_size,
-            paper_theme=self._paper_theme,
-            target_lang=self._target_lang,
-            left_open=self.toc_btn.isChecked() if hasattr(self, "toc_btn") else False,
-            active_tool=active_tool,
-            pdf_cache_size=len(self.pdf_canvas_scroll._cache) if hasattr(self, "pdf_canvas_scroll") else 0,
-            logger_snapshot=self._rlog.snapshot(),
-            qt_platform=QApplication.platformName() or "unknown",
-            theme_name=str(qconfig.theme.value),
-        )
-
-    def copy_diagnostics_to_clipboard(self) -> str:
-        """Copy sanitized Reader diagnostics to the system clipboard."""
-        summary = self.diagnostics_summary()
-        if cb := QApplication.clipboard():
-            cb.setText(summary)
-        self._rlog.info("Reader.UI", "diagnostics copied")
-        InfoBar.success(
-            title="Diagnostics copied",
-            content="Sanitized Reader diagnostics were copied to the clipboard.",
-            orient=Qt.Orientation.Horizontal,
-            isClosable=True,
-            position=InfoBarPosition.TOP_RIGHT,
-            duration=3500,
-            parent=self,
-        )
-        return summary
-
     def eventFilter(self, watched: object, event: QEvent | None) -> bool:
+        if event is not None and getattr(self, "_collapsible_row2", False) and not getattr(self, "_focus_mode", False):
+            if watched is getattr(self, "toolbar_host", None) or watched is getattr(self, "toolbar_ribbon_hint", None):
+                if event.type() == QEvent.Type.Enter:
+                    self.expand_toolbar_row2()
+                elif event.type() == QEvent.Type.Leave and watched is self.toolbar_host:
+                    self._row2_collapse_timer.start()
+                elif (
+                    event.type() == QEvent.Type.MouseButtonRelease
+                    and watched is self.toolbar_ribbon_hint
+                    and isinstance(event, QMouseEvent)
+                    and event.button() == Qt.MouseButton.LeftButton
+                ):
+                    self.expand_toolbar_row2()
+                    return True
         if event is not None and getattr(self, "_focus_mode", False):
             if event.type() == QEvent.Type.MouseMove and isinstance(event, QMouseEvent):
                 local_y = self.mapFromGlobal(event.globalPosition().toPoint()).y()

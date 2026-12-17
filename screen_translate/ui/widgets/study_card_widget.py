@@ -405,51 +405,41 @@ class StudyCardWidget(QWidget):
             return
         card = self._card
         menu = RoundMenu(parent=self)
-        menu.addAction(
-            Action(
-                load_qta_icon("mdi6.pencil-outline"),
-                "Edit card…",
-                menu,
-                triggered=lambda _c=False, c=card: self.edit_requested.emit(c),
-            )
+        act_edit = Action(load_qta_icon("mdi6.pencil-outline"), "Edit card…", menu)
+        act_edit.triggered.connect(lambda _c=False, c=card: self.edit_requested.emit(c))
+        menu.addAction(act_edit)
+
+        act_link = Action(
+            load_qta_icon("mdi6.link-variant-off" if self._linked else "mdi6.link-variant"),
+            "Unlink from book" if self._linked else "Link to book",
+            menu,
         )
-        menu.addAction(
-            Action(
-                load_qta_icon("mdi6.link-variant-off" if self._linked else "mdi6.link-variant"),
-                "Unlink from book" if self._linked else "Link to book",
-                menu,
-                triggered=lambda _c=False, c=card: self.toggle_link_requested.emit(c),
-            )
-        )
+        act_link.triggered.connect(lambda _c=False, c=card: self.toggle_link_requested.emit(c))
+        menu.addAction(act_link)
+
         if self._source_unit is not None:
             u = self._source_unit
-            menu.addAction(
-                Action(
-                    load_qta_icon("mdi6.book-open-page-variant-outline"),
-                    f"Go to {self._unit_label} {u + 1}",
-                    menu,
-                    triggered=lambda _c=False, unit=u: self.source_jump_requested.emit(unit),
-                )
+            act_jump = Action(
+                load_qta_icon("mdi6.book-open-page-variant-outline"),
+                f"Go to {self._unit_label} {u + 1}",
+                menu,
             )
+            act_jump.triggered.connect(lambda _c=False, unit=u: self.source_jump_requested.emit(unit))
+            menu.addAction(act_jump)
+
         menu.addSeparator()
-        menu.addAction(
-            Action(
-                load_qta_icon("mdi6.arrow-expand"),
-                "Expand in Card Window",
-                menu,
-                triggered=lambda _c=False: self.expand_window_requested.emit(),
-            )
-        )
-        menu.addAction(
-            Action(
-                load_qta_icon("mdi6.cards-outline"),
-                "Open Anki page",
-                menu,
-                triggered=lambda _c=False: self.open_anki_page_requested.emit(),
-            )
-        )
+        act_expand = Action(load_qta_icon("mdi6.arrow-expand"), "Expand in Card Window", menu)
+        act_expand.triggered.connect(lambda _c=False: self.expand_window_requested.emit())
+        menu.addAction(act_expand)
+
+        act_anki = Action(load_qta_icon("mdi6.cards-outline"), "Open Anki page", menu)
+        act_anki.triggered.connect(lambda _c=False: self.open_anki_page_requested.emit())
+        menu.addAction(act_anki)
+
+        # RoundMenu.exec() is non-blocking; clean up only after it closes.
+        menu.closedSignal.connect(menu.deleteLater)
+        self._active_menu = menu
         menu.exec(self.more_btn.mapToGlobal(QPoint(0, self.more_btn.height())))
-        menu.deleteLater()
 
     def _rebuild_tags(self, tags: tuple[str, ...]) -> None:
         for pill in self._tag_pills:

@@ -1159,6 +1159,16 @@ class ReaderPage(QWidget):
             parent=grp_appearance,
         )
         grp_appearance.addSettingCard(self.status_bar_chk)
+
+        self.collapsible_row2_chk = make_switch_setting_card(
+            icon=load_qta_icon("mdi6.dock-top"),
+            title="Auto-collapse secondary toolbar",
+            content="Collapse the second toolbar row (font, zoom, theme, study tools) and expand it on hover.",
+            checked=bool(self.settings.get("reader_collapsible_toolbar_row2", False)),
+            on_changed=self._on_collapsible_row2_toggled,
+            parent=grp_appearance,
+        )
+        grp_appearance.addSettingCard(self.collapsible_row2_chk)
         outer.addWidget(grp_appearance)
 
         # Group 3: Reading, Reflow & OCR Behavior
@@ -1330,6 +1340,18 @@ class ReaderPage(QWidget):
             self.status_bar_chk.setChecked(bool(visible))
         finally:
             self.status_bar_chk.blockSignals(False)
+
+    def _on_collapsible_row2_toggled(self, enabled: bool) -> None:
+        self.settings.set("reader_collapsible_toolbar_row2", bool(enabled))
+        for win in list(self._open_windows.values()):
+            win.set_collapsible_toolbar_row2(bool(enabled))
+
+    def _sync_collapsible_row2_setting(self, enabled: bool) -> None:
+        self.collapsible_row2_chk.blockSignals(True)
+        try:
+            self.collapsible_row2_chk.setChecked(bool(enabled))
+        finally:
+            self.collapsible_row2_chk.blockSignals(False)
 
     def _set_status(self, text: str, *, level: str = "info") -> None:
         cleaned = str(text or "").strip()
@@ -2004,6 +2026,7 @@ class ReaderPage(QWidget):
             win.book_data_changed.connect(lambda _bid: self.refresh_library())
             win.sentence_hover_changed.connect(self.sentence_hover_chk.setChecked)
             win.status_bar_changed.connect(self._sync_status_bar_setting)
+            win.collapsible_row2_changed.connect(self._sync_collapsible_row2_setting)
             win.anki_collection_changed.connect(
                 lambda bid=book_id: self._on_reader_anki_collection_changed(bid)
             )
