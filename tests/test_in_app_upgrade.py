@@ -20,20 +20,43 @@ def test_detect_install_method_covers_all_modes(monkeypatch):
     assert update_check.detect_install_method() == "Frozen executable"
 
     monkeypatch.setattr(update_check.sys, "frozen", False, raising=False)
-    monkeypatch.setattr(update_check.sys, "executable", r"C:\Users\PC\.local\share\uv\tools\screen-translate\Scripts\python.exe")
+    monkeypatch.setattr(
+        update_check.sys,
+        "executable",
+        r"C:\Users\PC\.local\share\uv\tools\screen-translate\Scripts\python.exe",
+    )
     assert update_check.detect_install_method() == "uv tool-managed package"
 
-    monkeypatch.setattr(update_check.sys, "executable", "/home/user/.local/pipx/venvs/screen-translate/bin/python")
+    monkeypatch.setattr(
+        update_check.sys,
+        "executable",
+        "/home/user/.local/pipx/venvs/screen-translate/bin/python",
+    )
     assert update_check.detect_install_method() == "pipx-managed package"
 
 
 def test_select_release_asset_matches_install_method_and_os():
     assets = [
-        {"name": "screen_translate-3.1.0-py3-none-any.whl", "download_url": "https://example.com/st.whl"},
-        {"name": "screen-translate-Windows-X64-Setup.exe", "download_url": "https://example.com/win-setup.exe"},
-        {"name": "screen-translate-Windows-X64.zip", "download_url": "https://example.com/win.zip"},
-        {"name": "screen-translate-macOS-ARM64.tar.gz", "download_url": "https://example.com/mac-arm.tar.gz"},
-        {"name": "screen-translate-Linux-X64.tar.gz", "download_url": "https://example.com/linux.tar.gz"},
+        {
+            "name": "screen_translate-3.1.0-py3-none-any.whl",
+            "download_url": "https://example.com/st.whl",
+        },
+        {
+            "name": "screen-translate-Windows-X64-Setup.exe",
+            "download_url": "https://example.com/win-setup.exe",
+        },
+        {
+            "name": "screen-translate-Windows-X64.zip",
+            "download_url": "https://example.com/win.zip",
+        },
+        {
+            "name": "screen-translate-macOS-ARM64.tar.gz",
+            "download_url": "https://example.com/mac-arm.tar.gz",
+        },
+        {
+            "name": "screen-translate-Linux-X64.tar.gz",
+            "download_url": "https://example.com/linux.tar.gz",
+        },
     ]
 
     assert update_check.select_release_asset(assets, "pipx-managed package") == (
@@ -46,16 +69,40 @@ def test_select_release_asset_matches_install_method_and_os():
     )
     # Portable Windows build picks .zip even when -Setup.exe appears first in GitHub assets
     win_zip = update_check.select_release_asset(
-        assets, "Frozen executable", platform_name="win32", machine="AMD64", prefer_installer=False
+        assets,
+        "Frozen executable",
+        platform_name="win32",
+        machine="AMD64",
+        prefer_installer=False,
     )
-    assert win_zip == ("screen-translate-Windows-X64.zip", "https://example.com/win.zip")
+    assert win_zip == (
+        "screen-translate-Windows-X64.zip",
+        "https://example.com/win.zip",
+    )
     # Installed Windows build picks -Setup.exe
     win_exe = update_check.select_release_asset(
-        assets, "Frozen executable", platform_name="win32", machine="AMD64", prefer_installer=True
+        assets,
+        "Frozen executable",
+        platform_name="win32",
+        machine="AMD64",
+        prefer_installer=True,
     )
-    assert win_exe == ("screen-translate-Windows-X64-Setup.exe", "https://example.com/win-setup.exe")
-    assert "installer" in update_check.describe_upgrade_action("Frozen executable", "3.1.0", win_exe).lower()
-    assert "replace" in update_check.describe_upgrade_action("Frozen executable", "3.1.0", win_zip).lower()
+    assert win_exe == (
+        "screen-translate-Windows-X64-Setup.exe",
+        "https://example.com/win-setup.exe",
+    )
+    assert (
+        "installer"
+        in update_check.describe_upgrade_action(
+            "Frozen executable", "3.1.0", win_exe
+        ).lower()
+    )
+    assert (
+        "replace"
+        in update_check.describe_upgrade_action(
+            "Frozen executable", "3.1.0", win_zip
+        ).lower()
+    )
     assert update_check.select_release_asset(
         assets, "Frozen executable", platform_name="darwin", machine="arm64"
     ) == ("screen-translate-macOS-ARM64.tar.gz", "https://example.com/mac-arm.tar.gz")
@@ -84,8 +131,14 @@ def test_windows_frozen_installer_and_zip_detection_and_launch(monkeypatch, tmp_
     assert update_check._is_windows_installer_install() is True
 
     assets = [
-        {"name": "screen-translate-Windows-X64-Setup.exe", "download_url": "https://example.com/setup.exe"},
-        {"name": "screen-translate-Windows-X64.zip", "download_url": "https://example.com/app.zip"},
+        {
+            "name": "screen-translate-Windows-X64-Setup.exe",
+            "download_url": "https://example.com/setup.exe",
+        },
+        {
+            "name": "screen-translate-Windows-X64.zip",
+            "download_url": "https://example.com/app.zip",
+        },
     ]
 
     class _FakeResp:
@@ -98,12 +151,16 @@ def test_windows_frozen_installer_and_zip_detection_and_launch(monkeypatch, tmp_
         def iter_content(self, _size: int):
             yield b"MZ\x90\x00"
 
-    monkeypatch.setattr(update_check.requests, "get", lambda *a, **kw: nullcontext(_FakeResp()))
+    monkeypatch.setattr(
+        update_check.requests, "get", lambda *a, **kw: nullcontext(_FakeResp())
+    )
     spawned: list[tuple[list[str], str, dict[str, object]]] = []
 
     def fake_popen(cmd, **kw):
         script_file = cmd[-1]
-        spawned.append((list(cmd), open(script_file, encoding="utf-8-sig").read(), dict(kw)))
+        spawned.append(
+            (list(cmd), open(script_file, encoding="utf-8-sig").read(), dict(kw))
+        )
         return Mock()
 
     monkeypatch.setattr(update_check.subprocess, "Popen", fake_popen)
@@ -112,11 +169,15 @@ def test_windows_frozen_installer_and_zip_detection_and_launch(monkeypatch, tmp_
     monkeypatch.setattr(
         update_check.shutil,
         "which",
-        lambda name: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
-        if "powershell" in name.lower()
-        else None,
+        lambda name: (
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+            if "powershell" in name.lower()
+            else None
+        ),
     )
-    worker = update_check.AppUpgradeWorker("v3.1.0", assets, install_method="Frozen executable")
+    worker = update_check.AppUpgradeWorker(
+        "v3.1.0", assets, install_method="Frozen executable"
+    )
     outcomes: list[tuple[bool, str, bool]] = []
     worker.signals.finished.connect(lambda ok, msg, ex: outcomes.append((ok, msg, ex)))
     worker.run()
@@ -145,7 +206,9 @@ def test_windows_frozen_installer_and_zip_detection_and_launch(monkeypatch, tmp_
     spawned.clear()
     outcomes.clear()
     monkeypatch.setattr(update_check.shutil, "which", lambda _name: None)
-    worker2 = update_check.AppUpgradeWorker("v3.1.0", assets, install_method="Frozen executable")
+    worker2 = update_check.AppUpgradeWorker(
+        "v3.1.0", assets, install_method="Frozen executable"
+    )
     worker2.signals.finished.connect(lambda ok, msg, ex: outcomes.append((ok, msg, ex)))
     worker2.run()
 
@@ -158,10 +221,14 @@ def test_windows_frozen_installer_and_zip_detection_and_launch(monkeypatch, tmp_
         assert flag in bat_text
     assert "ping -n 2" in bat_text
     assert "timeout /t" not in bat_text
-    assert not (int(kw2.get("creationflags", 0)) & getattr(subprocess, "DETACHED_PROCESS", 0x8))
+    assert not (
+        int(kw2.get("creationflags", 0)) & getattr(subprocess, "DETACHED_PROCESS", 0x8)
+    )
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only updater execution test")
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="Windows-only updater execution test"
+)
 def test_windows_updater_script_runs_after_child_exit_and_cleans_staging(tmp_path):
     """Real Windows execution smoke test: helper waits for PID, runs action, and deletes staging."""
     import time
@@ -179,7 +246,7 @@ def test_windows_updater_script_runs_after_child_exit_and_cleans_staging(tmp_pat
         staging_root=staging_root,
         wait_label="smoke-test",
         ps_action=f"    Set-Content -LiteralPath {update_check._ps_quote(str(marker))} -Value 'UPDATED' -Encoding UTF8\n",
-        bat_action=f"echo UPDATED > \"{marker}\"\r\n",
+        bat_action=f'echo UPDATED > "{marker}"\r\n',
         done_log="Smoke test finished.",
     )
     cmd, _script_path = update_check._launch_windows_updater_script(
@@ -208,21 +275,37 @@ def test_app_upgrade_worker_runs_pip_uv_pipx_and_guards_dirty_git(app, monkeypat
     def fake_run_streaming(self, cmd, *, cwd=None):
         ran_cmds.append(list(cmd))
 
-    monkeypatch.setattr(update_check.AppUpgradeWorker, "_run_streaming", fake_run_streaming)
+    monkeypatch.setattr(
+        update_check.AppUpgradeWorker, "_run_streaming", fake_run_streaming
+    )
     monkeypatch.setattr(update_check.shutil, "which", lambda name: f"/usr/bin/{name}")
 
-    assets = [{"name": "screen_translate-3.1.0-py3-none-any.whl", "download_url": "https://example.com/st.whl"}]
+    assets = [
+        {
+            "name": "screen_translate-3.1.0-py3-none-any.whl",
+            "download_url": "https://example.com/st.whl",
+        }
+    ]
 
     # 1. pipx
     results: list[tuple[bool, str, bool]] = []
-    w_pipx = update_check.AppUpgradeWorker("v3.1.0", assets, install_method="pipx-managed package")
+    w_pipx = update_check.AppUpgradeWorker(
+        "v3.1.0", assets, install_method="pipx-managed package"
+    )
     w_pipx.signals.finished.connect(lambda ok, msg, ex: results.append((ok, msg, ex)))
     w_pipx.run()
     assert results[-1][0] is True and results[-1][2] is False
-    assert ran_cmds[-1] == ["/usr/bin/pipx", "install", "--force", "https://example.com/st.whl"]
+    assert ran_cmds[-1] == [
+        "/usr/bin/pipx",
+        "install",
+        "--force",
+        "https://example.com/st.whl",
+    ]
 
     # 2. Installed Python package (pip)
-    w_pip = update_check.AppUpgradeWorker("v3.1.0", assets, install_method="Installed Python package")
+    w_pip = update_check.AppUpgradeWorker(
+        "v3.1.0", assets, install_method="Installed Python package"
+    )
     w_pip.signals.finished.connect(lambda ok, msg, ex: results.append((ok, msg, ex)))
     w_pip.run()
     assert results[-1][0] is True
@@ -234,7 +317,9 @@ def test_app_upgrade_worker_runs_pip_uv_pipx_and_guards_dirty_git(app, monkeypat
         "run",
         lambda *a, **kw: SimpleNamespace(stdout=" M pyproject.toml\n", returncode=0),
     )
-    w_src = update_check.AppUpgradeWorker("v3.1.0", assets, install_method="Source checkout / editable install")
+    w_src = update_check.AppUpgradeWorker(
+        "v3.1.0", assets, install_method="Source checkout / editable install"
+    )
     w_src.signals.finished.connect(lambda ok, msg, ex: results.append((ok, msg, ex)))
     w_src.run()
     assert results[-1][0] is False
@@ -248,12 +333,19 @@ def test_about_page_upgrade_ui_flow(app, monkeypatch):
         seen_kwargs.append(dict(kw))
         return Mock(exec=lambda: False)
 
-    monkeypatch.setattr("screen_translate.ui.pages.about_page.UpdateAvailableDialog", fake_update_dialog)
+    monkeypatch.setattr(
+        "screen_translate.ui.pages.about_page.UpdateAvailableDialog", fake_update_dialog
+    )
     page = AboutPage()
     try:
         page.show()
         app.processEvents()
-        assets = [{"name": "screen_translate-9.9.9-py3-none-any.whl", "download_url": "https://example.com/st.whl"}]
+        assets = [
+            {
+                "name": "screen_translate-9.9.9-py3-none-any.whl",
+                "download_url": "https://example.com/st.whl",
+            }
+        ]
         page._on_update_check_finished(
             "v9.9.9",
             "https://example.com/rel",
@@ -266,7 +358,10 @@ def test_about_page_upgrade_ui_flow(app, monkeypatch):
         assert page._update_banner.isVisible()
         assert page._btn_upgrade_now.isVisible()
         assert not page._btn_restart_now.isVisible()
-        assert seen_kwargs and seen_kwargs[-1]["release_title"] == "Release 9.9.9 — Highlights"
+        assert (
+            seen_kwargs
+            and seen_kwargs[-1]["release_title"] == "Release 9.9.9 — Highlights"
+        )
         assert "Added Fluent update notes" in str(seen_kwargs[-1]["release_body"])
 
         # Simulate upgrade completion -> shows Restart Now
@@ -300,7 +395,12 @@ def test_about_page_updater_follows_window_width_and_stays_aligned(app, monkeypa
         assert page._upgrade_card.maximumWidth() > 760
         assert isinstance(page._update_banner, CardWidget)
 
-        assets = [{"name": "screen_translate-9.9.9-py3-none-any.whl", "download_url": "https://example.com/st.whl"}]
+        assets = [
+            {
+                "name": "screen_translate-9.9.9-py3-none-any.whl",
+                "download_url": "https://example.com/st.whl",
+            }
+        ]
         page._on_update_check_finished(
             "v9.9.9",
             "https://example.com/rel",
@@ -318,7 +418,9 @@ def test_about_page_updater_follows_window_width_and_stays_aligned(app, monkeypa
 
         # Repeated download progress ticks must not shift the banner horizontally or shrink it
         for pct in (10, 35, 70, 99):
-            page._upgrade_card.update_download("downloading", pct * 1024, 100 * 1024, 512_000.0)
+            page._upgrade_card.update_download(
+                "downloading", pct * 1024, 100 * 1024, 512_000.0
+            )
             app.processEvents()
             assert page._update_banner.x() == banner_x_before
             assert page._update_banner.width() == banner_w_before
@@ -335,7 +437,9 @@ def test_about_page_updater_follows_window_width_and_stays_aligned(app, monkeypa
         app.processEvents()
 
 
-def test_os_integration_desktop_entry_and_startup_linux_and_macos(monkeypatch, tmp_path):
+def test_os_integration_desktop_entry_and_startup_linux_and_macos(
+    monkeypatch, tmp_path
+):
     from pathlib import Path
 
     from screen_translate.core import os_integration
@@ -357,7 +461,9 @@ def test_os_integration_desktop_entry_and_startup_linux_and_macos(monkeypatch, t
     assert not os_integration.is_run_at_startup_enabled()
     os_integration.set_run_at_startup(True, start_in_background=True)
     assert os_integration.is_run_at_startup_enabled()
-    autostart_text = (tmp_path / "config" / "autostart" / "screen-translate.desktop").read_text(encoding="utf-8")
+    autostart_text = (
+        tmp_path / "config" / "autostart" / "screen-translate.desktop"
+    ).read_text(encoding="utf-8")
     assert " -s" in autostart_text
     os_integration.set_run_at_startup(False)
     assert not os_integration.is_run_at_startup_enabled()
@@ -384,7 +490,9 @@ def test_hide_to_tray_respects_notify_on_minimize_setting(app, monkeypatch, tmp_
     from screen_translate.ui.ocr_controller import OCRController
     from screen_translate.ui.pages.main_window import MainWindow
 
-    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(
+        settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini")
+    )
     monkeypatch.setattr(OCRController, "refresh_all", lambda self: None)
     for method in ("_build_tray", "_connect_signals", "_restore_state"):
         monkeypatch.setattr(MainWindow, method, lambda self: None)
@@ -410,7 +518,9 @@ def test_hide_to_tray_respects_notify_on_minimize_setting(app, monkeypatch, tmp_
         app.processEvents()
 
 
-def test_desktop_integration_toggle_only_shown_for_cli_installs(app, monkeypatch, tmp_path):
+def test_desktop_integration_toggle_only_shown_for_cli_installs(
+    app, monkeypatch, tmp_path
+):
     from types import SimpleNamespace
 
     from PyQt6.QtWidgets import QWidget
@@ -419,7 +529,9 @@ def test_desktop_integration_toggle_only_shown_for_cli_installs(app, monkeypatch
     from screen_translate.config.settings import SettingsManager
     from screen_translate.ui.pages.settings import general as general_settings
 
-    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(
+        settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini")
+    )
     settings = SettingsManager()
     dialog = SimpleNamespace(
         s=settings,
@@ -468,7 +580,10 @@ def test_about_page_contributors_and_commits_dialog(app, monkeypatch):
                     "html_url": "https://github.com/Dadangdut33/Screen-Translate/commit/abcdef1234567890",
                     "commit": {
                         "message": "feat: add dictionary lookup\n\ndetails",
-                        "author": {"name": "Dadangdut33", "date": "2026-12-03T10:00:00Z"},
+                        "author": {
+                            "name": "Dadangdut33",
+                            "date": "2026-12-03T10:00:00Z",
+                        },
                     },
                     "author": {"login": "Dadangdut33"},
                 }
@@ -478,8 +593,16 @@ def test_about_page_contributors_and_commits_dialog(app, monkeypatch):
     monkeypatch.setattr("requests.get", fake_get)
 
     contribs, commits = about_page.fetch_repo_contributors_and_commits()
-    assert len(contribs) == 1 and contribs[0].login == "Dadangdut33" and contribs[0].contributions == 420
-    assert len(commits) == 1 and commits[0].sha == "abcdef1" and commits[0].message == "feat: add dictionary lookup"
+    assert (
+        len(contribs) == 1
+        and contribs[0].login == "Dadangdut33"
+        and contribs[0].contributions == 420
+    )
+    assert (
+        len(commits) == 1
+        and commits[0].sha == "abcdef1"
+        and commits[0].message == "feat: add dictionary lookup"
+    )
 
     page = about_page.AboutPage()
     dlg = about_page.RepoActivityDialog(page)
@@ -501,15 +624,21 @@ def test_about_page_contributors_and_commits_dialog(app, monkeypatch):
         app.processEvents()
 
 
-def test_relocate_settings_directory_and_saved_images_follow_default(monkeypatch, tmp_path):
+def test_relocate_settings_directory_and_saved_images_follow_default(
+    monkeypatch, tmp_path
+):
     from screen_translate.config import settings as settings_module
     from screen_translate.ui.screen_capture import captured_dir
 
     default_dir = tmp_path / "default_cfg"
     pointer_file = default_dir / "settings_location.json"
     monkeypatch.setattr(settings_module, "DEFAULT_SETTINGS_DIR", default_dir)
-    monkeypatch.setattr(settings_module, "_DEFAULT_SETTINGS_PATH", str(default_dir / "settings.ini"))
-    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(default_dir / "settings.ini"))
+    monkeypatch.setattr(
+        settings_module, "_DEFAULT_SETTINGS_PATH", str(default_dir / "settings.ini")
+    )
+    monkeypatch.setattr(
+        settings_module, "SETTINGS_PATH", str(default_dir / "settings.ini")
+    )
     monkeypatch.setattr(settings_module, "SETTINGS_LOCATION_FILE", pointer_file)
     settings_module.set_saved_images_directory_override("")
 
@@ -559,13 +688,27 @@ def test_release_notes_include_pipx_and_uvx_latest_commit(tmp_path):
     text = notes_file.read_text(encoding="utf-8")
     assert (
         "[![Download Screen Translate](https://a.fsdn.com/con/app/sf-download-button)]"
-        "(https://sourceforge.net/projects/screen-translate/files/latest/download)" in text
+        "(https://sourceforge.net/projects/screen-translate/files/latest/download)"
+        in text
     )
-    assert "# What's New\n\n### Packaged Build Startup & App Icon Fix\n" in text
+    assert "# What's New\n\n## Packaged Build Startup & App Icon Fix\n" in text
+    assert (
+        "## Changelog\n\nhttps://github.com/Dadangdut33/Screen-Translate/compare/"
+        in text
+    )
     assert "### Latest commit (pipx / uvx)" in text
-    assert 'pipx install --python 3.14 "git+https://github.com/Dadangdut33/Screen-Translate.git"' in text
-    assert 'uvx --python 3.14 --from "git+https://github.com/Dadangdut33/Screen-Translate.git" screen-translate' in text
-    assert 'uv tool install --python 3.14 "git+https://github.com/Dadangdut33/Screen-Translate.git"' in text
+    assert (
+        'pipx install --python 3.14 "git+https://github.com/Dadangdut33/Screen-Translate.git"'
+        in text
+    )
+    assert (
+        'uvx --python 3.14 --from "git+https://github.com/Dadangdut33/Screen-Translate.git" screen-translate'
+        in text
+    )
+    assert (
+        'uv tool install --python 3.14 "git+https://github.com/Dadangdut33/Screen-Translate.git"'
+        in text
+    )
 
 
 def test_release_notes_whats_new_fallback_when_version_missing(tmp_path):
@@ -576,7 +719,9 @@ def test_release_notes_whats_new_fallback_when_version_missing(tmp_path):
     (artifacts / "screen_translate-9.9.9-py3-none-any.whl").write_bytes(b"wheel")
     out_dir = tmp_path / "out"
     fake_changelog = tmp_path / "Changelog.txt"
-    fake_changelog.write_text("# Changelog\nLatest V3.7.0\n\n[V3.7.0 Test]\n- Only 3.7.0\n", encoding="utf-8")
+    fake_changelog.write_text(
+        "# Changelog\nLatest V3.7.0\n\n[V3.7.0 Test]\n- Only 3.7.0\n", encoding="utf-8"
+    )
 
     notes_file = generate_release_notes.generate_release_notes(
         "v9.9.9",
@@ -588,7 +733,10 @@ def test_release_notes_whats_new_fallback_when_version_missing(tmp_path):
     text = notes_file.read_text(encoding="utf-8")
     assert "# What's New\n" in text
     assert "\n...\n" not in text
-    assert "## Changelog" in text
+    assert (
+        "## Changelog\n\nhttps://github.com/Dadangdut33/Screen-Translate/compare/"
+        in text
+    )
 
 
 def test_commit_based_update_check_and_git_upgrade(app, monkeypatch):
@@ -606,7 +754,9 @@ def test_commit_based_update_check_and_git_upgrade(app, monkeypatch):
             },
         }
     )
-    monkeypatch.setattr(update_check.importlib.metadata, "distribution", lambda _name: fake_dist)
+    monkeypatch.setattr(
+        update_check.importlib.metadata, "distribution", lambda _name: fake_dist
+    )
 
     git_info = update_check.detect_git_install_info()
     assert git_info is not None
@@ -657,7 +807,9 @@ def test_commit_based_update_check_and_git_upgrade(app, monkeypatch):
     )
     monkeypatch.setattr(update_check.shutil, "which", lambda name: f"/usr/bin/{name}")
 
-    w_uv = update_check.AppUpgradeWorker(ver, assets, install_method="uv tool-managed package")
+    w_uv = update_check.AppUpgradeWorker(
+        ver, assets, install_method="uv tool-managed package"
+    )
     res_uv: list[bool] = []
     w_uv.signals.finished.connect(lambda ok, _m, _e: res_uv.append(ok))
     w_uv.run()
@@ -671,7 +823,9 @@ def test_commit_based_update_check_and_git_upgrade(app, monkeypatch):
         "git+https://github.com/Dadangdut33/Screen-Translate.git@master",
     ]
 
-    w_pipx = update_check.AppUpgradeWorker(ver, assets, install_method="pipx-managed package")
+    w_pipx = update_check.AppUpgradeWorker(
+        ver, assets, install_method="pipx-managed package"
+    )
     w_pipx.run()
     assert ran_cmds[-1] == [
         "/usr/bin/pipx",
@@ -690,7 +844,9 @@ def test_start_in_background_applies_only_to_system_startup(app, monkeypatch, tm
     from screen_translate.config.settings import SettingsManager
     from screen_translate.ui.pages.settings import general as general_settings
 
-    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(
+        settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini")
+    )
     settings = SettingsManager()
     settings.set("run_at_startup", False)
     settings.set("start_in_background", True)
@@ -700,7 +856,9 @@ def test_start_in_background_applies_only_to_system_startup(app, monkeypatch, tm
     monkeypatch.setattr(
         general_settings,
         "set_run_at_startup",
-        lambda enabled, *, start_in_background=False: calls.append((enabled, start_in_background)),
+        lambda enabled, *, start_in_background=False: calls.append(
+            (enabled, start_in_background)
+        ),
     )
 
     dialog = SimpleNamespace(
@@ -730,7 +888,9 @@ def test_start_in_background_applies_only_to_system_startup(app, monkeypatch, tm
                 assert "start_in_background" not in line
                 break
         else:
-            raise AssertionError("Expected silent_start assignment in screen_translate/__main__.py")
+            raise AssertionError(
+                "Expected silent_start assignment in screen_translate/__main__.py"
+            )
     finally:
         page.deleteLater()
         app.processEvents()
@@ -741,7 +901,10 @@ def test_release_metadata_fetch_and_fluent_update_dialog(app, monkeypatch):
 
     from qfluentwidgets import Theme, setTheme
 
-    from screen_translate.ui.widgets import UpdateAvailableDialog, parse_release_changelog
+    from screen_translate.ui.widgets import (
+        UpdateAvailableDialog,
+        parse_release_changelog,
+    )
 
     sample_body = (
         "# v3.2.0\n\n"
@@ -833,7 +996,9 @@ def test_upgrade_progress_card_states_and_theme_switching(app):
         assert not card.console.output.isVisible()
 
         # Determinate download progress (50 / 100 MB at 10 MB/s)
-        card.update_download("downloading", 50 * 1024 * 1024, 100 * 1024 * 1024, 10 * 1024 * 1024.0)
+        card.update_download(
+            "downloading", 50 * 1024 * 1024, 100 * 1024 * 1024, 10 * 1024 * 1024.0
+        )
         app.processEvents()
         assert card._badge_label.text() == "50%"
         assert card.determinate_bar.value() == 50
@@ -848,7 +1013,10 @@ def test_upgrade_progress_card_states_and_theme_switching(app):
         # Light theme re-render
         setTheme(Theme.LIGHT)
         card._apply_theme()
-        assert "#0969da" in card._badge_label.styleSheet() or card._badge_label.styleSheet()
+        assert (
+            "#0969da" in card._badge_label.styleSheet()
+            or card._badge_label.styleSheet()
+        )
 
         # Failure marks error state and expands details console
         card.finish(False, "Checksum mismatch")
@@ -868,7 +1036,9 @@ def test_dev_bypass_update_version_check_disabled_for_prod(monkeypatch) -> None:
     flags = dev_flags.all_dev_bool_flags()
     assert "DEV_BYPASS_UPDATE_VERSION_CHECK" in flags
     enabled_flags = [name for name, val in flags.items() if val is not False]
-    assert not enabled_flags, f"Dev-only flags must be False in repo/prod: {enabled_flags}"
+    assert (
+        not enabled_flags
+    ), f"Dev-only flags must be False in repo/prod: {enabled_flags}"
 
     monkeypatch.delenv(dev_flags.DEV_BYPASS_UPDATE_ENV_VAR, raising=False)
     assert dev_flags.is_update_version_check_bypassed() is False
@@ -885,9 +1055,13 @@ def test_dev_bypass_update_version_check_disabled_for_prod(monkeypatch) -> None:
     monkeypatch.setenv(dev_flags.DEV_BYPASS_UPDATE_ENV_VAR, "1")
     assert dev_flags.is_update_version_check_bypassed() is True
     assert update_check.is_update_available("v3.2.0", "3.2.0") is True
-    assert update_check.is_update_available("commit-abc1234", "3.2.0", installed_commit="abc1234") is True
+    assert (
+        update_check.is_update_available(
+            "commit-abc1234", "3.2.0", installed_commit="abc1234"
+        )
+        is True
+    )
     assert update_check.is_update_available("   ", "3.2.0") is False
-
 
 
 def test_deferred_installer_waits_for_upgrade_now_click(app, monkeypatch, tmp_path):
@@ -903,7 +1077,10 @@ def test_deferred_installer_waits_for_upgrade_now_click(app, monkeypatch, tmp_pa
     monkeypatch.setattr(update_check.sys, "executable", str(fake_exe))
 
     assets = [
-        {"name": "screen-translate-Windows-X64-Setup.exe", "download_url": "https://example.com/setup.exe"},
+        {
+            "name": "screen-translate-Windows-X64-Setup.exe",
+            "download_url": "https://example.com/setup.exe",
+        },
     ]
 
     class _FakeResp:
@@ -916,9 +1093,14 @@ def test_deferred_installer_waits_for_upgrade_now_click(app, monkeypatch, tmp_pa
         def iter_content(self, _size: int):
             yield b"MZ\x90\x00"
 
-    monkeypatch.setattr(update_check.requests, "get", lambda *a, **kw: nullcontext(_FakeResp()))
+    monkeypatch.setattr(
+        update_check.requests, "get", lambda *a, **kw: nullcontext(_FakeResp())
+    )
     launched: list[dict[str, object]] = []
-    monkeypatch.setattr("screen_translate.ui.pages.about_page.launch_staged_upgrade", lambda st: launched.append(dict(st)))
+    monkeypatch.setattr(
+        "screen_translate.ui.pages.about_page.launch_staged_upgrade",
+        lambda st: launched.append(dict(st)),
+    )
 
     worker = update_check.AppUpgradeWorker(
         "v3.4.1",

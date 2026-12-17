@@ -133,7 +133,9 @@ def _extract_whats_new(
             line = raw_line.strip()
             if not line:
                 continue
-            bullets.append(line if line.startswith("- ") else f"- {line.lstrip('- ').strip()}")
+            bullets.append(
+                line if line.startswith("- ") else f"- {line.lstrip('- ').strip()}"
+            )
         return title, bullets
     return "", []
 
@@ -148,7 +150,7 @@ def _format_whats_new(
     section: list[str] = ["# What's New", ""]
     if bullets:
         if title and title.lower() != "release":
-            section.extend([f"### {title}", ""])
+            section.extend([f"## {title}", ""])
         section.extend(bullets)
         section.append("")
         return section
@@ -234,17 +236,17 @@ def generate_release_notes(
         for ln in raw_commits.splitlines()
         if ln.strip() and not _BUMP_COMMIT_RE.match(ln.strip())
     ]
-    changelog = (
-        "\n".join(_commit_bullet(c) for c in commits)
-        if commits
-        else "- No changelog entries were found."
+    changelog_compare = (
+        f"https://github.com/{repository}/compare/{prev_tag}...{tag}"
+        if prev_tag and prev_tag != tag
+        else f"https://github.com/{repository}/commits/{tag}"
     )
 
     lines: list[str] = [
         *_format_whats_new(tag, commits, changelog_path=changelog_path),
         "## Changelog",
         "",
-        changelog,
+        changelog_compare,
         "",
         f"## Downloads — {tag}",
         "",
@@ -308,12 +310,6 @@ def generate_release_notes(
             lines.append(
                 f"| [{fname}]({dl_url}) | {_human_size(int(item['size']))} | `{item['sha256']}` |"
             )
-        lines.append("")
-
-    if prev_tag and prev_tag != tag:
-        lines.append(
-            f"**Full Changelog**: https://github.com/{repository}/compare/{prev_tag}...{tag}"
-        )
         lines.append("")
 
     notes_path.write_text("\n".join(lines), encoding="utf-8")
