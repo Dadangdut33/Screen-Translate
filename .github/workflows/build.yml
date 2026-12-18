@@ -69,6 +69,7 @@ jobs:
             --add-data "screen_translate/assets:screen_translate/assets" \
             --add-data "screen_translate/ui/qss:screen_translate/ui/qss" \
             --add-data "screen_translate/core/ocr/runtime_worker.py:screen_translate/core/ocr" \
+            --add-data "screen_translate/core/tts/runtime_worker.py:screen_translate/core/tts" \
             --add-data "screen_translate/core/translation/argos_worker.py:screen_translate/core/translation" \
             screen_translate/__main__.py
 
@@ -117,7 +118,7 @@ jobs:
           Maintainer: Dadangdut33
           Description: Screen Translate desktop OCR and translation app
           EOF
-          dpkg-deb --root-owner-group -Zgzip --build "${PKG_DIR}" "release/screen-translate-Linux-${RUNNER_ARCH}.deb"
+          dpkg-deb --root-owner-group -Zxz --build "${PKG_DIR}" "release/screen-translate-Linux-${RUNNER_ARCH}.deb"
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v7
@@ -165,6 +166,7 @@ jobs:
             --add-data "screen_translate/assets:screen_translate/assets" \
             --add-data "screen_translate/ui/qss:screen_translate/ui/qss" \
             --add-data "screen_translate/core/ocr/runtime_worker.py:screen_translate/core/ocr" \
+            --add-data "screen_translate/core/tts/runtime_worker.py:screen_translate/core/tts" \
             --add-data "screen_translate/core/translation/argos_worker.py:screen_translate/core/translation" \
             screen_translate/__main__.py
 
@@ -234,6 +236,7 @@ jobs:
             --add-data "screen_translate/assets:screen_translate/assets" \
             --add-data "screen_translate/ui/qss:screen_translate/ui/qss" \
             --add-data "screen_translate/core/ocr/runtime_worker.py:screen_translate/core/ocr" \
+            --add-data "screen_translate/core/tts/runtime_worker.py:screen_translate/core/tts" \
             --add-data "screen_translate/core/translation/argos_worker.py:screen_translate/core/translation" \
             screen_translate/__main__.py
 

@@ -8,12 +8,14 @@ import logging
 import os
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import time
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
+from importlib.resources import files as resource_files
 from pathlib import Path
 from typing import Any
 
@@ -151,11 +153,29 @@ def installed_tts_runtime_providers(engine: str, custom_directory: str = "", *, 
     return [str(p) for p in raw] if isinstance(raw, list) else []
 
 
+def _read_worker_script_bytes() -> bytes:
+    """Load the packaged TTS worker source reliably across source, wheel, and frozen builds."""
+    try:
+        return resource_files("screen_translate.core.tts").joinpath("runtime_worker.py").read_bytes()
+    except Exception:
+        pass
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        frozen_src = Path(str(meipass)) / "screen_translate" / "core" / "tts" / "runtime_worker.py"
+        if frozen_src.is_file():
+            return frozen_src.read_bytes()
+    local_src = Path(__file__).with_name("runtime_worker.py")
+    if local_src.is_file():
+        return local_src.read_bytes()
+    raise FileNotFoundError(f"Packaged TTS worker script not found ({local_src}).")
+
+
 def _copy_worker_script(runtime_dir: Path) -> Path:
-    src = Path(__file__).with_name("runtime_worker.py")
+    data = _read_worker_script_bytes()
     dst = runtime_dir / _WORKER_FILENAME
     dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, dst)
+    if not dst.is_file() or dst.read_bytes() != data:
+        dst.write_bytes(data)
     return dst
 
 
