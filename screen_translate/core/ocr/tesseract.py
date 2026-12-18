@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 from screen_translate.core.ocr_images import append_ocr_image_record
 
@@ -136,6 +136,154 @@ def _preprocess(image: Image.Image, grayscale: bool = True) -> Image.Image:
     return img
 
 
+def _otsu_threshold(gray: np.ndarray) -> int:
+    """Compute the Otsu binarization threshold (0..255) for an 8-bit grayscale array."""
+    hist = np.bincount(gray.ravel(), minlength=256).astype(np.float64)
+    total = float(hist.sum())
+    if total <= 0.0:
+        return 127
+    bins = np.arange(256, dtype=np.float64)
+    w0 = np.cumsum(hist)
+    w1 = total - w0
+    sum_total = float(np.dot(hist, bins))
+    sum0 = np.cumsum(hist * bins)
+    valid = (w0 > 0.0) & (w1 > 0.0)
+    if not np.any(valid):
+        return 127
+    m0 = np.zeros(256, dtype=np.float64)
+    m1 = np.zeros(256, dtype=np.float64)
+    m0[valid] = sum0[valid] / w0[valid]
+    m1[valid] = (sum_total - sum0[valid]) / w1[valid]
+    between = w0 * w1 * (m0 - m1) ** 2
+    return int(np.argmax(between))
+
+
+def _dilate_rect(mask: np.ndarray, size: int = 18) -> np.ndarray:
+    """Separable rectangular binary dilation mathematically equivalent to cv2.dilate."""
+    h, w = mask.shape
+    if h == 0 or w == 0 or size <= 1:
+        return mask.astype(bool, copy=False)
+    pad_before = size // 2
+    pad_after = size - 1 - pad_before
+
+    p_h = np.pad(mask.astype(np.int32), ((0, 0), (pad_before, pad_after)), mode="constant")
+    cs_h = np.cumsum(p_h, axis=1)
+    cs_h = np.concatenate([np.zeros((h, 1), dtype=np.int32), cs_h], axis=1)
+    horiz = (cs_h[:, size:] - cs_h[:, :-size]) > 0
+
+    p_v = np.pad(horiz.astype(np.int32), ((pad_before, pad_after), (0, 0)), mode="constant")
+    cs_v = np.cumsum(p_v, axis=0)
+    cs_v = np.concatenate([np.zeros((1, w), dtype=np.int32), cs_v], axis=0)
+    return (cs_v[size:, :] - cs_v[:-size, :]) > 0
+
+
+def _find_contour_bboxes(mask: np.ndarray) -> list[tuple[int, int, int, int]]:
+    """Extract 8-connected component bounding boxes ``(x, y, w, h)`` sorted top-to-bottom."""
+    h, w = mask.shape
+    if h == 0 or w == 0 or not np.any(mask):
+        return []
+
+    parent: list[int] = []
+    boxes: list[list[int]] = []
+
+    def _find(idx: int) -> int:
+        while parent[idx] != idx:
+            parent[idx] = parent[parent[idx]]
+            idx = parent[idx]
+        return idx
+
+    def _union(a: int, b: int) -> int:
+        ra, rb = _find(a), _find(b)
+        if ra == rb:
+            return ra
+        if ra > rb:
+            ra, rb = rb, ra
+        parent[rb] = ra
+        ba, bb = boxes[ra], boxes[rb]
+        if bb[0] < ba[0]:
+            ba[0] = bb[0]
+        if bb[1] < ba[1]:
+            ba[1] = bb[1]
+        if bb[2] > ba[2]:
+            ba[2] = bb[2]
+        if bb[3] > ba[3]:
+            ba[3] = bb[3]
+        return ra
+
+    prev_runs: list[tuple[int, int, int]] = []
+    row_indices = np.flatnonzero(mask.any(axis=1))
+    prev_y = -2
+
+    for y_raw in row_indices:
+        y = int(y_raw)
+        if y != prev_y + 1:
+            prev_runs = []
+        row = mask[y]
+        padded = np.empty(w + 2, dtype=np.int8)
+        padded[0] = 0
+        padded[1:-1] = row
+        padded[-1] = 0
+        edges = np.flatnonzero(np.diff(padded))
+        cur_runs: list[tuple[int, int, int]] = []
+        p_idx = 0
+        n_prev = len(prev_runs)
+        for i in range(0, len(edges), 2):
+            x0 = int(edges[i])
+            x1 = int(edges[i + 1])
+            while p_idx < n_prev and prev_runs[p_idx][1] < x0:
+                p_idx += 1
+            lbl = -1
+            scan = p_idx
+            while scan < n_prev and prev_runs[scan][0] <= x1:
+                pr_lbl = _find(prev_runs[scan][2])
+                if lbl == -1:
+                    lbl = pr_lbl
+                else:
+                    lbl = _union(lbl, pr_lbl)
+                scan += 1
+            if lbl == -1:
+                lbl = len(parent)
+                parent.append(lbl)
+                boxes.append([x0, y, x1, y + 1])
+            else:
+                b = boxes[lbl]
+                if x0 < b[0]:
+                    b[0] = x0
+                if x1 > b[2]:
+                    b[2] = x1
+                if y + 1 > b[3]:
+                    b[3] = y + 1
+            cur_runs.append((x0, x1, lbl))
+        prev_runs = cur_runs
+        prev_y = y
+
+    roots = {_find(i) for i in range(len(parent))}
+    result = [(boxes[r][0], boxes[r][1], boxes[r][2] - boxes[r][0], boxes[r][3] - boxes[r][1]) for r in roots]
+    result.sort(key=lambda b: (b[1], b[0]))
+    return result
+
+
+def _detect_text_regions(
+    image: Image.Image,
+    background_mode: str,
+) -> tuple[np.ndarray, np.ndarray, list[tuple[int, int, int, int]], bool, float]:
+    """Detect candidate text bounding boxes via Otsu threshold + rectangular dilation."""
+    rgb = image.convert("RGB")
+    rgb_arr = np.array(rgb)
+    gray_img = np.array(rgb.convert("L"))
+    mean_val = float(np.mean(rgb_arr))
+    if background_mode == "Auto-Detect":
+        is_light = mean_val > 127.0
+    else:
+        is_light = background_mode == "Light"
+
+    thresh_val = _otsu_threshold(gray_img)
+    mask = (gray_img <= thresh_val) if is_light else (gray_img > thresh_val)
+    dilated = _dilate_rect(mask, size=18)
+    bboxes = _find_contour_bboxes(dilated)
+    return rgb_arr, gray_img, bboxes, is_light, mean_val
+
+
 def _run_cv2_contour_ocr(
     image: Image.Image,
     pytesseract_module: Any,
@@ -146,64 +294,44 @@ def _run_cv2_contour_ocr(
     save_debug_image: bool,
     run_id: str | None = None,
 ) -> str:
-    """Use OpenCV contour detection to OCR likely text blocks."""
-    try:
-        import cv2
-    except ImportError as exc:
-        raise OCRError("opencv-python is required for contour OCR mode.") from exc
-
-    rgb = image.convert("RGB")
-    open_cv_image = np.array(rgb)
-    open_cv_image = open_cv_image[:, :, ::-1].copy()
-    gray_img = cv2.cvtColor(open_cv_image, cv2.COLOR_BGR2GRAY)
-
-    if background_mode == "Auto-Detect":
-        is_light = float(np.mean(open_cv_image)) > 127
-    else:
-        is_light = background_mode == "Light"
-    thresh_type = cv2.THRESH_BINARY_INV if is_light else cv2.THRESH_BINARY
-
-    _, thresh = cv2.threshold(gray_img, 0, 255, cv2.THRESH_OTSU | thresh_type)
-    rect_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (18, 18))
-    dilation = cv2.dilate(thresh, rect_kernel, iterations=1)
-    contours, _ = cv2.findContours(dilation, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    """Use Otsu + rectangular dilation contour detection to OCR likely text blocks."""
+    rgb_arr, gray_img, bboxes, is_light, mean_val = _detect_text_regions(image, background_mode)
     ocr_kwargs = {"config": config}
     if lang_code:
         ocr_kwargs["lang"] = lang_code
 
-    if not contours:
+    if not bboxes:
         processed = _preprocess(image, grayscale=grayscale)
         return str(pytesseract_module.image_to_string(processed, **ocr_kwargs)).strip()
 
     logger.debug(
-        "OpenCV contour OCR: detected %d contour(s), background=%s, mean=%.2f",
-        len(contours),
+        "Contour OCR: detected %d region(s), background=%s, mean=%.2f",
+        len(bboxes),
         "light" if is_light else "dark",
-        float(np.mean(open_cv_image)),
+        mean_val,
     )
 
-    base_img = gray_img if grayscale else open_cv_image
-    annotated = cv2.cvtColor(gray_img, cv2.COLOR_GRAY2BGR)
+    base_img = gray_img if grayscale else rgb_arr
+    annotated = Image.fromarray(gray_img).convert("RGB") if save_debug_image else None
+    drawer = ImageDraw.Draw(annotated) if annotated is not None else None
     chunks: list[str] = []
-    for cnt in contours[::-1]:
-        x, y, w, h = cv2.boundingRect(cnt)
-        cv2.rectangle(annotated, (x, y), (x + w, y + h), (0, 255, 0), 2)
-        cropped = base_img[y : y + h, x : x + w]
+    for x, y, w, h in bboxes:
+        if drawer is not None:
+            drawer.rectangle([x, y, x + w, y + h], outline=(0, 255, 0), width=2)
+        cropped = Image.fromarray(base_img[y : y + h, x : x + w])
         text = str(pytesseract_module.image_to_string(cropped, **ocr_kwargs)).strip()
         if text:
             chunks.append(text)
 
-    if save_debug_image:
+    if annotated is not None:
         _save_cv2_debug_image(annotated, run_id=run_id)
 
     return "\n".join(chunks).strip()
 
 
-def _save_cv2_debug_image(image: np.ndarray, run_id: str | None = None) -> None:
+def _save_cv2_debug_image(image: Image.Image | np.ndarray, run_id: str | None = None) -> None:
     """Save the contour-annotated debug image to the captured directory."""
     try:
-        import cv2
-
         from screen_translate.config.settings import resolve_saved_images_directory
 
         captured_dir = resolve_saved_images_directory()
@@ -212,7 +340,8 @@ def _save_cv2_debug_image(image: np.ndarray, run_id: str | None = None) -> None:
             captured_dir
             / f"cv2_contour_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.png"
         )
-        cv2.imwrite(str(path), image)
+        pil_img = image if isinstance(image, Image.Image) else Image.fromarray(image)
+        pil_img.save(str(path), format="PNG")
         if run_id:
             append_ocr_image_record(
                 run_id=run_id,
@@ -220,9 +349,9 @@ def _save_cv2_debug_image(image: np.ndarray, run_id: str | None = None) -> None:
                 path=path,
                 source="tesseract",
             )
-        logger.info("Saved OpenCV contour debug image to %s", path)
+        logger.info("Saved contour debug image to %s", path)
     except Exception as exc:
-        logger.exception("Could not save OpenCV contour debug image: %s", exc)
+        logger.exception("Could not save contour debug image: %s", exc)
 
 
 class TesseractOCRBackend(OCRBackend):
@@ -528,24 +657,8 @@ class TesseractOCRBackend(OCRBackend):
         *,
         block_grouping: str = "paragraph",
     ) -> list[OCRTextBlock]:
-        try:
-            import cv2
-        except ImportError as exc:
-            raise OCRError("opencv-python is required for contour OCR mode.") from exc
-
-        rgb = image.convert("RGB")
-        open_cv_image = np.array(rgb)[:, :, ::-1].copy()
-        gray_img = cv2.cvtColor(open_cv_image, cv2.COLOR_BGR2GRAY)
-        if self._background_mode == "Auto-Detect":
-            is_light = float(np.mean(open_cv_image)) > 127
-        else:
-            is_light = self._background_mode == "Light"
-        thresh_type = cv2.THRESH_BINARY_INV if is_light else cv2.THRESH_BINARY
-        _, thresh = cv2.threshold(gray_img, 0, 255, cv2.THRESH_OTSU | thresh_type)
-        rect_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (18, 18))
-        dilation = cv2.dilate(thresh, rect_kernel, iterations=1)
-        contours, _ = cv2.findContours(dilation, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-        if not contours:
+        rgb_arr, gray_img, bboxes, _, _ = _detect_text_regions(image, self._background_mode)
+        if not bboxes:
             processed = _preprocess(image, grayscale=self._grayscale)
             data = self._pytesseract.image_to_data(
                 processed, lang=lang_code, config=config, output_type=output_dict
@@ -554,11 +667,10 @@ class TesseractOCRBackend(OCRBackend):
                 data, image.width, image.height, block_grouping=block_grouping
             )
 
-        base_img = gray_img if self._grayscale else open_cv_image
+        base_img = gray_img if self._grayscale else rgb_arr
         blocks: list[OCRTextBlock] = []
-        for cnt in contours[::-1]:
-            cx, cy, cw, ch = cv2.boundingRect(cnt)
-            cropped = base_img[cy : cy + ch, cx : cx + cw]
+        for cx, cy, cw, ch in bboxes:
+            cropped = Image.fromarray(base_img[cy : cy + ch, cx : cx + cw])
             data = self._pytesseract.image_to_data(
                 cropped, lang=lang_code, config=config, output_type=output_dict
             )

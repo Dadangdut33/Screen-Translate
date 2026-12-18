@@ -85,7 +85,6 @@ _IMPORT_MODULE_MAP: dict[str, str] = {
     "pyqt6": "PyQt6.QtCore",
     "pillow": "PIL",
     "pyqt6-fluent-widgets": "qfluentwidgets",
-    "opencv-python": "cv2",
     "arabic-reshaper": "arabic_reshaper",
 }
 
@@ -95,7 +94,6 @@ _FALLBACK_DEPENDENCIES: tuple[tuple[str, str], ...] = (
     ("qtawesome", ">=1.4.2"),
     ("pytesseract", ">=0.3.13"),
     ("Pillow", ">=12.3.0"),
-    ("opencv-python", ">=5.0.0.93"),
     ("numpy", ">=2.5.2"),
     ("translators", ">=6.0.4"),
     ("argostranslate", ">=1.11.0"),

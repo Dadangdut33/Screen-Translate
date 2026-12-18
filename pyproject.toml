@@ -22,7 +22,6 @@ dependencies = [
     "requests>=2.34.2",
     "pycountry>=26.2.16",
     "pyqt6-fluent-widgets>=1.11.3",
-    "opencv-python>=5.1.0.95",
     "numpy>=2.5.5",
     "loguru>=0.8.0",
     "qtawesome>=1.4.2",
