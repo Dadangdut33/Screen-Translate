@@ -1,5 +1,9 @@
 # Changelog
-Latest V3.8.0
+Latest V3.8.1
+
+[V3.8.1 Performance Monitor & Idle Auto-Unload]
+- Added a Performance page in Settings with live memory and CPU monitoring, active background worker breakdown, and manual unload or memory trim controls
+- Added configurable idle auto-unload for OCR, Translation, and TTS background workers plus an option to disable eager engine preloading on startup
 
 [V3.8.0 OCR Preprocessing, App Storage Analyzer, & Updater Improvements]
 - Added configurable per-engine OCR image preprocessing with presets and a live before/after preview (enabled by default for Tesseract, optional for other installed OCR engines)
