@@ -1776,6 +1776,8 @@ class ReaderWindow(FluentWidget):
         self._current_unit = max(0, min(self._book.current_unit, max(0, self._doc.unit_count() - 1)))
         self._current_unit_ratio = max(0.0, min(1.0, float(self._book.scroll_ratio or 0.0)))
         self._pending_initial_ratio = self._current_unit_ratio
+        self._pending_restore_pos: tuple[int, int | None, float, float] | None = None
+        self._restore_seq: int = 0
         self._pending_resume_indicator = self._current_unit > 0 or self._current_unit_ratio > 0.01
         self._resume_info_bar: InfoBar | None = None
         self._current_vpage = (
@@ -2009,13 +2011,75 @@ class ReaderWindow(FluentWidget):
             parent=self,
         )
 
+    def _capture_reading_position(self) -> tuple[int, int | None, float, float]:
+        """Snapshot the current (unit, block_idx, block_frac, unit_ratio) safely before layout changes."""
+        if self._pending_restore_pos is not None:
+            return self._pending_restore_pos
+        if self._pending_initial_ratio > 0.0:
+            return (self._current_unit, None, 0.0, self._pending_initial_ratio)
+        if pane := self._active_text_pane():
+            top_u, blk_idx, blk_frac = pane.top_anchor()
+            ratio = pane.unit_scroll_fraction(top_u)
+            if ratio <= 0.0 and blk_idx == 0 and top_u == self._current_unit and self._current_unit_ratio > 0.0:
+                return (self._current_unit, None, 0.0, self._current_unit_ratio)
+            self._current_unit = top_u
+            self._current_unit_ratio = ratio
+            return (top_u, blk_idx, blk_frac, ratio)
+        return (self._current_unit, None, 0.0, self._current_unit_ratio)
+
+    def _apply_reading_position(self, pos: tuple[int, int | None, float, float]) -> None:
+        unit_idx, blk_idx, blk_frac, ratio = pos
+        self._current_unit = unit_idx
+        self._current_unit_ratio = max(0.0, min(1.0, float(ratio)))
+        self._syncing_scroll = True
+        try:
+            panes: list[_ReaderTextPane] = []
+            if self.original_card.isVisible() and self.original_stack.currentWidget() is self.original_pane:
+                panes.append(self.original_pane)
+            if self.translated_card.isVisible() and self.translated_stack.currentWidget() is self.translated_pane:
+                panes.append(self.translated_pane)
+            for pane in panes:
+                pane._update_centered_margins()
+                anchored = False
+                if blk_idx is not None and (blk_idx > 0 or blk_frac > 0.0):
+                    anchored = pane.scroll_to_anchor(unit_idx, blk_idx, blk_frac)
+                if not anchored:
+                    pane.scroll_to_unit_fraction(unit_idx, self._current_unit_ratio)
+        finally:
+            self._syncing_scroll = False
+
+    def _schedule_position_restore(self, pos: tuple[int, int | None, float, float]) -> None:
+        """Hold scroll-sync guards while newly-shown panes finish laying out, then settle position."""
+        self._pending_restore_pos = pos
+        self._restore_seq += 1
+        seq = self._restore_seq
+        self._apply_reading_position(pos)
+
+        def _reapply(finalize: bool) -> None:
+            if seq != self._restore_seq or self._doc is None:
+                return
+            try:
+                self._apply_reading_position(pos)
+                if finalize:
+                    self._pending_restore_pos = None
+                    if pane := self._active_text_pane():
+                        self._current_unit_ratio = pane.unit_scroll_fraction(self._current_unit)
+                    self._sync_unit_controls()
+            except RuntimeError:
+                return
+
+        QTimer.singleShot(0, lambda: _reapply(False))
+        QTimer.singleShot(90, lambda: _reapply(True))
+
     def _apply_unit_ratio(self, unit_idx: int, ratio: float) -> None:
         self._current_unit_ratio = max(0.0, min(1.0, float(ratio)))
         self._syncing_scroll = True
         try:
             if self.original_stack.currentWidget() is self.original_pane:
+                self.original_pane._update_centered_margins()
                 self.original_pane.scroll_to_unit_fraction(unit_idx, self._current_unit_ratio)
             if self.translated_stack.currentWidget() is self.translated_pane:
+                self.translated_pane._update_centered_margins()
                 self.translated_pane.scroll_to_unit_fraction(unit_idx, self._current_unit_ratio)
         finally:
             self._syncing_scroll = False
@@ -3344,6 +3408,7 @@ class ReaderWindow(FluentWidget):
         self._note_save_timer.stop()
         self._progress_save_timer.stop()
         self._emphasis_timer.stop()
+        self._restore_seq += 1
         self.original_pane.clear_last_read_marker()
         self.translated_pane.clear_last_read_marker()
         self._search_debounce_timer.stop()
@@ -3367,6 +3432,12 @@ class ReaderWindow(FluentWidget):
 
     def _persist_current_progress(self) -> None:
         if self._book is None:
+            return
+        if self._pending_restore_pos is not None:
+            unit_idx = self._pending_restore_pos[0]
+            ratio = self._pending_restore_pos[3]
+            self.store.update_book_progress(self.book_id, unit_idx, ratio, mark_opened=True)
+            self.progress_saved.emit(self.book_id)
             return
         if self._pending_initial_ratio > 0.0:
             ratio = self._pending_initial_ratio
@@ -4125,9 +4196,11 @@ class ReaderWindow(FluentWidget):
             self._rlog.warning("Reader.Render", f"slow prepend unit={prev_unit} elapsed_ms={elapsed_ms}")
 
     def _on_pane_scrolled(self, *, source_is_orig: bool) -> None:
-        if self._syncing_scroll or self._pending_initial_ratio > 0.0:
+        if self._syncing_scroll or self._pending_initial_ratio > 0.0 or self._pending_restore_pos is not None:
             return
-        if source_is_orig and self.original_stack.currentWidget() is self.pdf_canvas_scroll:
+        if source_is_orig and (not self.original_card.isVisible() or self.original_stack.currentWidget() is self.pdf_canvas_scroll):
+            return
+        if not source_is_orig and not self.translated_card.isVisible():
             return
         src_pane = self.original_pane if source_is_orig else self.translated_pane
         top_u, blk_idx, frac = src_pane.top_anchor()
@@ -4377,11 +4450,10 @@ class ReaderWindow(FluentWidget):
         if mode == "lens" and self._book is not None and self._book.format != "pdf":
             mode = "side_by_side"
         old_mode = self._view_mode
-        saved_ratio = self._pending_initial_ratio if self._pending_initial_ratio > 0.0 else self._current_unit_ratio
-        if persist and self._pending_initial_ratio <= 0.0:
-            if active_pane := self._active_text_pane():
-                saved_ratio = active_pane.unit_scroll_fraction(self._current_unit)
-                self._current_unit_ratio = saved_ratio
+        saved_pos: tuple[int, int | None, float, float] | None = None
+        if persist:
+            saved_pos = self._capture_reading_position()
+            self._pending_initial_ratio = 0.0
         self._view_mode = mode
         if old_mode != mode:
             self._rlog.debug("Reader", f"view {old_mode} -> {mode}")
@@ -4412,10 +4484,10 @@ class ReaderWindow(FluentWidget):
             self.translated_card.show()
             self.sync_scroll_btn.setEnabled(True)
         self._render_stream_from(self._current_unit)
-        if persist and saved_ratio > 0.0:
-            unit_idx = self._current_unit
-            self._apply_unit_ratio(unit_idx, saved_ratio)
-            QTimer.singleShot(25, lambda u=unit_idx, r=saved_ratio: self._apply_unit_ratio(u, r))
+        if persist and saved_pos is not None and (
+            saved_pos[3] > 0.0 or (saved_pos[1] is not None and saved_pos[1] > 0)
+        ):
+            self._schedule_position_restore(saved_pos)
 
     def _toggle_pdf_canvas(self, checked: bool) -> None:
         self._pdf_show_page_image = checked

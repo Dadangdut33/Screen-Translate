@@ -2144,6 +2144,22 @@ def test_reader_restores_view_mode_and_scroll_position_in_translated_mode(
         assert win2.translated_pane._last_read_target is not None
         assert win2.translated_pane._last_read_opacity > 0.0
 
+        # Switching from Translated -> Side by Side -> Original on first open must keep scroll position
+        win2._apply_view_mode("side_by_side")
+        from PyQt6.QtTest import QTest
+
+        QTest.qWait(140)
+        app.processEvents()
+        assert win2.original_card.isVisible() and win2.translated_card.isVisible()
+        assert win2.original_pane.unit_scroll_fraction(0) > 0.3
+        assert win2.translated_pane.unit_scroll_fraction(0) > 0.3
+
+        win2._apply_view_mode("original")
+        QTest.qWait(140)
+        app.processEvents()
+        assert win2.original_card.isVisible() and not win2.translated_card.isVisible()
+        assert win2.original_pane.unit_scroll_fraction(0) > 0.3
+
         win2.close()
         app.processEvents()
     finally:
