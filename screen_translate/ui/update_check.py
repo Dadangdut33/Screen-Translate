@@ -22,6 +22,7 @@ from typing import Any
 
 import requests
 import semver
+from platformdirs import user_cache_dir
 from PyQt6.QtCore import QObject, QProcess, QRunnable, pyqtSignal, pyqtSlot
 
 from screen_translate import dev_flags
@@ -34,7 +35,184 @@ _DEFAULT_OWNER_REPO = "Dadangdut33/Screen-Translate"
 _REPO_GIT_URL = f"https://github.com/{_DEFAULT_OWNER_REPO}.git"
 _COMMITS_API_TEMPLATE = "https://api.github.com/repos/{owner_repo}/commits/{ref}"
 _HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_CACHE_KEY_RE = re.compile(r"[^0-9A-Za-z._-]+")
+_UPDATE_META_FILENAME = "download_meta.json"
 logger = logging.getLogger(__name__)
+
+
+def update_cache_directory() -> Path:
+    """Return the persistent directory used to cache downloaded update installers/archives."""
+    return Path(user_cache_dir("screen-translate", "Dadangdut33")) / "updates"
+
+
+def _sanitize_cache_key(version: str) -> str:
+    cleaned = _CACHE_KEY_RE.sub("_", str(version or "").strip()).strip("._")
+    return cleaned or "latest"
+
+
+def version_update_cache_dir(version: str) -> Path:
+    """Return the per-version persistent cache/staging folder for *version*."""
+    return update_cache_directory() / _sanitize_cache_key(version)
+
+
+def find_cached_upgrade_asset(
+    latest_version: str,
+    asset_name: str,
+    download_url: str = "",
+) -> Path | None:
+    """Return a validated cached download for *latest_version* / *asset_name*, if present."""
+    if not latest_version or not asset_name:
+        return None
+    cache_dir = version_update_cache_dir(latest_version)
+    meta_path = cache_dir / _UPDATE_META_FILENAME
+    archive_path = cache_dir / asset_name
+    if not meta_path.is_file() or not archive_path.is_file():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(meta, dict) or not meta.get("completed"):
+        return None
+    if str(meta.get("asset_name") or "") != asset_name:
+        return None
+    saved_url = str(meta.get("download_url") or "")
+    if download_url and saved_url and saved_url != download_url:
+        return None
+    try:
+        actual_size = int(archive_path.stat().st_size)
+    except OSError:
+        return None
+    if actual_size <= 0:
+        return None
+    recorded_size = int(meta.get("actual_size") or 0)
+    expected_size = int(meta.get("expected_size") or 0)
+    if recorded_size > 0 and actual_size != recorded_size:
+        return None
+    if expected_size > 0 and actual_size != expected_size:
+        return None
+    return archive_path
+
+
+def _walk_dir_stats(root: Path) -> tuple[int, int]:
+    """Return ``(total_bytes, file_count)`` for *root* without following symlinks."""
+    if not root.exists():
+        return (0, 0)
+    total_bytes = 0
+    file_count = 0
+    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+        for name in filenames:
+            fp = Path(dirpath) / name
+            try:
+                if fp.is_symlink():
+                    continue
+                total_bytes += int(fp.stat().st_size)
+                file_count += 1
+            except OSError:
+                continue
+    return (total_bytes, file_count)
+
+
+def _legacy_temp_upgrade_dirs() -> list[Path]:
+    """Return any orphaned legacy ``st_upgrade_*`` directories in the system temp folder."""
+    tmp_root = Path(tempfile.gettempdir())
+    if not tmp_root.is_dir():
+        return []
+    found: list[Path] = []
+    try:
+        for entry in tmp_root.iterdir():
+            if entry.is_dir() and not entry.is_symlink() and entry.name.startswith("st_upgrade_"):
+                found.append(entry)
+    except OSError:
+        return []
+    return found
+
+
+def update_cache_stats() -> tuple[int, int]:
+    """Return ``(total_bytes, file_count)`` across the persistent update cache and legacy temp dirs."""
+    total_bytes, file_count = _walk_dir_stats(update_cache_directory())
+    for legacy_dir in _legacy_temp_upgrade_dirs():
+        b, c = _walk_dir_stats(legacy_dir)
+        total_bytes += b
+        file_count += c
+    return (total_bytes, file_count)
+
+
+def clear_update_cache() -> tuple[int, int]:
+    """Delete all cached update downloads and orphaned staging dirs.
+
+    Returns ``(removed_files, freed_bytes)``.
+    """
+    removed_files = 0
+    freed_bytes = 0
+    cache_root = update_cache_directory()
+    if cache_root.is_dir():
+        for child in list(cache_root.iterdir()):
+            if child.is_symlink():
+                continue
+            if child.is_dir():
+                b, c = _walk_dir_stats(child)
+                try:
+                    shutil.rmtree(child)
+                    freed_bytes += b
+                    removed_files += c
+                except OSError:
+                    continue
+            elif child.is_file():
+                try:
+                    size = int(child.stat().st_size)
+                    child.unlink()
+                    freed_bytes += size
+                    removed_files += 1
+                except OSError:
+                    continue
+    for legacy_dir in _legacy_temp_upgrade_dirs():
+        b, c = _walk_dir_stats(legacy_dir)
+        try:
+            shutil.rmtree(legacy_dir)
+            freed_bytes += b
+            removed_files += c
+        except OSError:
+            continue
+    return (removed_files, freed_bytes)
+
+
+def prune_obsolete_update_cache(current_version: str) -> tuple[int, int]:
+    """Remove cached update directories for versions <= *current_version*."""
+    cache_root = update_cache_directory()
+    if not cache_root.is_dir():
+        return (0, 0)
+    try:
+        cur_ver = semver.Version.parse(str(current_version).lstrip("vV"))
+    except ValueError:
+        return (0, 0)
+    removed_files = 0
+    freed_bytes = 0
+    for child in list(cache_root.iterdir()):
+        if not child.is_dir() or child.is_symlink():
+            continue
+        ver_str = child.name.lstrip("vV")
+        meta_path = child / _UPDATE_META_FILENAME
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(meta, dict) and meta.get("version"):
+                    ver_str = str(meta["version"]).lstrip("vV")
+            except (OSError, ValueError):
+                pass
+        try:
+            cached_ver = semver.Version.parse(ver_str)
+        except ValueError:
+            continue
+        if cached_ver <= cur_ver:
+            b, c = _walk_dir_stats(child)
+            try:
+                shutil.rmtree(child)
+                freed_bytes += b
+                removed_files += c
+            except OSError:
+                continue
+    return (removed_files, freed_bytes)
 
 
 def _ps_quote(value: str) -> str:
@@ -584,6 +762,23 @@ def describe_upgrade_action(
     """Return a clear confirmation description of what Upgrade Now will execute."""
     if install_method == "Frozen executable":
         asset_name = asset[0] if asset else "platform archive"
+        cached = (
+            find_cached_upgrade_asset(latest_version, asset[0], asset[1])
+            if asset is not None
+            else None
+        )
+        if cached is not None:
+            size_mb = cached.stat().st_size / (1024 * 1024)
+            if _is_windows_installer_asset(asset_name):
+                return (
+                    f"Use cached {asset_name} ({latest_version}, {size_mb:.1f} MB — already downloaded), "
+                    "close Screen Translate, and launch the installer automatically."
+                )
+            return (
+                f"Use cached {asset_name} ({latest_version}, {size_mb:.1f} MB — already downloaded), "
+                "stage the new build, close Screen Translate, replace the current app bundle, "
+                "and relaunch automatically."
+            )
         if _is_windows_installer_asset(asset_name):
             return (
                 f"Download {asset_name} ({latest_version}), close Screen Translate, "
@@ -685,49 +880,83 @@ class AppUpgradeWorker(QRunnable):
                 "No prebuilt release archive matching this OS/architecture was found in the latest GitHub release."
             )
         asset_name, download_url = asset
-        staging_root = Path(tempfile.mkdtemp(prefix="st_upgrade_"))
+        staging_root = version_update_cache_dir(self.latest_version)
+        staging_root.mkdir(parents=True, exist_ok=True)
         archive_path = staging_root / asset_name
+        meta_path = staging_root / _UPDATE_META_FILENAME
         extract_dir = staging_root / "extracted"
+
+        cached_path = find_cached_upgrade_asset(self.latest_version, asset_name, download_url)
+        if cached_path is not None:
+            final_size = int(cached_path.stat().st_size)
+            self.signals.download_progress.emit("downloading", final_size, final_size, 0.0)
+            self.signals.progress.emit(
+                f"Using cached download {asset_name} ({final_size / (1024 * 1024):.1f} MB)."
+            )
+            logger.info("Reusing cached release asset %s (%d bytes)", asset_name, final_size)
+        else:
+            logger.info("Downloading release asset for upgrade: %s", asset_name)
+            self.signals.progress.emit(f"Downloading {asset_name}…")
+            self.signals.download_progress.emit("downloading", 0, 0, 0.0)
+            dl_started = time.monotonic()
+            part_path = staging_root / f"{asset_name}.part"
+            try:
+                with requests.get(download_url, stream=True, timeout=(15, 60), allow_redirects=True) as resp:
+                    resp.raise_for_status()
+                    total = int(resp.headers.get("content-length") or 0)
+                    downloaded = 0
+                    last_report = 0.0
+                    with part_path.open("wb") as out:
+                        for chunk in resp.iter_content(256 * 1024):
+                            if not chunk:
+                                continue
+                            out.write(chunk)
+                            downloaded += len(chunk)
+                            now = time.monotonic()
+                            if now - last_report >= 0.15:
+                                last_report = now
+                                elapsed = max(0.05, now - dl_started)
+                                speed_bps = downloaded / elapsed
+                                self.signals.download_progress.emit("downloading", downloaded, total, speed_bps)
+
+                if not part_path.is_file() or part_path.stat().st_size == 0:
+                    raise RuntimeError(f"Downloaded asset '{asset_name}' is empty. Please retry.")
+                final_size = int(part_path.stat().st_size)
+                if total > 0 and final_size != total:
+                    raise RuntimeError(
+                        f"Downloaded asset '{asset_name}' is incomplete ({final_size} of {total} bytes). Please retry."
+                    )
+                part_path.replace(archive_path)
+                meta_payload = {
+                    "version": self.latest_version,
+                    "asset_name": asset_name,
+                    "download_url": download_url,
+                    "expected_size": total or final_size,
+                    "actual_size": final_size,
+                    "completed": True,
+                }
+                meta_path.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
+            except Exception:
+                part_path.unlink(missing_ok=True)
+                raise
+
+            elapsed_total = max(0.05, time.monotonic() - dl_started)
+            self.signals.download_progress.emit(
+                "downloading",
+                final_size,
+                total or final_size,
+                final_size / elapsed_total,
+            )
+            self.signals.progress.emit(f"Downloaded {asset_name} ({final_size / (1024 * 1024):.1f} MB).")
+            logger.info(
+                "Downloaded release asset %s (%d bytes)",
+                asset_name,
+                final_size,
+            )
+
+        if extract_dir.exists():
+            shutil.rmtree(extract_dir, ignore_errors=True)
         extract_dir.mkdir(parents=True, exist_ok=True)
-
-        logger.info("Downloading release asset for upgrade: %s", asset_name)
-        self.signals.progress.emit(f"Downloading {asset_name}…")
-        self.signals.download_progress.emit("downloading", 0, 0, 0.0)
-        dl_started = time.monotonic()
-        with requests.get(download_url, stream=True, timeout=(15, 60), allow_redirects=True) as resp:
-            resp.raise_for_status()
-            total = int(resp.headers.get("content-length") or 0)
-            downloaded = 0
-            last_report = 0.0
-            with archive_path.open("wb") as out:
-                for chunk in resp.iter_content(256 * 1024):
-                    if not chunk:
-                        continue
-                    out.write(chunk)
-                    downloaded += len(chunk)
-                    now = time.monotonic()
-                    if now - last_report >= 0.15:
-                        last_report = now
-                        elapsed = max(0.05, now - dl_started)
-                        speed_bps = downloaded / elapsed
-                        self.signals.download_progress.emit("downloading", downloaded, total, speed_bps)
-
-        if not archive_path.is_file() or archive_path.stat().st_size == 0:
-            raise RuntimeError(f"Downloaded asset '{asset_name}' is empty. Please retry.")
-        final_size = int(archive_path.stat().st_size)
-        elapsed_total = max(0.05, time.monotonic() - dl_started)
-        self.signals.download_progress.emit(
-            "downloading",
-            final_size,
-            total or final_size,
-            final_size / elapsed_total,
-        )
-        self.signals.progress.emit(f"Downloaded {asset_name} ({final_size / (1024 * 1024):.1f} MB).")
-        logger.info(
-            "Downloaded release asset %s (%d bytes)",
-            asset_name,
-            final_size,
-        )
 
         current_exe = Path(sys.executable).resolve()
         pid = os.getpid()

@@ -1247,9 +1247,34 @@ class AboutPage(QWidget):
         self._update_status.setText(message)
         self._upgrade_card.append_log(message)
 
+    def trigger_in_app_upgrade_from_metadata(self, meta: ReleaseMetadata) -> None:
+        """Populate update state from an external check (e.g. startup modal) and start upgrading."""
+        self._latest_version = meta.version
+        self._latest_release_url = meta.url
+        self._latest_release_title = meta.title
+        self._latest_release_body = meta.body
+        self._latest_release_published_at = meta.published_at
+        self._latest_release_assets = list(meta.assets)
+
+        is_commit_update = meta.is_commit or meta.version.startswith("commit-")
+        self._update_status.setText(f"Update available: {meta.version} ({meta.title})")
+        banner_prefix = (
+            f"New commit {meta.version.removeprefix('commit-')}"
+            if is_commit_update
+            else f"Version {meta.version}"
+        )
+        banner_text = f"{banner_prefix} is available ({detect_install_method()})."
+        self._update_banner.content = banner_text
+        self._update_banner.contentLabel.setText(banner_text)
+        self._btn_upgrade_now.show()
+        self._btn_restart_now.hide()
+        self._update_banner.show()
+        self._start_in_app_upgrade(skip_confirm=True)
+
     def _quit_application(self) -> None:
         """Close workers, tray, and auxiliary windows cleanly before exiting Qt."""
-        main_win = getattr(self.controller, "main_window", None) if self.controller is not None else None
+        ctrl = getattr(self, "controller", None)
+        main_win = getattr(ctrl, "main_window", None) if ctrl is not None else None
         if main_win is not None and hasattr(main_win, "_quit_app"):
             main_win._quit_app()
             return

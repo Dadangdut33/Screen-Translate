@@ -67,11 +67,12 @@ from screen_translate.ui.theme.utils import install_table_cell_hover_fix
 from screen_translate.ui.update_check import (
     ReleaseMetadata,
     UpdateCheckWorker,
-    detect_git_install_info,
+    describe_upgrade_action,
     detect_install_method,
     is_update_available,
+    prune_obsolete_update_cache,
     releases_url,
-    update_instructions,
+    select_release_asset,
 )
 from screen_translate.ui.wheel_focus import WheelFocusFilter
 from screen_translate.ui.widgets import (
@@ -445,6 +446,11 @@ def _check_for_updates_on_startup(app: QApplication, main_win: MainWindow) -> No
         release_url = meta_obj.url
         release_title = meta_obj.title
         asset_list = list(meta_obj.assets)
+        try:
+            prune_obsolete_update_cache(__version__)
+        except Exception:
+            logger.debug("Obsolete update cache prune failed", exc_info=True)
+
         if not is_update_available(latest_version, __version__, assets=asset_list):
             logger.debug("Startup update check: app is up to date")
             return
@@ -463,7 +469,8 @@ def _check_for_updates_on_startup(app: QApplication, main_win: MainWindow) -> No
                 8000,
             )
 
-        git_info = detect_git_install_info()
+        method = detect_install_method()
+        asset = select_release_asset(asset_list, method)
         dialog = UpdateAvailableDialog(
             main_win,
             current_version=__version__,
@@ -472,14 +479,24 @@ def _check_for_updates_on_startup(app: QApplication, main_win: MainWindow) -> No
             release_body=meta_obj.body,
             release_url=release_url or releases_url(),
             published_at=meta_obj.published_at,
-            install_method=detect_install_method(),
-            upgrade_action=update_instructions(git_info),
-            primary_button_text="Open Release Page" if git_info is None else "Open Commit Page",
-            show_view_on_github=False,
+            install_method=method,
+            upgrade_action=describe_upgrade_action(method, latest_version, asset),
+            primary_button_text="Upgrade Now",
+            show_view_on_github=True,
             is_commit=meta_obj.is_commit,
         )
         if dialog.exec():
-            QDesktopServices.openUrl(QUrl(release_url or releases_url()))
+            about_page = getattr(getattr(main_win, "controller", None), "about_page", None)
+            if about_page is not None and hasattr(about_page, "trigger_in_app_upgrade_from_metadata"):
+                if not main_win.isVisible() or main_win.isMinimized():
+                    main_win.showNormal()
+                main_win.raise_()
+                main_win.activateWindow()
+                if hasattr(main_win, "_open_about"):
+                    main_win._open_about()
+                about_page.trigger_in_app_upgrade_from_metadata(meta_obj)
+            else:
+                QDesktopServices.openUrl(QUrl(release_url or releases_url()))
 
     def _on_error(error: str) -> None:
         _cleanup()

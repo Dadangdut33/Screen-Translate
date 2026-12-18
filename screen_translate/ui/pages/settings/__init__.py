@@ -13,6 +13,7 @@ from .ocr_overrides import build_ocr_overrides_page
 from .proxy import build_proxy_page
 from .snip_menu import build_snip_menu_page
 from .sound import build_sound_page
+from .storage import build_storage_page
 from .translation import build_translation_page
 
 __all__ = [
@@ -29,5 +30,6 @@ __all__ = [
     "build_proxy_page",
     "build_snip_menu_page",
     "build_sound_page",
+    "build_storage_page",
     "build_translation_page",
 ]

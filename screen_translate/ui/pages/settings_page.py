@@ -32,6 +32,7 @@ from screen_translate.ui.pages.settings import (
     build_proxy_page,
     build_snip_menu_page,
     build_sound_page,
+    build_storage_page,
     build_translation_page,
 )
 from screen_translate.ui.pages.settings.common import CurrentPageStackedWidget, configure_form_layout
@@ -60,7 +61,7 @@ _SETTINGS_NAV_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Translation & Lookup", ("Translation", "Dictionary")),
     ("Network", ("Proxy",)),
     ("Shortcuts & Menus", ("Hotkeys", "Quick Menu", "Capture Toolbar")),
-    ("Data & Diagnostics", ("Backup & Import", "Monitor Debug")),
+    ("Data & Diagnostics", ("Storage", "Backup & Import", "Monitor Debug")),
 )
 
 _SETTINGS_NAV_ICONS: dict[str, str] = {
@@ -76,6 +77,7 @@ _SETTINGS_NAV_ICONS: dict[str, str] = {
     "Capture Toolbar": "mdi6.dock-top",
     "Sound": "mdi6.volume-high",
     "Appearance": "mdi6.palette-outline",
+    "Storage": "mdi6.harddisk",
     "Backup & Import": "mdi6.database-export-outline",
     "Monitor Debug": "mdi6.monitor-dashboard",
 }
@@ -173,6 +175,7 @@ class SettingsPage(SettingsNavigation):
             "Capture Toolbar": lambda: build_capture_toolbar_page(self),
             "Sound": lambda: build_sound_page(self),
             "Appearance": lambda: build_appearance_page(self),
+            "Storage": lambda: build_storage_page(self),
             "Backup & Import": lambda: build_backup_page(self),
             "Monitor Debug": lambda: build_monitor_debug_page(self),
         }
