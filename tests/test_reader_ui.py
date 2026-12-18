@@ -2148,19 +2148,130 @@ def test_reader_restores_view_mode_and_scroll_position_in_translated_mode(
         win2._apply_view_mode("side_by_side")
         from PyQt6.QtTest import QTest
 
-        QTest.qWait(140)
+        QTest.qWait(200)
         app.processEvents()
         assert win2.original_card.isVisible() and win2.translated_card.isVisible()
         assert win2.original_pane.unit_scroll_fraction(0) > 0.3
         assert win2.translated_pane.unit_scroll_fraction(0) > 0.3
 
         win2._apply_view_mode("original")
-        QTest.qWait(140)
+        QTest.qWait(200)
         app.processEvents()
         assert win2.original_card.isVisible() and not win2.translated_card.isVisible()
         assert win2.original_pane.unit_scroll_fraction(0) > 0.3
 
         win2.close()
+        app.processEvents()
+    finally:
+        page.shutdown()
+        page.close()
+        ctrl.shutdown()
+        app.processEvents()
+
+
+def test_reader_multichapter_epub_translated_to_side_by_side_preserves_position(
+    app, monkeypatch, tmp_path: Path
+) -> None:
+    """Multi-chapter EPUB: clicking Side by Side from Translated keeps exact chapter & paragraph."""
+    from ebooklib import epub
+    from PyQt6.QtTest import QTest
+
+    from screen_translate.core.reader import ReaderBlock, TranslatedBlockItem, TranslatedUnit
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.refresh_all", lambda _s: None)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.is_ready", lambda *_a: True)
+    monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.warmup_active_engine", lambda _s: None)
+
+    epub_path = tmp_path / "multi_chapter.epub"
+    eb = epub.EpubBook()
+    eb.set_identifier("multi-ch-scroll-test")
+    eb.set_title("Multi Chapter Scroll Test")
+    eb.set_language("en")
+    chapters = []
+    for c in range(5):
+        paragraphs = "".join(
+            f"<p>Ch {c + 1} Paragraph {i}: Long enough text to force multi-screen scrolling in chapter {c + 1}.</p>"
+            for i in range(90)
+        )
+        ch = epub.EpubHtml(title=f"Chapter {c + 1}", file_name=f"ch{c + 1}.xhtml", lang="en")
+        ch.set_content(f"<html><body><h1>Chapter {c + 1}</h1>{paragraphs}</body></html>")
+        eb.add_item(ch)
+        chapters.append(ch)
+    eb.toc = tuple(epub.Link(f"ch{c + 1}.xhtml", f"Chapter {c + 1}", f"c{c + 1}") for c in range(5))
+    eb.add_item(epub.EpubNcx())
+    eb.add_item(epub.EpubNav())
+    eb.spine = chapters
+    epub.write_epub(str(epub_path), eb)
+
+    s = SettingsManager()
+    s.set("reader_library_dir", str(tmp_path / "lib"))
+    ctrl = AppController(s)
+    page = ReaderPage(ctrl)
+    try:
+        (book,) = page.import_paths([epub_path], storage_mode="link")
+        for c in range(5):
+            src_blocks = [ReaderBlock(index=i, text=f"Original ch{c + 1} p{i} " * 5, tag="p") for i in range(91)]
+            # Chapter 4 intentionally uses shifted block indices to verify ratio fallback when anchor is missing
+            tr_blocks = (
+                [TranslatedBlockItem(index=i + 1000, text=f"Translated ch{c + 1} p{i} " * 5) for i in range(91)]
+                if c == 3
+                else [TranslatedBlockItem(index=i, text=f"Translated ch{c + 1} p{i} " * 5) for i in range(91)]
+            )
+            page.store.save_translation(
+                TranslatedUnit(
+                    book_id=book.id,
+                    unit_index=c,
+                    target_lang="en",
+                    engine="MockTranslator",
+                    source_blocks=src_blocks,
+                    translated_blocks=tr_blocks,
+                )
+            )
+
+        s.set(f"reader_books/{book.id}/view_mode", "translated")
+        page.store.update_book_progress(book.id, 2, 0.55, mark_opened=True)
+
+        win = page.open_book(book.id)
+        assert win is not None
+        win.resize(1100, 620)
+        QTest.qWait(200)
+        app.processEvents()
+
+        # Verify Translated mode opened on Chapter 3 (unit 2) around 55%
+        assert win._view_mode == "translated"
+        assert win._current_unit == 2
+        orig_u, orig_blk, _ = win.translated_pane.top_anchor()
+        assert orig_u == 2 and orig_blk > 30
+
+        # Click Side by Side via segmented widget: hidden original_card.show() must NOT jump to another chapter or top
+        win.view_mode_seg.widget("side_by_side").click()
+        QTest.qWait(220)
+        app.processEvents()
+        assert win._current_unit == 2
+        assert win.original_pane.top_anchor()[0] == 2
+        assert abs(win.original_pane.top_anchor()[1] - orig_blk) <= 5
+        assert abs(win.translated_pane.top_anchor()[1] - orig_blk) <= 5
+        assert win.original_pane.unit_scroll_fraction(2) > 0.35
+        assert win.translated_pane.unit_scroll_fraction(2) > 0.35
+
+        # Switch back to Translated, scroll into Chapter 4 (mismatched block indices), then switch to Side by Side
+        win.view_mode_seg.widget("translated").click()
+        QTest.qWait(220)
+        app.processEvents()
+        win._maybe_load_next_unit()
+        app.processEvents()
+        win.translated_pane.scroll_to_unit_fraction(3, 0.50)
+        QTest.qWait(60)
+        app.processEvents()
+        win.view_mode_seg.widget("side_by_side").click()
+        QTest.qWait(220)
+        app.processEvents()
+        assert win._current_unit == 3
+        assert win.original_pane.unit_scroll_fraction(3) > 0.35
+        assert win.translated_pane.unit_scroll_fraction(3) > 0.35
+
+        win.close()
         app.processEvents()
     finally:
         page.shutdown()
