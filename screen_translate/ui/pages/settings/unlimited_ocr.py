@@ -40,6 +40,7 @@ from screen_translate.ui.widgets import (
     OCRSystemRequirementsCard,
 )
 from screen_translate.ui.widgets.ocr_download_progress import OCRDownloadProgressCard
+from screen_translate.ui.widgets.ocr_preprocessing import OCRPreprocessingCard
 
 from .common import Debouncer, confirm_action
 
@@ -360,6 +361,8 @@ class UnlimitedOCRSettings(QWidget):
         tform.addRow("", self.crop_mode)
         self.controls.append(self.crop_mode)
         layout.addWidget(tuning_group)
+        self.preprocessing_card = OCRPreprocessingCard(UNLIMITED_OCR_ENGINE, dialog.s, parent=self)
+        layout.addWidget(self.preprocessing_card)
         layout.addStretch(1)
 
         self.service.changed.connect(self.refresh)
@@ -591,6 +594,10 @@ class UnlimitedOCRSettings(QWidget):
         dev_label = "GPU (CUDA)" if selected_dev == "cuda" else "CPU"
         resolved_rt = unlimited_ocr_runtime_directory(custom_rt_dir, selected_dev)
         rt_ready = unlimited_ocr_runtime_ready(custom_rt_dir, selected_dev)
+        self.preprocessing_card.set_engine_ready(
+            bool(self.service.is_ready(UNLIMITED_OCR_ENGINE) or (not is_server and rt_ready)),
+            busy=busy,
+        )
         rt_info = read_unlimited_ocr_runtime_info(custom_rt_dir, selected_dev) if rt_ready else {}
         hf_cache = unlimited_ocr_hf_cache_directory(custom_rt_dir)
         self.runtime_path_label.setText(str(resolved_rt))

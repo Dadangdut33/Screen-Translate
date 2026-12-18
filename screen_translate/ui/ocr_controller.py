@@ -73,6 +73,12 @@ from screen_translate.core.ocr.neural import (
     runtime_ready,
     uninstall_runtime,
 )
+from screen_translate.core.ocr.preprocessing import (
+    PreprocessedOCRImage,
+    load_ocr_preprocessing_config,
+    preprocess_ocr_image,
+    remap_ocr_blocks,
+)
 from screen_translate.core.ocr.tesseract import (
     TesseractOCRBackend,
     _get_installed_languages,
@@ -1429,6 +1435,35 @@ class OCRController(QObject):
 
         return self._start(VISION_ENGINE, "test", test)
 
+    def _preprocess_for_engine(
+        self,
+        engine: str,
+        image: Image,
+        *,
+        run_id: str | None = None,
+        allow_contour_crop: bool = True,
+    ) -> PreprocessedOCRImage:
+        cfg = load_ocr_preprocessing_config(self.settings, engine)
+        if not cfg.enabled:
+            return PreprocessedOCRImage(image=image, scale=1.0, offset_x=0, offset_y=0, applied=False)
+        if engine == "Tesseract":
+            if not cfg.binarize and cfg.scale <= 1.01:
+                return PreprocessedOCRImage(image=image, scale=1.0, offset_x=0, offset_y=0, applied=False)
+            return preprocess_ocr_image(
+                image,
+                cfg,
+                engine=engine,
+                run_id=run_id,
+                allow_contour_crop=False,
+            )
+        return preprocess_ocr_image(
+            image,
+            cfg,
+            engine=engine,
+            run_id=run_id,
+            allow_contour_crop=allow_contour_crop,
+        )
+
     def translate_image(
         self,
         image: Image,
@@ -1459,7 +1494,8 @@ class OCRController(QObject):
 
                 save_cropped_image(image, prefix="ocr_input", run_id=run_id, tag="ocr_input", source="vision")
             progress("Translating the screenshot with the vision model…")
-            result = VisionTranslator(config).translate(image, source, target, cancel)
+            prep = self._preprocess_for_engine(VISION_ENGINE, image, run_id=run_id)
+            result = VisionTranslator(config).translate(prep.image, source, target, cancel)
             logger.info(
                 "Vision LLM image translation completed: model=%s languages=%s->%s mode=standard chars=%d elapsed=%.0fms run_id=%s",
                 model_name,
@@ -1503,7 +1539,13 @@ class OCRController(QObject):
 
                 save_cropped_image(image, prefix="ocr_input", run_id=run_id, tag="ocr_input", source="vision-lens")
             progress("Translating regions in the screenshot with the vision model…")
-            blocks = VisionTranslator(config).translate_blocks(image, source, target, cancel)
+            prep = self._preprocess_for_engine(VISION_ENGINE, image, run_id=run_id)
+            raw_pairs = VisionTranslator(config).translate_blocks(prep.image, source, target, cancel)
+            if prep.applied and raw_pairs:
+                remapped = remap_ocr_blocks([blk for blk, _ in raw_pairs], prep, image.width, image.height)
+                blocks = [(new_blk, tr) for new_blk, (_old, tr) in zip(remapped, raw_pairs, strict=True)]
+            else:
+                blocks = raw_pairs
             full_text = "\n".join(translated for _blk, translated in blocks).strip()
             logger.info(
                 "Vision LLM image translation completed: model=%s languages=%s->%s mode=lens blocks=%d chars=%d elapsed=%.0fms run_id=%s",
@@ -1684,7 +1726,8 @@ class OCRController(QObject):
                     u_cfg.max_tokens,
                 )
                 progress("Recognizing text with Baidu Unlimited OCR…")
-                text = UnlimitedOCRBackend(u_cfg).recognize(image, cancel)
+                prep = self._preprocess_for_engine(UNLIMITED_OCR_ENGINE, image, run_id=run_id)
+                text = UnlimitedOCRBackend(u_cfg).recognize(prep.image, cancel)
                 logger.info(
                     "OCR completed: engine=%s model=%s mode=standard chars=%d elapsed=%.0fms run_id=%s",
                     engine,
@@ -1717,7 +1760,8 @@ class OCRController(QObject):
                     config.orientation,
                 )
                 progress(f"Recognizing text with {base}…")
-                text = self._neural(config).recognize(image, neural_language, cancel)
+                prep = self._preprocess_for_engine(base, image, run_id=run_id)
+                text = self._neural(config).recognize(prep.image, neural_language, cancel)
                 logger.info(
                     "OCR completed: engine=%s model=%s language=%s mode=standard chars=%d elapsed=%.0fms run_id=%s",
                     base,
@@ -1754,7 +1798,8 @@ class OCRController(QObject):
                 options.get("use_cv2_contour"),
                 options.get("background_mode"),
             )
-            text = backend.extract_text_with_lang(image, language, psm5_vertical=psm5, run_id=run_id)
+            prep = self._preprocess_for_engine("Tesseract", image, run_id=run_id, allow_contour_crop=False)
+            text = backend.extract_text_with_lang(prep.image, language, psm5_vertical=psm5, run_id=run_id)
             logger.info(
                 "OCR completed: engine=Tesseract model=tessdata language=%s mode=standard chars=%d elapsed=%.0fms run_id=%s",
                 language,
@@ -1809,7 +1854,9 @@ class OCRController(QObject):
                     u_cfg.max_tokens,
                 )
                 progress("Recognizing regions with Baidu Unlimited OCR…")
-                _text, blocks = UnlimitedOCRBackend(u_cfg).recognize_with_blocks(image, cancel)
+                prep = self._preprocess_for_engine(UNLIMITED_OCR_ENGINE, image, run_id=run_id)
+                _text, blocks = UnlimitedOCRBackend(u_cfg).recognize_with_blocks(prep.image, cancel)
+                blocks = remap_ocr_blocks(blocks, prep, image.width, image.height)
                 logger.info(
                     "OCR completed: engine=%s model=%s mode=lens blocks=%d elapsed=%.0fms run_id=%s",
                     engine,
@@ -1842,9 +1889,11 @@ class OCRController(QObject):
                     config.orientation,
                 )
                 progress(f"Detecting text blocks with {base}…")
+                prep = self._preprocess_for_engine(base, image, run_id=run_id)
                 blocks = self._neural(config).recognize_blocks(
-                    image, neural_language, cancel, block_grouping=block_grouping
+                    prep.image, neural_language, cancel, block_grouping=block_grouping
                 )
+                blocks = remap_ocr_blocks(blocks, prep, image.width, image.height)
                 logger.info(
                     "OCR completed: engine=%s model=%s language=%s mode=lens blocks=%d elapsed=%.0fms run_id=%s",
                     base,
@@ -1879,13 +1928,15 @@ class OCRController(QObject):
                 options.get("use_cv2_contour"),
                 options.get("background_mode"),
             )
+            prep = self._preprocess_for_engine("Tesseract", image, run_id=run_id, allow_contour_crop=False)
             blocks = backend.extract_blocks_with_lang(
-                image,
+                prep.image,
                 language,
                 psm5_vertical=psm5,
                 run_id=run_id,
                 block_grouping=block_grouping,
             )
+            blocks = remap_ocr_blocks(blocks, prep, image.width, image.height)
             logger.info(
                 "OCR completed: engine=Tesseract model=tessdata language=%s mode=lens blocks=%d elapsed=%.0fms run_id=%s",
                 language,
@@ -1927,7 +1978,9 @@ class OCRController(QObject):
                 image.height,
                 run_id or "-",
             )
-            text, blocks = UnlimitedOCRBackend(u_cfg).recognize_with_blocks(image, cancel_ev)
+            prep = self._preprocess_for_engine(UNLIMITED_OCR_ENGINE, image, run_id=run_id)
+            text, blocks = UnlimitedOCRBackend(u_cfg).recognize_with_blocks(prep.image, cancel_ev)
+            blocks = remap_ocr_blocks(blocks, prep, image.width, image.height)
             logger.info(
                 "OCR completed: engine=%s model=%s mode=%s chars=%d blocks=%d elapsed=%.0fms run_id=%s",
                 engine,
@@ -1954,8 +2007,9 @@ class OCRController(QObject):
                 run_id or "-",
             )
             if lens:
-                pairs = VisionTranslator(vision_cfg).translate_blocks(image, selected, target, cancel_ev)
-                blocks = [blk for blk, _tr in pairs]
+                prep = self._preprocess_for_engine(VISION_ENGINE, image, run_id=run_id)
+                pairs = VisionTranslator(vision_cfg).translate_blocks(prep.image, selected, target, cancel_ev)
+                blocks = remap_ocr_blocks([blk for blk, _tr in pairs], prep, image.width, image.height)
                 text = "\n".join(tr for _blk, tr in pairs if tr.strip()).strip()
                 logger.info(
                     "Vision LLM image translation completed: model=%s languages=%s->%s mode=%s blocks=%d chars=%d elapsed=%.0fms run_id=%s",
@@ -1969,7 +2023,8 @@ class OCRController(QObject):
                     run_id or "-",
                 )
                 return text, blocks
-            text = VisionTranslator(vision_cfg).translate(image, selected, target, cancel_ev)
+            prep = self._preprocess_for_engine(VISION_ENGINE, image, run_id=run_id)
+            text = VisionTranslator(vision_cfg).translate(prep.image, selected, target, cancel_ev)
             cleaned_text = str(text or "").strip()
             logger.info(
                 "Vision LLM image translation completed: model=%s languages=%s->%s mode=%s chars=%d elapsed=%.0fms run_id=%s",
@@ -2001,9 +2056,11 @@ class OCRController(QObject):
             )
             if lens:
                 block_grouping = str(self.settings.get("lens_block_grouping", "paragraph") or "paragraph")
+                prep = self._preprocess_for_engine(base, image, run_id=run_id)
                 blocks = self._neural(neural_cfg).recognize_blocks(
-                    image, neural_language, cancel_ev, block_grouping=block_grouping
+                    prep.image, neural_language, cancel_ev, block_grouping=block_grouping
                 )
+                blocks = remap_ocr_blocks(blocks, prep, image.width, image.height)
                 text = "\n".join(b.text for b in blocks if b.text.strip()).strip()
                 logger.info(
                     "OCR completed: engine=%s model=%s language=%s mode=%s blocks=%d chars=%d elapsed=%.0fms run_id=%s",
@@ -2017,7 +2074,8 @@ class OCRController(QObject):
                     run_id or "-",
                 )
                 return text, list(blocks)
-            text = self._neural(neural_cfg).recognize(image, neural_language, cancel_ev)
+            prep = self._preprocess_for_engine(base, image, run_id=run_id)
+            text = self._neural(neural_cfg).recognize(prep.image, neural_language, cancel_ev)
             cleaned_text = str(text or "").strip()
             logger.info(
                 "OCR completed: engine=%s model=%s language=%s mode=%s chars=%d elapsed=%.0fms run_id=%s",
@@ -2051,13 +2109,15 @@ class OCRController(QObject):
         )
         if lens:
             block_grouping = str(self.settings.get("lens_block_grouping", "paragraph") or "paragraph")
+            prep = self._preprocess_for_engine("Tesseract", image, run_id=run_id, allow_contour_crop=False)
             blocks = backend.extract_blocks_with_lang(
-                image,
+                prep.image,
                 language,
                 psm5_vertical=psm5,
                 run_id=run_id,
                 block_grouping=block_grouping,
             )
+            blocks = remap_ocr_blocks(blocks, prep, image.width, image.height)
             text = "\n".join(b.text for b in blocks if b.text.strip()).strip()
             logger.info(
                 "OCR completed: engine=Tesseract model=tessdata language=%s mode=%s blocks=%d chars=%d elapsed=%.0fms run_id=%s",
@@ -2069,7 +2129,8 @@ class OCRController(QObject):
                 run_id or "-",
             )
             return text, list(blocks)
-        text = backend.extract_text_with_lang(image, language, psm5_vertical=psm5, run_id=run_id)
+        prep = self._preprocess_for_engine("Tesseract", image, run_id=run_id, allow_contour_crop=False)
+        text = backend.extract_text_with_lang(prep.image, language, psm5_vertical=psm5, run_id=run_id)
         cleaned_text = str(text or "").strip()
         logger.info(
             "OCR completed: engine=Tesseract model=tessdata language=%s mode=%s chars=%d elapsed=%.0fms run_id=%s",

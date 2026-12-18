@@ -36,6 +36,7 @@ from screen_translate.ui.widgets import (
     OCRSystemRequirementsCard,
 )
 from screen_translate.ui.widgets.icons import load_qta_icon
+from screen_translate.ui.widgets.ocr_preprocessing import OCRPreprocessingCard
 
 
 class VisionSettings(QWidget):
@@ -191,6 +192,8 @@ class VisionSettings(QWidget):
         layout.addWidget(self.message)
         self.console = OCRSetupConsole("Vision test output", self)
         layout.addWidget(self.console)
+        self.preprocessing_card = OCRPreprocessingCard(VISION_ENGINE, dialog.s, parent=self)
+        layout.addWidget(self.preprocessing_card)
         layout.addStretch()
         self.service.changed.connect(self.refresh)
         self.service.busy_changed.connect(self.refresh)
@@ -451,6 +454,7 @@ class VisionSettings(QWidget):
         self.progress.setVisible(busy)
         valid = not bool(cfg.validation_error())
         is_ready_all = self.service.is_ready(target_engine)
+        self.preprocessing_card.set_engine_ready(is_ready_all, busy=busy)
         model_short = cfg.model.strip() or "No model"
         self.flow_banner.set_steps([
             (

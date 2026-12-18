@@ -78,6 +78,7 @@ from screen_translate.ui.widgets import (
     load_qta_icon,
 )
 from screen_translate.ui.widgets.ocr_download_progress import OCRDownloadProgressCard
+from screen_translate.ui.widgets.ocr_preprocessing import OCRPreprocessingCard
 
 from .common import Debouncer, confirm_reset_defaults
 
@@ -472,6 +473,8 @@ class NeuralOCRSettings(QWidget):
         form.addRow("", self.reset_performance)
         self.controls.append(self.reset_performance)
         layout.addWidget(tuning)
+        self.preprocessing_card = OCRPreprocessingCard(self.engine, dialog.s, parent=self)
+        layout.addWidget(self.preprocessing_card)
         layout.addStretch()
         self.service.changed.connect(self.refresh)
         self.service.busy_changed.connect(self.refresh)
@@ -1104,6 +1107,7 @@ class NeuralOCRSettings(QWidget):
 
         ready = bool(effective_state.get("runtime_ready", False))
         self._language_download_ready = ready
+        self.preprocessing_card.set_engine_ready(ready, busy=busy)
         runtime_exists = bool(effective_state.get("runtime_exists", False))
         installed_variants = effective_state.get("installed_variants")
         active_variant = self.selected_variant() if hasattr(self, "model_selector") else self._default_variant

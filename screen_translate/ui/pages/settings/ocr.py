@@ -66,13 +66,13 @@ from screen_translate.ui.widgets import (
     make_switch_setting_card,
 )
 from screen_translate.ui.widgets.ocr_download_progress import OCRDownloadProgressCard
+from screen_translate.ui.widgets.ocr_preprocessing import OCRPreprocessingCard
 from screen_translate.ui.widgets.ocr_setup import tesseract_setup_text
 
 from .common import (
     CurrentPageStackedWidget,
     Debouncer,
     ScrollableSegmentedWidget,
-    bind_combo_with_callback,
     bind_line_with_callback,
     bind_spin,
     confirm_action,
@@ -424,55 +424,8 @@ class TesseractSettings(QWidget):
             on_changed=_bind_tesseract_switch("tesseract_psm5_vertical"),
             parent=grp_engine,
         )
-        self.grayscale_card = make_switch_setting_card(
-            icon=load_qta_icon("mdi6.image-filter-hdr"),
-            title="Grayscale + autocontrast preprocessing",
-            content="Preprocess the image before OCR to improve readability.",
-            checked=bool(dialog.s.get("enhance_with_grayscale", False)),
-            on_changed=_bind_tesseract_switch("enhance_with_grayscale"),
-            parent=grp_engine,
-        )
-        self.cv2_contour_card = make_switch_setting_card(
-            icon=load_qta_icon("mdi6.vector-polyline"),
-            title="Use OpenCV contour text detection",
-            content="Use OpenCV contour detection to isolate text regions before OCR.",
-            checked=bool(dialog.s.get("enhance_with_cv2_contour", False)),
-            on_changed=_bind_tesseract_switch("enhance_with_cv2_contour"),
-            parent=grp_engine,
-        )
-        self.save_cv2_card = make_switch_setting_card(
-            icon=load_qta_icon("mdi6.bug-outline"),
-            title="Save OpenCV contoured debug image",
-            content="Save the intermediate OpenCV contour result for debugging.",
-            checked=bool(dialog.s.get("save_cv2_contour_image", False)),
-            on_changed=_bind_tesseract_switch("save_cv2_contour_image"),
-            parent=grp_engine,
-        )
-        grp_engine.addSettingCards(
-            [
-                self.psm5_card,
-                self.grayscale_card,
-                self.cv2_contour_card,
-                self.save_cv2_card,
-            ]
-        )
+        grp_engine.addSettingCard(self.psm5_card)
 
-        self.background_combo = bind_combo_with_callback(
-            "enhance_background",
-            ["Auto-Detect", "Light", "Dark"],
-            dialog.s,
-            dialog.controller.reset_ocr_backend,
-        )
-        self.controls.append(self.background_combo)
-        grp_engine.addSettingCard(
-            WidgetSettingCard(
-                load_qta_icon("mdi6.invert-colors"),
-                "Background type",
-                "Tell OCR whether the image background should be treated as light, dark, or auto-detected.",
-                self.background_combo,
-                grp_engine,
-            )
-        )
         self.reset_recognition = PushButton("Reset to defaults", grp_engine)
         self.reset_recognition.setObjectName("tesseract_reset_recognition")
         self.reset_recognition.clicked.connect(self.reset_recognition_defaults)
@@ -487,6 +440,14 @@ class TesseractSettings(QWidget):
             )
         )
         vl.addWidget(grp_engine)
+
+        self.preprocessing_card = OCRPreprocessingCard(
+            "Tesseract",
+            dialog.s,
+            on_changed=dialog.controller.reset_ocr_backend,
+            parent=self,
+        )
+        vl.addWidget(self.preprocessing_card)
         vl.addStretch()
 
         self.service.changed.connect(self.refresh)
@@ -577,25 +538,18 @@ class TesseractSettings(QWidget):
         widgets: list[QWidget] = [
             self.extra_config,
             self.psm5_card,
-            self.grayscale_card,
-            self.cv2_contour_card,
-            self.save_cv2_card,
-            self.background_combo,
         ]
         for widget in widgets:
             widget.blockSignals(True)
         try:
             self.extra_config.setText(str(defaults["tesseract_config"]))
             self.psm5_card.setChecked(bool(defaults["tesseract_psm5_vertical"]))
-            self.grayscale_card.setChecked(bool(defaults["enhance_with_grayscale"]))
-            self.cv2_contour_card.setChecked(bool(defaults["enhance_with_cv2_contour"]))
-            self.save_cv2_card.setChecked(bool(defaults["save_cv2_contour_image"]))
-            self.background_combo.setCurrentText(str(defaults["enhance_background"]))
             for key, value in defaults.items():
                 self.dialog.s.set(key, value)
         finally:
             for widget in widgets:
                 widget.blockSignals(False)
+        self.preprocessing_card.reset_to_defaults()
         self.dialog.controller.reset_ocr_backend()
         self.message.setText("Tesseract recognition settings reset to defaults.")
 
@@ -997,6 +951,7 @@ class TesseractSettings(QWidget):
             self.dialog._tes_path.blockSignals(False)
         for control in self.controls:
             control.setEnabled(not busy)
+        self.preprocessing_card.set_engine_ready(ready, busy=busy)
         self.language_search.setEnabled(not busy)
         self.language_table.setEnabled(not busy and self.language_table.rowCount() > 0)
 
