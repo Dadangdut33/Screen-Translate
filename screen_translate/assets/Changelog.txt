@@ -1,5 +1,13 @@
 # Changelog
-Latest V3.7.1
+Latest V3.8.0
+
+[V3.8.0 OCR Preprocessing, App Storage Analyzer, & Updater Improvements]
+- Added configurable per-engine OCR image preprocessing with presets and a live before/after preview (enabled by default for Tesseract, optional for other installed OCR engines)
+- Added a Storage page in Settings with a disk usage breakdown chart and one-click cleanup for caches, logs, captured images, and backups
+- Added an Upgrade Now button directly to the startup update modal and persistent download caching so already-downloaded updates are reused across restarts
+- Reduced app bundle size by replacing OpenCV contour OCR with lightweight built-in image processing
+- Fixed EPUB reading position resetting when switching view modes
+- Fixed missing Read Aloud worker script errors in packaged builds
 
 [V3.7.1 Reader Position Restore & Logging Fixes]
 - Fixed Reader reopening at the top of the chapter instead of restoring the last reading position and active reading tab
