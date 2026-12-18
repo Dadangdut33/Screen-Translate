@@ -285,3 +285,73 @@ def test_app_storage_scan_cleanup_and_settings_storage_page(
         sp.close()
         ctrl.shutdown()
         app.processEvents()
+
+
+def test_update_dialog_renders_html_and_markdown_release_images(app, monkeypatch) -> None:
+    """UpdateAvailableDialog renders HTML <img> and Markdown ![]() images asynchronously."""
+    from io import BytesIO
+
+    from PIL import Image
+
+    from screen_translate.ui.widgets import update_dialog as ud
+
+    img_buf = BytesIO()
+    Image.new("RGB", (320, 180), color=(37, 99, 235)).save(img_buf, format="PNG")
+    png_bytes = img_buf.getvalue()
+
+    class _FakeResp:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_a: object) -> bool:
+            return False
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def iter_content(self, _chunk_size: int):
+            yield self._payload
+
+    def _fake_get(url: str, **_kw: Any) -> _FakeResp:
+        if "broken" in url:
+            raise OSError("network offline")
+        return _FakeResp(png_bytes)
+
+    monkeypatch.setattr(ud.requests, "get", _fake_get)
+
+    body = (
+        "### What's Changed\n"
+        "- Added Performance Monitor\n"
+        '<img width="1920" height="1032" alt="image" src="https://github.com/user-attachments/assets/647ff4d4-ed43-40bd-b5f2-d9ca06cf8a5d" />\n'
+        "![Dark Theme Preview](https://example.invalid/preview.png)\n"
+        "![Broken Image](https://example.invalid/broken.png)\n"
+        "![Badge](https://img.shields.io/badge/test-pass-green)\n"
+    )
+
+    text_rem, imgs = ud.extract_release_images(
+        '<img width="1920" height="1032" alt="image" src="https://github.com/user-attachments/assets/647ff4d4-ed43-40bd-b5f2-d9ca06cf8a5d" />'
+    )
+    assert text_rem == ""
+    assert imgs == [("https://github.com/user-attachments/assets/647ff4d4-ed43-40bd-b5f2-d9ca06cf8a5d", "image")]
+
+    dlg = ud.UpdateAvailableDialog(
+        current_version="3.8.0",
+        latest_version="3.8.1",
+        release_title="v3.8.1",
+        release_body=body,
+        release_url="https://github.com/Dadangdut33/Screen-Translate/releases/tag/v3.8.1",
+    )
+    try:
+        QTest.qWait(120)
+        app.processEvents()
+        # 3 real images (HTML img, Markdown preview, broken fallback); shields.io badge ignored
+        assert len(dlg.image_widgets) == 3
+        assert dlg.image_widgets[0].pixmap() is not None and not dlg.image_widgets[0].pixmap().isNull()
+        assert dlg.image_widgets[1].pixmap() is not None and not dlg.image_widgets[1].pixmap().isNull()
+        assert "Broken Image" in dlg.image_widgets[2].text()
+    finally:
+        dlg.close()
+        app.processEvents()

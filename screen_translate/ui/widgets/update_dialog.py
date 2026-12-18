@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import html
+import logging
 import re
 from datetime import datetime
 
-from PyQt6.QtCore import Qt, QUrl, pyqtSlot
-from PyQt6.QtGui import QDesktopServices
+import requests
+from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, QUrl, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QDesktopServices, QMouseEvent, QPixmap, QResizeEvent
 from PyQt6.QtWidgets import (
     QDialog,
     QFrame,
@@ -42,8 +44,14 @@ from screen_translate.ui.widgets.ocr_setup import OCRSetupConsole
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _BULLET_RE = re.compile(r"^(?:[-*+]|\d+[.)])\s+(.+)$")
 _BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
-_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+_MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\((https?://[^)\s]+)\)")
+_HTML_IMG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+_HTML_ATTR_RE = re.compile(r"""(\w+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
+_MD_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\((https?://[^)\s]+)\)")
 _CODE_SPAN_RE = re.compile(r"`([^`]+)`")
+_BADGE_HOST_TOKENS = ("img.shields.io", "shields.io/badge", "badgen.net", "codecov.io/gh/")
+_MAX_RELEASE_IMAGE_BYTES = 12 * 1024 * 1024
+logger = logging.getLogger(__name__)
 _STOP_HEADINGS = (
     "downloads",
     "installation",
@@ -72,11 +80,49 @@ def _format_published_date(iso_str: str) -> str:
         return cleaned[:10] if len(cleaned) >= 10 else ""
 
 
+def _is_badge_image_url(url: str) -> bool:
+    low = url.lower()
+    return any(tok in low for tok in _BADGE_HOST_TOKENS) or low.endswith("/badge.svg")
+
+
+def extract_release_images(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """Extract Markdown and HTML ``<img>`` tags from *text*.
+
+    Returns ``(remaining_text, [(url, alt), ...])`` with badge images ignored.
+    """
+    images: list[tuple[str, str]] = []
+
+    def _collect_html_img(match: re.Match[str]) -> str:
+        tag = match.group(0)
+        attrs: dict[str, str] = {}
+        for am in _HTML_ATTR_RE.finditer(tag):
+            key = am.group(1).lower()
+            val = am.group(2) if am.group(2) is not None else (am.group(3) if am.group(3) is not None else am.group(4))
+            attrs[key] = html.unescape(val or "").strip()
+        src = attrs.get("src", "")
+        if src.startswith(("http://", "https://")) and not _is_badge_image_url(src):
+            images.append((src, attrs.get("alt", "")))
+            return ""
+        return "" if src else tag
+
+    def _collect_md_img(match: re.Match[str]) -> str:
+        alt = match.group(1).strip()
+        src = match.group(2).strip()
+        if src.startswith(("http://", "https://")) and not _is_badge_image_url(src):
+            images.append((src, alt))
+        return ""
+
+    cleaned = _HTML_IMG_RE.sub(_collect_html_img, text)
+    cleaned = _MD_IMAGE_RE.sub(_collect_md_img, cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return cleaned, images
+
+
 def parse_release_changelog(body: str) -> list[tuple[str, list[str]]]:
     """Parse GitHub release or commit markdown into ``(section_heading, items)`` pairs.
 
     Strips top-level duplicate version headings, standalone badge images, and
-    trailing CI download/checksum boilerplate sections.
+    trailing CI download/checksum boilerplate sections while preserving screenshot images.
     """
     text = str(body or "").strip()
     if not text:
@@ -91,8 +137,12 @@ def parse_release_changelog(body: str) -> list[tuple[str, list[str]]]:
         line = raw_line.strip()
         if not line:
             continue
-        if line in {"---", "***", "___"} or line.startswith(("<!--", "[![", "![")):
+        if line in {"---", "***", "___"} or line.startswith(("<!--", "[![")):
             continue
+        if line.startswith("!["):
+            rem, imgs = extract_release_images(line)
+            if not rem and not imgs:
+                continue
 
         hm = _HEADING_RE.match(line)
         if hm:
@@ -162,6 +212,138 @@ def _format_release_rich_text(text: str, *, dark: bool, accent_hex: str) -> str:
     return "".join(out)
 
 
+class _ImageFetchSignals(QObject):
+    finished = pyqtSignal(bytes, str)  # image_bytes, error
+
+
+class _ImageFetchWorker(QRunnable):
+    """Fetch a remote release-notes image off the GUI thread."""
+
+    def __init__(self, url: str) -> None:
+        super().__init__()
+        self._url = url
+        self.signals = _ImageFetchSignals()
+
+    def run(self) -> None:
+        try:
+            with requests.get(
+                self._url,
+                timeout=(6, 12),
+                stream=True,
+                allow_redirects=True,
+                headers={"User-Agent": "Screen-Translate"},
+            ) as resp:
+                resp.raise_for_status()
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_content(64 * 1024):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > _MAX_RELEASE_IMAGE_BYTES:
+                        raise ValueError("Image exceeds 12 MB limit")
+                    chunks.append(chunk)
+            self.signals.finished.emit(b"".join(chunks), "")
+        except Exception as exc:
+            self.signals.finished.emit(b"", str(exc))
+
+
+class _RemoteReleaseImage(QLabel):
+    """Async-loaded, responsive preview image for GitHub release notes."""
+
+    _MAX_HEIGHT = 340
+
+    def __init__(
+        self,
+        url: str,
+        alt: str = "",
+        *,
+        dark: bool,
+        accent_hex: str,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._url = url
+        self._alt = alt
+        self._dark = dark
+        self._accent_hex = accent_hex
+        self._source_pixmap: QPixmap | None = None
+        self._active_worker: _ImageFetchWorker | None = None
+
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(f"Click to open full image in browser\n{url}")
+
+        border_col = "rgba(255, 255, 255, 24)" if dark else "rgba(0, 0, 0, 22)"
+        bg_col = "rgba(255, 255, 255, 8)" if dark else "rgba(0, 0, 0, 6)"
+        muted = "#a1a1aa" if dark else "#71717a"
+        self.setStyleSheet(
+            f"QLabel {{ background-color: {bg_col}; border: 1px solid {border_col}; "
+            f"border-radius: 8px; padding: 6px; color: {muted}; }}"
+        )
+        self.setText(f"Loading image{f' ({alt})' if alt and alt.lower() != 'image' else ''}…")
+        self.setMinimumHeight(44)
+
+        worker = _ImageFetchWorker(url)
+        worker.setAutoDelete(False)
+        self._active_worker = worker
+        worker.signals.finished.connect(self._on_loaded)
+        pool = QThreadPool.globalInstance()
+        if pool is not None:
+            pool.start(worker)
+
+    def _on_loaded(self, data: bytes, error: str) -> None:
+        self._active_worker = None
+        try:
+            if error or not data:
+                self._show_fallback()
+                return
+            pm = QPixmap()
+            if not pm.loadFromData(data) or pm.isNull():
+                self._show_fallback()
+                return
+            self._source_pixmap = pm
+            self.setText("")
+            self.setMinimumHeight(0)
+            self._apply_scaled_pixmap()
+        except RuntimeError:
+            return
+
+    def _show_fallback(self) -> None:
+        label = self._alt if (self._alt and self._alt.lower() != "image") else "Open release image in browser"
+        self.setTextFormat(Qt.TextFormat.RichText)
+        self.setOpenExternalLinks(True)
+        self.setText(
+            f'<a href="{html.escape(self._url, quote=True)}" '
+            f'style="color:{self._accent_hex}; text-decoration:none;">{html.escape(label)}</a>'
+        )
+        self.setMinimumHeight(34)
+
+    def _apply_scaled_pixmap(self) -> None:
+        if self._source_pixmap is None or self._source_pixmap.isNull():
+            return
+        avail_w = max(240, self.width() - 16) if self.width() > 60 else 580
+        scaled = self._source_pixmap.scaled(
+            avail_w,
+            self._MAX_HEIGHT,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self.setPixmap(scaled)
+
+    def resizeEvent(self, a0: QResizeEvent | None) -> None:
+        super().resizeEvent(a0)
+        if self._source_pixmap is not None:
+            self._apply_scaled_pixmap()
+
+    def mouseReleaseEvent(self, ev: QMouseEvent | None) -> None:
+        if ev is not None and ev.button() == Qt.MouseButton.LeftButton and self._source_pixmap is not None:
+            QDesktopServices.openUrl(QUrl(self._url))
+            return
+        super().mouseReleaseEvent(ev)
+
+
 class UpdateAvailableDialog(QDialog):
     """Fluent update modal showing the fetched release title, changelog, and upgrade action."""
 
@@ -185,6 +367,7 @@ class UpdateAvailableDialog(QDialog):
         self._release_url = str(release_url or "").strip()
         self._sections = parse_release_changelog(release_body)
         self.section_cards: list[CardWidget] = []
+        self.image_widgets: list[_RemoteReleaseImage] = []
 
         cur_norm = _normalize_version(current_version)
         latest_clean = str(latest_version or "").strip()
@@ -334,27 +517,40 @@ class UpdateAvailableDialog(QDialog):
 
                 items_col = QVBoxLayout()
                 items_col.setContentsMargins(2, 0, 0, 0)
-                items_col.setSpacing(5)
+                items_col.setSpacing(6)
                 for item in items:
-                    row = QHBoxLayout()
-                    row.setContentsMargins(0, 0, 0, 0)
-                    row.setSpacing(8)
+                    text_part, img_entries = extract_release_images(item)
+                    if text_part:
+                        row = QHBoxLayout()
+                        row.setContentsMargins(0, 0, 0, 0)
+                        row.setSpacing(8)
 
-                    dot = QLabel("•", card)
-                    dot.setFixedWidth(10)
-                    dot.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
-                    dot.setStyleSheet(f"color: {accent_hex}; background: transparent; font-weight: 700;")
-                    row.addWidget(dot)
+                        dot = QLabel("•", card)
+                        dot.setFixedWidth(10)
+                        dot.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+                        dot.setStyleSheet(f"color: {accent_hex}; background: transparent; font-weight: 700;")
+                        row.addWidget(dot)
 
-                    item_lbl = BodyLabel(card)
-                    item_lbl.setTextFormat(Qt.TextFormat.RichText)
-                    item_lbl.setText(_format_release_rich_text(item, dark=dark, accent_hex=accent_hex))
-                    item_lbl.setWordWrap(True)
-                    item_lbl.setOpenExternalLinks(True)
-                    item_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
-                    item_lbl.setStyleSheet(f"color: {text_fg}; background: transparent;")
-                    row.addWidget(item_lbl, 1)
-                    items_col.addLayout(row)
+                        item_lbl = BodyLabel(card)
+                        item_lbl.setTextFormat(Qt.TextFormat.RichText)
+                        item_lbl.setText(_format_release_rich_text(text_part, dark=dark, accent_hex=accent_hex))
+                        item_lbl.setWordWrap(True)
+                        item_lbl.setOpenExternalLinks(True)
+                        item_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+                        item_lbl.setStyleSheet(f"color: {text_fg}; background: transparent;")
+                        row.addWidget(item_lbl, 1)
+                        items_col.addLayout(row)
+
+                    for img_url, img_alt in img_entries:
+                        img_widget = _RemoteReleaseImage(
+                            img_url,
+                            img_alt,
+                            dark=dark,
+                            accent_hex=accent_hex,
+                            parent=card,
+                        )
+                        items_col.addWidget(img_widget)
+                        self.image_widgets.append(img_widget)
                 cv.addLayout(items_col)
 
                 host_layout.addWidget(card)
