@@ -832,6 +832,9 @@ class _UnlimitedLocalWorker:
         self._key: tuple[str, str, str] | None = None
         self._using_cuda: bool = False
         self._cuda_available: bool = False
+        self.started_at: float = 0.0
+        self.last_used_at: float = 0.0
+        self.in_use: bool = False
 
     def close(self) -> None:
         with self._lock:
@@ -994,6 +997,9 @@ class _UnlimitedLocalWorker:
         self._key = key
         self._cuda_available = bool(ready_msg.get("cuda_available"))
         self._using_cuda = bool(ready_msg.get("using_cuda"))
+        now = time.monotonic()
+        self.started_at = now
+        self.last_used_at = now
         return proc
 
     def infer(
@@ -1003,49 +1009,55 @@ class _UnlimitedLocalWorker:
         cancel: threading.Event,
     ) -> str:
         with self._lock:
-            proc = self._ensure_started_locked(config, cancel)
-            if config.device == "cuda" and not self._cuda_available:
-                # Fail fast with a clear remediation instead of hanging for minutes on CPU float32!
-                self._terminate_locked()
-                raise OCRError(
-                    "PyTorch in the Unlimited OCR runtime has no CUDA GPU support (CPU-only wheel installed), "
-                    "which makes Unlimited-OCR-2 extremely slow and time out.\n\n"
-                    "Fix: Open Settings → OCR → Unlimited OCR, click 'Uninstall runtime', then click "
-                    "'Install runtime with uv' to install CUDA PyTorch (cu126) + Triton — or switch Device to 'cpu' "
-                    "if you do not have an NVIDIA GPU."
-                )
-
-            with tempfile.TemporaryDirectory(prefix="uocr_") as tmp:
-                img_path = Path(tmp) / "input.png"
-                out_dir = Path(tmp) / "out"
-                out_dir.mkdir(parents=True, exist_ok=True)
-                image.convert("RGB").save(img_path, format="PNG")
-
-                assert proc.stdin is not None
-                proc.stdin.write(
-                    json.dumps({"image_path": str(img_path), "output_dir": str(out_dir)}) + "\n"
-                )
-                proc.stdin.flush()
-
-                timeout_s = max(30.0, float(config.timeout))
-                line = self._readline_with_timeout(proc, timeout_s, cancel)
-                if cancel.is_set():
-                    self._terminate_locked()
-                    raise OCRError("OCR cancelled.")
-                if not line:
+            self.in_use = True
+            self.last_used_at = time.monotonic()
+            try:
+                proc = self._ensure_started_locked(config, cancel)
+                if config.device == "cuda" and not self._cuda_available:
+                    # Fail fast with a clear remediation instead of hanging for minutes on CPU float32!
                     self._terminate_locked()
                     raise OCRError(
-                        f"Unlimited OCR inference timed out after {int(timeout_s)}s. "
-                        "Try increasing the Timeout in Settings → OCR → Unlimited OCR, or use an SGLang/vLLM API server."
+                        "PyTorch in the Unlimited OCR runtime has no CUDA GPU support (CPU-only wheel installed), "
+                        "which makes Unlimited-OCR-2 extremely slow and time out.\n\n"
+                        "Fix: Open Settings → OCR → Unlimited OCR, click 'Uninstall runtime', then click "
+                        "'Install runtime with uv' to install CUDA PyTorch (cu126) + Triton — or switch Device to 'cpu' "
+                        "if you do not have an NVIDIA GPU."
                     )
-                try:
-                    resp = json.loads(line)
-                except ValueError as exc:
-                    self._terminate_locked()
-                    raise OCRError(f"Unlimited OCR returned invalid JSON: {exc}") from exc
-                if not resp.get("ok"):
-                    raise OCRError(f"Unlimited OCR local inference failed: {resp.get('error', 'Unknown error')}")
-                return str(resp.get("text", ""))
+
+                with tempfile.TemporaryDirectory(prefix="uocr_") as tmp:
+                    img_path = Path(tmp) / "input.png"
+                    out_dir = Path(tmp) / "out"
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    image.convert("RGB").save(img_path, format="PNG")
+
+                    assert proc.stdin is not None
+                    proc.stdin.write(
+                        json.dumps({"image_path": str(img_path), "output_dir": str(out_dir)}) + "\n"
+                    )
+                    proc.stdin.flush()
+
+                    timeout_s = max(30.0, float(config.timeout))
+                    line = self._readline_with_timeout(proc, timeout_s, cancel)
+                    if cancel.is_set():
+                        self._terminate_locked()
+                        raise OCRError("OCR cancelled.")
+                    if not line:
+                        self._terminate_locked()
+                        raise OCRError(
+                            f"Unlimited OCR inference timed out after {int(timeout_s)}s. "
+                            "Try increasing the Timeout in Settings → OCR → Unlimited OCR, or use an SGLang/vLLM API server."
+                        )
+                    try:
+                        resp = json.loads(line)
+                    except ValueError as exc:
+                        self._terminate_locked()
+                        raise OCRError(f"Unlimited OCR returned invalid JSON: {exc}") from exc
+                    if not resp.get("ok"):
+                        raise OCRError(f"Unlimited OCR local inference failed: {resp.get('error', 'Unknown error')}")
+                    self.last_used_at = time.monotonic()
+                    return str(resp.get("text", ""))
+            finally:
+                self.in_use = False
 
 
 _LOCAL_WORKER = _UnlimitedLocalWorker()

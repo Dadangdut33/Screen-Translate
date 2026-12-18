@@ -463,6 +463,8 @@ class AppController(QObject):
         self._snip_hidden_lens_overlays: list[LensOverlayWindow] = []
         self._libre_server_process: QProcess | None = None
         self._libre_server_port: str = ""
+        self._libre_server_started_at: float = 0.0
+        self._libre_server_last_used_at: float = 0.0
 
         # Translation backends
         self._backends: dict[str, TranslationBackend] = {}
@@ -484,6 +486,10 @@ class AppController(QObject):
         self._preset_watch_timer.timeout.connect(self._on_preset_watch_tick)
         self.capture_presets_changed.connect(self.sync_preset_auto_switch)
         QTimer.singleShot(400, self.sync_preset_auto_switch)
+
+        from screen_translate.core.performance import PerformanceManager
+
+        self.performance = PerformanceManager(self, parent=self)
 
     # ------------------------------------------------------------------
     # Backend management
@@ -992,6 +998,7 @@ class AppController(QObject):
         if not self.local_libretranslate_enabled():
             return False
         if self.is_local_libretranslate_running():
+            self._libre_server_last_used_at = time.monotonic()
             return True
 
         install_dir = local_libretranslate_dir_from_setting(
@@ -1023,6 +1030,9 @@ class AppController(QObject):
             if not process.waitForStarted(5000):
                 logger.warning("Managed local LibreTranslate server failed to start")
                 return False
+            now = time.monotonic()
+            self._libre_server_started_at = now
+            self._libre_server_last_used_at = now
         self._libre_server_port = port
 
         deadline = time.monotonic() + timeout
@@ -1110,6 +1120,8 @@ class AppController(QObject):
 
     def warmup_active_translation_backend(self) -> None:
         """Silently pre-load the active isolated translation runtime in the background."""
+        if not bool(self.settings.get("perf_preload_on_startup", True)):
+            return
         backend = self._backends.get(self._active_backend_name)
         warmup = getattr(backend, "warmup", None)
         if backend is None or not callable(warmup):
@@ -2673,6 +2685,8 @@ class AppController(QObject):
 
     def warmup_dictionary(self) -> None:
         """Warm the DictionaryPopup surface first, then preload dictionary tokenizers off-thread."""
+        if not bool(self.settings.get("perf_preload_on_startup", True)):
+            return
         from screen_translate.core.dictionary import warmup_dictionary_tokenizers
 
         class _WarmupJob(QRunnable):
@@ -3872,6 +3886,8 @@ class AppController(QObject):
         hotkey_mgr = getattr(self, "hotkey_manager", None)
         if hotkey_mgr is not None and hasattr(hotkey_mgr, "stop"):
             hotkey_mgr.stop()
+        if hasattr(self, "performance"):
+            self.performance.shutdown()
         self.ocr.shutdown()
         self.tts.shutdown()
         self.stop_local_libretranslate_server()

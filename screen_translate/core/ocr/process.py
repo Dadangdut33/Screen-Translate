@@ -290,6 +290,8 @@ class ManagedProcess:
         label: str = "OCR",
     ) -> None:
         self.label = label
+        self.started_at: float = time.monotonic()
+        self.last_used_at: float = self.started_at
         self.process = subprocess.Popen(
             command,
             stdin=subprocess.PIPE,
@@ -351,6 +353,7 @@ class ManagedProcess:
     def send(self, line: str) -> None:
         if self.process.poll() is not None or self.process.stdin is None:
             raise OCRError(f"{self.label} worker stopped. Retry the operation to restart it.")
+        self.last_used_at = time.monotonic()
         try:
             self.process.stdin.write(line + "\n")
             self.process.stdin.flush()

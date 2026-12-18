@@ -172,6 +172,14 @@ DEFAULTS: dict[str, Any] = {
     "uv_directory": "",
     "saved_images_directory": "",
     "use_fusion_base_style": False,
+    # Performance & Resource Management
+    "perf_auto_unload_enabled": True,
+    "perf_idle_timeout_minutes": 10,
+    "perf_auto_unload_ocr": True,
+    "perf_auto_unload_translation": True,
+    "perf_auto_unload_tts": True,
+    "perf_preload_on_startup": True,
+    "perf_trim_memory_on_idle": False,
     # Sound feedback
     "sound_feedback_enabled": True,
     "sound_feedback_volume": 80,

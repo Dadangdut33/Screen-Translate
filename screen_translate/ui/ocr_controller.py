@@ -1146,6 +1146,8 @@ class OCRController(QObject):
         """Silently pre-load the active ready uv-based OCR worker in a background thread."""
         if self._closed or self.busy:
             return
+        if not bool(self.settings.get("perf_preload_on_startup", True)):
+            return
         engine = str(self.settings.get("ocr_backend", "Tesseract"))
         if not self.is_ready(engine):
             return
