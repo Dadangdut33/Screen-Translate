@@ -38,6 +38,7 @@ from screen_translate.ui.hotkeys import (
     normalize_snip_quick_menu_mode,
     resolve_snip_item_colors,
 )
+from screen_translate.ui.overlays.capture_region_overlay import selection_damage
 from screen_translate.ui.screen_capture import capture_rect_image, pixmap_to_pil, save_cropped_image
 from screen_translate.ui.widgets.icons import load_colored_qta_icon, load_primary_qta_icon, load_qta_icon
 from screen_translate.ui.widgets.language_flags import language_flag_icon
@@ -1123,9 +1124,10 @@ class SnipOverlay(QWidget):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
         """Update selection rectangle during drag."""
-        if self._selecting and self._start:
+        if self._selecting and self._start and self._current != event.pos():
+            previous = self._selection_rect()
             self._current = event.pos()
-            self.update()
+            self.update(selection_damage(previous, self._selection_rect()))
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
         """Finish selection and either show the quick action bar or run directly."""
@@ -1205,7 +1207,10 @@ class SnipOverlay(QWidget):
             sel = self._selection_rect()
             # Clear the selection area (show original screenshot)
             if self._screen_pixmap:
-                painter.drawPixmap(sel, self._screen_pixmap, sel)
+                painter.save()
+                painter.setClipRect(sel)
+                painter.drawPixmap(self.rect(), self._screen_pixmap)
+                painter.restore()
             pen = QPen(QColor(255, 80, 80), 2, Qt.PenStyle.SolidLine)
             painter.setPen(pen)
             painter.drawRect(sel)

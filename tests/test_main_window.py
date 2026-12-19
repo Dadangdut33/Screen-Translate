@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 from PyQt6.QtCore import QCoreApplication, QPoint, QRect, QSize
 from PyQt6.QtGui import QResizeEvent
+from PyQt6.QtTest import QTest
 from qfluentwidgets import FluentWindow, Theme, setTheme
 
 from screen_translate.ui.pages.main_window import MainWindow
@@ -135,8 +136,10 @@ def test_resize_during_construction_preserves_settings(app, monkeypatch, saved_s
         app.processEvents()
         assert window.size() == (QSize(1100, 700) if saved_size else QSize(950, 600))
         settings.set.reset_mock()
+        window.resize(1150, 780)
         window.resize(1200, 800)
-        app.processEvents()
+        settings.set.assert_not_called()
+        QTest.qWait(250)
         assert not errors
         settings.set.assert_called_with("main_window_size", "1200x800")
 
@@ -375,7 +378,7 @@ def test_window_state_keeps_normal_geometry_and_fits_smaller_screen(app, monkeyp
         app.processEvents()
         assert window.screen().availableGeometry().contains(window.frameGeometry())
         window.resize(710, 480)
-        app.processEvents()
+        QTest.qWait(250)
         normal = values["main_window_size"]
         assert normal == "710x480"
         if state == "maximized":

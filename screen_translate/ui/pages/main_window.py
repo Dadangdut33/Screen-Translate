@@ -42,7 +42,6 @@ from qfluentwidgets import (
     MessageBox,
     NavigationItemPosition,
     PushButton,
-    SmoothScrollArea,
     ToggleToolButton,
     ToolButton,
     isDarkTheme,
@@ -70,6 +69,7 @@ from screen_translate.ui.widgets.icons import (
     load_primary_qta_icon,
     load_qta_icon,
 )
+from screen_translate.ui.widgets.smooth_scroll import SmoothScrollArea
 from screen_translate.ui.window_geometry import fit_window, restore_state, save_window
 
 if TYPE_CHECKING:
@@ -404,6 +404,10 @@ class MainWindow(FluentWindow):
         self._initial_size_applied = False
         super().__init__()
         self.controller = controller
+        self._size_timer = QTimer(self)
+        self._size_timer.setSingleShot(True)
+        self._size_timer.timeout.connect(self._save_pending_size)
+        self._pending_size = QSize()
         self._notified_hidden = False
         self._is_quitting = False
         self._history_page: QWidget | None = None
@@ -466,10 +470,19 @@ class MainWindow(FluentWindow):
         finally:
             self._applying_saved_size = was_applying_saved_size
 
+    def _save_pending_size(self) -> None:
+        self._size_timer.stop()
+        size, self._pending_size = self._pending_size, QSize()
+        if size.isValid() and self.controller.settings.get("save_main_window_size", True):
+            value = f"{size.width()}x{size.height()}"
+            if self.controller.settings.get("main_window_size", "") != value:
+                self.controller.settings.set("main_window_size", value)
+
     def _persist_window_size(self) -> None:
         """Persist the current main window size when enabled."""
         if self._applying_saved_size or not self.controller.settings.get("save_main_window_size", True):
             return
+        self._save_pending_size()
         save_window(self, self.controller.settings, "main_window")
 
     def changeEvent(self, event: QEvent | None) -> None:
@@ -924,8 +937,10 @@ class MainWindow(FluentWindow):
         return page
 
     def open_reader(self) -> None:
-        self._show_stack_page(self._reader_page, "reader")
-        self._reader_content().refresh_library()
+        if self.stackedWidget.currentWidget() is self._reader_page:
+            self._reader_content().refresh_library()
+        else:
+            self._show_stack_page(self._reader_page, "reader")
 
     def refresh_reader_languages(self) -> None:
         """Refresh an existing Reader without constructing it from the Settings page."""
@@ -959,7 +974,11 @@ class MainWindow(FluentWindow):
         if page is self._anki_page:
             self._anki_content().refresh_collection()
         elif page is self._reader_page:
-            self._reader_content().refresh_library()
+            # The constructor already performs the first library refresh.
+            if self._reader_host.count():
+                self._reader_content().refresh_library()
+            else:
+                self._reader_content()
 
     def _build_tray(self) -> None:
         """Build the system tray icon."""
@@ -1287,6 +1306,10 @@ class MainWindow(FluentWindow):
             item.setEnabled(capture_enabled)
         if self.controller.capture_window is not None:
             self.controller.capture_window.refresh_ocr_readiness()
+
+    def set_ocr_busy(self, busy: bool) -> None:
+        self.cb_ocr.setEnabled(not busy and self.cb_ocr.count() > 0)
+        self.refresh_ocr_compatibility_state()
 
     def refresh_ocr_engines(self) -> None:
         """Offer only engines with a ready runtime and default-language model."""
@@ -2315,9 +2338,11 @@ class MainWindow(FluentWindow):
             widget.close()
 
     def resizeEvent(self, event: QResizeEvent | None) -> None:
-        """Persist window size changes while the user resizes the main window."""
+        """Coalesce synchronous settings writes while the resize handle is moving."""
         super().resizeEvent(event)
-        self._persist_window_size()
+        if not self._applying_saved_size and self.isVisible() and self.windowState() == Qt.WindowState.WindowNoState:
+            self._pending_size = self.size()
+            self._size_timer.start(200)
 
     def showEvent(self, event: QShowEvent | None) -> None:
         super().showEvent(event)

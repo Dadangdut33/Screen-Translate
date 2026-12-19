@@ -37,6 +37,35 @@ def ready(controller, engine, languages=None):
     }
 
 
+def test_capture_busy_updates_controls_without_rebuilding_languages(controller):
+    window = controller.main_window = Mock()
+    controller.ocr.busy_changed.emit(True)
+    window.set_ocr_busy.assert_called_once_with(True)
+    controller.ocr.busy_changed.emit(False)
+    window.set_ocr_busy.assert_called_with(False)
+    window.refresh_ocr_engines.assert_not_called()
+    controller.ocr.changed.emit()
+    window.refresh_ocr_engines.assert_called_once()
+
+
+def test_paddle_preload_matches_capture_language(controller, tmp_path, monkeypatch):
+    from screen_translate.core.ocr import catalog
+
+    monkeypatch.setattr(catalog, "default_ocr_directory", lambda: tmp_path)
+    controller.settings.set("sourceLang", "ja")
+    controller.settings.set("ocr_backend", "PaddleOCR")
+    controller.settings.set("paddleocr_model_directory", str(tmp_path))
+    controller.settings.set("paddleocr_runtime_directory", str(tmp_path))
+    ready(controller, "PaddleOCR", ["en", "japan"])
+    warmed = threading.Event()
+    backend = Mock()
+    backend.warmup.side_effect = lambda lang, cancel: warmed.set()
+    monkeypatch.setattr(controller.ocr, "_neural", lambda cfg: backend)
+    controller.ocr.warmup_active_engine()
+    assert warmed.wait(2)
+    assert backend.warmup.call_args.args[0] == "japan"
+
+
 def test_only_ready_engines_can_be_selected(controller):
     assert controller.ocr.ready_engines() == []
     controller.set_active_ocr_backend("EasyOCR")

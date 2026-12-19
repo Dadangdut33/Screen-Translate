@@ -477,7 +477,7 @@ class NeuralOCRSettings(QWidget):
         layout.addWidget(self.preprocessing_card)
         layout.addStretch()
         self.service.changed.connect(self.refresh)
-        self.service.busy_changed.connect(self.refresh)
+        self.service.busy_changed.connect(self._on_busy_changed)
         self.service.progress.connect(self.on_progress)
         self.service.operation_finished.connect(self.on_finished)
         self.service.update_checked.connect(self.on_update_checked)
@@ -487,8 +487,15 @@ class NeuralOCRSettings(QWidget):
         self.refresh()
         self.service.refresh(engine)
 
+    def _on_busy_changed(self, busy: bool) -> None:
+        # Do not rebuild hidden setup tables twice per capture.
+        if self.isVisible():
+            self.refresh()
+
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
+        if self._rendered_busy != self.service.busy:
+            self.refresh()
         QTimer.singleShot(0, self._schedule_background_catalogs)
 
     def _schedule_background_catalogs(self) -> None:
@@ -1094,6 +1101,7 @@ class NeuralOCRSettings(QWidget):
             self.service.delete_models(self.engine)
 
     def refresh(self, *_args: object) -> None:
+        self._rendered_busy = self.service.busy
         self._update_variant_info()
         busy = self.service.busy
         raw_state = self.service.status.get(self.engine)

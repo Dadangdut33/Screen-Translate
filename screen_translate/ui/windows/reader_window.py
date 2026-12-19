@@ -143,6 +143,7 @@ from screen_translate.ui.widgets.dictionary_text_edit import DictionaryTextEdit
 from screen_translate.ui.widgets.reader_marks_panel import MarksPanel
 from screen_translate.ui.widgets.reader_panels import WORD_COLORS, AnkiPanel, GlossaryPanel, VocabularyPanel, dot_icon
 from screen_translate.ui.widgets.reader_search_panel import ReaderSearchPanel
+from screen_translate.ui.widgets.smooth_scroll import WheelScroller, frame_interval_ms
 from screen_translate.ui.window_geometry import fit_window, restore_state, save_window
 from screen_translate.ui.windows.lens_overlay import (
     LensStyle,
@@ -295,7 +296,7 @@ class _AutoScrollController(QObject):
 
         self._overlay = _AutoScrollAnchorOverlay(self._vp)
         self._timer = QTimer(self)
-        self._timer.setInterval(16)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.timeout.connect(self._tick)
 
         self._active = False
@@ -324,7 +325,7 @@ class _AutoScrollController(QObject):
         self._anchor_vp = QPoint(pos_vp)
         self._cur_vp = QPoint(pos_vp)
         self._last_global_cursor = QCursor.pos()
-        self._started_at = time.monotonic()
+        self._started_at = self._last_tick = time.monotonic()
         self._accum_x = 0.0
         self._accum_y = 0.0
 
@@ -345,7 +346,7 @@ class _AutoScrollController(QObject):
             self._top_window = win
             win.installEventFilter(self)
 
-        self._timer.start()
+        self._timer.start(frame_interval_ms(self._area))
 
     def stop(self) -> None:
         if not self._active:
@@ -432,8 +433,12 @@ class _AutoScrollController(QObject):
         vsb = self._area.verticalScrollBar()
         allow_x = hsb is not None and hsb.maximum() > 0
 
-        vx = self._velocity_for_delta(dx) if allow_x else 0.0
-        vy = self._velocity_for_delta(dy)
+        # Velocities are calibrated for a 16 ms frame. Bound jumps after stalls.
+        now = time.monotonic()
+        frames = min(3.0, (now - self._last_tick) / 0.016)
+        self._last_tick = now
+        vx = self._velocity_for_delta(dx) * frames if allow_x else 0.0
+        vy = self._velocity_for_delta(dy) * frames
 
         if vx != 0.0 and vy != 0.0:
             shape = Qt.CursorShape.SizeAllCursor
@@ -502,6 +507,7 @@ class _VirtualPdfView(QAbstractScrollArea):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._wheel_scroller = WheelScroller(self)
         self._page_sizes: list[tuple[float, float]] = []
         self._page_rects: list[tuple[int, int, int, int]] = []  # (y_top, x_off, w, h)
         self._page_bottoms: list[int] = []
@@ -670,12 +676,9 @@ class _VirtualPdfView(QAbstractScrollArea):
                 self.zoom_requested.emit(1 if dy > 0 else -1)
             e.accept()
             return
-        if vsb := self.verticalScrollBar():
-            if dy != 0:
-                step = round((-dy / 120.0) * max(48, vsb.singleStep() * 2))
-                vsb.setValue(vsb.value() + step)
-                e.accept()
-                return
+        vsb = self.verticalScrollBar()
+        if vsb is not None and self._wheel_scroller.scroll(e, max(48, vsb.singleStep() * 2)):
+            return
         super().wheelEvent(e)
 
     def _on_scroll_value_changed(self, _value: int = 0) -> None:
@@ -832,6 +835,7 @@ class _ReaderTextPane(DictionaryTextEdit):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._wheel_scroller = WheelScroller(self)
         self._is_translated_pane = is_translated_pane
         self.highlight_language = ""
         self._engine_names_fn = engine_names_fn
@@ -905,6 +909,8 @@ class _ReaderTextPane(DictionaryTextEdit):
             self.near_bottom.emit()
         elif dy > 0 and (sb is None or sb.value() <= 4):
             self.near_top.emit()
+        if sb is not None and self._wheel_scroller.scroll(e, sb.singleStep() * QApplication.wheelScrollLines()):
+            return
         super().wheelEvent(e)
 
     def _check_scroll_edges(self, value: int) -> None:

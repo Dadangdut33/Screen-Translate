@@ -96,6 +96,51 @@ def test_easyocr_prepare_reports_current_archive_progress(config, monkeypatch):
     assert not any(message.startswith("Progress:") for message in logs)
 
 
+def test_paddle_reuses_reader_and_preserves_original_coordinates(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import numpy as np
+    from PIL import Image
+
+    from screen_translate.core.ocr import catalog, runtime_worker
+
+    monkeypatch.setattr(catalog, "default_ocr_directory", lambda: tmp_path)
+    cfg = NeuralOCRConfig("PaddleOCR", model_directory=str(tmp_path), max_image_size=100)
+    backend = neural.NeuralOCRBackend(cfg)
+    session = runtime_worker.EngineSession()
+    reader = Mock()
+    reader.predict.return_value = [{"rec_texts": ["Test"], "rec_boxes": [[5, 3, 40, 20]]}]
+    paddle = Mock(return_value=reader)
+    monkeypatch.setitem(sys.modules, "paddleocr", SimpleNamespace(PaddleOCR=paddle))
+    monkeypatch.setattr(runtime_worker, "_paddle_model_files", lambda path: [path])
+    monkeypatch.setattr(runtime_worker, "os", SimpleNamespace(environ={}))
+    monkeypatch.setattr(neural, "model_ready", lambda *args: True)
+    monkeypatch.setattr(backend, "_runtime_ready", lambda: True)
+    child = backend._child = Mock()
+    child.process.poll.return_value = None
+
+    def respond(cancel, timeout):
+        request = json.loads(child.send.call_args.args[0])
+        yield "SCREEN_TRANSLATE_OCR:" + json.dumps({"ok": True, **session.run(request)})
+
+    child.receive.side_effect = respond
+    image = Image.fromarray(np.arange(200 * 100 * 3, dtype=np.uint8).reshape(100, 200, 3))
+    expected = image.copy()
+    expected.thumbnail((100, 100), Image.Resampling.LANCZOS)
+    cancel = threading.Event()
+    backend.warmup("en", cancel)
+    assert backend.recognize(image, "en", cancel) == "Test"
+    blocks = backend.recognize_blocks(image, "en", cancel, block_grouping="line")
+    paddle.assert_called_once()
+    assert (blocks[0].x, blocks[0].y, blocks[0].width, blocks[0].height) == (10, 6, 70, 34)
+    assert image.size == (200, 100)
+    assert np.array_equal(reader.predict.call_args.args[0], np.asarray(expected)[:, :, ::-1])
+    request = json.loads(child.send.call_args.args[0])
+    request["config"]["device"] = "gpu:0"
+    session.load(request)
+    assert paddle.call_count == 2
+
+
 def test_inference_never_downloads_missing_models(config, monkeypatch):
     monkeypatch.setattr(neural, "runtime_ready", lambda engine: True)
     child = Mock()

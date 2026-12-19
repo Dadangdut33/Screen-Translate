@@ -64,7 +64,6 @@ from qfluentwidgets import (
     SearchLineEdit,
     SegmentedWidget,
     SimpleCardWidget,
-    SmoothScrollArea,
     StrongBodyLabel,
     SubtitleLabel,
     TextEdit,
@@ -119,6 +118,7 @@ from screen_translate.ui.widgets import (
 )
 from screen_translate.ui.widgets.reader_storage import StorageUsageCard, UnlinkedDataCard
 from screen_translate.ui.widgets.settings_navigation import SettingsNavigation
+from screen_translate.ui.widgets.smooth_scroll import SmoothScrollArea
 from screen_translate.ui.windows.reader_window import ReaderWindow
 
 

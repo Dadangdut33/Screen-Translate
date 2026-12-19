@@ -419,6 +419,7 @@ class AppController(QObject):
         self.about_page: AboutPage | None = None
 
         self.ocr = OCRController(settings, self)
+        self.ocr.warmup_language = self._warmup_language
         self.tts = TTSController(settings, self)
         self.ocr.recognized.connect(self._on_ocr_done)
         self.ocr.blocks_recognized.connect(self._on_lens_blocks_recognized)
@@ -427,7 +428,7 @@ class AppController(QObject):
         self.ocr.image_translation_failed.connect(self._report_ocr_error)
         self.ocr.recognition_failed.connect(self._on_ocr_error)
         self.ocr.changed.connect(self._on_ocr_settings_changed)
-        self.ocr.busy_changed.connect(self._on_ocr_settings_changed)
+        self.ocr.busy_changed.connect(self._on_ocr_busy_changed)
         QTimer.singleShot(0, self.ocr.refresh_all)
         self._capture_region_rect: QRect | None = self._load_capture_region_rect()
         self._pending_history_query: str = ""
@@ -1214,9 +1215,16 @@ class AppController(QObject):
         """Cached Tesseract languages or supported neural model keys; never probes on the GUI thread."""
         return self.ocr.languages(ocr_engine or self.active_ocr_backend_name())
 
-    @pyqtSlot()
     @pyqtSlot(bool)
-    def _on_ocr_settings_changed(self, *_args: object) -> None:
+    def _on_ocr_busy_changed(self, busy: bool) -> None:
+        # A capture changes availability, not the model catalog or supported languages.
+        if self.main_window is not None:
+            self.main_window.set_ocr_busy(busy)
+        elif self.capture_window is not None:
+            self.capture_window.refresh_ocr_readiness()
+
+    @pyqtSlot()
+    def _on_ocr_settings_changed(self) -> None:
         if self.main_window is not None:
             self.main_window.refresh_ocr_engines()
             self.main_window.refresh_ocr_compatibility_state()
@@ -1325,6 +1333,10 @@ class AppController(QObject):
             by_engine[engine] = overrides
             self.settings.set("ocr_language_overrides_by_engine", by_engine)
         self.ocr.changed.emit()
+
+    def _warmup_language(self, engine: str) -> str | None:
+        selected = str(self.settings.get("sourceLang", "auto"))
+        return self.resolve_ocr_language_for_backend(self.active_backend_name(), selected, engine)
 
     def resolve_ocr_language_for_backend(
         self, backend_name: str, selected: str, ocr_engine: str | None = None, *, check_profile: bool = True
@@ -1898,9 +1910,9 @@ class AppController(QObject):
             if run_id:
                 link_history_to_ocr_run(run_id, entry.id)
             if self.history_window is not None:
-                self.history_window._load()
+                self.history_window.request_refresh()
             if self.ocr_images_page is not None:
-                self.ocr_images_page.refresh_gallery()
+                self.ocr_images_page.request_refresh()
 
         self._pending_history_query = ""
         self._pending_ocr_run_id = ""
@@ -1956,9 +1968,9 @@ class AppController(QObject):
             )
             link_history_to_ocr_run(result.run_id, entry.id)
             if self.history_window is not None:
-                self.history_window._load()
+                self.history_window.request_refresh()
         if self.ocr_images_page is not None:
-            self.ocr_images_page.refresh_gallery()
+            self.ocr_images_page.request_refresh()
         self._pending_ocr_run_id = ""
         if not is_live:
             play_action_sound(self.settings, "lens_complete", task_context=self._active_task_context)
@@ -2052,9 +2064,9 @@ class AppController(QObject):
             })
             link_history_to_ocr_run(result.run_id, entry.id)
             if self.history_window is not None:
-                self.history_window._load()
+                self.history_window.request_refresh()
         if self.ocr_images_page is not None:
-            self.ocr_images_page.refresh_gallery()
+            self.ocr_images_page.request_refresh()
         if not is_live:
             play_action_sound(self.settings, "translate_complete", task_context=self._active_task_context)
         self._last_ocr_will_translate = True
@@ -2131,7 +2143,7 @@ class AppController(QObject):
             self.ocr_completed.emit(text)
         self.status_idle.emit()
         if self.ocr_images_page is not None:
-            self.ocr_images_page.refresh_gallery()
+            self.ocr_images_page.request_refresh()
 
         # Auto-translate if not in OCR-only mode
         if should_translate and text.strip():
@@ -2192,7 +2204,7 @@ class AppController(QObject):
         self.ocr_failed.emit(error)
         self.status_idle.emit()
         if self.ocr_images_page is not None:
-            self.ocr_images_page.refresh_gallery()
+            self.ocr_images_page.request_refresh()
         if suppress_modal:
             return
         if "Tesseract is not installed" in error or "Tesseract is not in your PATH" in error:
@@ -2342,9 +2354,9 @@ class AppController(QObject):
             if run_id:
                 link_history_to_ocr_run(run_id, entry.id)
             if self.history_window is not None:
-                self.history_window._load()
+                self.history_window.request_refresh()
             if self.ocr_images_page is not None:
-                self.ocr_images_page.refresh_gallery()
+                self.ocr_images_page.request_refresh()
         query_text = self._pending_history_query
         self._pending_history_query = ""
         self._pending_ocr_run_id = ""

@@ -30,7 +30,6 @@ from qfluentwidgets import (
     PrimaryPushButton,
     PushButton,
     SegmentedWidget,
-    SmoothScrollArea,
     StrongBodyLabel,
     SubtitleLabel,
     SwitchButton,
@@ -46,6 +45,7 @@ from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
 from screen_translate.ui.widgets import InfoBannerCard
 from screen_translate.ui.widgets.icons import load_colored_qta_icon, load_primary_qta_icon, load_qta_icon
+from screen_translate.ui.widgets.smooth_scroll import SmoothScrollArea
 
 if TYPE_CHECKING:
     from screen_translate.ui.controller import AppController

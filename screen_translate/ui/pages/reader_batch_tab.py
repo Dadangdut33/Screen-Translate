@@ -44,7 +44,6 @@ from qfluentwidgets import (
     SearchLineEdit,
     SegmentedWidget,
     SimpleCardWidget,
-    SmoothScrollArea,
     StrongBodyLabel,
     SubtitleLabel,
     ToolButton,
@@ -75,6 +74,7 @@ from screen_translate.ui.pages.reader_languages import (
     reader_flag,
 )
 from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
+from screen_translate.ui.widgets.smooth_scroll import SmoothScrollArea
 
 
 class _SelectableDocRow(QWidget):

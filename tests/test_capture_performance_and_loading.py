@@ -46,6 +46,21 @@ def _make_controller(monkeypatch, tmp_path) -> AppController:
     return AppController(settings)
 
 
+def test_selection_damage_includes_moving_borders_and_excludes_unchanged_interior() -> None:
+    from screen_translate.ui.overlays.capture_region_overlay import selection_damage
+
+    old = QRect(30, 30, 500, 400)
+    new = QRect(30, 30, 520, 370)
+    damage = selection_damage(old, new)
+    for rect in (old, new):
+        assert damage.contains(rect.bottomRight())
+        assert damage.contains(rect.topLeft())
+    assert damage.contains(QPoint(540, 200))
+    assert damage.contains(QPoint(100, 410))
+    assert not damage.contains(QPoint(100, 100))
+    assert not damage.contains(QPoint(0, 0))
+
+
 def test_capture_window_hover_and_move_skip_expensive_rebuilds(app, monkeypatch, tmp_path) -> None:
     controller = _make_controller(monkeypatch, tmp_path)
     win = CaptureWindow(controller)
@@ -173,6 +188,8 @@ def test_snip_overlay_lazy_action_bar_and_clears_pixmap_on_cancel(app, monkeypat
     controller.execute_snip_action = Mock()  # type: ignore[method-assign]
     overlay = SnipOverlay(controller, screen_index=0)
     controller.snip_overlays = [overlay]
+    ready_spy = Mock(wraps=overlay.action_bar.ensure_ready)
+    monkeypatch.setattr(overlay.action_bar, "ensure_ready", ready_spy)
     rebuild_spy = Mock(wraps=overlay.action_bar.rebuild_actions)
     monkeypatch.setattr(overlay.action_bar, "rebuild_actions", rebuild_spy)
     try:
@@ -199,12 +216,13 @@ def test_snip_overlay_lazy_action_bar_and_clears_pixmap_on_cancel(app, monkeypat
         assert controller.execute_snip_action.call_count == 1
         assert overlay._screen_pixmap is None
 
-        # Quick Menu mode builds action_bar lazily only once on selection release.
+        # Quick Menu reuses the unchanged action bar built by its constructor.
         overlay.start_snip(mode="menu")
         assert rebuild_spy.call_count == 0
         overlay.mousePressEvent(_left_mouse_event(QEvent.Type.MouseButtonPress, QPoint(15, 15), QPoint(15, 15)))
         overlay.mouseReleaseEvent(_left_mouse_event(QEvent.Type.MouseButtonRelease, QPoint(140, 90), QPoint(140, 90)))
-        assert rebuild_spy.call_count == 1
+        ready_spy.assert_called_once()
+        rebuild_spy.assert_not_called()
         assert overlay.action_bar.isVisible() is True
     finally:
         overlay.cancel()

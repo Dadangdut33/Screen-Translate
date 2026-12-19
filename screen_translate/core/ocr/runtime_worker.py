@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
@@ -28,7 +29,16 @@ class EngineSession:
 
     def load(self, request: dict[str, Any]) -> Any:
         config = request["config"]
-        key = json.dumps(config, sort_keys=True)
+        # Grouping and thresholds are per request. Paddle uses the resolved
+        # checkpoints, so languages sharing a recognizer can share the reader.
+        model_config = {
+            k: config[k] for k in ("engine", "model_root", "device", "cpu_threads")
+        }
+        if config["engine"] == "PaddleOCR":
+            model_config.update(paddle_models=config["paddle_models"], orientation=config["orientation"])
+        else:
+            model_config.update(language=config["language"], easyocr_models=config.get("easyocr_models"))
+        key = json.dumps(model_config, sort_keys=True)
         if key == self.key and self.reader is not None:
             return self.reader
         self.reader = None
@@ -105,7 +115,9 @@ class EngineSession:
 
     def run(self, request: dict[str, Any]) -> dict[str, Any]:
         config = request["config"]
+        started = time.perf_counter()
         reader = self.load(request)
+        loaded = time.perf_counter()
         root = Path(config["model_root"])
         if request["operation"] == "warmup":
             return {"warmed": True}
@@ -130,9 +142,10 @@ class EngineSession:
         from PIL import Image
 
         image = Image.open(io.BytesIO(base64.b64decode(request["image"]))).convert("RGB")
-        orig_w, orig_h = image.size
-        limit = int(config["max_image_size"])
-        image.thumbnail((limit, limit), Image.Resampling.LANCZOS)
+        orig_w, orig_h = request.get("original_size", image.size)
+        if "original_size" not in request:
+            limit = int(config["max_image_size"])
+            image.thumbnail((limit, limit), Image.Resampling.LANCZOS)
         scaled_w, scaled_h = image.size
         scale_x = orig_w / max(1, scaled_w)
         scale_y = orig_h / max(1, scaled_h)
@@ -140,6 +153,16 @@ class EngineSession:
         array = np.asarray(image)[:, :, ::-1].copy()
         confidence = float(config["confidence"])
         want_blocks = request["operation"] == "ocr_blocks"
+        ready = time.perf_counter()
+
+        def result_with_timings(**output: Any) -> dict[str, Any]:
+            output["timings_ms"] = {
+                "load": round((loaded - started) * 1000, 1),
+                "decode": round((ready - loaded) * 1000, 1),
+                "recognize": round((time.perf_counter() - ready) * 1000, 1),
+            }
+            return output
+
         if config["engine"] == "EasyOCR":
             results = reader.readtext(
                 array,
@@ -172,7 +195,7 @@ class EngineSession:
                         }
                     )
                 grouping = str(config.get("block_grouping", "paragraph") or "paragraph")
-                return {"blocks": _merge_adjacent_blocks(blocks, grouping)}
+                return result_with_timings(blocks=_merge_adjacent_blocks(blocks, grouping))
             lines = [str(text) for _box, text, score in results if float(score) >= confidence]
         else:
             lines = []
@@ -217,8 +240,8 @@ class EngineSession:
                     )
             if want_blocks:
                 grouping = str(config.get("block_grouping", "paragraph") or "paragraph")
-                return {"blocks": _merge_adjacent_blocks(blocks, grouping)}
-        return {"text": "\n".join(lines).strip()}
+                return result_with_timings(blocks=_merge_adjacent_blocks(blocks, grouping))
+        return result_with_timings(text="\n".join(lines).strip())
 
 
 def _paddle_model_files(model_dir: Path) -> list[Path]:

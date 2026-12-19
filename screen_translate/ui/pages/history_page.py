@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import QSize, Qt, pyqtSlot
+from PyQt6.QtGui import QShowEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QFrame,
@@ -203,8 +204,21 @@ class HistoryPage(QWidget):
 
     # ------------------------------------------------------------------
 
+    def request_refresh(self) -> None:
+        """Coalesce background captures until the page is visible."""
+        if self.isVisible():
+            self._load()
+        else:
+            self._refresh_pending = True
+
+    def showEvent(self, event: QShowEvent | None) -> None:
+        super().showEvent(event)
+        if self._refresh_pending:
+            self._load()
+
     def _load(self) -> None:
         """Reload history from disk and repopulate the current page."""
+        self._refresh_pending = False
         self._all_entries = load_history()
         self._apply_filter(reset_page=False)
 

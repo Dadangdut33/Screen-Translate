@@ -451,7 +451,7 @@ class TesseractSettings(QWidget):
         vl.addStretch()
 
         self.service.changed.connect(self.refresh)
-        self.service.busy_changed.connect(self.refresh)
+        self.service.busy_changed.connect(self._on_busy_changed)
         self.service.progress.connect(self.on_progress)
         self.service.operation_finished.connect(self.on_finished)
         self.service.update_checked.connect(self.on_update_checked)
@@ -459,8 +459,15 @@ class TesseractSettings(QWidget):
         self.service.languages_catalog_loaded.connect(self.on_languages_catalog_loaded)
         self.refresh()
 
+    def _on_busy_changed(self, busy: bool) -> None:
+        # Do not rebuild hidden setup tables twice per capture.
+        if self.isVisible():
+            self.refresh()
+
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
+        if self._rendered_busy != self.service.busy:
+            self.refresh()
         QTimer.singleShot(0, self._schedule_background_catalogs)
 
     def _schedule_background_catalogs(self) -> None:
@@ -835,6 +842,7 @@ class TesseractSettings(QWidget):
             self.service.delete_models("Tesseract")
 
     def refresh(self, *_args: object) -> None:
+        self._rendered_busy = self.service.busy
         busy = self.service.busy
         state = self.service.status.get("Tesseract")
         ready = bool(state and state.get("runtime_ready", False))
@@ -1038,7 +1046,9 @@ def build_ocr_page(dialog: Any) -> QWidget:
 
     update_choices()
     dialog.controller.ocr.changed.connect(update_choices)
-    dialog.controller.ocr.busy_changed.connect(update_choices)
+    dialog.controller.ocr.busy_changed.connect(
+        lambda busy: dialog._cb_ocr_backend.setEnabled(not busy and dialog._cb_ocr_backend.count() > 0)
+    )
     dialog._cb_ocr_backend.currentTextChanged.connect(lambda name: on_ocr_backend_changed(dialog, name))
 
     def _open_ocr_guide() -> None:

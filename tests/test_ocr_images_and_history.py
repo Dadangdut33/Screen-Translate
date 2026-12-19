@@ -51,11 +51,17 @@ def test_ocr_images_page_cards_preview_and_pagination(app, monkeypatch, tmp_path
     monkeypatch.setattr(ocr_page_mod.OCRImagesPage, "_open_preview_dialog", fake_preview)
 
     page = ocr_page_mod.OCRImagesPage()
+    refresh = Mock(wraps=page.refresh_gallery)
+    monkeypatch.setattr(page, "refresh_gallery", refresh)
+    page.request_refresh()
+    page.request_refresh()
+    refresh.assert_not_called()
     page.resize(900, 680)
     page.show()
     app.processEvents()
 
     try:
+        refresh.assert_called_once()
         # Switch page size to 12 -> 20 items = 2 pages (12 on page 1, 8 on page 2)
         idx_12 = page._cb_page_size.findData(12)
         assert idx_12 >= 0
@@ -229,11 +235,17 @@ def test_history_page_pagination_and_filter(app, monkeypatch):
 
     ctrl = SimpleNamespace(ocr_images_page=None, main_window=Mock())
     page = history_mod.HistoryPage(ctrl)  # type: ignore[arg-type]
+    refresh = Mock(wraps=page._load)
+    monkeypatch.setattr(page, "_load", refresh)
+    page.request_refresh()
+    page.request_refresh()
+    refresh.assert_not_called()
     page.resize(860, 560)
     page.show()
     app.processEvents()
 
     try:
+        refresh.assert_called_once()
         # Switch page size to 15 -> 30 entries = 2 pages
         idx_15 = page._cb_page_size.findData(15)
         assert idx_15 >= 0
@@ -266,6 +278,7 @@ def test_history_page_pagination_and_filter(app, monkeypatch):
         page._btn_make_card.click()
         ctrl.main_window.save_translation_for_review.assert_called_once_with(
             page, "unique needle phrase", "sample result 27", as_card=True, languages=("ja", "en"),
+            sentence="unique needle phrase", image_path="",
         )
 
         for theme in (Theme.LIGHT, Theme.DARK):

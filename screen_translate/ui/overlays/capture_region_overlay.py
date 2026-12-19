@@ -6,13 +6,20 @@ import logging
 from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import QPoint, QRect, Qt
-from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPen
+from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPen, QRegion
 from PyQt6.QtWidgets import QApplication, QWidget
 
 if TYPE_CHECKING:
     from screen_translate.ui.controller import AppController
 
 logger = logging.getLogger(__name__)
+
+
+def selection_damage(previous: QRect, current: QRect) -> QRegion:
+    """Repaint the changed selection and both outlines, leaving the shared interior alone."""
+    dirty = QRegion(previous.adjusted(-2, -2, 2, 2)) | QRegion(current.adjusted(-2, -2, 2, 2))
+    interior = previous.intersected(current).adjusted(2, 2, -2, -2)
+    return dirty.subtracted(QRegion(interior)) if interior.isValid() else dirty
 
 
 class CaptureRegionOverlay(QWidget):
@@ -75,9 +82,10 @@ class CaptureRegionOverlay(QWidget):
             self.update()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
-        if self._start:
+        if self._start and self._current != event.pos():
+            previous = self._selection_rect()
             self._current = event.pos()
-            self.update()
+            self.update(selection_damage(previous, self._selection_rect()))
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
         if event.button() == Qt.MouseButton.LeftButton and self._start:

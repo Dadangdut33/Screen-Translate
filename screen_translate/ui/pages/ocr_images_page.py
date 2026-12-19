@@ -1044,8 +1044,21 @@ class OCRImagesPage(QWidget):
         dlg = _ImagePreviewDialog(item, self.window())
         dlg.exec()
 
+    def request_refresh(self) -> None:
+        """Coalesce background captures until the page is visible."""
+        if self.isVisible():
+            self.refresh_gallery()
+        else:
+            self._refresh_pending = True
+
+    def showEvent(self, event: QShowEvent | None) -> None:
+        super().showEvent(event)
+        if self._refresh_pending:
+            self.refresh_gallery()
+
     def refresh_gallery(self) -> None:
         """Rebuild the current gallery page using current filters and pagination."""
+        self._refresh_pending = False
         self._clear_content()
         items = sorted(
             self._all_items(),

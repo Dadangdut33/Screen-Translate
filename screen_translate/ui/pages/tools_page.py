@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import qtawesome as qta
 from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PyQt6.QtGui import QColor, QHideEvent, QIcon, QPainter, QPixmap, QShowEvent
 from PyQt6.QtWidgets import (
     QApplication,
     QColorDialog,
@@ -47,7 +47,15 @@ class ToolsPage(QWidget):
         self._refresh_timer.timeout.connect(self._refresh_tools_cards)
 
         self._build_ui()
+
+    def showEvent(self, event: QShowEvent | None) -> None:
+        super().showEvent(event)
+        self._refresh_tools_cards()
         self._refresh_timer.start()
+
+    def hideEvent(self, event: QHideEvent | None) -> None:
+        self._refresh_timer.stop()
+        super().hideEvent(event)
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)

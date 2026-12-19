@@ -259,6 +259,7 @@ class OCRController(QObject):
         self.update_info: dict[str, dict[str, Any]] = {}
         self._probe_again: set[str] = set()
         self._closed = False
+        self.warmup_language: Callable[[str], str | None] | None = None
         self._warmup_cancel = threading.Event()
         self._warmup_key: tuple[str, str] | None = None
         self._testing_vision_profile: str | None = None
@@ -349,6 +350,11 @@ class OCRController(QObject):
     def is_vision_engine(self, engine: str | None = None) -> bool:
         """Return True when *engine* (or active engine) refers to LLM Vision or a Vision profile."""
         target = str(engine if engine is not None else self.settings.get("ocr_backend", "Tesseract")).strip()
+        # Local model entries already identify their engine. Avoid a SQLite
+        # profile lookup for each language, button and capture readiness check.
+        base, _ = parse_ocr_model_entry(target)
+        if base in OCR_ENGINES:
+            return base == VISION_ENGINE
         return is_vision_engine_name(self.settings, target)
 
     def available_engines(self) -> list[str]:
@@ -531,7 +537,7 @@ class OCRController(QObject):
     def readiness_reason(self, engine: str, language: str | None = None) -> str:
         """An empty reason means the selected runtime and model are ready for use."""
         base, model_part, dev_bucket = parse_ocr_model_selection(engine)
-        if engine not in self.available_engines() and base not in OCR_ENGINES:
+        if base not in OCR_ENGINES and engine not in self.available_engines():
             return "Choose a ready OCR engine, or use Set up OCR."
         if self.is_vision_engine(engine):
             config = self.vision_config(engine)
@@ -1155,8 +1161,9 @@ class OCRController(QObject):
 
         if base in NEURAL_ENGINES:
             cfg = self.config(engine)
-            lang = cfg.language
-            if lang not in cfg.supported_languages():
+            # Warm the recognizer the next capture will use, including language overrides.
+            lang = self.warmup_language(engine) if self.warmup_language else cfg.language
+            if not lang or lang not in cfg.supported_languages():
                 return
             key = (base, f"{cfg.runtime_root}:{cfg.model_root}:{cfg.device}:{cfg.variant}:{lang}")
             if self._warmup_key == key:

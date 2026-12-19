@@ -431,6 +431,7 @@ def test_reader_window_reopen_pdf_and_middle_click_autoscroll(app, monkeypatch, 
             Qt.KeyboardModifier.NoModifier,
         )
         assert win2._pdf_autoscroll.eventFilter(vp, move_ev) is True
+        win2._pdf_autoscroll._last_tick -= 0.016
         win2._pdf_autoscroll._tick()
         assert vsb.value() > start_val
 

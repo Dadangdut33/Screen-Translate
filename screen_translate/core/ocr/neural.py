@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import requests
-from PIL.Image import Image
+from PIL.Image import Image, Resampling
 
 from .base import OCRBackend, OCRError, OCRTextBlock
 from .catalog import (
@@ -884,9 +884,22 @@ class NeuralOCRBackend(OCRBackend):
         if show_archive_progress:
             request["report_download"] = True
         if image is not None:
+            encode_start = time.perf_counter()
+            # Apply the worker's size limit before PNG encoding and JSON transport.
+            # Keep the caller's capture intact for history, previews and Lens.
+            limit = self.config.max_image_size
+            prepared = image
+            if max(image.size) > limit:
+                prepared = image.convert("RGB")
+                prepared.thumbnail((limit, limit), Resampling.LANCZOS)
             buffer = io.BytesIO()
-            image.save(buffer, format="PNG")
-            request["image"] = base64.b64encode(buffer.getvalue()).decode("ascii")
+            prepared.save(buffer, format="PNG", compress_level=1)
+            request["image"] = base64.b64encode(buffer.getbuffer()).decode("ascii")
+            request["original_size"] = image.size
+            logger.debug(
+                "%s worker input: size=%dx%d png_bytes=%d encode=%.1fms",
+                self.name, prepared.width, prepared.height, buffer.tell(), (time.perf_counter() - encode_start) * 1000,
+            )
         if self._child is None or self._child.process.poll() is not None:
             self.close()
             logger.info(
@@ -943,11 +956,12 @@ class NeuralOCRBackend(OCRBackend):
                 if not response.get("ok"):
                     raise OCRError(f"{self.name}: {response.get('error', 'OCR worker failed')}")
                 logger.debug(
-                    "%s worker IPC response: op=%s lang=%s elapsed=%.0fms",
+                    "%s worker IPC response: op=%s lang=%s elapsed=%.0fms stages=%s",
                     self.name,
                     operation,
                     language,
                     (time.perf_counter() - started) * 1000.0,
+                    response.get("timings_ms", {}),
                 )
                 return response
             code = self._child.process.poll()
