@@ -90,6 +90,7 @@ from screen_translate.ui.hotkeys import (
 )
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.widgets import IconPickerButton, load_colored_qta_icon, load_qta_icon
+from screen_translate.ui.widgets.smooth_scroll import attach_wheel_scroller
 
 from .common import confirm_reset_defaults
 
@@ -196,6 +197,7 @@ class HotkeyTaskDialog(QDialog):
         self._nav = QListWidget(self)
         self._nav.setFixedWidth(185)
         self._nav.setSpacing(2)
+        attach_wheel_scroller(self._nav)
         self._stack = QStackedWidget(self)
 
         self._build_task_page()

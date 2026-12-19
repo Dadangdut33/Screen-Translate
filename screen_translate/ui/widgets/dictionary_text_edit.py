@@ -14,11 +14,13 @@ from PyQt6.QtGui import (
     QPaintEvent,
     QTextCharFormat,
     QTextCursor,
+    QWheelEvent,
 )
 from PyQt6.QtWidgets import QApplication, QTextEdit, QWidget
 from qfluentwidgets import themeColor
 
 from screen_translate.core.dictionary import clean_lookup_word, segment_word_at_index
+from screen_translate.ui.widgets.smooth_scroll import WheelScroller
 
 
 class DictionaryTextEdit(QTextEdit):
@@ -41,6 +43,7 @@ class DictionaryTextEdit(QTextEdit):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._wheel_scroller = WheelScroller(self)
         self._hover_mode = True
         self._hover_span: tuple[int, int] | None = None
         self._press_pos: QPoint | None = None
@@ -76,6 +79,12 @@ class DictionaryTextEdit(QTextEdit):
         if not self._hover_mode:
             self._cancel_hold()
             self._clear_hover()
+
+    def wheelEvent(self, event: QWheelEvent | None) -> None:  # type: ignore[override]
+        if event is not None and not (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            if self._wheel_scroller.scroll(event):
+                return
+        super().wheelEvent(event)
 
     def _on_text_changed(self) -> None:
         self._cancel_hold()

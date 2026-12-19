@@ -45,6 +45,7 @@ from screen_translate.core.translation.base import TranslationBackend
 from screen_translate.ui.widgets.dictionary_text_edit import DictionaryTextEdit
 from screen_translate.ui.widgets.icons import load_qta_icon
 from screen_translate.ui.widgets.language_flags import language_flag_icon
+from screen_translate.ui.widgets.smooth_scroll import attach_wheel_scroller
 from screen_translate.ui.widgets.suggestion_combo import SuggestionComboBox
 
 if TYPE_CHECKING:
@@ -365,6 +366,7 @@ class QuickTranslatePopup(QWidget):
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        attach_wheel_scroller(self._scroll)
 
         body_container = QWidget(self._scroll)
         body_container.setObjectName("QuickTranslateBody")

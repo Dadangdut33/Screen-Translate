@@ -138,6 +138,7 @@ class _PreviewScrollArea(SmoothScrollArea):
 
     def __init__(self, dialog: _ImagePreviewDialog, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._st_disable_wheel_scroll = True
         self._dialog = dialog
         self._panning = False
         self._pan_start = QPoint()

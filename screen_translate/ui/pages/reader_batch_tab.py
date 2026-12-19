@@ -74,7 +74,7 @@ from screen_translate.ui.pages.reader_languages import (
     reader_flag,
 )
 from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
-from screen_translate.ui.widgets.smooth_scroll import SmoothScrollArea
+from screen_translate.ui.widgets.smooth_scroll import SmoothScrollArea, attach_wheel_scroller
 
 
 class _SelectableDocRow(QWidget):
@@ -300,6 +300,7 @@ class _BatchJobCard(SimpleCardWidget):
         self.log_view = QPlainTextEdit(self)
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumHeight(110)
+        attach_wheel_scroller(self.log_view)
         self.log_view.hide()
         layout.addWidget(self.log_view)
 

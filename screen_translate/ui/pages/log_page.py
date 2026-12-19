@@ -25,6 +25,7 @@ from screen_translate.logging_setup import level_filter, set_log_level
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.theme.utils import load_icon
 from screen_translate.ui.widgets.icons import load_qta_icon
+from screen_translate.ui.widgets.smooth_scroll import attach_wheel_scroller
 
 if TYPE_CHECKING:
     from screen_translate.ui.controller import AppController
@@ -249,6 +250,7 @@ def _configure_terminal_controls(
         QPlainTextEdit.LineWrapMode.WidgetWidth if word_wrap else QPlainTextEdit.LineWrapMode.NoWrap
     )
     log_view.setFont(font)
+    attach_wheel_scroller(log_view)
     _apply_terminal_style(log_view, dark=isDarkTheme())
 
     return hl, cb_level, cb_font, chk_scroll, chk_wrap, btn_copy, btn_clear, log_view

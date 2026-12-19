@@ -8,6 +8,7 @@ from typing import Any
 from PyQt6.QtWidgets import QFormLayout, QGroupBox, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
+    CheckBox,
     HyperlinkLabel,
     IndeterminateProgressBar,
     LineEdit,
@@ -149,6 +150,17 @@ class VisionSettings(QWidget):
 
         options = QGroupBox("Image translation", self)
         form = QFormLayout(options)
+        resize_enabled = bool(dialog.s.get("vision_resize_large_images", True))
+        self.resize_large_images = CheckBox("Resize large images before upload (faster)", self)
+        self.resize_large_images.setObjectName("vision_resize_large_images")
+        self.resize_large_images.setChecked(resize_enabled)
+        self.resize_large_images.setToolTip(
+            "Downscale images wider or taller than the limit before uploading. "
+            "Turn off to send full-resolution images for maximum small-text accuracy (slower, larger payload)."
+        )
+        self.resize_large_images.toggled.connect(self._on_resize_large_images_toggled)
+        self.controls.append(self.resize_large_images)
+        form.addRow(self.resize_large_images)
         for key, title, low, high, default in (
             ("timeout", "Request timeout (seconds):", 10, 900, 120),
             ("max_image_size", "Maximum image side (pixels):", 320, 4096, 2048),
@@ -161,14 +173,18 @@ class VisionSettings(QWidget):
             self.spins[key] = spin
             self.controls.append(spin)
             form.addRow(title, spin)
+        self.spins["max_image_size"].setEnabled(resize_enabled)
         self.prompt = PlainTextEdit(self)
         self.prompt.setPlainText(str(dialog.s.get("vision_prompt", "")) or DEFAULT_VISION_PROMPT)
         self.prompt.setMinimumHeight(110)
         self.prompt.textChanged.connect(lambda: self.schedule_save("prompt", self.prompt.toPlainText()))
         self.controls.append(self.prompt)
         form.addRow("Prompt:", self.prompt)
-        hint = BodyLabel("Use {{source_language}} and {{target_language}}. "
-                         "Images are resized only when they exceed the maximum side; smaller images retain their size.", self)
+        hint = BodyLabel(
+            "Use {{source_language}} and {{target_language}}. "
+            "When resizing is enabled, only images exceeding the maximum side are downscaled.",
+            self,
+        )
         hint.setWordWrap(True)
         form.addRow(hint)
         layout.addWidget(options)
@@ -239,6 +255,7 @@ class VisionSettings(QWidget):
                     "model": self.dialog.s.get("vision_model", ""),
                     "timeout": self.dialog.s.get("vision_timeout", 120),
                     "max_image_size": self.dialog.s.get("vision_max_image_size", 2048),
+                    "resize_large_images": self.dialog.s.get("vision_resize_large_images", True),
                     "prompt": self.dialog.s.get("vision_prompt", ""),
                 }
             for key in ("base_url", "api_key", "model"):
@@ -249,9 +266,16 @@ class VisionSettings(QWidget):
                 spin = self.spins.get(key)
                 if spin is not None:
                     spin.setValue(int(source.get(key, default)))
+            resize_enabled = bool(source.get("resize_large_images", True))
+            self.resize_large_images.setChecked(resize_enabled)
+            self.spins["max_image_size"].setEnabled(resize_enabled)
             self.prompt.setPlainText(str(source.get("prompt", "")) or DEFAULT_VISION_PROMPT)
         finally:
             self._loading_profile = False
+
+    def _on_resize_large_images_toggled(self, checked: bool) -> None:
+        self.spins["max_image_size"].setEnabled(bool(checked))
+        self.save("resize_large_images", bool(checked))
 
     def _on_profile_selected(self, index: int) -> None:
         self.flush_pending_saves()
@@ -272,6 +296,7 @@ class VisionSettings(QWidget):
                 "model": self.fields["model"].text().strip(),
                 "timeout": int(self.spins["timeout"].value()),
                 "max_image_size": int(self.spins["max_image_size"].value()),
+                "resize_large_images": bool(self.resize_large_images.isChecked()),
                 "prompt": self.prompt.toPlainText(),
                 "verified_config": str(self.dialog.s.get("vision_verified_config", "")),
             }
@@ -284,6 +309,7 @@ class VisionSettings(QWidget):
                 "model": "",
                 "timeout": int(DEFAULTS.get("vision_timeout", 120)),
                 "max_image_size": int(DEFAULTS.get("vision_max_image_size", 2048)),
+                "resize_large_images": bool(DEFAULTS.get("vision_resize_large_images", True)),
                 "prompt": "",
                 "verified_config": "",
             }
@@ -480,6 +506,7 @@ class VisionSettings(QWidget):
             self.message.setText("")
         for control in self.controls:
             control.setEnabled(not busy)
+        self.spins["max_image_size"].setEnabled(not busy and self.resize_large_images.isChecked())
 
     def on_progress(self, engine: str, message: str) -> None:
         if engine == VISION_ENGINE:

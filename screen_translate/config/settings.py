@@ -395,6 +395,7 @@ DEFAULTS: dict[str, Any] = {
     "vision_model": "",
     "vision_timeout": 120,
     "vision_max_image_size": 2048,
+    "vision_resize_large_images": True,
     "vision_prompt": "",  # Empty uses the packaged default prompt.
     "vision_verified_config": "",
     "vision_profiles": [],
@@ -416,6 +417,7 @@ DEFAULTS: dict[str, Any] = {
     "paddleocr_device": "cpu",
     "paddleocr_cpu_threads": 2,
     "paddleocr_max_image_size": 1600,
+    "paddleocr_resize_large_images": True,
     "paddleocr_confidence": 0.3,
     "paddleocr_variant": "mobile",
     "paddleocr_allow_other_recognizers": {},
@@ -427,6 +429,7 @@ DEFAULTS: dict[str, Any] = {
     "easyocr_device": "cpu",
     "easyocr_cpu_threads": 2,
     "easyocr_max_image_size": 1600,
+    "easyocr_resize_large_images": True,
     "easyocr_confidence": 0.3,
     "easyocr_variant": "craft_standard",
     "easyocr_allow_other_recognizers": {},

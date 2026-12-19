@@ -67,6 +67,7 @@ from screen_translate.core.translation.proxy import build_translation_proxies
 from screen_translate.ui.pronunciation_player import get_pronunciation_player
 from screen_translate.ui.widgets.icons import load_primary_qta_icon, load_qta_icon
 from screen_translate.ui.widgets.language_flags import language_flag_icon
+from screen_translate.ui.widgets.smooth_scroll import attach_wheel_scroller
 
 if TYPE_CHECKING:
     from screen_translate.ui.controller import AppController
@@ -798,6 +799,7 @@ class DictionaryPopup(QWidget):
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        attach_wheel_scroller(self._scroll)
 
         self._body = QWidget(self._scroll)
         self._body.setObjectName("DictPopupBody")

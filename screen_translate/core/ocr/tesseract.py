@@ -95,6 +95,20 @@ def find_tesseract_executable(custom_path: str = "", install_dir: str = "") -> s
     return None
 
 
+def _resolve_and_check_tesseract(custom_path: str = "", install_dir: str = "") -> str:
+    """Verify Tesseract is available and return the resolved executable path."""
+    import pytesseract
+
+    cleaned = custom_path.strip()
+    resolved = find_tesseract_executable(cleaned, install_dir)
+    if resolved is None:
+        if cleaned:
+            raise OCRError(f"Tesseract executable not found at '{cleaned}'.")
+        raise OCRError(_platform_install_instructions())
+    pytesseract.pytesseract.tesseract_cmd = resolved
+    return resolved
+
+
 def check_tesseract(custom_path: str = "", install_dir: str = "") -> None:
     """Verify that Tesseract is available.
 
@@ -105,21 +119,13 @@ def check_tesseract(custom_path: str = "", install_dir: str = "") -> None:
     Raises:
         OCRError: Human-readable error with install instructions.
     """
-    import pytesseract
-
-    cleaned = custom_path.strip()
-    resolved = find_tesseract_executable(cleaned, install_dir)
-    if resolved is None:
-        if cleaned:
-            raise OCRError(f"Tesseract executable not found at '{cleaned}'.")
-        raise OCRError(_platform_install_instructions())
-    pytesseract.pytesseract.tesseract_cmd = resolved
+    _resolve_and_check_tesseract(custom_path, install_dir)
 
 
 def _preprocess(image: Image.Image, grayscale: bool = True) -> Image.Image:
     """Apply preprocessing to improve OCR accuracy.
 
-    Steps: convert to RGB → optional grayscale → autocontrast → sharpen.
+    Steps: convert to RGB (or L directly when grayscale) → autocontrast → sharpen.
 
     Args:
         image: Source Pillow image.
@@ -128,9 +134,15 @@ def _preprocess(image: Image.Image, grayscale: bool = True) -> Image.Image:
     Returns:
         Preprocessed Pillow image ready for OCR.
     """
-    img = image.convert("RGB")
     if grayscale:
-        img = ImageOps.grayscale(img)  # type: ignore[assignment]
+        if image.mode == "L":
+            img = image
+        elif image.mode == "RGB":
+            img = ImageOps.grayscale(image)
+        else:
+            img = ImageOps.grayscale(image.convert("RGB"))
+    else:
+        img = image if image.mode == "RGB" else image.convert("RGB")
     img = ImageOps.autocontrast(img, cutoff=2)
     img = img.filter(ImageFilter.SHARPEN)
     return img
@@ -385,14 +397,14 @@ class TesseractOCRBackend(OCRBackend):
             install_dir: Optional custom Tesseract installation directory.
             tessdata_dir: Optional custom directory for app-downloaded language packs.
         """
-        check_tesseract(tesseract_path, install_dir) if install_dir else check_tesseract(tesseract_path)
         resolved_exe = (
-            find_tesseract_executable(tesseract_path, install_dir)
+            _resolve_and_check_tesseract(tesseract_path, install_dir)
             if install_dir
-            else find_tesseract_executable(tesseract_path)
+            else _resolve_and_check_tesseract(tesseract_path)
         )
         self._executable_path = resolved_exe or tesseract_path.strip() or "tesseract"
         self._tessdata_dir = default_tessdata_directory(tessdata_dir)
+        self._app_langs_cache: list[str] | None = None
         self._config = extra_config
         self._grayscale = grayscale
         self._use_cv2_contour = use_cv2_contour
@@ -426,13 +438,18 @@ class TesseractOCRBackend(OCRBackend):
         """Return language codes installed in Tesseract's default tessdata directory."""
         return _get_installed_languages(self._pytesseract, self._executable_path)
 
+    def _installed_app_languages(self) -> list[str]:
+        if self._app_langs_cache is None:
+            self._app_langs_cache = list(installed_app_tessdata_languages(self._tessdata_dir))
+        return self._app_langs_cache
+
     def detect_languages(self) -> list[str]:
         """Return raw language codes of installed system and app-managed data.
 
         Returns:
             Sorted list of codes, e.g. ``["eng", "jpn", ...]``.
         """
-        combined = set(self.detect_system_languages()) | set(installed_app_tessdata_languages(self._tessdata_dir))
+        combined = set(self.detect_system_languages()) | set(self._installed_app_languages())
         return sorted(combined)
 
     @contextmanager
@@ -440,7 +457,7 @@ class TesseractOCRBackend(OCRBackend):
         if "--tessdata-dir" in config:
             yield
             return
-        app_langs = set(installed_app_tessdata_languages(self._tessdata_dir))
+        app_langs = set(self._installed_app_languages())
         if not app_langs:
             yield
             return
@@ -540,8 +557,11 @@ class TesseractOCRBackend(OCRBackend):
             image.height,
         )
         try:
+            preprocess_ms = 0.0
+            recognize_start = started
             with self._tessdata_env(lang_code, config):
                 if self._use_cv2_contour:
+                    recognize_start = time.perf_counter()
                     result = _run_cv2_contour_ocr(
                         image,
                         self._pytesseract,
@@ -554,17 +574,22 @@ class TesseractOCRBackend(OCRBackend):
                     )
                 else:
                     processed = _preprocess(image, grayscale=self._grayscale)
+                    recognize_start = time.perf_counter()
+                    preprocess_ms = (recognize_start - started) * 1000.0
                     result = str(
                         self._pytesseract.image_to_string(
                             processed, lang=lang_code, config=config
                         )
                     )
+            finished = time.perf_counter()
             cleaned = result.strip()
             logger.debug(
-                "Tesseract text OCR finished: lang=%s chars=%d elapsed=%.0fms",
+                "Tesseract text OCR finished: lang=%s chars=%d elapsed=%.0fms stages={preprocess:%.1f,recognize:%.1f}",
                 lang_code,
                 len(cleaned),
-                (time.perf_counter() - started) * 1000.0,
+                (finished - started) * 1000.0,
+                preprocess_ms,
+                (finished - recognize_start) * 1000.0,
             )
             return cleaned
         except Exception as exc:
@@ -598,13 +623,18 @@ class TesseractOCRBackend(OCRBackend):
         )
         try:
             output_dict = getattr(self._pytesseract.Output, "DICT", "dict")
+            preprocess_ms = 0.0
+            recognize_start = started
             with self._tessdata_env(lang_code, config):
                 if self._use_cv2_contour:
+                    recognize_start = time.perf_counter()
                     blocks = self._extract_cv2_blocks(
                         image, lang_code, config, output_dict, run_id, block_grouping=block_grouping
                     )
                 else:
                     processed = _preprocess(image, grayscale=self._grayscale)
+                    recognize_start = time.perf_counter()
+                    preprocess_ms = (recognize_start - started) * 1000.0
                     data = self._pytesseract.image_to_data(
                         processed,
                         lang=lang_code,
@@ -614,11 +644,14 @@ class TesseractOCRBackend(OCRBackend):
                     blocks = _group_tesseract_data_blocks(
                         data, image.width, image.height, block_grouping=block_grouping
                     )
+            finished = time.perf_counter()
             logger.debug(
-                "Tesseract block OCR finished: lang=%s blocks=%d elapsed=%.0fms",
+                "Tesseract block OCR finished: lang=%s blocks=%d elapsed=%.0fms stages={preprocess:%.1f,recognize:%.1f}",
                 lang_code,
                 len(blocks),
-                (time.perf_counter() - started) * 1000.0,
+                (finished - started) * 1000.0,
+                preprocess_ms,
+                (finished - recognize_start) * 1000.0,
             )
             return blocks
         except Exception as exc:

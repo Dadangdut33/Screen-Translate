@@ -885,20 +885,30 @@ class NeuralOCRBackend(OCRBackend):
             request["report_download"] = True
         if image is not None:
             encode_start = time.perf_counter()
-            # Apply the worker's size limit before PNG encoding and JSON transport.
             # Keep the caller's capture intact for history, previews and Lens.
+            # Converting to RGB drops alpha that OCR engines discard anyway.
+            prepared = image if image.mode == "RGB" else image.convert("RGB")
             limit = self.config.max_image_size
-            prepared = image
-            if max(image.size) > limit:
-                prepared = image.convert("RGB")
+            resized = False
+            if self.config.resize_large_images and limit > 0 and max(prepared.size) > limit:
+                if prepared is image:
+                    prepared = prepared.copy()
                 prepared.thumbnail((limit, limit), Resampling.LANCZOS)
+                resized = True
             buffer = io.BytesIO()
             prepared.save(buffer, format="PNG", compress_level=1)
             request["image"] = base64.b64encode(buffer.getbuffer()).decode("ascii")
             request["original_size"] = image.size
             logger.debug(
-                "%s worker input: size=%dx%d png_bytes=%d encode=%.1fms",
-                self.name, prepared.width, prepared.height, buffer.tell(), (time.perf_counter() - encode_start) * 1000,
+                "%s worker input: orig=%dx%d size=%dx%d resized=%s png_bytes=%d encode=%.1fms",
+                self.name,
+                image.width,
+                image.height,
+                prepared.width,
+                prepared.height,
+                resized,
+                buffer.tell(),
+                (time.perf_counter() - encode_start) * 1000,
             )
         if self._child is None or self._child.process.poll() is not None:
             self.close()

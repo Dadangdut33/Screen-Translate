@@ -79,6 +79,7 @@ from screen_translate.ui.widgets import (
 )
 from screen_translate.ui.widgets.ocr_download_progress import OCRDownloadProgressCard
 from screen_translate.ui.widgets.ocr_preprocessing import OCRPreprocessingCard
+from screen_translate.ui.widgets.smooth_scroll import attach_wheel_scroller
 
 from .common import Debouncer, confirm_reset_defaults
 
@@ -372,6 +373,7 @@ class NeuralOCRSettings(QWidget):
         self.language_table.setMinimumHeight(90)
         self.language_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.language_table.itemChanged.connect(self._on_language_item_changed)
+        attach_wheel_scroller(self.language_table, enable_horizontal=True)
         form.addRow(self.language_table)
 
         self.directory = LineEdit(models_group)
@@ -441,6 +443,16 @@ class NeuralOCRSettings(QWidget):
         self._perf_spins: dict[str, SpinBox] = {}
         self._pending_perf: dict[str, object] = {}
         self._perf_debouncer = Debouncer(self, 250, self._flush_perf_saves)
+        resize_enabled = bool(dialog.s.get(f"{self.key}_resize_large_images", True))
+        self.resize_large_images = CheckBox("Resize large images before OCR (faster)")
+        self.resize_large_images.setObjectName(f"{self.key}_resize_large_images")
+        self.resize_large_images.setChecked(resize_enabled)
+        self.resize_large_images.setToolTip(
+            "Downscale images wider or taller than the limit before OCR to speed up recognition. "
+            "Turn off to send full-resolution images for maximum small-text accuracy (slower, more memory)."
+        )
+        form.addRow(self.resize_large_images)
+        self.controls.append(self.resize_large_images)
         for label, key, low, high, default in (
             ("CPU threads:", "cpu_threads", 1, 32, 2),
             ("Maximum image side (pixels):", "max_image_size", 320, 4096, 1600),
@@ -454,6 +466,8 @@ class NeuralOCRSettings(QWidget):
             form.addRow(label, spin)
             self._perf_spins[key] = spin
             self.controls.append(spin)
+        self._perf_spins["max_image_size"].setEnabled(resize_enabled)
+        self.resize_large_images.toggled.connect(self._on_resize_large_images_toggled)
         self.confidence = DoubleSpinBox()
         self.confidence.setRange(0, 1)
         self.confidence.setSingleStep(0.05)
@@ -704,6 +718,10 @@ class NeuralOCRSettings(QWidget):
             for code in languages if code in standard
         }, native
 
+    def _on_resize_large_images_toggled(self, checked: bool) -> None:
+        self._perf_spins["max_image_size"].setEnabled(bool(checked))
+        self.save("resize_large_images", bool(checked))
+
     def reset_performance_defaults(self) -> None:
         if not confirm_reset_defaults(
             self,
@@ -716,13 +734,19 @@ class NeuralOCRSettings(QWidget):
             "device": DEFAULTS.get(f"{self.key}_device", "cpu"),
             "cpu_threads": DEFAULTS.get(f"{self.key}_cpu_threads", 2),
             "max_image_size": DEFAULTS.get(f"{self.key}_max_image_size", 1600),
+            "resize_large_images": DEFAULTS.get(f"{self.key}_resize_large_images", True),
             "confidence": DEFAULTS.get(f"{self.key}_confidence", 0.3),
             "orientation": DEFAULTS.get(f"{self.key}_orientation", False),
         }
         if self.variant is not None:
             defaults["variant"] = DEFAULTS.get(f"{self.key}_variant", self._default_variant)
 
-        widgets: list[QWidget] = [self.confidence, self.orientation, *self._perf_spins.values()]
+        widgets: list[QWidget] = [
+            self.resize_large_images,
+            self.confidence,
+            self.orientation,
+            *self._perf_spins.values(),
+        ]
         if self.variant is not None:
             widgets.append(self.variant)
         for widget in widgets:
@@ -731,6 +755,9 @@ class NeuralOCRSettings(QWidget):
             self._select_device(str(defaults["device"]), persist=False)
             for key, spin in self._perf_spins.items():
                 spin.setValue(int(defaults[key]))  # type: ignore[call-overload]
+            resize_enabled = bool(defaults["resize_large_images"])
+            self.resize_large_images.setChecked(resize_enabled)
+            self._perf_spins["max_image_size"].setEnabled(resize_enabled)
             self.confidence.setValue(float(defaults["confidence"]))  # type: ignore[arg-type]
             self.orientation.setChecked(bool(defaults["orientation"]))
             if self.variant is not None:
@@ -1265,6 +1292,7 @@ class NeuralOCRSettings(QWidget):
             self.message.setText("")
         for control in self.controls:
             control.setEnabled(not busy)
+        self._perf_spins["max_image_size"].setEnabled(not busy and self.resize_large_images.isChecked())
 
     def on_progress(self, engine: str, message: str) -> None:
         if engine == self.engine:

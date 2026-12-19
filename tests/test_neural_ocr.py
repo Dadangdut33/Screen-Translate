@@ -141,6 +141,134 @@ def test_paddle_reuses_reader_and_preserves_original_coordinates(tmp_path, monke
     assert paddle.call_count == 2
 
 
+def test_neural_resize_toggle_and_worker_fallback(tmp_path, monkeypatch):
+    import base64
+    import io
+
+    import numpy as np
+    from PIL import Image
+
+    from screen_translate.core.ocr import catalog, runtime_worker
+
+    monkeypatch.setattr(catalog, "default_ocr_directory", lambda: tmp_path)
+    monkeypatch.setattr(neural, "model_ready", lambda *args: True)
+    cfg = NeuralOCRConfig("EasyOCR", model_directory=str(tmp_path), max_image_size=100, resize_large_images=False)
+    backend = neural.NeuralOCRBackend(cfg)
+    monkeypatch.setattr(backend, "_runtime_ready", lambda: True)
+    child = backend._child = Mock()
+    child.process.poll.return_value = None
+
+    session = runtime_worker.EngineSession()
+    reader = Mock(readtext=Mock(return_value=[([[0, 0], [10, 0], [10, 10], [0, 10]], "Hi", 0.99)]))
+    session.load = Mock(return_value=reader)  # type: ignore[method-assign]
+
+    def respond(cancel, timeout):
+        request = json.loads(child.send.call_args.args[0])
+        yield "SCREEN_TRANSLATE_OCR:" + json.dumps({"ok": True, **session.run(request)})
+
+    child.receive.side_effect = respond
+    image = Image.fromarray(np.arange(200 * 100 * 3, dtype=np.uint8).reshape(100, 200, 3))
+    assert backend.recognize(image, "en", threading.Event()) == "Hi"
+    # Sent and recognized at full original size when resize_large_images=False.
+    sent_request = json.loads(child.send.call_args.args[0])
+    decoded = Image.open(io.BytesIO(base64.b64decode(sent_request["image"])))
+    assert decoded.size == (200, 100)
+    assert reader.readtext.call_args.args[0].shape[:2] == (100, 200)
+
+    # Worker fallback without original_size also honors resize_large_images=False.
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+    fallback_request = {
+        "operation": "ocr",
+        "config": {**sent_request["config"], "resize_large_images": False},
+        "image": base64.b64encode(buf.getvalue()).decode("ascii"),
+    }
+    session.run(fallback_request)
+    assert reader.readtext.call_args.args[0].shape[:2] == (100, 200)
+
+
+def test_neural_resize_toggle_ui_persists_and_resets(tmp_path, app, monkeypatch):
+    from types import SimpleNamespace
+
+    from screen_translate.config import settings as settings_module
+    from screen_translate.config.settings import SettingsManager
+    from screen_translate.ui.ocr_controller import OCRController
+    from screen_translate.ui.pages.settings import neural_ocr as neural_ocr_mod
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(OCRController, "refresh", lambda self, _eng: None)
+    monkeypatch.setattr(OCRController, "ensure_versions_loaded", lambda self, _eng: None)
+    monkeypatch.setattr(neural_ocr_mod, "confirm_reset_defaults", lambda *_a, **_kw: True)
+    settings = SettingsManager()
+    ocr_ctrl = OCRController(settings)
+    controller = SimpleNamespace(settings=settings, ocr=ocr_ctrl)
+    page = neural_ocr_mod.NeuralOCRSettings(SimpleNamespace(controller=controller, s=settings), "EasyOCR")
+    try:
+        assert page.resize_large_images.isChecked() is True
+        assert page._perf_spins["max_image_size"].isEnabled() is True
+        page.resize_large_images.setChecked(False)
+        assert settings.get("easyocr_resize_large_images") is False
+        assert page._perf_spins["max_image_size"].isEnabled() is False
+        assert ocr_ctrl.config("EasyOCR").resize_large_images is False
+        page.reset_performance_defaults()
+        assert page.resize_large_images.isChecked() is True
+        assert page._perf_spins["max_image_size"].isEnabled() is True
+        assert settings.get("easyocr_resize_large_images") is True
+    finally:
+        page.close()
+        page.deleteLater()
+        ocr_ctrl._closed = True
+        ocr_ctrl.deleteLater()
+        app.processEvents()
+
+
+def test_tesseract_backend_caches_app_langs_and_finds_exe_once(tmp_path, monkeypatch):
+    from PIL import Image
+
+    from screen_translate.core.ocr import tesseract as tess
+
+    find_calls = []
+    app_lang_calls = []
+    monkeypatch.setattr(
+        tess,
+        "find_tesseract_executable",
+        lambda custom="", install_dir="": (find_calls.append((custom, install_dir)) or str(tmp_path / "tesseract.exe")),
+    )
+    monkeypatch.setattr(
+        tess,
+        "installed_app_tessdata_languages",
+        lambda _dir: (app_lang_calls.append(1) or ["eng"]),
+    )
+    monkeypatch.setattr(tess, "_get_installed_languages", lambda *_args: ["eng"])
+    backend = tess.TesseractOCRBackend(tessdata_dir=str(tmp_path))
+    assert len(find_calls) == 1
+    assert backend.detect_languages() == ["eng"]
+    with backend._tessdata_env("eng", ""):
+        pass
+    assert len(app_lang_calls) == 1
+    gray_img = Image.new("L", (40, 20), 200)
+    rgb_img = gray_img.convert("RGB")
+    assert list(tess._preprocess(gray_img, grayscale=True).get_flattened_data()) == list(
+        tess._preprocess(rgb_img, grayscale=True).get_flattened_data()
+    )
+
+
+def test_unlimited_ocr_encode_produces_valid_rgb_png():
+    import base64
+    import io
+
+    from PIL import Image
+
+    from screen_translate.core.ocr.unlimited_ocr import UnlimitedOCRBackend, UnlimitedOCRConfig
+
+    backend = UnlimitedOCRBackend(UnlimitedOCRConfig())
+    src = Image.new("RGBA", (32, 16), (10, 20, 30, 128))
+    uri = backend._encode_image_data_uri(src)
+    assert uri.startswith("data:image/png;base64,")
+    decoded = Image.open(io.BytesIO(base64.b64decode(uri.split(",", 1)[1])))
+    assert decoded.size == (32, 16) and decoded.mode == "RGB"
+
+
 def test_inference_never_downloads_missing_models(config, monkeypatch):
     monkeypatch.setattr(neural, "runtime_ready", lambda engine: True)
     child = Mock()

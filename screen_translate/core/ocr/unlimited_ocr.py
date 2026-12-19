@@ -1028,7 +1028,11 @@ class _UnlimitedLocalWorker:
                     img_path = Path(tmp) / "input.png"
                     out_dir = Path(tmp) / "out"
                     out_dir.mkdir(parents=True, exist_ok=True)
-                    image.convert("RGB").save(img_path, format="PNG")
+                    encode_start = time.perf_counter()
+                    prepared = image if image.mode == "RGB" else image.convert("RGB")
+                    prepared.save(img_path, format="PNG", compress_level=1)
+                    encode_ms = (time.perf_counter() - encode_start) * 1000.0
+                    infer_start = time.perf_counter()
 
                     assert proc.stdin is not None
                     proc.stdin.write(
@@ -1055,6 +1059,13 @@ class _UnlimitedLocalWorker:
                     if not resp.get("ok"):
                         raise OCRError(f"Unlimited OCR local inference failed: {resp.get('error', 'Unknown error')}")
                     self.last_used_at = time.monotonic()
+                    logger.debug(
+                        "Unlimited OCR local finished: image=%dx%d encode=%.1fms infer=%.1fms",
+                        prepared.width,
+                        prepared.height,
+                        encode_ms,
+                        (time.perf_counter() - infer_start) * 1000.0,
+                    )
                     return str(resp.get("text", ""))
             finally:
                 self.in_use = False
@@ -1087,9 +1098,18 @@ class UnlimitedOCRBackend:
         self.config = config
 
     def _encode_image_data_uri(self, image: Image.Image) -> str:
+        encode_start = time.perf_counter()
+        prepared = image if image.mode == "RGB" else image.convert("RGB")
         buf = io.BytesIO()
-        image.convert("RGB").save(buf, format="PNG")
-        encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+        prepared.save(buf, format="PNG", compress_level=1)
+        encoded = base64.b64encode(buf.getbuffer()).decode("ascii")
+        logger.debug(
+            "Unlimited OCR image encoded: size=%dx%d png_bytes=%d encode=%.1fms",
+            prepared.width,
+            prepared.height,
+            buf.tell(),
+            (time.perf_counter() - encode_start) * 1000.0,
+        )
         return f"data:image/png;base64,{encoded}"
 
     def _infer_via_server(self, image: Image.Image, cancel: threading.Event) -> str:

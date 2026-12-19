@@ -68,6 +68,7 @@ from screen_translate.ui.widgets import (
 from screen_translate.ui.widgets.ocr_download_progress import OCRDownloadProgressCard
 from screen_translate.ui.widgets.ocr_preprocessing import OCRPreprocessingCard
 from screen_translate.ui.widgets.ocr_setup import tesseract_setup_text
+from screen_translate.ui.widgets.smooth_scroll import attach_wheel_scroller
 
 from .common import (
     CurrentPageStackedWidget,
@@ -306,6 +307,7 @@ class TesseractSettings(QWidget):
         self.language_table.setColumnWidth(3, 78)
         self.language_table.horizontalHeader().setSectionResizeMode(1, self.language_table.horizontalHeader().ResizeMode.Stretch)
         self.language_table.itemChanged.connect(self._on_language_item_changed)
+        attach_wheel_scroller(self.language_table, enable_horizontal=True)
         form.addRow(self.language_table)
 
         self.tessdata_dir = LineEdit(packs_group)

@@ -325,6 +325,7 @@ class OCRController(QObject):
             device=device,
             cpu_threads=int(self.settings.get(f"{key}_cpu_threads", 2)),
             max_image_size=int(self.settings.get(f"{key}_max_image_size", 1600)),
+            resize_large_images=bool(self.settings.get(f"{key}_resize_large_images", True)),
             confidence=float(self.settings.get(f"{key}_confidence", 0.3)),
             variant=variant,
             orientation=bool(self.settings.get(f"{key}_orientation", False)),
@@ -472,6 +473,7 @@ class OCRController(QObject):
                 model=str(profile.get("model", "")),
                 timeout=int(profile.get("timeout", 120)),
                 max_image_size=int(profile.get("max_image_size", 2048)),
+                resize_large_images=bool(profile.get("resize_large_images", True)),
                 prompt=str(profile.get("prompt", "")) or DEFAULT_VISION_PROMPT,
                 proxy_http=proxies.get("http", ""),
                 proxy_https=proxies.get("https", ""),
@@ -483,6 +485,7 @@ class OCRController(QObject):
             model=str(self.settings.get("vision_model", "")),
             timeout=int(self.settings.get("vision_timeout", 120)),
             max_image_size=int(self.settings.get("vision_max_image_size", 2048)),
+            resize_large_images=bool(self.settings.get("vision_resize_large_images", True)),
             prompt=str(self.settings.get("vision_prompt", "")) or DEFAULT_VISION_PROMPT,
             proxy_http=proxies.get("http", ""),
             proxy_https=proxies.get("https", ""),
@@ -1761,9 +1764,10 @@ class OCRController(QObject):
                     run_id or "-",
                 )
                 logger.debug(
-                    "%s options: cpu_threads=%d max_image_size=%d confidence=%.2f orientation=%s",
+                    "%s options: cpu_threads=%d resize_large_images=%s max_image_size=%d confidence=%.2f orientation=%s",
                     base,
                     config.cpu_threads,
+                    config.resize_large_images,
                     config.max_image_size,
                     config.confidence,
                     config.orientation,
@@ -1890,9 +1894,10 @@ class OCRController(QObject):
                     run_id or "-",
                 )
                 logger.debug(
-                    "%s options: cpu_threads=%d max_image_size=%d confidence=%.2f orientation=%s",
+                    "%s options: cpu_threads=%d resize_large_images=%s max_image_size=%d confidence=%.2f orientation=%s",
                     base,
                     config.cpu_threads,
+                    config.resize_large_images,
                     config.max_image_size,
                     config.confidence,
                     config.orientation,

@@ -81,6 +81,7 @@ from screen_translate.ui.widgets import (
     mark_changelog_seen,
     should_show_update_changelog,
 )
+from screen_translate.ui.widgets.smooth_scroll import install_refresh_aware_scrolling
 from screen_translate.ui.windows import (
     CaptureWindow,
     FloatingTextWindow,
@@ -383,6 +384,7 @@ def _apply_theme(app: QApplication, settings: SettingsManager) -> None:
     """Apply the configured Fluent light/dark theme."""
     _apply_default_combobox_max_visible_items(10)
     install_table_cell_hover_fix()
+    install_refresh_aware_scrolling()
     theme_name = str(settings.get("theme", _DEFAULT_THEME)).title()
     use_fusion_base_style = bool(settings.get("use_fusion_base_style", False))
     if theme_name not in {"Dark", "Light"}:

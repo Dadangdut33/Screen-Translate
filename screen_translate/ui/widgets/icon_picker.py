@@ -22,6 +22,7 @@ from qfluentwidgets import LineEdit, PushButton, ToolButton
 
 from screen_translate.ui.theme.style_sheet import StyleSheet
 from screen_translate.ui.widgets.icons import load_qta_icon
+from screen_translate.ui.widgets.smooth_scroll import attach_wheel_scroller
 
 MDI_LIBRARY_URL = "https://pictogrammers.com/library/mdi/"
 _MAX_SEARCH_RESULTS = 120
@@ -183,6 +184,7 @@ class IconPickerDialog(QDialog):
 
         self._scroll = QScrollArea(self)
         self._scroll.setWidgetResizable(True)
+        attach_wheel_scroller(self._scroll)
         self._host = QWidget(self._scroll)
         self._grid = QGridLayout(self._host)
         self._grid.setContentsMargins(6, 6, 6, 6)

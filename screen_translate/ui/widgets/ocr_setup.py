@@ -37,6 +37,7 @@ from qfluentwidgets import (
 )
 
 from .icons import load_colored_qta_icon, load_qta_icon
+from .smooth_scroll import attach_wheel_scroller
 
 
 class OCRSetupFlowBanner(QFrame):
@@ -593,6 +594,7 @@ class OCRSetupConsole(QWidget):
         font.setStyleHint(QFont.StyleHint.Monospace)
         font.setPointSize(9)
         self.output.setFont(font)
+        attach_wheel_scroller(self.output)
         self.output.hide()
         layout.addWidget(self.output)
 

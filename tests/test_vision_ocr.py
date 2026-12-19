@@ -268,6 +268,12 @@ def test_vision_settings_copy_and_edit_invalidate_readiness(controller, app, mon
         page.fields["model"].setText("different-model")
         page.fields["model"].editingFinished.emit()
         assert not controller.ocr.is_ready(VISION_ENGINE)
+        assert page.resize_large_images.isChecked() is True
+        assert page.spins["max_image_size"].isEnabled() is True
+        page.resize_large_images.setChecked(False)
+        assert controller.settings.get("vision_resize_large_images") is False
+        assert page.spins["max_image_size"].isEnabled() is False
+        assert controller.ocr.vision_config().resize_large_images is False
         page.prompt.setPlainText("missing target placeholder")
         page.flush_pending_saves()
         assert not page.test_button.isEnabled()
@@ -286,9 +292,23 @@ def test_request_failure_disables_vision_until_retested(controller):
     assert controller._pending_ocr_run_id == "another request"
 
 
+def test_image_payload_respects_resize_toggle(monkeypatch):
+    post = Mock(return_value=completion("ok"))
+    monkeypatch.setattr(requests, "post", post)
+    original = Image.new("RGB", (2400, 1200), "white")
+    config = VisionConfig(base_url="https://connector.test/v1", model="vision-model",
+                          max_image_size=1200, resize_large_images=False)
+    assert VisionTranslator(config).translate(original, "auto", "ja", threading.Event()) == "ok"
+    image_part = post.call_args.kwargs["json"]["messages"][0]["content"][1]
+    _, encoded = image_part["image_url"]["url"].split(",", 1)
+    decoded = Image.open(io.BytesIO(base64.b64decode(encoded)))
+    assert decoded.size == (2400, 1200) and decoded.mode == "RGB"
+
+
 def test_fingerprint_changes_with_every_connection_and_prompt_option():
     config = VisionConfig(model="vision")
     for field, value in (("base_url", "http://other.test/v1"), ("api_key", "other"), ("model", "other"),
-                         ("timeout", 30), ("max_image_size", 1000), ("prompt", "{{target_language}}"),
-                         ("proxy_http", "proxy"), ("proxy_https", "proxy"), ("no_proxy", "localhost")):
+                         ("timeout", 30), ("max_image_size", 1000), ("resize_large_images", False),
+                         ("prompt", "{{target_language}}"), ("proxy_http", "proxy"),
+                         ("proxy_https", "proxy"), ("no_proxy", "localhost")):
         assert replace(config, **{field: value}).fingerprint() != config.fingerprint()

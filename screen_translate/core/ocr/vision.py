@@ -40,6 +40,7 @@ class VisionConfig:
     model: str = ""
     timeout: int = 120
     max_image_size: int = 2048
+    resize_large_images: bool = True
     prompt: str = DEFAULT_VISION_PROMPT
     proxy_http: str = ""
     proxy_https: str = ""
@@ -101,22 +102,35 @@ class VisionTranslator:
         if cancel.is_set():
             raise OCRError("Image translation cancelled.")
         started = time.perf_counter()
-        # Resize and encode on the worker thread. Never mutate the capture or create a public image URL.
-        prepared = image.convert("RGB")
-        prepared.thumbnail((self.config.max_image_size, self.config.max_image_size), Image.Resampling.LANCZOS)
+        # Resize (when enabled) and encode on the worker thread. Never mutate the capture or create a public URL.
+        encode_start = time.perf_counter()
+        prepared = image if image.mode == "RGB" else image.convert("RGB")
+        resized = False
+        if self.config.resize_large_images and max(prepared.size) > self.config.max_image_size:
+            if prepared is image:
+                prepared = prepared.copy()
+            prepared.thumbnail((self.config.max_image_size, self.config.max_image_size), Image.Resampling.LANCZOS)
+            resized = True
+        buffer = io.BytesIO()
+        prepared.save(buffer, format="PNG", compress_level=1)
+        data_url = "data:image/png;base64," + base64.b64encode(buffer.getbuffer()).decode("ascii")
+        encode_ms = (time.perf_counter() - encode_start) * 1000.0
         parts = urlsplit(self.config.base_url.strip())
         endpoint_host = f"{parts.scheme}://{parts.hostname}{f':{parts.port}' if parts.port else ''}{parts.path}"
         logger.debug(
-            "Vision LLM request: endpoint=%s model=%s prepared_image=%dx%d max_side=%d",
+            "Vision LLM request: endpoint=%s model=%s orig=%dx%d prepared_image=%dx%d resized=%s "
+            "max_side=%d png_bytes=%d encode=%.1fms",
             endpoint_host,
             self.config.model.strip(),
+            image.width,
+            image.height,
             prepared.width,
             prepared.height,
+            resized,
             self.config.max_image_size,
+            buffer.tell(),
+            encode_ms,
         )
-        buffer = io.BytesIO()
-        prepared.save(buffer, format="PNG")
-        data_url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
         messages = [{"role": "user", "content": [
             {"type": "text", "text": prompt},
             {"type": "image_url", "image_url": {"url": data_url}},

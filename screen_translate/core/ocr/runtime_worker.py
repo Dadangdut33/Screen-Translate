@@ -141,11 +141,14 @@ class EngineSession:
         import numpy as np
         from PIL import Image
 
-        image = Image.open(io.BytesIO(base64.b64decode(request["image"]))).convert("RGB")
+        image: Any = Image.open(io.BytesIO(base64.b64decode(request["image"])))
+        if image.mode != "RGB":
+            image = image.convert("RGB")
         orig_w, orig_h = request.get("original_size", image.size)
-        if "original_size" not in request:
+        if "original_size" not in request and config.get("resize_large_images", True):
             limit = int(config["max_image_size"])
-            image.thumbnail((limit, limit), Image.Resampling.LANCZOS)
+            if limit > 0 and max(image.size) > limit:
+                image.thumbnail((limit, limit), Image.Resampling.LANCZOS)
         scaled_w, scaled_h = image.size
         scale_x = orig_w / max(1, scaled_w)
         scale_y = orig_h / max(1, scaled_h)

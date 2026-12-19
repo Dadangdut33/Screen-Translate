@@ -804,6 +804,7 @@ class NeuralOCRConfig:
     device: str = "cpu"
     cpu_threads: int = 2
     max_image_size: int = 1600
+    resize_large_images: bool = True
     confidence: float = 0.3
     variant: str = "mobile"
     orientation: bool = False

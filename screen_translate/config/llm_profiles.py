@@ -95,6 +95,9 @@ def normalize_vision_profiles(raw: Any) -> list[dict[str, Any]]:
                     minimum=320,
                     maximum=4096,
                 ),
+                "resize_large_images": bool(
+                    row.get("resize_large_images", DEFAULTS.get("vision_resize_large_images", True))
+                ),
                 "prompt": str(row.get("prompt", "")),
                 "verified_config": str(row.get("verified_config", "")),
             }

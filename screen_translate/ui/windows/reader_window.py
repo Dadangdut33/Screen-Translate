@@ -143,7 +143,7 @@ from screen_translate.ui.widgets.dictionary_text_edit import DictionaryTextEdit
 from screen_translate.ui.widgets.reader_marks_panel import MarksPanel
 from screen_translate.ui.widgets.reader_panels import WORD_COLORS, AnkiPanel, GlossaryPanel, VocabularyPanel, dot_icon
 from screen_translate.ui.widgets.reader_search_panel import ReaderSearchPanel
-from screen_translate.ui.widgets.smooth_scroll import WheelScroller, frame_interval_ms
+from screen_translate.ui.widgets.smooth_scroll import WheelScroller, attach_wheel_scroller, frame_interval_ms
 from screen_translate.ui.window_geometry import fit_window, restore_state, save_window
 from screen_translate.ui.windows.lens_overlay import (
     LensStyle,
@@ -835,7 +835,6 @@ class _ReaderTextPane(DictionaryTextEdit):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self._wheel_scroller = WheelScroller(self)
         self._is_translated_pane = is_translated_pane
         self.highlight_language = ""
         self._engine_names_fn = engine_names_fn
@@ -2732,6 +2731,7 @@ class ReaderWindow(FluentWidget):
         self.note_stack.addWidget(self.note_editor)
 
         self.note_preview = QTextBrowser(self.notes_panel)
+        attach_wheel_scroller(self.note_preview)
         self.note_stack.addWidget(self.note_preview)
         n_lay.addWidget(self.note_stack, 1)
 
