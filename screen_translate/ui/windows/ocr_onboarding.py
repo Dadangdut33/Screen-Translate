@@ -83,8 +83,8 @@ _STEP_META: tuple[tuple[str, str, str], ...] = (
     ),
     (
         "Ready",
-        "Appearance & review",
-        "Pick your preferred theme, sound preference, and review your setup before finishing.",
+        "Appearance, performance & review",
+        "Choose your theme, sound and memory preferences, then review your setup.",
     ),
 )
 
@@ -440,6 +440,12 @@ class OCROnboardingWindow(QDialog):
                 "Create custom task workflows with global shortcuts on Windows, macOS, and X11 — or bind desktop shortcuts via CLI (--action) on Wayland.",
                 "mdi6.keyboard-outline",
             ),
+            (
+                "Reader",
+                "Drop a PDF or EPUB into the Reader library. Select text to translate it, listen with Read Aloud, "
+                "or save words to Anki. Use OCR for scanned pages.",
+                "mdi6.book-open-variant",
+            ),
         )
         for idx, (ftitle, fdesc, ficon) in enumerate(feature_items):
             fcard = CardWidget(welcome)
@@ -459,7 +465,8 @@ class OCROnboardingWindow(QDialog):
             fbody.setWordWrap(True)
             self._card_body_labels.append(fbody)
             fc_vl.addWidget(fbody, 1)
-            features_grid.addWidget(fcard, idx // 2, idx % 2)
+            span = 2 if idx == len(feature_items) - 1 and idx % 2 == 0 else 1
+            features_grid.addWidget(fcard, idx // 2, idx % 2, 1, span)
         features_grid.setColumnStretch(0, 1)
         features_grid.setColumnStretch(1, 1)
         welcome_layout.addLayout(features_grid)
@@ -828,6 +835,7 @@ class OCROnboardingWindow(QDialog):
         scroll = SmoothScrollArea(self)
         scroll.setWidgetResizable(True)
         scroll.enableTransparentBackground()
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         scroll.setWidget(page)
         # QScrollArea enables auto-fill in setWidget(); retain the themed window background.
@@ -1225,6 +1233,10 @@ class OCROnboardingWindow(QDialog):
             snd_row.addWidget(self._sw_sound_feedback)
             sc_snd_vl.addLayout(snd_row)
             vl.addWidget(sound_card)
+
+            from screen_translate.ui.pages.settings.performance import PerformancePolicyGroup
+
+            vl.addWidget(PerformancePolicyGroup(self.s, content, onboarding=True))
 
             summary_card = CardWidget(content)
             sc_vl = QVBoxLayout(summary_card)

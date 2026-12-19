@@ -136,6 +136,8 @@ def resolve_log_directory(custom_directory: str | None = None) -> Path:
 
 
 # ---------------------------------------------------------------------------
+DEFAULT_IDLE_TIMEOUT_MINUTES = 60
+
 DEFAULTS: dict[str, Any] = {
     # App
     "checkUpdateOnStart": True,
@@ -174,7 +176,7 @@ DEFAULTS: dict[str, Any] = {
     "use_fusion_base_style": False,
     # Performance & Resource Management
     "perf_auto_unload_enabled": True,
-    "perf_idle_timeout_minutes": 10,
+    "perf_idle_timeout_minutes": DEFAULT_IDLE_TIMEOUT_MINUTES,
     "perf_auto_unload_ocr": True,
     "perf_auto_unload_translation": True,
     "perf_auto_unload_tts": True,

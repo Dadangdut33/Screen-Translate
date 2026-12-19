@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any
 
 from PyQt6.QtCore import QObject, QProcess, QRunnable, QThreadPool, QTimer, pyqtSignal
 
+from screen_translate.config.settings import DEFAULT_IDLE_TIMEOUT_MINUTES
+
 if TYPE_CHECKING:
     from screen_translate.ui.controller import AppController
 
@@ -637,7 +639,7 @@ class PerformanceManager(QObject):
         return False
 
     def idle_timeout_seconds(self) -> float:
-        mins = int(self.controller.settings.get("perf_idle_timeout_minutes", 10) or 10)
+        mins = int(self.controller.settings.get("perf_idle_timeout_minutes") or DEFAULT_IDLE_TIMEOUT_MINUTES)
         return float(max(1, min(240, mins)) * 60)
 
     def _stop_worker_sync(self, key: str) -> bool:

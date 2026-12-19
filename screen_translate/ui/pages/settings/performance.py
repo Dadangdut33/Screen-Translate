@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QPointF, QRectF, QSignalBlocker, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QFont,
@@ -39,12 +39,14 @@ from qfluentwidgets import (
     PushButton,
     StrongBodyLabel,
     SubtitleLabel,
+    SwitchSettingCard,
     ToggleToolButton,
     ToolButton,
     isDarkTheme,
     themeColor,
 )
 
+from screen_translate.config.settings import DEFAULT_IDLE_TIMEOUT_MINUTES
 from screen_translate.core.performance import (
     PerformanceSnapshot,
     TelemetryPoint,
@@ -66,6 +68,7 @@ from screen_translate.ui.widgets.setting_cards import (
 )
 
 if TYPE_CHECKING:
+    from screen_translate.config.settings import SettingsManager
     from screen_translate.ui.pages.settings_page import SettingsPage
 
 logger = logging.getLogger(__name__)
@@ -488,6 +491,93 @@ class _PerformancePageWidget(QWidget):
         self.visibility_changed.emit(False)
 
 
+class PerformancePolicyGroup(SettingsCardGroup):
+    """Shared performance preferences for onboarding and the live monitor."""
+
+    changed = pyqtSignal()
+
+    def __init__(self, settings: SettingsManager, parent: QWidget, *, onboarding: bool = False) -> None:
+        super().__init__("Performance" if onboarding else "Auto-Unload & Startup Policy", parent)
+        self.settings = settings
+        self.switches: dict[str, SwitchSettingCard] = {}
+        self.auto_card = self._add_switch(
+            "perf_auto_unload_enabled", "mdi6.timer-sand", "Auto-unload idle workers",
+            "Free memory by stopping idle OCR, translation and speech engines. They restart when needed.",
+        )
+        self.timeout_host = QWidget(self)
+        row = QHBoxLayout(self.timeout_host)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        self.timeout = CompactSpinBox(self.timeout_host)
+        self.timeout.setRange(1, 240)
+        self.timeout.setSuffix(" min")
+        self.timeout.setFixedWidth(106)
+        if not onboarding:
+            for minutes in (2, 5, 10, 30, 60):
+                button = PushButton(f"{minutes}m" if minutes < 60 else "1h", self.timeout_host)
+                button.clicked.connect(lambda _c=False, m=minutes: self.timeout.setValue(m))
+                row.addWidget(button)
+        row.addWidget(self.timeout)
+        self.addSettingCard(WidgetSettingCard(
+            load_qta_icon("mdi6.clock-outline"), "Idle unload timeout",
+            "How long to wait after an engine was last used.", self.timeout_host, self,
+        ))
+        self.timeout.valueChanged.connect(lambda value: self._save("perf_idle_timeout_minutes", value))
+        self._add_switch(
+            "perf_auto_unload_ocr", "mdi6.text-recognition", "Auto-unload OCR workers",
+            "Stop idle PaddleOCR, EasyOCR, RapidOCR, and Unlimited OCR subprocesses.",
+        )
+        self._add_switch(
+            "perf_auto_unload_translation", "mdi6.translate", "Auto-unload Translation workers",
+            "Stop idle Argos Translate workers and the managed Local LibreTranslate server.",
+        )
+        self._add_switch(
+            "perf_auto_unload_tts", "mdi6.volume-high", "Auto-unload TTS workers",
+            "Stop idle Kokoro-ONNX and Piper-TTS neural speech subprocesses.",
+        )
+        self._add_switch(
+            "perf_preload_on_startup", "mdi6.rocket-launch-outline", "Preload active engines on startup",
+            "Load active engines at startup for faster capture. This uses more memory.",
+        )
+        self._add_switch(
+            "perf_trim_memory_on_idle", "mdi6.broom", "Trim app memory after unloading",
+            "Run garbage collection and clear temporary lookup caches whenever idle workers are unloaded.",
+        )
+        self._refresh()
+
+    def _add_switch(self, key: str, icon: str, title: str, content: str) -> SwitchSettingCard:
+        card = make_switch_setting_card(
+            icon=load_qta_icon(icon), title=title, content=content,
+            checked=bool(self.settings.get(key)), on_changed=lambda value: self._save(key, value), parent=self,
+        )
+        self.switches[key] = card
+        self.addSettingCard(card)
+        return card
+
+    def _save(self, key: str, value: bool | int) -> None:
+        self.settings.set(key, value)
+        self._sync_enabled()
+        self.changed.emit()
+
+    def _sync_enabled(self) -> None:
+        enabled = self.auto_card.isChecked()
+        self.timeout_host.setEnabled(enabled)
+        for key in ("perf_auto_unload_ocr", "perf_auto_unload_translation", "perf_auto_unload_tts"):
+            self.switches[key].setEnabled(enabled)
+
+    def _refresh(self) -> None:
+        for key, card in self.switches.items():
+            with QSignalBlocker(card):
+                card.setChecked(bool(self.settings.get(key)))
+        with QSignalBlocker(self.timeout):
+            self.timeout.setValue(int(self.settings.get("perf_idle_timeout_minutes") or DEFAULT_IDLE_TIMEOUT_MINUTES))
+        self._sync_enabled()
+
+    def showEvent(self, event: QShowEvent | None) -> None:
+        super().showEvent(event)
+        self._refresh()
+
+
 def build_performance_page(dialog: SettingsPage) -> QWidget:
     """Build the Settings → Performance monitor and idle auto-unload page."""
     settings = dialog.controller.settings
@@ -570,124 +660,9 @@ def build_performance_page(dialog: SettingsPage) -> QWidget:
     workers_card = _LoadedWorkersCard(page)
     layout.addWidget(workers_card)
 
-    # 4. Idle Auto-Unload & Resource Policy
-    policy_group = SettingsCardGroup("Auto-Unload & Startup Policy", page)
-
-    # Timeout control with quick preset chips + spinbox
-    timeout_host = QWidget(policy_group)
-    timeout_host.setStyleSheet("background: transparent;")
-    t_row = QHBoxLayout(timeout_host)
-    t_row.setContentsMargins(0, 0, 0, 0)
-    t_row.setSpacing(6)
-
-    sp_timeout = CompactSpinBox(timeout_host)
-    sp_timeout.setRange(1, 240)
-    sp_timeout.setSuffix(" min")
-    sp_timeout.setFixedWidth(96)
-    sp_timeout.setValue(int(settings.get("perf_idle_timeout_minutes", 10) or 10))
-
-    preset_btns: list[PushButton] = []
-    for mins in (2, 5, 10, 30):
-        pb = PushButton(f"{mins}m", timeout_host)
-        pb.setMinimumWidth(52)
-        pb.clicked.connect(lambda _c=False, m=mins: sp_timeout.setValue(m))
-        t_row.addWidget(pb)
-        preset_btns.append(pb)
-    t_row.addWidget(sp_timeout)
-
-    timeout_card = WidgetSettingCard(
-        load_qta_icon("mdi6.clock-outline"),
-        "Idle unload timeout",
-        "Minutes of inactivity before an idle background worker is stopped to free RAM.",
-        timeout_host,
-        policy_group,
-    )
-
-    def _on_policy_changed() -> None:
-        settings.set("perf_auto_unload_enabled", auto_card.isChecked())
-        settings.set("perf_idle_timeout_minutes", int(sp_timeout.value()))
-        settings.set("perf_auto_unload_ocr", ocr_unload_card.isChecked())
-        settings.set("perf_auto_unload_translation", tr_unload_card.isChecked())
-        settings.set("perf_auto_unload_tts", tts_unload_card.isChecked())
-        settings.set("perf_preload_on_startup", preload_card.isChecked())
-        settings.set("perf_trim_memory_on_idle", trim_card.isChecked())
-        _sync_auto_unload_controls()
-        if perf.last_snapshot is not None:
-            _apply_snapshot(perf.last_snapshot)
-
-    auto_card = make_switch_setting_card(
-        icon=load_qta_icon("mdi6.timer-sand"),
-        title="Auto-unload idle workers",
-        content="Automatically stop resident OCR, Translation, and TTS background processes after they stay idle.",
-        checked=bool(settings.get("perf_auto_unload_enabled", True)),
-        on_changed=lambda _c: _on_policy_changed(),
-        parent=policy_group,
-    )
-    policy_group.addSettingCard(auto_card)
-    policy_group.addSettingCard(timeout_card)
-
-    ocr_unload_card = make_switch_setting_card(
-        icon=load_qta_icon("mdi6.text-recognition"),
-        title="Auto-unload OCR workers",
-        content="Stop idle PaddleOCR, EasyOCR, RapidOCR, and Unlimited OCR subprocesses.",
-        checked=bool(settings.get("perf_auto_unload_ocr", True)),
-        on_changed=lambda _c: _on_policy_changed(),
-        parent=policy_group,
-    )
-    policy_group.addSettingCard(ocr_unload_card)
-
-    tr_unload_card = make_switch_setting_card(
-        icon=load_qta_icon("mdi6.translate"),
-        title="Auto-unload Translation workers",
-        content="Stop idle Argos Translate workers and the managed Local LibreTranslate server.",
-        checked=bool(settings.get("perf_auto_unload_translation", True)),
-        on_changed=lambda _c: _on_policy_changed(),
-        parent=policy_group,
-    )
-    policy_group.addSettingCard(tr_unload_card)
-
-    tts_unload_card = make_switch_setting_card(
-        icon=load_qta_icon("mdi6.volume-high"),
-        title="Auto-unload TTS workers",
-        content="Stop idle Kokoro-ONNX and Piper-TTS neural speech subprocesses.",
-        checked=bool(settings.get("perf_auto_unload_tts", True)),
-        on_changed=lambda _c: _on_policy_changed(),
-        parent=policy_group,
-    )
-    policy_group.addSettingCard(tts_unload_card)
-
-    preload_card = make_switch_setting_card(
-        icon=load_qta_icon("mdi6.rocket-launch-outline"),
-        title="Preload active engines on startup",
-        content="Warm up active OCR, translation, and dictionary tokenizers at startup for faster first capture (uses more idle RAM).",
-        checked=bool(settings.get("perf_preload_on_startup", True)),
-        on_changed=lambda _c: _on_policy_changed(),
-        parent=policy_group,
-    )
-    policy_group.addSettingCard(preload_card)
-
-    trim_card = make_switch_setting_card(
-        icon=load_qta_icon("mdi6.broom"),
-        title="Trim app memory after unloading",
-        content="Run garbage collection and clear temporary lookup caches whenever idle workers are unloaded.",
-        checked=bool(settings.get("perf_trim_memory_on_idle", False)),
-        on_changed=lambda _c: _on_policy_changed(),
-        parent=policy_group,
-    )
-    policy_group.addSettingCard(trim_card)
-
+    policy_group = PerformancePolicyGroup(settings, page)
     layout.addWidget(policy_group)
     layout.addStretch(1)
-
-    # Wiring
-    def _sync_auto_unload_controls() -> None:
-        enabled = auto_card.isChecked()
-        sp_timeout.setEnabled(enabled)
-        for pb in preset_btns:
-            pb.setEnabled(enabled)
-        ocr_unload_card.setEnabled(enabled)
-        tr_unload_card.setEnabled(enabled)
-        tts_unload_card.setEnabled(enabled)
 
     def _apply_snapshot(snap_obj: object) -> None:
         if not isinstance(snap_obj, PerformanceSnapshot):
@@ -719,7 +694,7 @@ def build_performance_page(dialog: SettingsPage) -> QWidget:
         n = snap_obj.active_worker_count
         workers_kpi.value_lbl.setText(f"{n} running" if n else "0 running")
         auto_on = bool(settings.get("perf_auto_unload_enabled", True))
-        mins = int(settings.get("perf_idle_timeout_minutes", 10) or 10)
+        mins = int(perf.idle_timeout_seconds() // 60)
         workers_kpi.sub_lbl.setText(f"Auto-unload: {mins} min idle" if auto_on else "Auto-unload: Off")
         if n > 0:
             workers_kpi.set_pill(format_bytes(snap_obj.workers_rss_bytes), "#7C3AED")
@@ -749,7 +724,7 @@ def build_performance_page(dialog: SettingsPage) -> QWidget:
             category_enabled_fn=perf._category_auto_unload_enabled,
         )
 
-    sp_timeout.valueChanged.connect(lambda _v: _on_policy_changed())
+    policy_group.changed.connect(lambda: _apply_snapshot(perf.last_snapshot))
 
     def _on_pause_toggled(paused: bool) -> None:
         live_dot.set_color("#64748B" if paused else "#16A34A")
@@ -831,7 +806,6 @@ def build_performance_page(dialog: SettingsPage) -> QWidget:
 
     page.destroyed.connect(_disconnect_perf)
 
-    _sync_auto_unload_controls()
     # Expose handles for tests / inspection
     page.mem_kpi = mem_kpi  # type: ignore[attr-defined]
     page.cpu_kpi = cpu_kpi  # type: ignore[attr-defined]

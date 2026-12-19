@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+from PyQt6.QtCore import QEvent
 from PyQt6.QtTest import QTest
 
 import screen_translate.config.settings as settings_module
@@ -136,6 +137,7 @@ def test_settings_performance_page_renders_and_persists_policy(
 ) -> None:
     """Settings → Performance opens cleanly, shows KPIs & workers, and persists settings."""
     from screen_translate.ui.controller import AppController
+    from screen_translate.ui.pages.settings.performance import PerformancePolicyGroup
     from screen_translate.ui.pages.settings_page import SettingsPage
 
     monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
@@ -145,6 +147,8 @@ def test_settings_performance_page_renders_and_persists_policy(
 
     s = SettingsManager()
     ctrl = AppController(s)
+    assert ctrl.performance.idle_timeout_seconds() == 3600
+    s.set("perf_idle_timeout_minutes", 17)
     sp = SettingsPage(ctrl)
     try:
         sp.open_page("Performance")
@@ -153,11 +157,18 @@ def test_settings_performance_page_renders_and_persists_policy(
         perf_widget = sp._pages.currentWidget()
         assert perf_widget is not None
         assert perf_widget.objectName() == "SettingsPerformancePage"
+        policy = perf_widget.findChild(PerformancePolicyGroup)
+        assert policy.timeout.value() == 17
+        assert ctrl.performance.idle_timeout_seconds() == 17 * 60
+        policy.timeout.setValue(60)
+        assert s.get("perf_idle_timeout_minutes") == 60
         assert hasattr(perf_widget, "mem_kpi")
         assert hasattr(perf_widget, "sparkline")
         assert hasattr(perf_widget, "workers_card")
         assert perf_widget.mem_kpi.value_lbl.text() != "—"
     finally:
         sp.close()
+        sp.deleteLater()
+        app.sendPostedEvents(sp, QEvent.Type.DeferredDelete)
         ctrl.shutdown()
         app.processEvents()

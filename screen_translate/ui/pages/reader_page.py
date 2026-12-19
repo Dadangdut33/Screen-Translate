@@ -16,6 +16,7 @@ from PyQt6.QtGui import (
     QDesktopServices,
     QDragEnterEvent,
     QDragLeaveEvent,
+    QDragMoveEvent,
     QDropEvent,
     QEnterEvent,
     QFont,
@@ -705,6 +706,7 @@ class ReaderPage(QWidget):
     """Three-tab Reader experience inside MainWindow: Hub, Batch Process, and Settings."""
 
     anki_collection_changed = pyqtSignal()
+    _books_dropped = pyqtSignal(list)
 
     def __init__(self, controller: Any, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -727,6 +729,8 @@ class ReaderPage(QWidget):
         self._storage_scan_seq: int = 0
 
         self.setAcceptDrops(True)
+        # Let the native drag finish before opening modal progress and review dialogs.
+        self._books_dropped.connect(self._import_dropped_books, Qt.ConnectionType.QueuedConnection)
         self.drop_indicator = _ReaderDropIndicator(self)
 
         root = QVBoxLayout(self)
@@ -1490,6 +1494,9 @@ class ReaderPage(QWidget):
 
     @staticmethod
     def _dropped_books(event: QDropEvent) -> list[Path]:
+        # Never signal a move to the source application after importing.
+        if not event.possibleActions() & Qt.DropAction.CopyAction:
+            return []
         mime = event.mimeData()
         if mime is None or not mime.hasUrls():
             return []
@@ -1500,14 +1507,25 @@ class ReaderPage(QWidget):
         super().resizeEvent(event)
         self.drop_indicator.setGeometry(self.rect())
 
+    @staticmethod
+    def _accept_book_drop(event: QDropEvent) -> None:
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
+
     def dragEnterEvent(self, event: QDragEnterEvent | None) -> None:
         if event is not None and (paths := self._dropped_books(event)):
             self.drop_indicator.setGeometry(self.rect())
             self.drop_indicator.show_files(paths)
-            event.acceptProposedAction()
+            self._accept_book_drop(event)
             return
         self.drop_indicator.hide()
         super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event: QDragMoveEvent | None) -> None:
+        if event is not None and not self.drop_indicator.isHidden():
+            self._accept_book_drop(event)
+            return
+        super().dragMoveEvent(event)
 
     def dragLeaveEvent(self, event: QDragLeaveEvent | None) -> None:
         self.drop_indicator.hide()
@@ -1516,10 +1534,14 @@ class ReaderPage(QWidget):
     def dropEvent(self, event: QDropEvent | None) -> None:
         self.drop_indicator.hide()
         if event is not None and (paths := self._dropped_books(event)):
-            event.acceptProposedAction()
-            self.import_paths(paths)
+            self._accept_book_drop(event)
+            self._books_dropped.emit(paths)
             return
         super().dropEvent(event)
+
+    @pyqtSlot(list)
+    def _import_dropped_books(self, paths: list[Path]) -> None:
+        self.import_paths(paths)
 
     def _prompt_import_files(self) -> None:
         filenames, _ = QFileDialog.getOpenFileNames(

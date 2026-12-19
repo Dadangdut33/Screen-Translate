@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pymupdf
 import pytest
 from PyQt6.QtCore import QMimeData, QPoint, QPointF, Qt, QThreadPool, QTimer, QUrl
-from PyQt6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDropEvent
+from PyQt6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDragMoveEvent, QDropEvent
 from qfluentwidgets import Theme, qconfig, setTheme
 
 from screen_translate.config import settings as settings_module
@@ -831,13 +831,23 @@ def test_reader_import_pending_jobs_reprocess_and_export(app, monkeypatch, tmp_p
 
 @pytest.mark.parametrize("theme", [Theme.LIGHT, Theme.DARK])
 def test_reader_drop_indicator(app, monkeypatch, tmp_path: Path, theme: Theme) -> None:
+    from PyQt6.QtCore import QEvent
+
+    from screen_translate.ui.pages.main_window import MainWindow
+
     monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
     monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.refresh_all", lambda _s: None)
     monkeypatch.setattr("screen_translate.ui.ocr_controller.OCRController.warmup_active_engine", lambda _s: None)
     old_theme = qconfig.theme
     setTheme(theme, save=False, lazy=False)
     controller = AppController(SettingsManager())
-    page = ReaderPage(controller)
+
+    for method in ("_build_tray", "_connect_signals", "_restore_state"):
+        monkeypatch.setattr(MainWindow, method, lambda self: None)
+    window = MainWindow(controller)
+    window.show()
+    window.open_reader()
+    page = window._reader_content()
     imported = Mock()
     monkeypatch.setattr(page, "import_paths", imported)
     paths = [tmp_path / name for name in ("book.PDF", "novel.epub", "notes.txt")]
@@ -846,7 +856,6 @@ def test_reader_drop_indicator(app, monkeypatch, tmp_path: Path, theme: Theme) -
     mime = QMimeData()
     args = (Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
     try:
-        page.show()
         app.processEvents()
         mime.setUrls([QUrl.fromLocalFile(str(paths[2]))])
         invalid = QDragEnterEvent(QPoint(20, 20), *args)
@@ -864,14 +873,26 @@ def test_reader_drop_indicator(app, monkeypatch, tmp_path: Path, theme: Theme) -
         assert not page.drop_indicator.isVisible()
         imported.assert_not_called()
 
-        page.dragEnterEvent(QDragEnterEvent(QPoint(20, 20), *args))
-        drop = QDropEvent(QPointF(20, 20), *args)
-        page.dropEvent(drop)
+        viewport = page.books_scroll.viewport()
+        pos = viewport.mapTo(window, viewport.rect().center())
+        target = window.windowHandle()
+        enter = QDragEnterEvent(pos, *args)
+        app.sendEvent(target, enter)
+        assert enter.isAccepted() and page.drop_indicator.isVisible()
+        move = QDragMoveEvent(pos, Qt.DropAction.CopyAction | Qt.DropAction.MoveAction, *args[1:])
+        app.sendEvent(target, move)
+        assert move.isAccepted() and move.dropAction() == Qt.DropAction.CopyAction
+        drop = QDropEvent(QPointF(pos), *args)
+        app.sendEvent(target, drop)
         assert drop.isAccepted() and not page.drop_indicator.isVisible()
+        imported.assert_not_called()
+        app.processEvents()
         imported.assert_called_once_with(paths[:2])
     finally:
-        page.shutdown()
-        page.close()
+        window._is_quitting = True
+        window.close()
+        window.deleteLater()
+        app.sendPostedEvents(window, QEvent.Type.DeferredDelete)
         controller.shutdown()
         app.processEvents()
         setTheme(old_theme, save=False, lazy=False)

@@ -47,6 +47,41 @@ def controller(app, monkeypatch, tmp_path):
     app.processEvents()
 
 
+@pytest.mark.parametrize("theme", [Theme.LIGHT, Theme.DARK])
+def test_onboarding_reader_and_performance(controller, app, theme):
+    from qfluentwidgets import qconfig
+
+    from screen_translate.ui.pages.settings.performance import PerformancePolicyGroup
+
+    previous = qconfig.theme
+    setTheme(theme, save=False, lazy=False)
+    onboarding = OCROnboardingWindow(controller)
+    try:
+        onboarding.show()
+        app.processEvents()
+        assert any("PDF or EPUB" in label.text() for label in onboarding._card_body_labels)
+        assert not onboarding.grab().isNull()
+        onboarding._open_ready_page()
+        app.processEvents()
+        policy = onboarding._ready_page.findChild(PerformancePolicyGroup)
+        assert policy.timeout.value() == 60
+        assert not policy.grab().isNull()
+        policy.timeout.setValue(25)
+        assert controller.performance.idle_timeout_seconds() == 1500
+        policy.auto_card.setChecked(False)
+        assert not policy.timeout.isEnabled()
+        assert not controller.settings.get("perf_auto_unload_enabled")
+        onboarding._show_welcome()
+        controller.settings.set("perf_idle_timeout_minutes", 10)
+        onboarding._open_ready_page()
+        assert policy.timeout.value() == 10
+    finally:
+        onboarding.close()
+        onboarding.deleteLater()
+        app.processEvents()
+        setTheme(previous, save=False, lazy=False)
+
+
 def test_onboarding_card_click_goes_directly_to_setup_and_keybinds_step(
     controller, app
 ):
