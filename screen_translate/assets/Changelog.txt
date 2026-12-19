@@ -1,5 +1,11 @@
 # Changelog
-Latest V3.8.1
+Latest V3.8.2
+
+[V3.8.2 Smoother Scrolling & OCR Performance]
+- Improved scrolling in sidebars and tables, especially on high-refresh-rate displays
+- Sped up OCR image processing and added the option to keep large images at full resolution for supported engines
+- Added performance preferences and Reader tips to initial setup
+- Added image support to release notes
 
 [V3.8.1 Performance Monitor & Idle Auto-Unload]
 - Added a Performance page in Settings with live memory and CPU monitoring, active background worker breakdown, and manual unload or memory trim controls
