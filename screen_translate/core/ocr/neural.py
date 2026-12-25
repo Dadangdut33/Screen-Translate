@@ -52,6 +52,7 @@ from .download_progress import DownloadProgress, DownloadReporter
 from .model_catalog import (
     OCRModelSpec,
     easyocr_model_names,
+    easyocr_recognition_models,
     get_engine_models,
     parse_easyocr_config_models,
     write_cached_engine_models,
@@ -709,13 +710,47 @@ def _matching_paddle_markers(config: NeuralOCRConfig, language: str) -> list[Pat
     return matched
 
 
+def _matching_easyocr_markers(config: NeuralOCRConfig, language: str) -> list[Path]:
+    """Find markers for EasyOCR languages that share a recognizer in this profile and device."""
+    ready_dir = config.model_root / "ready"
+    if not ready_dir.is_dir():
+        return []
+    device_tok = config.device.replace(":", "_")
+    uses_bare_markers = config.variant in {"", "mobile", "craft_standard"}
+    suffixes = (
+        (f"-{device_tok}", f"-{config.variant}-{device_tok}")
+        if uses_bare_markers and config.variant
+        else (f"-{device_tok}",) if uses_bare_markers else (f"-{config.variant}-{device_tok}",)
+    )
+    recognizers = easyocr_recognition_models(language_codes("EasyOCR"), config.variant)
+    target_model = recognizers.get(language)
+    if target_model is None:
+        return []
+    matched: list[Path] = []
+    for marker_file in sorted(ready_dir.glob("*.json")):
+        stem = marker_file.stem
+        for suffix in suffixes:
+            if not stem.endswith(suffix):
+                continue
+            lang = stem[: -len(suffix)]
+            if recognizers.get(lang) == target_model:
+                matched.append(marker_file)
+                break
+    return matched
+
+
 def model_ready(config: NeuralOCRConfig, language: str) -> bool:
     """Check both the completion marker and its files; partial downloads are not ready."""
     try:
         root = config.model_root.resolve()
         marker = model_marker(config, language)
         if config.engine != "PaddleOCR":
-            return _marker_files_ready_at(root, marker)
+            if _marker_files_ready_at(root, marker):
+                return True
+            return any(
+                sibling != marker and _marker_files_ready_at(root, sibling)
+                for sibling in _matching_easyocr_markers(config, language)
+            )
         recognizer = paddle_model_names(language, config.variant)["text_recognition"]
         if _marker_files_ready_at(root, marker, recognizer):
             return True
@@ -806,10 +841,19 @@ def installed_neural_variants(config: NeuralOCRConfig) -> dict[str, list[str]]:
             }
             ready_langs = [lang for lang, model in recognizers.items() if model in ready_models]
         else:
-            ready_langs = [
-                lang for lang in langs
-                if lang in matched_langs and marker_ready(ready_dir / f"{lang}{variant_suffix}.json")
-            ]
+            recognizers = easyocr_recognition_models(langs, variant)
+            ready_models = set()
+            for lang in matched_langs:
+                if lang not in recognizers:
+                    continue
+                marker_candidates = (
+                    (ready_dir / f"{lang}{marker_suffix}.json", ready_dir / f"{lang}-{variant}{marker_suffix}.json")
+                    if uses_bare_markers and variant
+                    else (ready_dir / f"{lang}{variant_suffix}.json",)
+                )
+                if any(marker_ready(candidate) for candidate in marker_candidates):
+                    ready_models.add(recognizers[lang])
+            ready_langs = [lang for lang in langs if recognizers.get(lang) in ready_models]
         if ready_langs:
             installed[variant] = ready_langs
     return installed
@@ -1013,18 +1057,31 @@ class NeuralOCRBackend(OCRBackend):
             self._prepare_one(language, cancel, progress, report=report)
 
     def prepare_all(self, cancel: threading.Event, progress: Progress, *, report: DownloadReporter | None = None) -> None:
-        """Download all supported language models that are not already ready."""
+        """Download all supported recognition model packs that are not already ready."""
         with self._lock:
             languages = self.config.supported_languages()
-            total = len(languages)
-            for idx, language in enumerate(languages, start=1):
+            if self.name == "PaddleOCR":
+                rec_map = paddle_recognition_models(languages, paddle_model_spec(self.config.variant))
+            else:
+                rec_map = easyocr_recognition_models(languages, self.config.variant)
+            packs: list[tuple[str, str]] = []
+            seen_models: set[str] = set()
+            for language in languages:
+                model_name = rec_map.get(language, language)
+                if model_name in seen_models:
+                    continue
+                seen_models.add(model_name)
+                if not model_ready(self.config, language):
+                    packs.append((language, model_name))
+            total = len(packs)
+            for idx, (language, model_name) in enumerate(packs, start=1):
                 if cancel.is_set():
                     raise OCRError("OCR operation cancelled.")
                 if model_ready(self.config, language):
                     continue
                 if report is not None and total > 1:
-                    report(DownloadProgress(f"Downloading models for '{language}'…", idx - 1, total, "languages"))
-                progress(f"[{idx}/{total}] Downloading {self.name} models for '{language}'…")
+                    report(DownloadProgress(f"Downloading model '{model_name}'…", idx - 1, total, "models"))
+                progress(f"[{idx}/{total}] Downloading {self.name} model '{model_name}'…")
                 self._prepare_one(language, cancel, progress)
 
     def delete_models(self) -> None:
@@ -1051,7 +1108,7 @@ class NeuralOCRBackend(OCRBackend):
             target_markers = (
                 _matching_paddle_markers(self.config, language)
                 if self.name == "PaddleOCR"
-                else [model_marker(self.config, language)]
+                else _matching_easyocr_markers(self.config, language)
             )
             target_markers = [marker for marker in target_markers if marker.is_file()]
             if not target_markers:

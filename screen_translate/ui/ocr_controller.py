@@ -41,6 +41,8 @@ from screen_translate.core.ocr.catalog import (
     language_codes,
     merge_paddle_models,
     ocr_model_display_label,
+    paddle_model_spec,
+    paddle_recognition_models,
     parse_ocr_model_entry,
     parse_ocr_model_selection,
     read_cached_languages,
@@ -53,6 +55,7 @@ from screen_translate.core.ocr.catalog import (
 from screen_translate.core.ocr.download_progress import DownloadProgress
 from screen_translate.core.ocr.language_compat import resolve_tesseract_language_code
 from screen_translate.core.ocr.model_catalog import (
+    easyocr_recognition_models,
     get_engine_models,
     merge_engine_models,
     read_cached_engine_models,
@@ -1641,21 +1644,35 @@ class OCRController(QObject):
 
         def prepare_selected(cancel: threading.Event, progress: Progress) -> None:
             backend = self._neural(config)
-            total = len(selected)
+            if engine == "PaddleOCR":
+                rec_map = paddle_recognition_models(selected, paddle_model_spec(config.variant))
+            else:
+                rec_map = easyocr_recognition_models(selected, config.variant)
+            # Deduplicate languages that share the same recognition model pack so we
+            # download each checkpoint once and report accurate model counts.
+            packs: list[tuple[str, str]] = []
+            seen_models: set[str] = set()
+            for language in selected:
+                model_name = rec_map.get(language, language)
+                if model_name in seen_models:
+                    continue
+                seen_models.add(model_name)
+                packs.append((language, model_name))
+            total = len(packs)
             failures: list[str] = []
-            for index, language in enumerate(selected, start=1):
+            for index, (language, model_name) in enumerate(packs, start=1):
                 if cancel.is_set():
                     raise OCRError("OCR operation cancelled.")
                 if total > 1:
-                    progress(DownloadProgress(f"Downloading models for '{language}'…", index - 1, total, "languages"))
-                progress(f"[{index}/{total}] Downloading {engine} models for '{language}'…")
+                    progress(DownloadProgress(f"Downloading model '{model_name}'…", index - 1, total, "models"))
+                progress(f"[{index}/{total}] Downloading {engine} model '{model_name}'…")
                 try:
                     backend.prepare(language, cancel, progress, report=progress if total == 1 else None)
                 except Exception as exc:
                     if cancel.is_set():
                         raise OCRError("OCR operation cancelled.") from None
-                    failures.append(f"{language}: {exc}")
-                    progress(f"Failed to download '{language}': {exc}")
+                    failures.append(f"{model_name}: {exc}")
+                    progress(f"Failed to download '{model_name}': {exc}")
             if failures:
                 raise OCRError(
                     f"Failed to download {len(failures)} of {total} {engine} model(s):\n"

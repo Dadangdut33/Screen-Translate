@@ -118,10 +118,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 LIVE_SENSITIVITY_PRESETS: tuple[tuple[str, str, int, int], ...] = (
-    ("very_low", "Very Low (Strict — best for games)", 12, 42),
-    ("low", "Low (Games / animated BG — Default)", 8, 34),
-    ("medium", "Medium (Balanced)", 5, 28),
-    ("high", "High (Subtle / small text)", 2, 20),
+    ("very_low", "Very Low (Strict — best for games)", 8, 36),
+    ("low", "Low (Games / animated BG)", 4, 28),
+    ("medium", "Medium (Balanced — Default)", 1, 18),
+    ("high", "High (Subtle / small text)", 1, 12),
 )
 
 _MIN_CAPTURE_WIDTH = 32
@@ -2514,7 +2514,7 @@ class CaptureWindow(QWidget):
                 return True
             if hasattr(cb, "_is_completer_popup_open") and cb._is_completer_popup_open():
                 return True
-            if cb.hasFocus() and isinstance(cb, SuggestionComboBox):
+            if cb.hasFocus() and isinstance(cb, SuggestionComboBox) and getattr(cb, "_editing", False):
                 return True
         return False
 
@@ -2545,7 +2545,10 @@ class CaptureWindow(QWidget):
             self._hover_leave_timer.start()
             return
         gpos = QCursor.pos()
-        over_self = self.rect().contains(self.mapFromGlobal(gpos))
+        over_self = (
+            not self.is_click_through()
+            and self.rect().contains(self.mapFromGlobal(gpos))
+        )
         over_bar = (
             self._controls_bar.isVisible()
             and self._controls_bar.frameGeometry().contains(gpos)
@@ -2555,7 +2558,7 @@ class CaptureWindow(QWidget):
         self._hovered = False
         self._update_controls_visibility()
         self._schedule_lens_auto_clear()
-        if self._live_monitoring:
+        if self._live_monitoring and not self._excluded_from_capture:
             self._live_pending_sig = None
             self._live_needs_probe_baseline = True
             if QGuiApplication.platformName() not in {"offscreen", "minimal"}:
@@ -3904,20 +3907,20 @@ class CaptureWindow(QWidget):
         """Return minimum pixel change percentage (1-50) required to trigger capture."""
         try:
             val = float(
-                self.controller.settings.get("capture_window_live_threshold_pct", 8)
+                self.controller.settings.get("capture_window_live_threshold_pct", 1)
             )
         except TypeError, ValueError:
-            val = 8.0
+            val = 1.0
         return max(1.0, min(50.0, val))
 
     def live_pixel_delta(self) -> int:
         """Return per-pixel brightness delta (8-80) required before counting as changed."""
         try:
             val = int(
-                self.controller.settings.get("capture_window_live_pixel_delta", 34)
+                self.controller.settings.get("capture_window_live_pixel_delta", 18)
             )
         except TypeError, ValueError:
-            val = 34
+            val = 18
         return max(8, min(80, val))
 
     def set_live_sensitivity(self, threshold_pct: int, pixel_delta: int) -> None:
@@ -4121,6 +4124,8 @@ class CaptureWindow(QWidget):
             self.set_live_monitoring(False)
         elif self._live_armed:
             self.set_live_monitoring(True)
+            self._live_job_in_flight = True
+            self._live_job_started_at = time.monotonic()
             self.trigger_capture(task_context=tctx)
         else:
             self.trigger_capture(task_context=tctx)
@@ -4214,9 +4219,10 @@ class CaptureWindow(QWidget):
         self._live_job_in_flight = False
         if self._live_monitoring:
             self._live_pending_sig = None
-            self._live_needs_probe_baseline = True
+            if self._live_last_probe_sig is None:
+                self._live_needs_probe_baseline = True
             if QGuiApplication.platformName() not in {"offscreen", "minimal"}:
-                self._live_cooldown_until = time.monotonic() + 0.5
+                self._live_cooldown_until = time.monotonic() + 0.35
 
     def _live_task_context(self, output_mode: str) -> dict[str, Any]:
         show_query = output_mode != "lens" and bool(
@@ -4245,7 +4251,6 @@ class CaptureWindow(QWidget):
         mode = self.live_output_mode()
         self._live_job_in_flight = True
         self._live_job_started_at = time.monotonic()
-        self._live_needs_probe_baseline = True
         self.trigger_capture(
             lens=(mode == "lens"),
             after_action=mode,
@@ -4253,17 +4258,32 @@ class CaptureWindow(QWidget):
             live=True,
         )
 
+    def _is_live_paused_by_interaction(self) -> bool:
+        """Return True while the user is actively interacting with the overlay or toolbar."""
+        if (
+            self._drag_pos is not None
+            or self._resize_edges != Qt.Edge(0)
+            or self._menu_open
+            or self._has_open_combo_menu()
+            or self._lens_hold_timer.isActive()
+            or getattr(self.controller, "_capture_region_selecting", False)
+        ):
+            return True
+        if (
+            self._controls_bar.isVisible()
+            and self._controls_bar.frameGeometry().contains(QCursor.pos())
+        ):
+            return True
+        if self._hovered and not self._excluded_from_capture and not self.is_click_through():
+            return True
+        return False
+
     def _on_live_tick(self) -> None:
         if not self._live_monitoring or not self.isVisible() or self.isMinimized():
             return
-        if (
-            self._hovered
-            or self._drag_pos is not None
-            or self._menu_open
-            or self._has_open_combo_menu()
-            or getattr(self.controller, "_capture_region_selecting", False)
-        ):
-            self._live_needs_probe_baseline = True
+        if self._is_live_paused_by_interaction():
+            if not self._excluded_from_capture:
+                self._live_needs_probe_baseline = True
             return
         if self._live_job_in_flight:
             if (time.monotonic() - self._live_job_started_at) < 30.0:
@@ -4498,6 +4518,8 @@ class CaptureWindow(QWidget):
                 run_id=None if live else run_id,
             )
             if pil_img is not None:
+                if self._live_monitoring:
+                    self._seed_live_baseline_from_capture(pil_img, capture_mode=capture_mode)
                 if live and not frame_has_content(pil_img):
                     self._live_job_in_flight = False
                     if self.has_lens_result():
@@ -4575,19 +4597,44 @@ class CaptureWindow(QWidget):
                             run_id=run_id,
                             task_context=task_context,
                         )
+                    if (
+                        self._live_job_in_flight
+                        and not self._live_controller_busy
+                        and not getattr(getattr(self.controller, "ocr", None), "busy", False)
+                    ):
+                        self._live_job_in_flight = False
             else:
-                if live:
+                if live or self._live_job_in_flight:
                     self._live_job_in_flight = False
                 logger.error(
                     "Screen capture failed for rect %s. This can happen on Linux/Wayland when "
                     "the compositor blocks direct screen grabs and no fallback backend succeeds.",
                     capture_rect.getRect(),
                 )
-        elif live:
+        elif live or self._live_job_in_flight:
             self._live_job_in_flight = False
 
         if should_hide:
             self._show_overlay_preserving_focus(activate=not live)
+
+    def _seed_live_baseline_from_capture(self, pil_img: Any, *, capture_mode: str) -> None:
+        """Seed the live change baseline directly from a freshly captured image."""
+        is_virtual = capture_mode == "Virtual Overlay"
+        need_hide = (not self._excluded_from_capture) and (
+            self.has_lens_result() or (not is_virtual and self.idle_opacity() >= 0.45)
+        )
+        probe_img = pil_img
+        if (
+            not self._excluded_from_capture
+            and not need_hide
+            and not is_virtual
+            and getattr(pil_img, "width", 0) > 32
+            and getattr(pil_img, "height", 0) > 32
+        ):
+            probe_img = pil_img.crop((4, 4, pil_img.width - 4, pil_img.height - 4))
+        self._live_last_probe_sig = compute_frame_signature(probe_img)
+        self._live_pending_sig = None
+        self._live_needs_probe_baseline = False
 
     @pyqtSlot(bool)
     def _toggle_topmost(self, checked: bool) -> None:

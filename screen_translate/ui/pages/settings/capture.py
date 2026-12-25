@@ -766,10 +766,10 @@ def build_capture_page(dialog: Any) -> QWidget:
     live_output_combo.currentIndexChanged.connect(_on_live_output_changed)
 
     saved_threshold = max(
-        1, min(50, int(dialog.s.get("capture_window_live_threshold_pct", 8)))
+        1, min(50, int(dialog.s.get("capture_window_live_threshold_pct", 1)))
     )
     saved_pixel_delta = max(
-        8, min(80, int(dialog.s.get("capture_window_live_pixel_delta", 34)))
+        8, min(80, int(dialog.s.get("capture_window_live_pixel_delta", 18)))
     )
 
     live_sensitivity_combo = ComboBox()

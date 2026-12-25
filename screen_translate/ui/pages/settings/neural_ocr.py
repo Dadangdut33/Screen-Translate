@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -57,7 +58,7 @@ from screen_translate.core.ocr.model_catalog import (
     OCRModelSpec,
     easyocr_model_languages,
     easyocr_model_names,
-    easyocr_standard_recognizers,
+    easyocr_recognition_models,
     ocr_spec_to_paddle_spec,
 )
 from screen_translate.core.ocr.neural import is_gpu_device, runtime_directory
@@ -101,6 +102,85 @@ def ocr_language_label(code: str) -> str:
     return aliases.get(code, str(language.name) if language else code)
 
 
+_PREVIEW_PRIORITY_CODES: tuple[str, ...] = (
+    "en",
+    "ch",
+    "ch_sim",
+    "chinese_cht",
+    "ch_tra",
+    "japan",
+    "ja",
+    "korean",
+    "ko",
+    "id",
+    "fr",
+    "de",
+    "es",
+    "pt",
+    "it",
+    "vi",
+    "ru",
+    "uk",
+    "ar",
+    "hi",
+    "th",
+)
+_ROLE_PACK_MODEL = Qt.ItemDataRole.UserRole
+_ROLE_PACK_REP = Qt.ItemDataRole.UserRole + 1
+_ROLE_PACK_CODES = Qt.ItemDataRole.UserRole + 2
+
+
+@dataclass(frozen=True)
+class _RecognitionPack:
+    """One downloadable recognition model checkpoint and all languages it covers."""
+
+    model: str
+    codes: tuple[str, ...]
+    native: bool
+    representative: str
+
+
+def _ordered_preview_codes(codes: tuple[str, ...]) -> list[str]:
+    """Return *codes* with widely recognized languages surfaced first for concise previews."""
+    rank = {code: idx for idx, code in enumerate(_PREVIEW_PRIORITY_CODES)}
+    return sorted(codes, key=lambda c: (rank.get(c, len(rank)), ocr_language_label(c)))
+
+
+def _format_pack_languages_summary(codes: tuple[str, ...], query: str = "") -> str:
+    """Format a concise summary of languages included in a recognition model pack."""
+    if not codes:
+        return ""
+    if len(codes) == 1:
+        code = codes[0]
+        return f"{ocr_language_label(code)} ({code})"
+    if query:
+        matched = [
+            c for c in codes
+            if query in c.casefold() or query in ocr_language_label(c).casefold()
+        ]
+        if matched:
+            shown = ", ".join(f"{ocr_language_label(c)} ({c})" for c in matched[:3])
+            extra = f", +{len(matched) - 3} more" if len(matched) > 3 else ""
+            return f"Matches: {shown}{extra} · {len(codes)} languages total"
+    ordered = _ordered_preview_codes(codes)
+    if len(ordered) <= 4:
+        names = ", ".join(f"{ocr_language_label(c)} ({c})" for c in ordered)
+        return f"{len(ordered)} languages — {names}"
+    preview = ", ".join(ocr_language_label(c) for c in ordered[:5])
+    return f"{len(ordered)} languages — {preview}, +{len(ordered) - 5} more"
+
+
+def _format_pack_languages_tooltip(model: str, codes: tuple[str, ...]) -> str:
+    """Return a full tooltip listing every language covered by *model*."""
+    all_names = ", ".join(f"{ocr_language_label(c)} ({c})" for c in codes)
+    if len(codes) == 1:
+        return f"{model} covers {all_names}."
+    return (
+        f"{model} is downloaded as one model pack covering all {len(codes)} languages:\n"
+        f"{all_names}"
+    )
+
+
 class NeuralOCRSettings(QWidget):
     def __init__(self, dialog: Any, engine: str) -> None:
         super().__init__()
@@ -108,6 +188,7 @@ class NeuralOCRSettings(QWidget):
         self.service = dialog.controller.ocr
         self.controls: list[QWidget] = []
         self._language_table_render_key: tuple[object, ...] | None = None
+        self._checked_models: set[str] = set()
         self._checked_languages: set[str] = set()
         self._downloaded_languages: set[str] = set()
         self._language_download_ready = False
@@ -127,7 +208,7 @@ class NeuralOCRSettings(QWidget):
             InfoBannerCard(
                 engine,
                 f"{best_for}<br>"
-                "Install the runtime once, then download models for the languages you need. "
+                "Install the runtime once, then download the recognition model pack(s) for the languages you need. "
                 "With source language <b>Auto</b>, OCR uses the language selected below.",
                 self,
                 icon_name="mdi6.text-recognition",
@@ -332,10 +413,10 @@ class NeuralOCRSettings(QWidget):
         self.models_status.setWordWrap(True)
         form.addRow("Downloaded:", self.models_status)
 
-        form.addRow(QLabel("Select languages to download:", models_group))
+        form.addRow(QLabel("Recognition models to download:", models_group))
         self.language_search = LineEdit(models_group)
         self.language_search.setObjectName(f"{self.key}_language_search")
-        self.language_search.setPlaceholderText("Search languages by name or code…")
+        self.language_search.setPlaceholderText("Search by language name, code, or model…")
         self._lang_search_debouncer = Debouncer(self.language_search, 150, self._refresh_language_table)
         self.language_search.textChanged.connect(self._lang_search_debouncer.trigger)
         search_row = QWidget(models_group)
@@ -365,13 +446,13 @@ class NeuralOCRSettings(QWidget):
 
         self.language_table = QTableWidget(models_group)
         self.language_table.setObjectName(f"{self.key}_language_table")
-        self.language_table.setColumnCount(4)
+        self.language_table.setColumnCount(5)
         self.language_table.verticalHeader().setVisible(False)
         self.language_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.language_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.language_table.setMaximumHeight(220)
         self.language_table.setMinimumHeight(90)
-        self.language_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.language_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.language_table.itemChanged.connect(self._on_language_item_changed)
         attach_wheel_scroller(self.language_table, enable_horizontal=True)
         form.addRow(self.language_table)
@@ -683,6 +764,7 @@ class NeuralOCRSettings(QWidget):
         self.refresh()
 
     def _on_variant_changed(self, variant: str) -> None:
+        self._checked_models.clear()
         self._checked_languages.clear()
         self.save("variant", variant)
 
@@ -710,13 +792,34 @@ class NeuralOCRSettings(QWidget):
             models = paddle_recognition_models(languages, spec) if spec else {}
             return models, {code for code, model in models.items() if spec and is_native_paddle_model(model, spec)}
         variant = self.selected_variant()
-        network = easyocr_model_names(variant)["recog_network"]
         native = set(easyocr_model_languages(variant))
-        standard = easyocr_standard_recognizers()
-        return {
-            code: network if network != "standard" and code in native else standard[code]
-            for code in languages if code in standard
-        }, native
+        return easyocr_recognition_models(languages, variant), native
+
+    def _recognition_packs(self) -> tuple[list[_RecognitionPack], set[str]]:
+        """Group supported languages into downloadable recognition model packs."""
+        recognition, native_codes = self._recognition_models(language_codes(self.engine))
+        grouped: dict[str, list[str]] = {}
+        for code in sorted(recognition, key=ocr_language_label):
+            grouped.setdefault(recognition[code], []).append(code)
+        primary_rec = ""
+        if self.engine == "PaddleOCR":
+            spec = self._selected_paddle_spec()
+            primary_rec = spec.rec_model if spec is not None else ""
+        else:
+            primary_rec = easyocr_model_names(self.selected_variant())["recog_network"]
+        packs: list[_RecognitionPack] = []
+        for model, codes in grouped.items():
+            ordered = tuple(codes)
+            is_native = any(c in native_codes for c in ordered)
+            rep = "en" if "en" in ordered else ordered[0]
+            packs.append(_RecognitionPack(model=model, codes=ordered, native=is_native, representative=rep))
+        packs.sort(key=lambda p: (not p.native, p.model != primary_rec, p.model))
+        return packs, native_codes
+
+    def _sync_checked_languages(self, packs_by_model: dict[str, _RecognitionPack]) -> None:
+        self._checked_languages = {
+            packs_by_model[m].representative for m in self._checked_models if m in packs_by_model
+        }
 
     def _on_resize_large_images_toggled(self, checked: bool) -> None:
         self._perf_spins["max_image_size"].setEnabled(bool(checked))
@@ -776,67 +879,103 @@ class NeuralOCRSettings(QWidget):
         self.message.setText("Performance and recognition settings reset to defaults.")
 
     def download_models(self) -> None:
-        selected = sorted(self._checked_languages)
-        if not selected:
-            self.message.setText("Select at least one language that has not been downloaded.")
+        packs, _native_codes = self._recognition_packs()
+        packs_by_model = {pack.model: pack for pack in packs}
+        selected_packs = [packs_by_model[m] for m in sorted(self._checked_models) if m in packs_by_model]
+        if not selected_packs:
+            self.message.setText("Select at least one recognition model that has not been downloaded.")
             return
-        groups: dict[str, list[str]] = {}
-        recognition, native_codes = self._recognition_models(selected)
-        alternate_models = {model for code, model in recognition.items() if code not in native_codes}
-        different_model = bool(alternate_models)
-        if self.engine == "PaddleOCR" or different_model:
-            for code, recognizer in recognition.items():
-                groups.setdefault(recognizer, []).append(f"{ocr_language_label(code)} ({code})")
-            languages = "\n".join(
-                f"• {model}{' (different recognition model)' if model in alternate_models else ''}\n  {', '.join(codes)}"
-                for model, codes in groups.items()
-            )
-        else:
-            languages = "\n".join(f"• {ocr_language_label(code)} ({code})" for code in selected)
+        different_model = any(not pack.native for pack in selected_packs)
+        lines: list[str] = []
+        for pack in selected_packs:
+            alt_tag = " (different recognition model)" if not pack.native else ""
+            if len(pack.codes) == 1:
+                lang_summary = f"{ocr_language_label(pack.codes[0])} ({pack.codes[0]})"
+                lines.append(f"• {pack.model}{alt_tag}\n  {lang_summary}")
+            else:
+                ordered = _ordered_preview_codes(pack.codes)
+                shown = ", ".join(f"{ocr_language_label(c)} ({c})" for c in ordered[:8])
+                extra = f", +{len(ordered) - 8} more" if len(ordered) > 8 else ""
+                lines.append(f"• {pack.model}{alt_tag} ({len(pack.codes)} languages)\n  {shown}{extra}")
+        pack_details = "\n".join(lines)
         spec = self.model_selector.find_spec()
         model_line = f"Selected profile is {spec.label}.\n\n" if spec is not None else ""
-        warning = (
-            f"Some selected languages require a different recognition model. {self.engine} will use the models "
-            "listed below to read those languages and keep the selected profile for text detection.\n\n"
-            if different_model else ""
+        multi_lang_note = (
+            "Each recognition model is downloaded as a complete pack covering all of its listed languages.\n\n"
+            if any(len(p.codes) > 1 for p in selected_packs)
+            else ""
         )
-        title = f"Download {len(selected)} {self.engine} model(s)?"
-        if self.engine == "PaddleOCR" or different_model:
-            title = "Download and use other recognition models?" if different_model else "Download OCR models?"
+        warning = (
+            f"Some selected packs use a different recognition model. {self.engine} will use the models "
+            "listed below to read those languages and keep the selected profile for text detection.\n\n"
+            if different_model
+            else ""
+        )
+        if different_model:
+            title = "Download and use other recognition models?"
+        else:
+            count = len(selected_packs)
+            title = f"Download {count} {self.engine} recognition model{'s' if count != 1 else ''}?"
         box = MessageBox(
             title,
-            f"{model_line}{warning}{languages}",
+            f"{model_line}{warning}{multi_lang_note}{pack_details}",
             self.window(),
         )
         box.yesButton.setText("Download")
         box.cancelButton.setText("Cancel")
         if not box.exec():
             return
-        self.service.download_languages(self.engine, selected)
+        self.service.download_languages(self.engine, [pack.representative for pack in selected_packs])
 
     def _toggle_select_all_languages(self) -> None:
-        visible_codes = [
-            str(self.language_table.item(row, 1).data(Qt.ItemDataRole.UserRole))
+        visible_models = [
+            str(self.language_table.item(row, 1).data(_ROLE_PACK_MODEL))
             for row in range(self.language_table.rowCount())
             if self.language_table.item(row, 0).flags() & Qt.ItemFlag.ItemIsUserCheckable
         ]
-        if visible_codes and all(code in self._checked_languages for code in visible_codes):
-            self._checked_languages.difference_update(visible_codes)
+        if visible_models and all(model in self._checked_models for model in visible_models):
+            self._checked_models.difference_update(visible_models)
         else:
-            self._checked_languages.update(visible_codes)
+            self._checked_models.update(visible_models)
         self._refresh_language_table()
 
     def _on_language_item_changed(self, item: QTableWidgetItem) -> None:
         if item.column() != 0:
             return
-        code_item = self.language_table.item(item.row(), 1)
-        if code_item is None:
+        model_item = self.language_table.item(item.row(), 1)
+        if model_item is None:
             return
-        code = str(code_item.data(Qt.ItemDataRole.UserRole))
+        model = str(model_item.data(_ROLE_PACK_MODEL))
+        rep = str(model_item.data(_ROLE_PACK_REP) or "")
         if item.checkState() == Qt.CheckState.Checked:
-            self._checked_languages.add(code)
+            self._checked_models.add(model)
+            if rep:
+                self._checked_languages.add(rep)
         else:
-            self._checked_languages.discard(code)
+            self._checked_models.discard(model)
+            if rep:
+                self._checked_languages.discard(rep)
+        self._update_download_button_label()
+
+    def _update_download_button_label(self) -> None:
+        visible_models = [
+            str(self.language_table.item(row, 1).data(_ROLE_PACK_MODEL))
+            for row in range(self.language_table.rowCount())
+            if self.language_table.item(row, 0).flags() & Qt.ItemFlag.ItemIsUserCheckable
+        ]
+        selected_count = len(self._checked_models)
+        if not visible_models:
+            self.download.setText("All visible models downloaded")
+        elif selected_count == 1:
+            self.download.setText("Download selected model (1)")
+        elif selected_count > 1:
+            self.download.setText(f"Download selected models ({selected_count})")
+        else:
+            self.download.setText("Download selected models")
+        self.download.setEnabled(self._language_download_ready and not self.service.busy and bool(visible_models))
+        all_selected = bool(visible_models) and all(m in self._checked_models for m in visible_models)
+        self.select_all_languages.setText("Clear selection" if all_selected else "Select all")
+        self.select_all_languages.setEnabled(not self.service.busy and bool(visible_models))
 
     def _refresh_language_table(self, downloaded: set[str] | None = None) -> None:
         if downloaded is not None:
@@ -844,138 +983,196 @@ class NeuralOCRSettings(QWidget):
         downloaded = self._downloaded_languages
         query = self.language_search.text().strip().casefold()
         selected_variant = self.selected_variant()
-        recognition, native_codes = self._recognition_models(language_codes(self.engine))
-        all_codes = sorted(recognition, key=ocr_language_label)
+        all_packs, _native_codes = self._recognition_packs()
+        packs_by_model = {pack.model: pack for pack in all_packs}
+        native_packs = [p for p in all_packs if p.native]
+        has_alternate_packs = any(not p.native for p in all_packs)
         allow_others = self.allow_other_recognizers.isChecked()
-        show_models = self.engine == "PaddleOCR" or any(code not in native_codes for code in all_codes)
-        self.allow_other_recognizers.setEnabled(show_models and not self.service.busy)
-        self._checked_languages.difference_update(downloaded)
-        self._checked_languages.intersection_update(all_codes if allow_others else native_codes)
+        can_toggle_others = self.engine == "PaddleOCR" or has_alternate_packs
+        self.allow_other_recognizers.setEnabled(can_toggle_others and not self.service.busy)
+
+        downloaded_models = {
+            pack.model
+            for pack in all_packs
+            if any(code.casefold() in downloaded for code in pack.codes)
+        }
+        allowed_models = {pack.model for pack in all_packs if allow_others or pack.native}
+        self._checked_models.difference_update(downloaded_models)
+        self._checked_models.intersection_update(allowed_models)
+        self._sync_checked_languages(packs_by_model)
 
         render_key = (
             query,
-            tuple(all_codes),
-            frozenset(downloaded),
-            frozenset(self._checked_languages),
+            tuple((p.model, p.codes, p.native) for p in all_packs),
+            frozenset(downloaded_models),
+            frozenset(self._checked_models),
             self.service.busy,
             self._language_download_ready,
             selected_variant,
             allow_others,
-            tuple(recognition.items()),
         )
         if getattr(self, "_language_table_render_key", None) == render_key:
             return
         self._language_table_render_key = render_key
-        codes = [
-            code
-            for code in all_codes
-            if (not query or query in code.casefold() or query in ocr_language_label(code).casefold())
-            and (allow_others or code in native_codes or query)
+
+        def _pack_matches_query(pack: _RecognitionPack) -> bool:
+            if not query:
+                return True
+            if query in pack.model.casefold():
+                return True
+            return any(
+                query in code.casefold() or query in ocr_language_label(code).casefold()
+                for code in pack.codes
+            )
+
+        visible_packs = [
+            pack
+            for pack in all_packs
+            if _pack_matches_query(pack) and (allow_others or pack.native or query)
         ]
-        if show_models:
-            if allow_others:
-                hint = "This profile takes priority. Additional languages use the recognition models shown in the table."
+
+        if not can_toggle_others:
+            self.model_languages_hint.setText(
+                "Standard chooses a recognition model pack for each language automatically. "
+                "Packs covering multiple languages download all of their languages together. "
+                "Search by language name or code to see which pack includes it."
+            )
+        elif len(native_packs) == 1 and not allow_others:
+            only_pack = native_packs[0]
+            if len(only_pack.codes) > 1:
+                self.model_languages_hint.setText(
+                    f"This profile uses one shared recognition model ({only_pack.model}) covering all "
+                    f"{len(only_pack.codes)} native languages — individual languages cannot be downloaded separately. "
+                    "Search for any language to check support, or enable “Allow other recognition models” for extra scripts."
+                )
             else:
-                hint = "Only this profile is enabled. Search for any language to see which model it needs."
-            self.model_languages_hint.setText(hint)
+                self.model_languages_hint.setText(
+                    f"This profile natively supports {ocr_language_label(only_pack.codes[0])} ({only_pack.codes[0]}). "
+                    "Search for any language to see which model it needs, or enable “Allow other recognition models”."
+                )
+        elif allow_others:
+            self.model_languages_hint.setText(
+                "Models are downloaded per recognition pack (multi-language packs include all listed languages). "
+                "This profile's native model(s) take priority; additional languages use the fallback packs shown below."
+            )
         else:
             self.model_languages_hint.setText(
-                "Standard chooses a recognition model for each language automatically. "
-                "Select a profile with a specific recognition model to configure fallback. "
-                "Refresh the OCR model list if you only see Standard profiles."
+                "Models are downloaded per recognition pack (multi-language packs include all listed languages). "
+                "Search for any language to find its pack or see which other model it needs."
             )
-        delete_icon = load_qta_icon("mdi6.delete-outline") if downloaded else None
-        col_status = 3 if show_models else 2
-        col_action = col_status + 1
+
+        delete_icon = load_qta_icon("mdi6.delete-outline") if downloaded_models else None
         should_suspend_updates = self.language_table.updatesEnabled()
         if should_suspend_updates:
             self.language_table.setUpdatesEnabled(False)
         self.language_table.blockSignals(True)
         try:
-            self.language_table.setColumnCount(col_action + 1)
-            headers = ["Download", "Language", "Status", ""]
-            if show_models:
-                headers.insert(2, "Recognition Model")
-                self.language_table.setColumnWidth(2, 225)
-            self.language_table.setHorizontalHeaderLabels(headers)
+            self.language_table.setColumnCount(5)
+            self.language_table.setHorizontalHeaderLabels(
+                ["Download", "Recognition Model", "Included Languages", "Status", ""]
+            )
             self.language_table.setColumnWidth(0, 76)
-            self.language_table.setColumnWidth(col_status, 140)
-            self.language_table.setColumnWidth(col_action, 64)
-            self.language_table.setRowCount(len(codes))
-            for row, code in enumerate(codes):
+            self.language_table.setColumnWidth(1, 215)
+            self.language_table.setColumnWidth(3, 145)
+            self.language_table.setColumnWidth(4, 56)
+            self.language_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+            self.language_table.setRowCount(len(visible_packs))
+            for row, pack in enumerate(visible_packs):
+                unavailable = not allow_others and not pack.native
+                is_downloaded = pack.model in downloaded_models
+
                 check_item = QTableWidgetItem()
-                unavailable = not allow_others and code not in native_codes
                 check_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
-                is_downloaded = code.casefold() in downloaded
                 check_item.setCheckState(
                     Qt.CheckState.Unchecked
                     if is_downloaded
-                    else (Qt.CheckState.Checked if code in self._checked_languages else Qt.CheckState.Unchecked)
+                    else (Qt.CheckState.Checked if pack.model in self._checked_models else Qt.CheckState.Unchecked)
                 )
                 if is_downloaded or unavailable:
                     check_item.setFlags(Qt.ItemFlag.NoItemFlags)
-                language_item = QTableWidgetItem(f"{ocr_language_label(code)} ({code})")
-                language_item.setData(Qt.ItemDataRole.UserRole, code)
-                language_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-                status = "Requires another model" if unavailable else ("Downloaded" if is_downloaded else "Not downloaded")
+
+                model_item = QTableWidgetItem(pack.model)
+                model_item.setData(_ROLE_PACK_MODEL, pack.model)
+                model_item.setData(_ROLE_PACK_REP, pack.representative)
+                model_item.setData(_ROLE_PACK_CODES, pack.codes)
+                model_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                if not pack.native:
+                    model_item.setToolTip(
+                        f"Uses {pack.model} to read these languages."
+                        if allow_others
+                        else f"Enable “Allow other recognition models” to use {pack.model}."
+                    )
+                else:
+                    model_item.setToolTip(_format_pack_languages_tooltip(pack.model, pack.codes))
+
+                langs_item = QTableWidgetItem(_format_pack_languages_summary(pack.codes, query))
+                langs_item.setData(_ROLE_PACK_CODES, pack.codes)
+                langs_item.setToolTip(_format_pack_languages_tooltip(pack.model, pack.codes))
+                langs_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+
+                status = (
+                    "Requires another model"
+                    if unavailable
+                    else ("Downloaded" if is_downloaded else "Not downloaded")
+                )
                 status_item = QTableWidgetItem(status)
                 status_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+
                 self.language_table.setItem(row, 0, check_item)
-                self.language_table.setItem(row, 1, language_item)
-                if show_models:
-                    rec_model = recognition[code]
-                    model_item = QTableWidgetItem(rec_model)
-                    if code not in native_codes:
-                        model_item.setToolTip(
-                            f"Uses {rec_model} to read this language." if allow_others
-                            else f"Enable “Allow other recognition models” to use {rec_model}."
-                        )
-                    model_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-                    self.language_table.setItem(row, 2, model_item)
-                self.language_table.setItem(row, col_status, status_item)
+                self.language_table.setItem(row, 1, model_item)
+                self.language_table.setItem(row, 2, langs_item)
+                self.language_table.setItem(row, 3, status_item)
                 if is_downloaded and not unavailable:
                     delete_button = ToolButton(delete_icon, self.language_table)
                     delete_button.setFixedSize(28, 28)
-                    delete_button.setToolTip("Delete these downloaded language models")
+                    delete_button.setToolTip(
+                        f"Delete {pack.model} ({len(pack.codes)} language{'s' if len(pack.codes) != 1 else ''})"
+                    )
                     delete_button.setEnabled(not self.service.busy)
-                    delete_button.clicked.connect(lambda _checked=False, lang=code: self._delete_language(lang))
-                    self.language_table.setCellWidget(row, col_action, delete_button)
+                    delete_button.clicked.connect(
+                        lambda _checked=False, p=pack: self._delete_model_pack(p)
+                    )
+                    self.language_table.setCellWidget(row, 4, delete_button)
                 else:
-                    self.language_table.removeCellWidget(row, col_action)
+                    self.language_table.removeCellWidget(row, 4)
         finally:
             self.language_table.blockSignals(False)
             if should_suspend_updates:
                 self.language_table.setUpdatesEnabled(True)
         self.language_table.viewport().update()
-        self.language_table.setEnabled(not self.service.busy and bool(codes))
-        visible_codes = [
-            str(self.language_table.item(row, 1).data(Qt.ItemDataRole.UserRole))
-            for row in range(self.language_table.rowCount())
-            if self.language_table.item(row, 0).flags() & Qt.ItemFlag.ItemIsUserCheckable
-        ]
-        self.download.setText("Download selected models" if visible_codes else "No languages to download")
-        self.download.setEnabled(self._language_download_ready and not self.service.busy and bool(visible_codes))
-        all_selected = bool(visible_codes) and all(
-            code in self._checked_languages for code in visible_codes
-        )
-        self.select_all_languages.setText("Clear selection" if all_selected else "Select all")
-        self.select_all_languages.setEnabled(not self.service.busy and bool(visible_codes))
+        self.language_table.setEnabled(not self.service.busy and bool(visible_packs))
+        self._update_download_button_label()
 
-    def _delete_language(self, language: str) -> None:
-        sharing_note = (
-            "\n\nThis also removes the download for languages that share these model files in this profile."
-            if self.engine == "PaddleOCR" else ""
-        )
+    def _delete_model_pack(self, pack: _RecognitionPack) -> None:
+        if len(pack.codes) == 1:
+            code = pack.codes[0]
+            body = (
+                f"Delete the app-managed {self.engine} recognition model '{pack.model}' "
+                f"({ocr_language_label(code)} ({code}))?"
+            )
+        else:
+            body = (
+                f"Delete the app-managed {self.engine} recognition model '{pack.model}'?\n\n"
+                f"This removes OCR support for all {len(pack.codes)} languages included in this model pack."
+            )
         box = MessageBox(
-            "Delete language models?",
-            f"Delete the app-managed {self.engine} models for '{ocr_language_label(language)}' ({language})?"
-            f"{sharing_note}",
+            "Delete recognition model?",
+            body,
             self.window(),
         )
         box.yesButton.setText("Delete")
         box.cancelButton.setText("Cancel")
         if box.exec():
-            self.service.delete_language(self.engine, language)
+            self.service.delete_language(self.engine, pack.representative)
+
+    def _delete_language(self, language: str) -> None:
+        """Backward-compatible wrapper to delete the model pack covering *language*."""
+        packs, _ = self._recognition_packs()
+        pack = next((p for p in packs if language in p.codes), None)
+        if pack is not None:
+            self._delete_model_pack(pack)
+            return
+        self.service.delete_language(self.engine, language)
 
     def install_runtime(self) -> None:
         missing_uv = find_uv() is None
@@ -1202,21 +1399,40 @@ class NeuralOCRSettings(QWidget):
         self._refresh_language_table({str(code).casefold() for code in downloaded})
         allowed = set(cfg.supported_languages())
         downloaded = [code for code in downloaded if code in allowed]
+        downloaded_set = {str(code).casefold() for code in downloaded}
+        all_packs, _ = self._recognition_packs()
+        downloaded_packs = [
+            pack
+            for pack in all_packs
+            if (cfg.allow_other_recognizers or pack.native)
+            and any(code.casefold() in downloaded_set for code in pack.codes)
+        ]
+        pack_count = len(downloaded_packs)
         if raw_state is not None:
-            if len(downloaded) > 8:
-                summary = f"{len(downloaded)} languages ({', '.join(downloaded[:6])}, +{len(downloaded) - 6} more)"
+            if not downloaded:
+                summary = "None"
             else:
-                summary = ", ".join(downloaded) or "None"
+                pack_part = f"{pack_count} model{'s' if pack_count != 1 else ''}" if pack_count else ""
+                if len(downloaded) > 8:
+                    lang_part = f"{len(downloaded)} languages ({', '.join(downloaded[:6])}, +{len(downloaded) - 6} more)"
+                else:
+                    lang_part = ", ".join(downloaded)
+                summary = f"{pack_part} · {lang_part}" if pack_part else lang_part
             self.models_status.setText(summary)
-            self.models_status.setToolTip(", ".join(downloaded) if downloaded else "")
+            tooltip_lines = []
+            if downloaded_packs:
+                tooltip_lines.append("Models: " + ", ".join(p.model for p in downloaded_packs))
+            if downloaded:
+                tooltip_lines.append("Languages: " + ", ".join(downloaded))
+            self.models_status.setToolTip("\n".join(tooltip_lines))
         downloaded_desc = (
-            f"{len(downloaded)} languages"
-            if len(downloaded) > 8
+            f"{pack_count} model{'s' if pack_count != 1 else ''} ({len(downloaded)} languages)"
+            if downloaded and pack_count
             else (", ".join(downloaded) or "none")
         )
         self.status.setText(
             f"Runtime: {'installed' if ready else 'not installed'}. "
-            f"Downloaded languages: {downloaded_desc}. "
+            f"Downloaded: {downloaded_desc}. "
             + str(effective_state.get("error", state.get("error", "")))
         )
         self.runtime_path_label.setText(str(cfg.runtime_root))
@@ -1266,8 +1482,12 @@ class NeuralOCRSettings(QWidget):
                 "done" if ready else "active",
             )
             if downloaded:
-                preview = ", ".join(downloaded[:4]) + (f" +{len(downloaded) - 4}" if len(downloaded) > 4 else "")
-                step2 = ("Step 2 · Models", f"{len(downloaded)} downloaded ({preview})", "done")
+                pack_label = f"{pack_count} model{'s' if pack_count != 1 else ''} · " if pack_count else ""
+                step2 = (
+                    "Step 2 · Models",
+                    f"{pack_label}{len(downloaded)} language{'s' if len(downloaded) != 1 else ''}",
+                    "done",
+                )
             else:
                 step2 = (
                     "Step 2 · Models",

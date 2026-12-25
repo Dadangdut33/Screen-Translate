@@ -305,6 +305,7 @@ class SuggestionComboBox(EditableComboBox):
         """Commit a selection chosen from the popup list."""
         if index < 0:
             return
+        self._editing = False
         self._last_valid_index = index
         self._sync_display_for_current_index()
         self._emit_commit_if_needed()

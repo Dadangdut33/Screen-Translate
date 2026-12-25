@@ -480,6 +480,18 @@ def easyocr_standard_recognizers() -> dict[str, str]:
     return models
 
 
+def easyocr_recognition_models(languages: Iterable[str], variant: str = "craft_standard") -> dict[str, str]:
+    """Map each EasyOCR language in *languages* to the recognition model *variant* uses."""
+    network = easyocr_model_names(variant)["recog_network"]
+    native = set(easyocr_model_languages(variant))
+    standard = easyocr_standard_recognizers()
+    return {
+        code: network if network != "standard" and code in native else standard[code]
+        for code in languages
+        if code in standard
+    }
+
+
 def unlimited_model_specs_from_ids(
     model_ids: Iterable[str],
     *,

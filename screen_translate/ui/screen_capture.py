@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageFilter
+from PIL import Image
 from PyQt6.QtCore import QRect
 from PyQt6.QtGui import QGuiApplication, QImage, QPixmap
 
@@ -152,11 +152,10 @@ def pixmap_to_pil(pixmap: QPixmap) -> object | None:
 
 def compute_frame_signature(
     image: Any,
-    size: tuple[int, int] = (64, 32),
+    size: tuple[int, int] = (128, 64),
 ) -> bytes:
-    """Return a lightly smoothed grayscale thumbnail signature for noise-resilient live diff."""
-    blurred = image.convert("L").filter(ImageFilter.BoxBlur(1))
-    thumb = blurred.resize(size, Image.Resampling.BILINEAR)
+    """Return a downscaled grayscale signature preserving crisp text while smoothing pixel noise."""
+    thumb = image.convert("L").resize(size, Image.Resampling.BILINEAR)
     return bytes(thumb.tobytes())
 
 
@@ -164,7 +163,7 @@ def frame_changed_percent(
     prev_sig: bytes | None,
     curr_sig: bytes | None,
     *,
-    pixel_delta: int = 34,
+    pixel_delta: int = 18,
     compensate_brightness: bool = True,
 ) -> float:
     """Return percentage (0.0-100.0) of sampled pixels differing by more than *pixel_delta*."""

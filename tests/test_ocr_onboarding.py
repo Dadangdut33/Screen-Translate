@@ -335,36 +335,38 @@ def test_neural_setup_download_all_uninstall_and_folders(controller, app, monkey
         page.language_search.setText("japanese")
         page._refresh_language_table()
         assert page.language_table.rowCount() == 1
-        assert page.language_table.item(0, 1).data(Qt.ItemDataRole.UserRole) == "ja"
+        assert page.language_table.item(0, 1).data(Qt.ItemDataRole.UserRole) == "japanese_g2"
+        assert page.language_table.item(0, 1).data(Qt.ItemDataRole.UserRole + 1) == "ja"
         page.language_search.clear()
         page._refresh_language_table()
         page.select_all_languages.click()
-        assert page._checked_languages == {
+        assert page._checked_models == {
             page.language_table.item(row, 1).data(Qt.ItemDataRole.UserRole)
             for row in range(page.language_table.rowCount())
             if page.language_table.item(row, 0).flags() & Qt.ItemFlag.ItemIsUserCheckable
         }
         page.select_all_languages.click()
-        assert not page._checked_languages
+        assert not page._checked_models
         first_check = page.language_table.item(0, 0)
         first_check.setCheckState(Qt.CheckState.Checked)
         page.download.click()
-        selected_code = page.language_table.item(0, 1).data(Qt.ItemDataRole.UserRole)
+        selected_model = page.language_table.item(0, 1).data(Qt.ItemDataRole.UserRole)
+        selected_code = page.language_table.item(0, 1).data(Qt.ItemDataRole.UserRole + 1)
         controller.ocr.download_languages.assert_called_once_with("EasyOCR", [selected_code])
-        assert "1 EasyOCR model" in confirm.call_args.args[0]
-        assert f"({selected_code})" in confirm.call_args.args[1]
+        assert "1 EasyOCR recognition model" in confirm.call_args.args[0]
+        assert selected_model in confirm.call_args.args[1]
 
         controller.ocr.status["EasyOCR"]["downloaded"] = [selected_code]
         page.refresh()
         selected_row = next(
             row
             for row in range(page.language_table.rowCount())
-            if page.language_table.item(row, 1).data(Qt.ItemDataRole.UserRole) == selected_code
+            if page.language_table.item(row, 1).data(Qt.ItemDataRole.UserRole) == selected_model
         )
-        assert page.language_table.item(selected_row, 2).text() == "Downloaded"
-        assert page.language_table.cellWidget(selected_row, 3).isEnabled()
+        assert page.language_table.item(selected_row, 3).text() == "Downloaded"
+        assert page.language_table.cellWidget(selected_row, 4).isEnabled()
         box.exec.return_value = True
-        page.language_table.cellWidget(selected_row, 3).click()
+        page.language_table.cellWidget(selected_row, 4).click()
         controller.ocr.delete_language.assert_called_once_with("EasyOCR", selected_code)
         box.exec.return_value = True
 

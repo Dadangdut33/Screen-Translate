@@ -1237,7 +1237,8 @@ def test_capture_window_live_monitoring_toggle_diff_and_dedup(controller, app, m
         assert win._btn_live.isVisible()
         assert "Live monitoring" in win._btn_live.toolTip()
         row0 = win._controls_bar.layout().itemAt(0).layout()
-        assert row0.indexOf(win._btn_live) < row0.indexOf(win._btn_presets) < row0.indexOf(win._btn_dict_mode)
+        assert 0 <= row0.indexOf(win._btn_live) < row0.indexOf(win._btn_dict_mode)
+        assert win._btn_presets.isVisible()
         assert win._btn_mode_lens.isVisible()
         assert win._btn_mode_capture.isVisible()
         assert win._btn_mode_capture.isChecked()
@@ -1299,12 +1300,12 @@ def test_capture_window_live_monitoring_toggle_diff_and_dedup(controller, app, m
         assert sc_mod.frame_changed_percent(sig_a, sig_b) >= 8.0
 
         # Default sensitivity helpers & right-click Sensitivity presets
-        assert win.live_threshold_pct() == pytest.approx(8.0)
-        assert win.live_pixel_delta() == 34
-        win.set_live_sensitivity(12, 42)
-        assert controller.settings.get("capture_window_live_threshold_pct") == 12
-        assert controller.settings.get("capture_window_live_pixel_delta") == 42
-        win.set_live_sensitivity(8, 34)
+        assert win.live_threshold_pct() == pytest.approx(1.0)
+        assert win.live_pixel_delta() == 18
+        win.set_live_sensitivity(8, 36)
+        assert controller.settings.get("capture_window_live_threshold_pct") == 8
+        assert controller.settings.get("capture_window_live_pixel_delta") == 36
+        win.set_live_sensitivity(1, 18)
         menu = win._build_context_menu()
         live_opts_action = next(
             act for act in menu.actions() if act.text() == "Live Monitoring Options"
@@ -1428,13 +1429,13 @@ def test_capture_settings_live_sensitivity_preset_sync(controller, app):
         delta_spin = page.findChild(SpinBox, "capture_window_live_pixel_delta")
         assert sens_combo is not None
         assert delta_spin is not None
-        assert delta_spin.value() == 34
+        assert delta_spin.value() == 18
 
-        # Select Very Low preset (12%, 42)
+        # Select Very Low preset (8%, 36)
         sens_combo.setCurrentIndex(0)
-        assert controller.settings.get("capture_window_live_threshold_pct") == 12
-        assert controller.settings.get("capture_window_live_pixel_delta") == 42
-        assert delta_spin.value() == 42
+        assert controller.settings.get("capture_window_live_threshold_pct") == 8
+        assert controller.settings.get("capture_window_live_pixel_delta") == 36
+        assert delta_spin.value() == 36
 
         # Manually change pixel tolerance -> switches preset combo to Custom
         delta_spin.setValue(50)
@@ -1444,6 +1445,98 @@ def test_capture_settings_live_sensitivity_preset_sync(controller, app):
     finally:
         page.close()
         page.deleteLater()
+        app.processEvents()
+
+
+def test_live_mode_detects_realistic_text_change_and_unblocks_hover_and_click_through(
+    controller, app, monkeypatch
+):
+    from unittest.mock import Mock
+
+    from PIL import Image, ImageDraw
+    from PyQt6.QtCore import QPoint
+
+    from screen_translate.ui import screen_capture as sc_mod
+    from screen_translate.ui.windows import capture_window as cw_mod
+    from screen_translate.ui.windows.capture_window import CaptureWindow
+
+    controller.capture_unavailable_reason = lambda *_a, **_kw: ""  # type: ignore[method-assign]
+    controller.ocr.busy = False
+    win = CaptureWindow(controller)
+    controller.capture_window = win
+    try:
+        win.resize(620, 180)
+        win.show()
+        app.processEvents()
+
+        # 1. Realistic text change inside 620x180 box triggers default sensitivity (1%, delta=18)
+        def render_text(line: str) -> Image.Image:
+            img = Image.new("RGB", (620, 180), (24, 24, 28))
+            draw = ImageDraw.Draw(img)
+            # Draw bold-ish realistic text bars (~18px tall glyphs)
+            for idx, ch in enumerate(line):
+                if ch != " ":
+                    x = 24 + idx * 12
+                    h = 12 + (ord(ch) % 7)
+                    draw.rectangle((x, 70, x + 7, 70 + h), fill=(235, 235, 235))
+            return img
+
+        frame_1 = render_text("Hello world, testing live recapture")
+        frame_2 = render_text("Brand new dialogue line appears now")
+        sig_1 = sc_mod.compute_frame_signature(frame_1)
+        sig_2 = sc_mod.compute_frame_signature(frame_2)
+        assert sc_mod.frame_changed_percent(sig_1, sig_2, pixel_delta=win.live_pixel_delta()) >= win.live_threshold_pct()
+
+        # 2. Click-through hover leave clears _hovered even when cursor passes over self.rect()
+        win.set_click_through(True)
+        win._hovered = True
+        monkeypatch.setattr(cw_mod.QCursor, "pos", lambda: win.mapToGlobal(QPoint(50, 50)))
+        win._on_hover_leave_timeout()
+        assert win._hovered is False
+
+        # 3. Selecting an item in SuggestionComboBox clears _editing so _has_open_combo_menu is False
+        win.cb_source._editing = True
+        if win.cb_source.count() > 0:
+            win.cb_source._on_item_activated(0)
+            assert win.cb_source._editing is False
+            assert win._has_open_combo_menu() is False
+
+        # 4. When capture exclusion is active, hovering over the capture area (not controls bar)
+        #    does not block live recapture ticks.
+        win.set_click_through(False)
+        win._excluded_from_capture = True
+        win._hovered = True
+        win._controls_bar.hide()
+        win._live_monitoring = True
+        win._live_job_in_flight = False
+        win._live_last_probe_sig = sig_1
+        win._live_needs_probe_baseline = False
+        spy_trigger = Mock()
+        win.trigger_capture = spy_trigger  # type: ignore[method-assign]
+        frames = iter([frame_2, frame_2])
+        monkeypatch.setattr(cw_mod, "capture_rect_image", lambda *_a, **_kw: next(frames))
+        win._on_live_tick()  # Pending confirmation
+        assert spy_trigger.call_count == 0
+        win._on_live_tick()  # Settled -> triggers recapture!
+        assert spy_trigger.call_count == 1
+
+        # 5. _finalize_live_cycle preserves existing baseline so changes during OCR are not skipped
+        win._live_job_in_flight = True
+        win._live_controller_busy = False
+        win._live_last_probe_sig = sig_1
+        win._live_needs_probe_baseline = False
+        win._finalize_live_cycle()
+        assert win._live_job_in_flight is False
+        assert win._live_needs_probe_baseline is False
+        assert win._live_last_probe_sig == sig_1
+    finally:
+        win.set_live_monitoring(False)
+        win._live_timer.stop()
+        win._hover_leave_timer.stop()
+        controller.capture_window = None
+        win.close()
+        win.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         app.processEvents()
 
 
