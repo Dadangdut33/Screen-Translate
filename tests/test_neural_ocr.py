@@ -1015,6 +1015,8 @@ class Pipeline:
     def fake_get(url, **_kwargs):
         if url == ocr_catalog.EASYOCR_CONFIG_RAW_URL:
             return _DummyResp(text=easyocr_py)
+        if url == ocr_catalog.EASYOCR_READER_RAW_URL:
+            return _DummyResp(text="")
         if url == ocr_catalog.PADDLE_LANGS_RAW_URL:
             return _DummyResp(text=paddle_langs_py)
         if url == ocr_catalog.PADDLE_OCR_PIPELINE_RAW_URL:
@@ -1801,3 +1803,162 @@ def test_download_languages_deduplicates_shared_recognition_models(app, monkeypa
     finally:
         ctrl._closed = True
         ctrl.deleteLater()
+
+
+def test_dynamic_upstream_model_language_parsers_drive_catalog(tmp_path, monkeypatch):
+    from screen_translate.core.ocr import catalog, model_catalog
+
+    monkeypatch.setattr(catalog, "default_ocr_directory", lambda: tmp_path)
+    monkeypatch.setattr(model_catalog, "default_ocr_directory", lambda: tmp_path)
+
+    # 1. PaddleOCR upstream langs.py + ocr.py dynamically drives PP-OCRv6 & future PP-OCRv7 languages
+    langs_src = """
+LATIN_LANGS = frozenset({"fr", "de", "pi", "new_lat"})
+ARABIC_LANGS = frozenset({"ar"})
+ESLAV_LANGS = frozenset({"ru"})
+CYRILLIC_LANGS = frozenset({"ru", "bg"})
+DEVANAGARI_LANGS = frozenset({"hi"})
+"""
+    ocr_src = """
+_PPOCRV6_UNSUPPORTED_LATIN_LANGS = frozenset({"pi"})
+_PPOCRV6_LANGS = frozenset({"ch", "en", "japan"}) | (LATIN_LANGS - _PPOCRV6_UNSUPPORTED_LATIN_LANGS)
+_PPOCRV7_LANGS = frozenset({"ch", "en", "korean", "new_v7"}) | LATIN_LANGS
+class PaddleOCR:
+    def _get_ocr_model_names(self, lang, ver):
+        SPECIFIC_LANGS = ["ch", "en", "japan", "korean"]
+"""
+    all_langs, groups, version_langs = catalog.parse_paddle_upstream_catalog(langs_src, ocr_src)
+    assert "new_lat" in groups["latin"]
+    assert "new_lat" in version_langs["6"]
+    assert "pi" not in version_langs["6"]
+    assert "new_v7" in version_langs["7"]
+    catalog.write_cached_languages("PaddleOCR", all_langs, groups=groups, version_langs=version_langs)
+    catalog.write_cached_paddle_models(
+        catalog.parse_paddle_hf_models(["PP-OCRv7_small_det", "PP-OCRv7_small_rec"])
+    )
+    spec_v7 = catalog.paddle_model_spec("ppocrv7_small")
+    recs_v7 = catalog.paddle_recognition_models(all_langs, spec_v7)
+    assert recs_v7["new_v7"] == "PP-OCRv7_small_rec"
+    assert recs_v7["korean"] == "PP-OCRv7_small_rec"
+
+    # 2. EasyOCR upstream easyocr.py dynamically drives standard recognizers & model languages
+    easy_groups = {
+        "latin": ["en", "fr", "de"],
+        "cyrillic": ["ru", "uk"],
+        "other": ["ja", "vi_custom"],
+    }
+    easy_reader_src = """
+class Reader:
+    def __init__(self, lang_list):
+        if lang_list == ['en']:
+            model = recognition_models['gen2']['english_g2']
+        elif 'ja' in lang_list:
+            model = recognition_models['gen2']['japanese_g2']
+        elif 'vi_custom' in lang_list:
+            model = recognition_models['gen2']['viet_g2']
+        elif set(lang_list) & set(cyrillic_lang_list):
+            model = recognition_models['gen2']['cyrillic_g2']
+        else:
+            model = recognition_models['gen2']['latin_g2']
+"""
+    easy_recs = catalog.parse_easyocr_standard_recognizers(easy_reader_src, easy_groups)
+    assert easy_recs["en"] == "english_g2"
+    assert easy_recs["vi_custom"] == "viet_g2"
+    assert easy_recs["ru"] == "cyrillic_g2"
+    assert easy_recs["fr"] == "latin_g2"
+    catalog.write_cached_languages(
+        "EasyOCR",
+        sorted(easy_recs),
+        groups=easy_groups,
+        recognizers=easy_recs,
+    )
+    assert model_catalog.easyocr_standard_recognizers()["vi_custom"] == "viet_g2"
+
+
+def test_profile_languages_section_refresh_and_manual_crud(app, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from PyQt6.QtCore import Qt
+
+    from screen_translate.config import settings as settings_module
+    from screen_translate.config.settings import SettingsManager
+    from screen_translate.core.ocr import catalog
+    from screen_translate.ui.ocr_controller import OCRController
+    from screen_translate.ui.pages.settings import neural_ocr as settings_page
+
+    monkeypatch.setattr(settings_module, "SETTINGS_PATH", str(tmp_path / "settings.ini"))
+    monkeypatch.setattr(catalog, "default_ocr_directory", lambda: tmp_path)
+    catalog.write_cached_paddle_models(
+        catalog.parse_paddle_hf_models([
+            "PP-OCRv6_small_det", "PP-OCRv6_small_rec", "PP-OCRv5_mobile_det", "PP-OCRv5_mobile_rec",
+        ])
+    )
+    monkeypatch.setattr(OCRController, "refresh", lambda *_args: None)
+    s = SettingsManager()
+    s.set("paddleocr_variant", "ppocrv6_small")
+    s.set("paddleocr_model_directory", str(tmp_path / "models"))
+    ctrl = OCRController(s)
+    refresh_models_spy = Mock()
+    refresh_langs_spy = Mock()
+    monkeypatch.setattr(ctrl, "ensure_paddle_models_loaded", refresh_models_spy)
+    monkeypatch.setattr(ctrl, "ensure_languages_loaded", refresh_langs_spy)
+
+    dummy_dialog = SimpleNamespace(s=s, controller=SimpleNamespace(settings=s, ocr=ctrl))
+    page = settings_page.NeuralOCRSettings(dummy_dialog, "PaddleOCR")
+    try:
+        # Profile Languages group sits below Step 2 downloader and above Setup status
+        top_layout = page.layout()
+        titles = [
+            top_layout.itemAt(i).widget().title()
+            for i in range(top_layout.count())
+            if top_layout.itemAt(i).widget() is not None and hasattr(top_layout.itemAt(i).widget(), "title")
+        ]
+        assert titles.index("Step 2: Languages & Models") < titles.index("Profile Languages") < titles.index("Setup status")
+        assert page.profile_languages_table.rowCount() == 50
+
+        # Refresh button fetches both upstream models and languages
+        page.refresh_profile_languages_button.click()
+        refresh_models_spy.assert_called_once_with(force=True)
+        refresh_langs_spy.assert_called_once_with("PaddleOCR", force=True)
+
+        # Adding a manual language scopes it to ppocrv6_small and surfaces it in both tables & supported_languages()
+        entry = catalog.CustomProfileLanguage(key="zh_hk", name="Cantonese")
+        catalog.upsert_custom_profile_language("PaddleOCR", "ppocrv6_small", entry)
+        page._language_table_render_key = None
+        page._profile_languages_render_key = None
+        page.refresh()
+
+        assert "zh_hk" in ctrl.config("PaddleOCR", profile="ppocrv6_small").supported_languages()
+        assert "zh_hk" not in ctrl.config("PaddleOCR", profile="mobile").supported_languages()
+        assert page.profile_languages_table.rowCount() == 51
+        assert page.profile_languages_table.item(0, 0).text() == "Cantonese"
+        assert page.profile_languages_table.item(0, 1).text() == "zh_hk"
+        assert page.profile_languages_table.item(0, 2).text() == "PP-OCRv6_small_rec"
+        assert page.profile_languages_table.item(0, 3).text() == "Manual"
+        assert page.profile_languages_table.cellWidget(0, 4) is not None
+
+        # Search filters the Profile Languages table by name or key
+        page.profile_language_search.setText("Cantonese")
+        page._refresh_profile_languages_table()
+        assert page.profile_languages_table.rowCount() == 1
+        assert page.profile_languages_table.item(0, 1).data(Qt.ItemDataRole.UserRole) == "zh_hk"
+
+        # Editing and deleting manual language updates storage and table cleanly
+        catalog.upsert_custom_profile_language(
+            "PaddleOCR", "ppocrv6_small", catalog.CustomProfileLanguage(key="zh_yue", name="Yue Chinese"), previous_key="zh_hk"
+        )
+        page.profile_language_search.clear()
+        page._profile_languages_render_key = None
+        page._refresh_profile_languages_table()
+        assert page.profile_languages_table.item(0, 0).text() == "Yue Chinese"
+        assert page.profile_languages_table.item(0, 1).text() == "zh_yue"
+
+        catalog.delete_custom_profile_language("PaddleOCR", "ppocrv6_small", "zh_yue")
+        page._profile_languages_render_key = None
+        page._refresh_profile_languages_table()
+        assert page.profile_languages_table.rowCount() == 50
+    finally:
+        ctrl._closed = True
+        page.deleteLater()
+        ctrl.deleteLater()
+        app.processEvents()

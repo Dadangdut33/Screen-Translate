@@ -38,6 +38,7 @@ from qfluentwidgets import (
     InfoBarPosition,
     LineEdit,
     MessageBox,
+    MessageBoxBase,
     PushButton,
     SearchLineEdit,
     SegmentedWidget,
@@ -51,14 +52,20 @@ from qfluentwidgets import (
 from screen_translate.config.settings import DEFAULTS
 from screen_translate.core.ocr.catalog import (
     RUNTIME_PACKAGES,
+    CustomProfileLanguage,
     PaddleModelSpec,
+    custom_profile_language_map,
+    delete_custom_profile_language,
     engine_key,
     is_native_paddle_model,
-    language_codes,
+    is_valid_language_key,
     paddle_model_names,
     paddle_model_spec,
     paddle_recognition_models,
+    profile_language_codes,
+    read_cached_languages,
     read_cached_versions,
+    upsert_custom_profile_language,
 )
 from screen_translate.core.ocr.model_catalog import (
     OCRModelSpec,
@@ -146,45 +153,166 @@ class _RecognitionPack:
     representative: str
 
 
-def _ordered_preview_codes(codes: tuple[str, ...]) -> list[str]:
+def _language_display_label(code: str, custom_names: dict[str, str] | None = None) -> str:
+    if custom_names and code in custom_names:
+        return custom_names[code]
+    return ocr_language_label(code)
+
+
+def _ordered_preview_codes(
+    codes: tuple[str, ...],
+    custom_names: dict[str, str] | None = None,
+) -> list[str]:
     """Return *codes* with widely recognized languages surfaced first for concise previews."""
     rank = {code: idx for idx, code in enumerate(_PREVIEW_PRIORITY_CODES)}
-    return sorted(codes, key=lambda c: (rank.get(c, len(rank)), ocr_language_label(c)))
+    return sorted(codes, key=lambda c: (rank.get(c, len(rank)), _language_display_label(c, custom_names)))
 
 
-def _format_pack_languages_summary(codes: tuple[str, ...], query: str = "") -> str:
+def _format_pack_languages_summary(
+    codes: tuple[str, ...],
+    query: str = "",
+    custom_names: dict[str, str] | None = None,
+) -> str:
     """Format a concise summary of languages included in a recognition model pack."""
     if not codes:
         return ""
     if len(codes) == 1:
         code = codes[0]
-        return f"{ocr_language_label(code)} ({code})"
+        return f"{_language_display_label(code, custom_names)} ({code})"
     if query:
         matched = [
             c for c in codes
-            if query in c.casefold() or query in ocr_language_label(c).casefold()
+            if query in c.casefold() or query in _language_display_label(c, custom_names).casefold()
         ]
         if matched:
-            shown = ", ".join(f"{ocr_language_label(c)} ({c})" for c in matched[:3])
+            shown = ", ".join(f"{_language_display_label(c, custom_names)} ({c})" for c in matched[:3])
             extra = f", +{len(matched) - 3} more" if len(matched) > 3 else ""
             return f"Matches: {shown}{extra} · {len(codes)} languages total"
-    ordered = _ordered_preview_codes(codes)
+    ordered = _ordered_preview_codes(codes, custom_names)
     if len(ordered) <= 4:
-        names = ", ".join(f"{ocr_language_label(c)} ({c})" for c in ordered)
+        names = ", ".join(f"{_language_display_label(c, custom_names)} ({c})" for c in ordered)
         return f"{len(ordered)} languages — {names}"
-    preview = ", ".join(ocr_language_label(c) for c in ordered[:5])
+    preview = ", ".join(_language_display_label(c, custom_names) for c in ordered[:5])
     return f"{len(ordered)} languages — {preview}, +{len(ordered) - 5} more"
 
 
-def _format_pack_languages_tooltip(model: str, codes: tuple[str, ...]) -> str:
+def _format_pack_languages_tooltip(
+    model: str,
+    codes: tuple[str, ...],
+    custom_names: dict[str, str] | None = None,
+) -> str:
     """Return a full tooltip listing every language covered by *model*."""
-    all_names = ", ".join(f"{ocr_language_label(c)} ({c})" for c in codes)
+    all_names = ", ".join(f"{_language_display_label(c, custom_names)} ({c})" for c in codes)
     if len(codes) == 1:
         return f"{model} covers {all_names}."
     return (
         f"{model} is downloaded as one model pack covering all {len(codes)} languages:\n"
         f"{all_names}"
     )
+
+
+class AddProfileLanguageDialog(MessageBoxBase):
+    """Fluent modal dialog for adding or editing a manual language key on an OCR profile."""
+
+    def __init__(
+        self,
+        engine: str,
+        profile_label: str,
+        default_recognizer: str,
+        recognizer_choices: list[str],
+        *,
+        entry: CustomProfileLanguage | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.engine = engine
+        self._editing_entry = entry
+
+        heading = (
+            f"Edit Language in {profile_label}"
+            if entry is not None
+            else f"Add Manual Language to {profile_label}"
+        )
+        self.title_label = SubtitleLabel(heading, self.widget)
+        self.viewLayout.addWidget(self.title_label)
+
+        note = CaptionLabel(
+            "Manual languages are scoped to this model profile and become selectable in OCR Key Overrides.",
+            self.widget,
+        )
+        note.setWordWrap(True)
+        self.viewLayout.addWidget(note)
+
+        form_host = QWidget(self.widget)
+        form = QFormLayout(form_host)
+        form.setContentsMargins(0, 6, 0, 0)
+        form.setSpacing(8)
+
+        self.key_edit = LineEdit(form_host)
+        self.key_edit.setObjectName("manual_language_key")
+        self.key_edit.setPlaceholderText("e.g. zh_hk, jpn_vert, my_lang")
+        form.addRow("Language key:", self.key_edit)
+
+        self.name_edit = LineEdit(form_host)
+        self.name_edit.setObjectName("manual_language_name")
+        self.name_edit.setPlaceholderText("e.g. Cantonese, Vertical Japanese")
+        form.addRow("Language name:", self.name_edit)
+
+        self.recognizer_combo = ComboBox(form_host)
+        self.recognizer_combo.setObjectName("manual_language_recognizer")
+        default_label = f"{default_recognizer} (profile default)" if default_recognizer else "Profile default"
+        self.recognizer_combo.addItem(default_label, userData="")
+        seen_recs: set[str] = {"", default_recognizer}
+        for rec in recognizer_choices:
+            cleaned = rec.strip()
+            if cleaned and cleaned not in seen_recs:
+                seen_recs.add(cleaned)
+                self.recognizer_combo.addItem(cleaned, userData=cleaned)
+        form.addRow("Recognition model:", self.recognizer_combo)
+
+        self.error_label = CaptionLabel("", form_host)
+        self.error_label.setStyleSheet("color: #ef4444;")
+        self.error_label.hide()
+        form.addRow("", self.error_label)
+
+        if entry is not None:
+            self.key_edit.setText(entry.key)
+            self.name_edit.setText(entry.name)
+            rec_val = entry.recognizer.strip()
+            if rec_val and rec_val != default_recognizer:
+                if self.recognizer_combo.findData(rec_val) < 0:
+                    self.recognizer_combo.addItem(rec_val, userData=rec_val)
+                self.recognizer_combo.setCurrentIndex(max(0, self.recognizer_combo.findData(rec_val)))
+
+        self.viewLayout.addWidget(form_host)
+        self.yesButton.setText("Save")
+        self.cancelButton.setText("Cancel")
+        self.widget.setMinimumWidth(440)
+
+    def validate(self) -> bool:
+        key = self.key_edit.text().strip()
+        name = self.name_edit.text().strip()
+        if not key:
+            self.error_label.setText("Enter a language key.")
+            self.error_label.show()
+            return False
+        if not is_valid_language_key(key):
+            self.error_label.setText("Language key may only use letters, numbers, '-' and '_', starting with a letter or number.")
+            self.error_label.show()
+            return False
+        if not name:
+            self.error_label.setText("Enter a language display name.")
+            self.error_label.show()
+            return False
+        self.error_label.hide()
+        return True
+
+    def build_entry(self) -> CustomProfileLanguage:
+        return CustomProfileLanguage(
+            key=self.key_edit.text().strip(),
+            name=self.name_edit.text().strip(),
+            recognizer=str(self.recognizer_combo.currentData() or "").strip(),
+        )
 
 
 class PackLanguagesDialog(QDialog):
@@ -197,13 +325,14 @@ class PackLanguagesDialog(QDialog):
         codes: tuple[str, ...],
         *,
         initial_query: str = "",
+        custom_names: dict[str, str] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.engine = engine
         self.model_name = model_name
         self._entries: list[tuple[str, str]] = sorted(
-            ((ocr_language_label(code), code) for code in codes),
+            ((_language_display_label(code, custom_names), code) for code in codes),
             key=lambda item: (item[0].casefold(), item[1].casefold()),
         )
 
@@ -293,6 +422,8 @@ class NeuralOCRSettings(QWidget):
         self.service = dialog.controller.ocr
         self.controls: list[QWidget] = []
         self._language_table_render_key: tuple[object, ...] | None = None
+        self._profile_languages_render_key: tuple[object, ...] | None = None
+        self._languages_catalog_source: str = ""
         self._checked_models: set[str] = set()
         self._checked_languages: set[str] = set()
         self._downloaded_languages: set[str] = set()
@@ -597,6 +728,66 @@ class NeuralOCRSettings(QWidget):
         form.addRow(actions)
         layout.addWidget(models_group)
 
+        profile_langs_group = QGroupBox("Profile Languages", self)
+        profile_langs_layout = QVBoxLayout(profile_langs_group)
+        profile_langs_layout.setSpacing(8)
+
+        self.profile_languages_summary = CaptionLabel("", profile_langs_group)
+        self.profile_languages_summary.setObjectName(f"{self.key}_profile_languages_summary")
+        self.profile_languages_summary.setWordWrap(True)
+        profile_langs_layout.addWidget(self.profile_languages_summary)
+
+        profile_search_row = QHBoxLayout()
+        profile_search_row.setContentsMargins(0, 0, 0, 0)
+        profile_search_row.setSpacing(6)
+        self.profile_language_search = LineEdit(profile_langs_group)
+        self.profile_language_search.setObjectName(f"{self.key}_profile_language_search")
+        self.profile_language_search.setPlaceholderText("Search profile languages by name, key, or model…")
+        self._profile_lang_search_debouncer = Debouncer(
+            self.profile_language_search, 150, self._refresh_profile_languages_table
+        )
+        self.profile_language_search.textChanged.connect(self._profile_lang_search_debouncer.trigger)
+        profile_search_row.addWidget(self.profile_language_search, 1)
+
+        self.add_profile_language_button = PushButton("Add language…", profile_langs_group)
+        self.add_profile_language_button.setObjectName(f"{self.key}_add_profile_language")
+        self.add_profile_language_button.setIcon(load_qta_icon("mdi6.plus"))
+        self.add_profile_language_button.setToolTip(
+            "Manually add a language key and display name to the selected OCR model profile"
+        )
+        self.add_profile_language_button.clicked.connect(self.add_manual_language)
+        profile_search_row.addWidget(self.add_profile_language_button)
+
+        self.refresh_profile_languages_button = ToolButton(load_qta_icon("mdi6.refresh"), profile_langs_group)
+        self.refresh_profile_languages_button.setObjectName(f"{self.key}_refresh_profile_languages")
+        self.refresh_profile_languages_button.setToolTip(
+            "Fetch latest models and supported languages from upstream"
+        )
+        self.refresh_profile_languages_button.clicked.connect(self.refresh_profile_languages)
+        profile_search_row.addWidget(self.refresh_profile_languages_button)
+        profile_langs_layout.addLayout(profile_search_row)
+
+        self.profile_languages_table = QTableWidget(profile_langs_group)
+        self.profile_languages_table.setObjectName(f"{self.key}_profile_languages_table")
+        self.profile_languages_table.setColumnCount(5)
+        self.profile_languages_table.setHorizontalHeaderLabels(
+            ["Language", "Key", "Recognition Model", "Source", ""]
+        )
+        self.profile_languages_table.verticalHeader().setVisible(False)
+        self.profile_languages_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.profile_languages_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.profile_languages_table.setMinimumHeight(110)
+        self.profile_languages_table.setMaximumHeight(220)
+        self.profile_languages_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.profile_languages_table.setColumnWidth(1, 110)
+        self.profile_languages_table.setColumnWidth(2, 195)
+        self.profile_languages_table.setColumnWidth(3, 86)
+        self.profile_languages_table.setColumnWidth(4, 72)
+        attach_wheel_scroller(self.profile_languages_table, enable_horizontal=True)
+        profile_langs_layout.addWidget(self.profile_languages_table)
+        self.controls.append(self.add_profile_language_button)
+        layout.addWidget(profile_langs_group)
+
         activity_group = QGroupBox("Setup status", self)
         activity_layout = QVBoxLayout(activity_group)
         self.progress_bar = IndeterminateProgressBar(activity_group)
@@ -712,16 +903,38 @@ class NeuralOCRSettings(QWidget):
     def refresh_languages(self) -> None:
         """Manually refresh available language keys for this OCR engine."""
         self.refresh_languages_button.setEnabled(False)
+        if hasattr(self, "refresh_profile_languages_button"):
+            self.refresh_profile_languages_button.setEnabled(False)
         self.service.ensure_languages_loaded(self.engine, force=True)
 
+    def refresh_profile_languages(self) -> None:
+        """Fetch latest upstream models and language catalogs for the active profile."""
+        self.refresh_models()
+        self.refresh_languages()
+
     def on_languages_catalog_loaded(self, engine: str, payload: object) -> None:
-        """Refresh the language table when upstream language catalog updates arrive."""
+        """Refresh language tables when upstream language catalog updates arrive."""
         if engine != self.engine or not isinstance(payload, dict):
             return
         refreshing = bool(payload.get("refreshing", False))
+        source = str(payload.get("source", "")).strip()
+        if refreshing:
+            self._languages_catalog_source = "Refreshing…"
+        elif source == "live":
+            self._languages_catalog_source = "Live upstream"
+        elif source == "cache":
+            self._languages_catalog_source = "Cached upstream"
+        elif source == "error":
+            self._languages_catalog_source = "Offline / cached"
+        else:
+            self._languages_catalog_source = "Offline seed"
         self.refresh_languages_button.setEnabled(not refreshing)
+        if hasattr(self, "refresh_profile_languages_button"):
+            self.refresh_profile_languages_button.setEnabled(not refreshing)
         self._language_table_render_key = None
+        self._profile_languages_render_key = None
         self._refresh_language_table()
+        self._refresh_profile_languages_table()
 
     def on_versions_loaded(self, engine: str, payload: object) -> None:
         if engine != self.engine or not isinstance(payload, dict):
@@ -819,10 +1032,14 @@ class NeuralOCRSettings(QWidget):
         self.refresh_models()
 
     def on_models_catalog_loaded(self, engine: str, payload: object) -> None:
-        """Update the model selector when cached or live catalog data arrives."""
+        """Update the model selector and profile language tables when catalog data arrives."""
         if engine != self.engine:
             return
         self.model_selector.apply_catalog_payload(payload)
+        self._language_table_render_key = None
+        self._profile_languages_render_key = None
+        self._refresh_language_table()
+        self._refresh_profile_languages_table()
 
     def selected_variant(self) -> str:
         """Return the canonical variant identifier selected for this engine."""
@@ -892,27 +1109,48 @@ class NeuralOCRSettings(QWidget):
             spec = self.model_selector.find_spec(variant)
             return ocr_spec_to_paddle_spec(spec) if spec is not None else None
 
+    def _custom_language_names(self) -> dict[str, str]:
+        return {
+            key: entry.name
+            for key, entry in custom_profile_language_map(self.engine, self.selected_variant()).items()
+        }
+
+    def _default_profile_recognizer(self) -> str:
+        if self.engine == "PaddleOCR":
+            spec = self._selected_paddle_spec()
+            return spec.rec_model if spec is not None else ""
+        network = easyocr_model_names(self.selected_variant())["recog_network"]
+        return network if network != "standard" else "latin_g2"
+
     def _recognition_models(self, languages: list[str]) -> tuple[dict[str, str], set[str]]:
+        variant = self.selected_variant()
+        custom_keys = set(custom_profile_language_map(self.engine, variant))
         if self.engine == "PaddleOCR":
             spec = self._selected_paddle_spec()
             models = paddle_recognition_models(languages, spec) if spec else {}
-            return models, {code for code, model in models.items() if spec and is_native_paddle_model(model, spec)}
-        variant = self.selected_variant()
-        native = set(easyocr_model_languages(variant))
+            native = {
+                code
+                for code, model in models.items()
+                if code in custom_keys or (spec is not None and is_native_paddle_model(model, spec))
+            }
+            return models, native
+        native = set(easyocr_model_languages(variant)) | custom_keys
         return easyocr_recognition_models(languages, variant), native
 
     def _recognition_packs(self) -> tuple[list[_RecognitionPack], set[str]]:
         """Group supported languages into downloadable recognition model packs."""
-        recognition, native_codes = self._recognition_models(language_codes(self.engine))
+        variant = self.selected_variant()
+        custom_names = self._custom_language_names()
+        recognition, native_codes = self._recognition_models(profile_language_codes(self.engine, variant))
         grouped: dict[str, list[str]] = {}
-        for code in sorted(recognition, key=ocr_language_label):
+        for code in sorted(recognition, key=lambda c: _language_display_label(c, custom_names)):
             grouped.setdefault(recognition[code], []).append(code)
         primary_rec = ""
         if self.engine == "PaddleOCR":
             spec = self._selected_paddle_spec()
             primary_rec = spec.rec_model if spec is not None else ""
         else:
-            primary_rec = easyocr_model_names(self.selected_variant())["recog_network"]
+            primary_rec = easyocr_model_names(variant)["recog_network"]
         packs: list[_RecognitionPack] = []
         for model, codes in grouped.items():
             ordered = tuple(codes)
@@ -986,6 +1224,7 @@ class NeuralOCRSettings(QWidget):
 
     def download_models(self) -> None:
         packs, _native_codes = self._recognition_packs()
+        custom_names = self._custom_language_names()
         packs_by_model = {pack.model: pack for pack in packs}
         selected_packs = [packs_by_model[m] for m in sorted(self._checked_models) if m in packs_by_model]
         if not selected_packs:
@@ -996,11 +1235,11 @@ class NeuralOCRSettings(QWidget):
         for pack in selected_packs:
             alt_tag = " (different recognition model)" if not pack.native else ""
             if len(pack.codes) == 1:
-                lang_summary = f"{ocr_language_label(pack.codes[0])} ({pack.codes[0]})"
+                lang_summary = f"{_language_display_label(pack.codes[0], custom_names)} ({pack.codes[0]})"
                 lines.append(f"• {pack.model}{alt_tag}\n  {lang_summary}")
             else:
-                ordered = _ordered_preview_codes(pack.codes)
-                shown = ", ".join(f"{ocr_language_label(c)} ({c})" for c in ordered[:8])
+                ordered = _ordered_preview_codes(pack.codes, custom_names)
+                shown = ", ".join(f"{_language_display_label(c, custom_names)} ({c})" for c in ordered[:8])
                 extra = f", +{len(ordered) - 8} more" if len(ordered) > 8 else ""
                 lines.append(f"• {pack.model}{alt_tag} ({len(pack.codes)} languages)\n  {shown}{extra}")
         pack_details = "\n".join(lines)
@@ -1089,6 +1328,7 @@ class NeuralOCRSettings(QWidget):
         downloaded = self._downloaded_languages
         query = self.language_search.text().strip().casefold()
         selected_variant = self.selected_variant()
+        custom_names = self._custom_language_names()
         all_packs, _native_codes = self._recognition_packs()
         packs_by_model = {pack.model: pack for pack in all_packs}
         native_packs = [p for p in all_packs if p.native]
@@ -1110,6 +1350,7 @@ class NeuralOCRSettings(QWidget):
         render_key = (
             query,
             tuple((p.model, p.codes, p.native) for p in all_packs),
+            tuple(sorted(custom_names.items())),
             frozenset(downloaded_models),
             frozenset(self._checked_models),
             self.service.busy,
@@ -1127,7 +1368,7 @@ class NeuralOCRSettings(QWidget):
             if query in pack.model.casefold():
                 return True
             return any(
-                query in code.casefold() or query in ocr_language_label(code).casefold()
+                query in code.casefold() or query in _language_display_label(code, custom_names).casefold()
                 for code in pack.codes
             )
 
@@ -1210,10 +1451,10 @@ class NeuralOCRSettings(QWidget):
                         else f"Enable “Allow other recognition models” to use {pack.model}."
                     )
                 else:
-                    model_item.setToolTip(_format_pack_languages_tooltip(pack.model, pack.codes))
+                    model_item.setToolTip(_format_pack_languages_tooltip(pack.model, pack.codes, custom_names))
 
-                summary_text = _format_pack_languages_summary(pack.codes, query)
-                tooltip_text = _format_pack_languages_tooltip(pack.model, pack.codes)
+                summary_text = _format_pack_languages_summary(pack.codes, query, custom_names)
+                tooltip_text = _format_pack_languages_tooltip(pack.model, pack.codes, custom_names)
                 langs_item = QTableWidgetItem("" if len(pack.codes) > 1 else summary_text)
                 langs_item.setData(_ROLE_PACK_CODES, pack.codes)
                 langs_item.setToolTip(tooltip_text)
@@ -1311,9 +1552,205 @@ class NeuralOCRSettings(QWidget):
             pack.model,
             pack.codes,
             initial_query=self.language_search.text().strip(),
+            custom_names=self._custom_language_names(),
             parent=parent,
         )
         dlg.exec()
+
+    def _refresh_profile_languages_table(self) -> None:
+        if not hasattr(self, "profile_languages_table"):
+            return
+        variant = self.selected_variant()
+        spec = self.model_selector.find_spec(variant)
+        profile_label = spec.label if spec is not None else variant
+        allow_others = self.allow_other_recognizers.isChecked()
+        custom_map = custom_profile_language_map(self.engine, variant)
+        custom_names = {key: entry.name for key, entry in custom_map.items()}
+        recognition, native_codes = self._recognition_models(profile_language_codes(self.engine, variant))
+        query = self.profile_language_search.text().strip().casefold()
+
+        rows: list[tuple[str, str, str, str, bool]] = []
+        native_count = 0
+        fallback_count = 0
+        manual_count = 0
+        for code, rec_model in recognition.items():
+            is_manual = code in custom_map
+            is_native = code in native_codes
+            if not allow_others and not is_native and not is_manual:
+                continue
+            if is_manual:
+                source_tag = "Manual"
+                manual_count += 1
+            elif is_native:
+                source_tag = "Native"
+                native_count += 1
+            else:
+                source_tag = "Fallback"
+                fallback_count += 1
+            name = _language_display_label(code, custom_names)
+            rows.append((name, code, rec_model, source_tag, is_manual))
+
+        rows.sort(key=lambda item: (0 if item[4] else (1 if item[3] == "Native" else 2), item[0].casefold(), item[1]))
+
+        if self._languages_catalog_source:
+            catalog_source = self._languages_catalog_source
+        else:
+            cached_langs, _groups, _fresh = read_cached_languages(self.engine, max_age_seconds=None)
+            catalog_source = "Cached upstream" if cached_langs else "Offline seed"
+
+        parts = [f"{native_count} native"]
+        if fallback_count:
+            parts.append(f"{fallback_count} fallback")
+        if manual_count:
+            parts.append(f"{manual_count} manual")
+        self.profile_languages_summary.setText(
+            f"{len(rows)} language{'s' if len(rows) != 1 else ''} in {profile_label} "
+            f"({' · '.join(parts)}) · Catalog: {catalog_source}"
+        )
+
+        filtered = [
+            row
+            for row in rows
+            if not query
+            or query in row[0].casefold()
+            or query in row[1].casefold()
+            or query in row[2].casefold()
+            or query in row[3].casefold()
+        ]
+
+        render_key = (
+            variant,
+            query,
+            tuple(filtered),
+            self.service.busy,
+            catalog_source,
+        )
+        if self._profile_languages_render_key == render_key:
+            return
+        self._profile_languages_render_key = render_key
+
+        table = self.profile_languages_table
+        edit_icon = load_qta_icon("mdi6.pencil-outline") if manual_count else None
+        delete_icon = load_qta_icon("mdi6.delete-outline") if manual_count else None
+        should_suspend = table.updatesEnabled()
+        if should_suspend:
+            table.setUpdatesEnabled(False)
+        table.blockSignals(True)
+        try:
+            table.setRowCount(len(filtered))
+            for idx, (name, code, rec_model, source_tag, is_manual) in enumerate(filtered):
+                name_item = QTableWidgetItem(name)
+                name_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                key_item = QTableWidgetItem(code)
+                key_item.setData(Qt.ItemDataRole.UserRole, code)
+                key_item.setData(Qt.ItemDataRole.UserRole + 1, is_manual)
+                key_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                rec_item = QTableWidgetItem(rec_model)
+                rec_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                src_item = QTableWidgetItem(source_tag)
+                src_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                table.setItem(idx, 0, name_item)
+                table.setItem(idx, 1, key_item)
+                table.setItem(idx, 2, rec_item)
+                table.setItem(idx, 3, src_item)
+                if is_manual:
+                    entry = custom_map[code]
+                    action_host = QWidget(table)
+                    action_host.setObjectName("ProfileManualLangActions")
+                    action_host.setStyleSheet("QWidget#ProfileManualLangActions { background: transparent; }")
+                    action_layout = QHBoxLayout(action_host)
+                    action_layout.setContentsMargins(4, 2, 4, 2)
+                    action_layout.setSpacing(4)
+                    btn_edit = ToolButton(edit_icon, action_host)
+                    btn_edit.setFixedSize(26, 26)
+                    btn_edit.setToolTip(f"Edit manual language '{name}' ({code})")
+                    btn_edit.setEnabled(not self.service.busy)
+                    btn_edit.clicked.connect(lambda _c=False, e=entry: self.edit_manual_language(e))
+                    btn_del = ToolButton(delete_icon, action_host)
+                    btn_del.setFixedSize(26, 26)
+                    btn_del.setToolTip(f"Remove manual language '{name}' ({code})")
+                    btn_del.setEnabled(not self.service.busy)
+                    btn_del.clicked.connect(lambda _c=False, e=entry: self.delete_manual_language(e))
+                    action_layout.addWidget(btn_edit)
+                    action_layout.addWidget(btn_del)
+                    table.setCellWidget(idx, 4, action_host)
+                    table.setRowHeight(idx, 36)
+                else:
+                    table.removeCellWidget(idx, 4)
+                    table.setRowHeight(idx, 32)
+        finally:
+            table.blockSignals(False)
+            if should_suspend:
+                table.setUpdatesEnabled(True)
+        table.viewport().update()
+
+    def add_manual_language(self) -> None:
+        """Open a modal dialog to manually add a language key and display name to the active profile."""
+        variant = self.selected_variant()
+        spec = self.model_selector.find_spec(variant)
+        profile_label = spec.label if spec is not None else variant
+        packs, _ = self._recognition_packs()
+        dlg = AddProfileLanguageDialog(
+            self.engine,
+            profile_label,
+            self._default_profile_recognizer(),
+            [p.model for p in packs],
+            parent=self.window() if self.isVisible() else self,
+        )
+        if not dlg.exec():
+            return
+        entry = dlg.build_entry()
+        upsert_custom_profile_language(self.engine, variant, entry)
+        self._language_table_render_key = None
+        self._profile_languages_render_key = None
+        self.service.refresh(self.engine)
+        self.service.changed.emit()
+        self.refresh()
+
+    def edit_manual_language(self, entry: CustomProfileLanguage) -> None:
+        """Open a modal dialog to edit an existing manual language entry on the active profile."""
+        variant = self.selected_variant()
+        spec = self.model_selector.find_spec(variant)
+        profile_label = spec.label if spec is not None else variant
+        packs, _ = self._recognition_packs()
+        dlg = AddProfileLanguageDialog(
+            self.engine,
+            profile_label,
+            self._default_profile_recognizer(),
+            [p.model for p in packs],
+            entry=entry,
+            parent=self.window() if self.isVisible() else self,
+        )
+        if not dlg.exec():
+            return
+        updated = dlg.build_entry()
+        upsert_custom_profile_language(self.engine, variant, updated, previous_key=entry.key)
+        self._language_table_render_key = None
+        self._profile_languages_render_key = None
+        self.service.refresh(self.engine)
+        self.service.changed.emit()
+        self.refresh()
+
+    def delete_manual_language(self, entry: CustomProfileLanguage) -> None:
+        """Remove a manual language entry from the active profile after confirmation."""
+        variant = self.selected_variant()
+        spec = self.model_selector.find_spec(variant)
+        profile_label = spec.label if spec is not None else variant
+        box = MessageBox(
+            "Remove manual language?",
+            f"Remove '{entry.name}' ({entry.key}) from {profile_label}?",
+            self.window() if self.isVisible() else self,
+        )
+        box.yesButton.setText("Remove")
+        box.cancelButton.setText("Cancel")
+        if not box.exec():
+            return
+        delete_custom_profile_language(self.engine, variant, entry.key)
+        self._language_table_render_key = None
+        self._profile_languages_render_key = None
+        self.service.refresh(self.engine)
+        self.service.changed.emit()
+        self.refresh()
 
     def _delete_model_pack(self, pack: _RecognitionPack) -> None:
         if len(pack.codes) == 1:
@@ -1569,6 +2006,7 @@ class NeuralOCRSettings(QWidget):
 
         cfg = self.service.config(self.engine)
         self._refresh_language_table({str(code).casefold() for code in downloaded})
+        self._refresh_profile_languages_table()
         allowed = set(cfg.supported_languages())
         downloaded = [code for code in downloaded if code in allowed]
         downloaded_set = {str(code).casefold() for code in downloaded}

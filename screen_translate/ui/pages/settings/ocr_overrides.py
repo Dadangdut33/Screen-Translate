@@ -21,6 +21,7 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import QPainter
 from PyQt6.QtWidgets import (
     QHeaderView,
+    QLabel,
     QStyledItemDelegate,
     QStyleOptionViewItem,
     QTableWidgetItem,
@@ -41,10 +42,14 @@ from screen_translate.core.ocr.catalog import (
     NEURAL_ENGINES,
     OCR_ENGINES,
     UNLIMITED_OCR_ENGINE,
-    parse_ocr_model_entry,
+    custom_profile_language_map,
+    ocr_model_display_label,
+    parse_ocr_model_selection,
     resolve_neural_language,
+    resolve_ocr_variant_id,
 )
 from screen_translate.core.ocr.language_compat import resolve_tesseract_language_code
+from screen_translate.core.ocr.model_catalog import get_engine_models
 from screen_translate.core.translation.base import TranslationBackend
 
 from .common import Debouncer, ScrollableSegmentedWidget
@@ -227,6 +232,7 @@ class _OverrideLoader(QObject):
             return
         self.dirty = False
         engine = dialog._override_ocr_engine
+        profile = str(getattr(dialog, "_override_ocr_profile", "") or "").strip() if engine in NEURAL_ENGINES else ""
         if dialog.controller.ocr.is_vision_engine(engine) or engine == UNLIMITED_OCR_ENGINE:
             self.request_id += 1
             self._last_key = (engine,)
@@ -237,11 +243,29 @@ class _OverrideLoader(QObject):
                 "It does not use OCR language keys or overrides."
             )
             return
-        codes = dialog.controller.installed_ocr_languages(engine)
-        default = dialog.controller.ocr.config(engine).language if engine in NEURAL_ENGINES else ""
-        overrides = dialog.controller.backend_ocr_overrides(backend_name, engine)
+        codes = dialog.controller.installed_ocr_languages(engine, profile=profile or None)
+        default = (
+            dialog.controller.ocr.config(engine, profile=profile or None).language
+            if engine in NEURAL_ENGINES
+            else ""
+        )
+        overrides = dialog.controller.backend_ocr_overrides(backend_name, engine, profile=profile or None)
+        custom_labels = (
+            {key: entry.name for key, entry in custom_profile_language_map(engine, profile).items()}
+            if engine in NEURAL_ENGINES and profile
+            else {}
+        )
         backend = dialog.controller._backends.get(backend_name)
-        snapshot_key = (engine, backend_name, id(backend), tuple(codes), tuple(sorted(overrides.items())), default)
+        snapshot_key = (
+            engine,
+            profile,
+            backend_name,
+            id(backend),
+            tuple(codes),
+            tuple(sorted(overrides.items())),
+            tuple(sorted(custom_labels.items())),
+            default,
+        )
         if not force and snapshot_key == self._last_key and dialog._tbl_ocr_overrides.rowCount() > 0:
             return
         self._last_key = snapshot_key
@@ -259,6 +283,7 @@ class _OverrideLoader(QObject):
         dialog._override_status.setText("Loading language mappings…")
         dialog._tbl_ocr_overrides.setEnabled(False)
         dialog._override_delegate.codes = codes
+        dialog._override_delegate.code_labels = custom_labels
         pool = QThreadPool.globalInstance()
         assert pool is not None
         pool.start(job)
@@ -299,6 +324,7 @@ class _OverrideDelegate(QStyledItemDelegate):
         super().__init__(dialog)
         self.dialog = dialog
         self.codes: list[str] = []
+        self.code_labels: dict[str, str] = {}
         self._editing_index: QPersistentModelIndex | None = None
 
     def paint(
@@ -325,15 +351,23 @@ class _OverrideDelegate(QStyledItemDelegate):
         editor.setAutoFillBackground(True)
         setCustomStyleSheet(editor, qss, qss)
         code = self.dialog._tbl_ocr_overrides.item(index.row(), 0).data(Qt.ItemDataRole.UserRole)
+        engine = self.dialog._override_ocr_engine
+        profile = (
+            str(getattr(self.dialog, "_override_ocr_profile", "") or "").strip()
+            if engine in NEURAL_ENGINES
+            else ""
+        )
         editor.setProperty("overrideContext", (
-            self.dialog._override_ocr_engine, self.dialog._cb_override_backend.currentText(), str(code),
+            engine, profile, self.dialog._cb_override_backend.currentText(), str(code),
         ))
         editor.setUpdatesEnabled(False)
         editor.blockSignals(True)
         editor.setMaxVisibleItems(15)
         editor.addItem("(none)", userData="")
         for item_code in self.codes:
-            editor.addItem(item_code, userData=item_code)
+            custom_name = self.code_labels.get(item_code, "")
+            label = f"{item_code} — {custom_name}" if custom_name else item_code
+            editor.addItem(label, userData=item_code)
         editor.blockSignals(False)
         editor.setUpdatesEnabled(True)
         editor.currentIndexChanged.connect(lambda _index: self.commitData.emit(editor))
@@ -358,10 +392,91 @@ class _OverrideDelegate(QStyledItemDelegate):
         self, editor: Any, model: QAbstractItemModel | None, index: QModelIndex | QPersistentModelIndex,
     ) -> None:
         # A tab switch can commit an old editor. Always save to the scope it was opened for.
-        engine, provider, code = editor.property("overrideContext")
-        self.dialog.controller.set_backend_ocr_override(
-            provider, code, str(editor.currentData() or ""), ocr_engine=engine,
+        engine, profile, provider, code = editor.property("overrideContext")
+        value = str(editor.currentData() or "")
+        if profile:
+            self.dialog.controller.set_backend_ocr_override(
+                provider, code, value, ocr_engine=engine, profile=profile,
+            )
+        else:
+            self.dialog.controller.set_backend_ocr_override(
+                provider, code, value, ocr_engine=engine,
+            )
+
+
+def refresh_ocr_override_profile_combo(
+    dialog: SettingsPage,
+    engine: str,
+    preferred_profile: str | None = None,
+) -> str:
+    """Populate the model-profile selector for *engine* and return the active profile ID."""
+    if not hasattr(dialog, "_cb_override_profile"):
+        return ""
+    combo = dialog._cb_override_profile
+    lbl = getattr(dialog, "_lbl_override_profile", None)
+    is_neural = engine in NEURAL_ENGINES
+    combo.setVisible(is_neural)
+    if lbl is not None:
+        lbl.setVisible(is_neural)
+    if not is_neural:
+        combo.blockSignals(True)
+        combo.clear()
+        combo.blockSignals(False)
+        dialog._override_ocr_profile = ""
+        return ""
+
+    models = list(get_engine_models(engine))
+    default_variant = dialog.controller.ocr.config(engine).variant
+    target = (
+        resolve_ocr_variant_id(engine, preferred_profile)
+        if preferred_profile and preferred_profile.strip()
+        else (
+            str(getattr(dialog, "_override_ocr_profile", "") or "").strip()
+            if getattr(dialog, "_override_ocr_engine", "") == engine
+            else ""
         )
+    ) or default_variant
+
+    combo.blockSignals(True)
+    try:
+        combo.clear()
+        seen: set[str] = set()
+        for spec in models:
+            if spec.id in seen:
+                continue
+            seen.add(spec.id)
+            combo.addItem(spec.label, userData=spec.id)
+        if target and target not in seen:
+            combo.addItem(ocr_model_display_label(engine, target), userData=target)
+        idx = combo.findData(target)
+        if idx < 0:
+            idx = max(0, combo.findData(default_variant))
+        combo.setCurrentIndex(max(0, idx))
+        resolved = str(combo.currentData() or default_variant)
+    finally:
+        combo.blockSignals(False)
+    dialog._override_ocr_profile = resolved
+    return resolved
+
+
+def select_override_profile(dialog: SettingsPage, profile_id: str) -> None:
+    """Switch the active model profile on the OCR Key Overrides page."""
+    engine = getattr(dialog, "_override_ocr_engine", "")
+    if engine not in NEURAL_ENGINES:
+        return
+    cleaned = resolve_ocr_variant_id(engine, profile_id) if profile_id else ""
+    if hasattr(dialog, "_cb_override_profile"):
+        idx = dialog._cb_override_profile.findData(cleaned)
+        if idx >= 0 and dialog._cb_override_profile.currentIndex() != idx:
+            dialog._cb_override_profile.blockSignals(True)
+            dialog._cb_override_profile.setCurrentIndex(idx)
+            dialog._cb_override_profile.blockSignals(False)
+    dialog._override_ocr_profile = cleaned or dialog.controller.ocr.config(engine).variant
+    profile_label = ocr_model_display_label(engine, dialog._override_ocr_profile)
+    header_text = f"{engine} ({profile_label}) Key Override" if profile_label else f"{engine} Key Override"
+    if hasattr(dialog, "_tbl_ocr_overrides"):
+        dialog._tbl_ocr_overrides.setHorizontalHeaderLabels(["Code", "Name", "Resolved", header_text])
+        refresh_ocr_override_table(dialog, dialog._cb_override_backend.currentText())
 
 
 def refresh_ocr_override_table(dialog: SettingsPage, backend_name: str) -> None:
@@ -369,19 +484,32 @@ def refresh_ocr_override_table(dialog: SettingsPage, backend_name: str) -> None:
         dialog._override_loader.refresh(backend_name)
 
 
-def select_override_engine(dialog: SettingsPage, engine: str) -> None:
-    base, _ = parse_ocr_model_entry(engine)
+def select_override_engine(dialog: SettingsPage, engine: str, *, profile: str | None = None) -> None:
+    base, model_part, _bucket = parse_ocr_model_selection(engine)
     if base in OCR_ENGINES:
         engine = base
+    preferred_profile = profile or model_part
     if not hasattr(dialog, "_tbl_ocr_overrides"):
         if hasattr(dialog, "_ensure_page_built"):
             dialog._ensure_page_built(3)
         if not hasattr(dialog, "_tbl_ocr_overrides"):
             dialog._override_ocr_engine = engine
+            dialog._override_ocr_profile = preferred_profile or ""
             return
+    previous_engine = getattr(dialog, "_override_ocr_engine", "")
     dialog._override_ocr_engine = engine
     dialog._override_ocr_sections.setCurrentItem(engine)
-    dialog._tbl_ocr_overrides.setHorizontalHeaderLabels(["Code", "Name", "Resolved", f"{engine} Key Override"])
+    active_profile = refresh_ocr_override_profile_combo(
+        dialog,
+        engine,
+        preferred_profile=preferred_profile if (preferred_profile or previous_engine != engine) else None,
+    )
+    if engine in NEURAL_ENGINES and active_profile:
+        profile_label = ocr_model_display_label(engine, active_profile)
+        header_text = f"{engine} ({profile_label}) Key Override"
+    else:
+        header_text = f"{engine} Key Override"
+    dialog._tbl_ocr_overrides.setHorizontalHeaderLabels(["Code", "Name", "Resolved", header_text])
     for control in (dialog._cb_override_backend, dialog._le_ocr_override_search, dialog._chk_show_incompatible):
         control.setEnabled(
             not dialog.controller.ocr.is_vision_engine(engine) and engine != UNLIMITED_OCR_ENGINE
@@ -416,15 +544,24 @@ def apply_ocr_override_filter(dialog: SettingsPage, text: str = "") -> None:
 def set_ocr_override(
     dialog: SettingsPage, backend_name: str, language_code: str, ocr_code: str, row_index: int | None = None
 ) -> None:
-    dialog.controller.set_backend_ocr_override(
-        backend_name, language_code, ocr_code, ocr_engine=dialog._override_ocr_engine
-    )
+    engine = dialog._override_ocr_engine
+    profile = str(getattr(dialog, "_override_ocr_profile", "") or "").strip() if engine in NEURAL_ENGINES else ""
+    if profile:
+        dialog.controller.set_backend_ocr_override(
+            backend_name, language_code, ocr_code, ocr_engine=engine, profile=profile
+        )
+    else:
+        dialog.controller.set_backend_ocr_override(
+            backend_name, language_code, ocr_code, ocr_engine=engine
+        )
 
 
 def build_ocr_overrides_page(dialog: SettingsPage) -> QWidget:
     w = QWidget()
     layout = QVBoxLayout(w)
-    dialog._override_ocr_engine = dialog.controller.active_ocr_backend_name()
+    initial_engine = dialog.controller.active_ocr_backend_name()
+    dialog._override_ocr_engine = initial_engine
+    dialog._override_ocr_profile = ""
     dialog._override_ocr_sections = ScrollableSegmentedWidget(w)
     for engine in OCR_ENGINES:
         dialog._override_ocr_sections.addItem(
@@ -435,13 +572,20 @@ def build_ocr_overrides_page(dialog: SettingsPage) -> QWidget:
     layout.addWidget(dialog._override_ocr_sections)
     group, form = dialog._group_form("OCR language overrides")
     description = BodyLabel(
-        "Each OCR engine and translation provider has its own language mappings. "
+        "Each OCR engine, model profile, and translation provider has its own language mappings. "
         "Setting an override here takes priority over automatic language matching. "
-        "For PaddleOCR and EasyOCR, you can assign a language key in advance even if its model "
-        "isn't downloaded yet — just make sure to download the model in Settings → OCR before capturing."
+        "For PaddleOCR and EasyOCR, choose the model profile below to configure its supported or manual "
+        "language keys (you can assign keys before downloading the model)."
     )
     description.setWordWrap(True)
     form.addRow(description)
+    dialog._lbl_override_profile = QLabel("OCR model profile:", group)
+    dialog._cb_override_profile = ComboBox(group)
+    dialog._cb_override_profile.setObjectName("ocr_override_profile_combo")
+    dialog._cb_override_profile.currentIndexChanged.connect(
+        lambda _idx: select_override_profile(dialog, str(dialog._cb_override_profile.currentData() or ""))
+    )
+    form.addRow(dialog._lbl_override_profile, dialog._cb_override_profile)
     dialog._cb_override_backend = ComboBox()
     refresh_ocr_override_backend_combo(dialog)
     dialog._cb_override_backend.currentTextChanged.connect(lambda name: refresh_ocr_override_table(dialog, name))
@@ -479,11 +623,24 @@ def build_ocr_overrides_page(dialog: SettingsPage) -> QWidget:
     table.setItemDelegateForColumn(3, dialog._override_delegate)
     layout.addWidget(table, 1)
     dialog._override_loader = _OverrideLoader(dialog)
+
     def refresh_providers() -> None:
         refresh_ocr_override_backend_combo(dialog)
         dialog._override_loader.schedule_refresh()
 
+    def on_models_catalog_loaded(engine: str, _payload: object) -> None:
+        if engine == getattr(dialog, "_override_ocr_engine", ""):
+            refresh_ocr_override_profile_combo(dialog, engine)
+            dialog._override_loader.schedule_refresh()
+
+    def on_ocr_changed() -> None:
+        if getattr(dialog, "_override_ocr_engine", "") in NEURAL_ENGINES:
+            refresh_ocr_override_profile_combo(dialog, dialog._override_ocr_engine)
+        dialog._override_loader.schedule_refresh()
+
     dialog.controller.translation_backends_reloaded.connect(refresh_providers)
-    dialog.controller.ocr.changed.connect(dialog._override_loader.schedule_refresh)
-    select_override_engine(dialog, dialog._override_ocr_engine)
+    dialog.controller.ocr.changed.connect(on_ocr_changed)
+    if hasattr(dialog.controller.ocr, "models_catalog_loaded"):
+        dialog.controller.ocr.models_catalog_loaded.connect(on_models_catalog_loaded)
+    select_override_engine(dialog, initial_engine)
     return w

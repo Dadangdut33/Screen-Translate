@@ -52,6 +52,7 @@ PADDLE_PIPELINE_DOCS_URL = "https://paddlepaddle.github.io/PaddleOCR/main/en/ver
 PADDLE_HF_MODEL_BASE_URL = "https://huggingface.co/PaddlePaddle/"
 PADDLE_HF_API_URL = "https://huggingface.co/api/models?author=PaddlePaddle&search=PP-OCR&limit=200"
 EASYOCR_CONFIG_RAW_URL = "https://raw.githubusercontent.com/JaidedAI/EasyOCR/master/easyocr/config.py"
+EASYOCR_READER_RAW_URL = "https://raw.githubusercontent.com/JaidedAI/EasyOCR/master/easyocr/easyocr.py"
 PADDLE_LANGS_RAW_URL = "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/paddleocr/_utils/langs.py"
 PADDLE_OCR_PIPELINE_RAW_URL = "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/paddleocr/_pipelines/ocr.py"
 TESSDATA_CONTENTS_API_URL = "https://api.github.com/repos/tesseract-ocr/tessdata_fast/contents"
@@ -191,6 +192,170 @@ _TIER_SORT_ORDER = {"small": 0, "mobile": 0, "medium": 1, "server": 1, "tiny": 2
 _PADDLE_MODELS_CACHE_LOCK = threading.Lock()
 _PADDLE_CUSTOM_MODELS_LOCK = threading.Lock()
 _LANGUAGES_CACHE_LOCK = threading.Lock()
+_CUSTOM_PROFILE_LANGS_LOCK = threading.Lock()
+_VALID_LANGUAGE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
+
+
+@dataclass(frozen=True)
+class CustomProfileLanguage:
+    """User-added manual language entry scoped to a specific OCR engine profile."""
+
+    key: str
+    name: str
+    recognizer: str = ""
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "key": self.key,
+            "name": self.name,
+            "recognizer": self.recognizer,
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> CustomProfileLanguage | None:
+        if not isinstance(data, dict):
+            return None
+        key = str(data.get("key", "")).strip()
+        name = str(data.get("name", "")).strip()
+        recognizer = str(data.get("recognizer", "")).strip()
+        if not (key and name and is_valid_language_key(key)):
+            return None
+        return cls(key=key, name=name, recognizer=recognizer)
+
+
+def is_valid_language_key(key: str) -> bool:
+    """Return True when *key* is a safe OCR language identifier."""
+    return bool(_VALID_LANGUAGE_KEY_RE.fullmatch(str(key or "").strip()))
+
+
+def profile_custom_languages_path() -> Path:
+    """Return the JSON file path storing user-added manual languages per OCR model profile."""
+    return default_ocr_directory() / "ocr_profile_custom_languages.json"
+
+
+def _parse_custom_profile_languages(
+    payload: object, engine: str
+) -> dict[str, tuple[CustomProfileLanguage, ...]]:
+    engine_entry = payload.get(engine) if isinstance(payload, dict) else None
+    if not isinstance(engine_entry, dict):
+        return {}
+    result: dict[str, tuple[CustomProfileLanguage, ...]] = {}
+    for variant, raw_items in engine_entry.items():
+        if not isinstance(variant, str) or not variant.strip() or not isinstance(raw_items, list):
+            continue
+        parsed: list[CustomProfileLanguage] = []
+        seen: set[str] = set()
+        for item in raw_items:
+            entry = CustomProfileLanguage.from_dict(item)
+            if entry is not None and entry.key not in seen:
+                seen.add(entry.key)
+                parsed.append(entry)
+        if parsed:
+            result[variant.strip()] = tuple(parsed)
+    return result
+
+
+def read_all_custom_profile_languages(engine: str) -> dict[str, list[CustomProfileLanguage]]:
+    """Load all user-added manual languages for *engine* keyed by model profile ID."""
+    with _CUSTOM_PROFILE_LANGS_LOCK:
+        parsed = read_catalog(profile_custom_languages_path(), _parse_custom_profile_languages, engine) or {}
+    return {variant: list(entries) for variant, entries in parsed.items()}
+
+
+def read_custom_profile_languages(engine: str, variant: str) -> list[CustomProfileLanguage]:
+    """Load user-added manual languages for a specific *(engine, variant)* profile."""
+    cleaned = str(variant or "").strip()
+    if not cleaned:
+        return []
+    return read_all_custom_profile_languages(engine).get(cleaned, [])
+
+
+def custom_profile_language_map(engine: str, variant: str) -> dict[str, CustomProfileLanguage]:
+    """Return ``{key: CustomProfileLanguage}`` for *(engine, variant)*."""
+    return {entry.key: entry for entry in read_custom_profile_languages(engine, variant)}
+
+
+def write_custom_profile_languages(
+    engine: str,
+    variant: str,
+    entries: Iterable[CustomProfileLanguage],
+) -> list[CustomProfileLanguage]:
+    """Persist user-added manual languages for *(engine, variant)* atomically."""
+    cleaned_variant = str(variant or "").strip()
+    if not cleaned_variant:
+        return []
+    normalized: list[CustomProfileLanguage] = []
+    seen: set[str] = set()
+    for entry in entries:
+        key = entry.key.strip()
+        name = entry.name.strip()
+        recognizer = entry.recognizer.strip()
+        if not (key and name and is_valid_language_key(key)) or key in seen:
+            continue
+        seen.add(key)
+        normalized.append(CustomProfileLanguage(key=key, name=name, recognizer=recognizer))
+    path = profile_custom_languages_path()
+    with _CUSTOM_PROFILE_LANGS_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                payload = {}
+        except (OSError, ValueError):
+            payload = {}
+        engine_map = payload.get(engine)
+        engine_dict = dict(engine_map) if isinstance(engine_map, dict) else {}
+        if normalized:
+            engine_dict[cleaned_variant] = [entry.to_dict() for entry in normalized]
+        else:
+            engine_dict.pop(cleaned_variant, None)
+        if engine_dict:
+            payload[engine] = engine_dict
+        else:
+            payload.pop(engine, None)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        tmp.replace(path)
+    return normalized
+
+
+def upsert_custom_profile_language(
+    engine: str,
+    variant: str,
+    entry: CustomProfileLanguage,
+    *,
+    previous_key: str = "",
+) -> list[CustomProfileLanguage]:
+    """Add or update a manual language entry on *(engine, variant)*."""
+    key = entry.key.strip()
+    name = entry.name.strip()
+    if not key or not is_valid_language_key(key):
+        raise ValueError("Enter a valid language key (letters, numbers, '-' or '_').")
+    if not name:
+        raise ValueError("Enter a display name for the language.")
+    cleaned_prev = previous_key.strip()
+    existing = [
+        item
+        for item in read_custom_profile_languages(engine, variant)
+        if item.key not in {key, cleaned_prev}
+    ]
+    existing.append(CustomProfileLanguage(key=key, name=name, recognizer=entry.recognizer.strip()))
+    return write_custom_profile_languages(engine, variant, existing)
+
+
+def delete_custom_profile_language(engine: str, variant: str, key: str) -> list[CustomProfileLanguage]:
+    """Remove a manual language entry from *(engine, variant)*."""
+    cleaned_key = key.strip()
+    remaining = [item for item in read_custom_profile_languages(engine, variant) if item.key != cleaned_key]
+    return write_custom_profile_languages(engine, variant, remaining)
+
+
+def profile_language_codes(engine: str, variant: str) -> list[str]:
+    """Return engine language codes combined with any manual languages added to *variant*."""
+    base_codes = set(language_codes(engine))
+    for entry in read_custom_profile_languages(engine, variant):
+        base_codes.add(entry.key)
+    return sorted(base_codes)
 
 
 def parse_paddle_hf_models(repo_ids: Iterable[str]) -> list[PaddleModelSpec]:
@@ -445,6 +610,8 @@ def paddle_model_names(language: str, variant: str = "mobile", orientation: bool
 def paddle_recognition_models(languages: Iterable[str], spec: PaddleModelSpec) -> dict[str, str]:
     """Resolve the selected profile first, then search published recognition checkpoints."""
     groups = paddle_language_groups()
+    version_langs, _recognizers, _fresh = read_cached_language_mappings("PaddleOCR", max_age_seconds=None)
+    custom_langs = custom_profile_language_map("PaddleOCR", spec.id)
     cached, _, _ = read_cached_paddle_models(max_age_seconds=None)
     checkpoints = {*_PADDLE_V3_RECOGNIZERS.values(), *_PADDLE_V5_RECOGNIZERS.values()}
     profiles = [*_OFFLINE_PADDLE_SEED, *cached, spec]
@@ -457,19 +624,27 @@ def paddle_recognition_models(languages: Iterable[str], spec: PaddleModelSpec) -
             key, version, tier = match.groups()
             by_key.setdefault(key, []).append((int(version), tier, model))
 
+    dynamic_ver_langs = set(version_langs.get(str(spec.version), ()))
+
     def resolve(language: str) -> str | None:
+        if custom_entry := custom_langs.get(language):
+            return custom_entry.recognizer or spec.rec_model
         group = next((key for key, codes in groups.items() if language in codes), language)
-        if language in PADDLE_LANGUAGE_GROUPS["eslav"]:
+        if language in groups.get("eslav", PADDLE_LANGUAGE_GROUPS["eslav"]):
             group = "eslav"
         elif language == "ku":
             group = "latin"
         if spec.custom and spec.unified_multilingual:
             return spec.rec_model
         if spec.unified_multilingual:
-            if language in {"ch", "chinese_cht", "en"} or (group == "latin" and language != "pi"):
-                return spec.rec_model
-            if language == "japan" and spec.tier != "tiny":
-                return spec.rec_model
+            if dynamic_ver_langs:
+                if language in dynamic_ver_langs and not (language == "japan" and spec.tier == "tiny"):
+                    return spec.rec_model
+            else:
+                if language in {"ch", "chinese_cht", "en"} or (group == "latin" and language != "pi"):
+                    return spec.rec_model
+                if language == "japan" and spec.tier != "tiny":
+                    return spec.rec_model
         elif language == "ch" or (spec.version == 5 and language in {"chinese_cht", "japan"}):
             return spec.rec_model
         elif spec.id == "ppocrv4_server_doc" and language == "en":
@@ -596,11 +771,135 @@ def parse_easyocr_config_languages(source: str) -> list[str]:
     return sorted({code for codes in parse_easyocr_language_groups(source).values() for code in codes})
 
 
-def parse_paddle_upstream_languages(
+def _eval_string_set_expr(node: ast.AST, env: dict[str, set[str]]) -> set[str] | None:
+    """Safely evaluate AST set literals and set operations (|, -, &) against *env*."""
+    if isinstance(node, ast.Name):
+        return set(env[node.id]) if node.id in env else None
+    extracted = _extract_string_collection(node)
+    if extracted or (
+        isinstance(node, (ast.List, ast.Set, ast.Tuple))
+        or (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "frozenset"
+        )
+    ):
+        return set(extracted)
+    if isinstance(node, ast.BinOp):
+        left = _eval_string_set_expr(node.left, env)
+        right = _eval_string_set_expr(node.right, env)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.BitOr):
+            return left | right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.BitAnd):
+            return left & right
+    return None
+
+
+def _extract_easyocr_model_key(body: list[ast.stmt]) -> str:
+    """Extract ``'<model>'`` from ``model = recognition_models['genX']['<model>']``."""
+    for stmt in body:
+        if not isinstance(stmt, ast.Assign):
+            continue
+        if not any(isinstance(t, ast.Name) and t.id == "model" for t in stmt.targets):
+            continue
+        val = stmt.value
+        if (
+            isinstance(val, ast.Subscript)
+            and isinstance(val.slice, ast.Constant)
+            and isinstance(val.slice.value, str)
+            and isinstance(val.value, ast.Subscript)
+            and isinstance(val.value.value, ast.Name)
+            and val.value.value.id == "recognition_models"
+        ):
+            return val.slice.value.strip()
+    return ""
+
+
+def parse_easyocr_standard_recognizers(
+    reader_source: str,
+    groups: dict[str, list[str]],
+) -> dict[str, str]:
+    """Parse EasyOCR's upstream ``Reader.__init__`` standard language-to-recognizer dispatch."""
+    tree = ast.parse(reader_source)
+    all_codes = sorted({code for codes in groups.values() for code in codes})
+    if not all_codes:
+        return {}
+    group_by_var = {f"{name}_lang_list": list(codes) for name, codes in groups.items()}
+    mapping: dict[str, str] = {}
+    fallback_model = ""
+
+    def _walk_if_chain(node: ast.If) -> None:
+        nonlocal fallback_model
+        model_name = _extract_easyocr_model_key(node.body)
+        if model_name:
+            test = node.test
+            if (
+                isinstance(test, ast.Compare)
+                and len(test.ops) == 1
+                and len(test.comparators) == 1
+            ):
+                op = test.ops[0]
+                left, right = test.left, test.comparators[0]
+                if (
+                    isinstance(op, ast.Eq)
+                    and isinstance(left, ast.Name)
+                    and left.id == "lang_list"
+                ):
+                    for code in _extract_string_collection(right):
+                        mapping.setdefault(code, model_name)
+                elif (
+                    isinstance(op, ast.In)
+                    and isinstance(left, ast.Constant)
+                    and isinstance(left.value, str)
+                    and isinstance(right, ast.Name)
+                    and right.id == "lang_list"
+                ):
+                    mapping.setdefault(left.value.strip(), model_name)
+            elif isinstance(test, ast.BinOp) and isinstance(test.op, ast.BitAnd):
+                for side in (test.left, test.right):
+                    if (
+                        isinstance(side, ast.Call)
+                        and isinstance(side.func, ast.Name)
+                        and side.func.id == "set"
+                        and len(side.args) == 1
+                        and isinstance(side.args[0], ast.Name)
+                        and side.args[0].id in group_by_var
+                    ):
+                        for code in group_by_var[side.args[0].id]:
+                            mapping.setdefault(code, model_name)
+        if len(node.orelse) == 1 and isinstance(node.orelse[0], ast.If):
+            _walk_if_chain(node.orelse[0])
+        elif node.orelse:
+            else_model = _extract_easyocr_model_key(node.orelse)
+            if else_model:
+                fallback_model = else_model
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If) and _extract_easyocr_model_key(node.body):
+            if (
+                isinstance(node.test, ast.Compare)
+                and isinstance(node.test.left, ast.Name)
+                and node.test.left.id == "lang_list"
+            ):
+                _walk_if_chain(node)
+                if mapping:
+                    break
+
+    if not mapping and not fallback_model:
+        return {}
+    default_rec = fallback_model or "latin_g2"
+    return {code: mapping.get(code, default_rec) for code in all_codes}
+
+
+def parse_paddle_upstream_catalog(
     langs_source: str,
     ocr_pipeline_source: str = "",
-) -> tuple[list[str], dict[str, list[str]]]:
-    """Parse PaddleOCR upstream ``langs.py`` and ``SPECIFIC_LANGS`` into languages and ordered groups."""
+) -> tuple[list[str], dict[str, list[str]], dict[str, list[str]]]:
+    """Parse PaddleOCR upstream ``langs.py`` and ``ocr.py`` into languages, groups, and per-version sets."""
     raw_sets: dict[str, list[str]] = {}
     tree = ast.parse(langs_source)
     for node in tree.body:
@@ -616,9 +915,31 @@ def parse_paddle_upstream_languages(
             }:
                 raw_sets[target.id] = _extract_string_collection(node.value)
 
+    redundant_aliases = {"french", "german"}
+    has_short_latin = "fr" in raw_sets.get("LATIN_LANGS", []) or "de" in raw_sets.get("LATIN_LANGS", [])
+    env: dict[str, set[str]] = {name: set(values) for name, values in raw_sets.items()}
     specific_langs = _PADDLE_SPECIFIC_LANGUAGES.copy()
+    version_langs: dict[str, list[str]] = {}
+    version_var_re = re.compile(r"^_PPOCRV(\d+)_LANGS$")
+
     if ocr_pipeline_source.strip():
         pipe_tree = ast.parse(ocr_pipeline_source)
+        for stmt in pipe_tree.body:
+            if not isinstance(stmt, ast.Assign):
+                continue
+            evaluated = _eval_string_set_expr(stmt.value, env)
+            if evaluated is None:
+                continue
+            for pipe_target in stmt.targets:
+                if not isinstance(pipe_target, ast.Name):
+                    continue
+                env[pipe_target.id] = evaluated
+                if match := version_var_re.fullmatch(pipe_target.id):
+                    cleaned_ver = sorted(
+                        code for code in evaluated if not (has_short_latin and code in redundant_aliases)
+                    )
+                    if cleaned_ver:
+                        version_langs[match.group(1)] = cleaned_ver
         for pipe_node in ast.walk(pipe_tree):
             if not isinstance(pipe_node, ast.Assign):
                 continue
@@ -639,7 +960,6 @@ def parse_paddle_upstream_languages(
     groups: dict[str, list[str]] = {}
     seen_grouped: set[str] = set()
     # Skip redundant full-name aliases ('french', 'german') when short ISO codes ('fr', 'de') exist.
-    redundant_aliases = {"french", "german"}
     for group_name, raw_codes in raw_group_order:
         filtered: list[str] = []
         for code in sorted(set(raw_codes)):
@@ -652,7 +972,21 @@ def parse_paddle_upstream_languages(
         if filtered:
             groups[group_name] = filtered
 
-    all_languages = sorted(specific_langs.union(*(set(v) for v in groups.values())))
+    all_languages = sorted(
+        specific_langs.union(
+            *(set(v) for v in groups.values()),
+            *(set(v) for v in version_langs.values()),
+        )
+    )
+    return all_languages, groups, version_langs
+
+
+def parse_paddle_upstream_languages(
+    langs_source: str,
+    ocr_pipeline_source: str = "",
+) -> tuple[list[str], dict[str, list[str]]]:
+    """Parse PaddleOCR upstream ``langs.py`` and ``SPECIFIC_LANGS`` into languages and ordered groups."""
+    all_languages, groups, _version_langs = parse_paddle_upstream_catalog(langs_source, ocr_pipeline_source)
     return all_languages, groups
 
 
@@ -663,10 +997,16 @@ def languages_cache_path() -> Path:
 
 def _parse_language_cache(
     payload: object, engine: str
-) -> tuple[tuple[str, ...], dict[str, tuple[str, ...]], float | None]:
+) -> tuple[
+    tuple[str, ...],
+    dict[str, tuple[str, ...]],
+    dict[str, tuple[str, ...]],
+    dict[str, str],
+    float | None,
+]:
     entry = payload.get(engine) if isinstance(payload, dict) else None
     if not isinstance(entry, dict):
-        return (), {}, None
+        return (), {}, {}, {}, None
     raw_langs = entry.get("languages", [])
     languages = (
         tuple(v.strip() for v in raw_langs if isinstance(v, str) and v.strip())
@@ -681,8 +1021,28 @@ def _parse_language_cache(
                 cleaned_gv = tuple(c.strip() for c in gv if isinstance(c, str) and c.strip())
                 if cleaned_gv:
                     groups[gk] = cleaned_gv
+    raw_ver_langs = entry.get("version_langs", {})
+    version_langs: dict[str, tuple[str, ...]] = {}
+    if isinstance(raw_ver_langs, dict):
+        for vk, vv in raw_ver_langs.items():
+            if isinstance(vk, str) and isinstance(vv, list):
+                cleaned_vv = tuple(c.strip() for c in vv if isinstance(c, str) and c.strip())
+                if cleaned_vv:
+                    version_langs[vk.strip()] = cleaned_vv
+    raw_recs = entry.get("recognizers", {})
+    recognizers: dict[str, str] = {}
+    if isinstance(raw_recs, dict):
+        for rk, rv in raw_recs.items():
+            if isinstance(rk, str) and isinstance(rv, str) and rk.strip() and rv.strip():
+                recognizers[rk.strip()] = rv.strip()
     fetched_at = entry.get("fetched_at")
-    return languages, groups, float(fetched_at) if isinstance(fetched_at, (int, float)) else None
+    return (
+        languages,
+        groups,
+        version_langs,
+        recognizers,
+        float(fetched_at) if isinstance(fetched_at, (int, float)) else None,
+    )
 
 
 def read_cached_languages(
@@ -695,17 +1055,41 @@ def read_cached_languages(
         snapshot = read_catalog(languages_cache_path(), _parse_language_cache, engine)
     if snapshot is None:
         return [], {}, False
-    languages, groups, fetched_at = snapshot
+    languages, groups, _version_langs, _recognizers, fetched_at = snapshot
     is_fresh = bool(languages) and fetched_at is not None and (
         max_age_seconds is None or (time.time() - fetched_at) < max_age_seconds
     )
     return list(languages), {key: list(codes) for key, codes in groups.items()}, is_fresh
 
 
+def read_cached_language_mappings(
+    engine: str,
+    *,
+    max_age_seconds: float | None = DEFAULT_VERSION_CACHE_TTL_SECONDS,
+) -> tuple[dict[str, list[str]], dict[str, str], bool]:
+    """Return ``(version_langs, recognizers, is_fresh)`` from the local language catalog cache."""
+    with _LANGUAGES_CACHE_LOCK:
+        snapshot = read_catalog(languages_cache_path(), _parse_language_cache, engine)
+    if snapshot is None:
+        return {}, {}, False
+    languages, _groups, version_langs, recognizers, fetched_at = snapshot
+    is_fresh = bool(languages) and fetched_at is not None and (
+        max_age_seconds is None or (time.time() - fetched_at) < max_age_seconds
+    )
+    return (
+        {key: list(codes) for key, codes in version_langs.items()},
+        dict(recognizers),
+        is_fresh,
+    )
+
+
 def write_cached_languages(
     engine: str,
     languages: list[str],
     groups: dict[str, list[str]] | None = None,
+    *,
+    version_langs: dict[str, list[str]] | None = None,
+    recognizers: dict[str, str] | None = None,
 ) -> None:
     """Persist fetched OCR language catalogs atomically to the local cache file."""
     cleaned = sorted({str(v).strip() for v in languages if isinstance(v, str) and v.strip()})
@@ -724,6 +1108,10 @@ def write_cached_languages(
         }
         if groups:
             entry["groups"] = {k: sorted(set(v)) for k, v in groups.items() if v}
+        if version_langs:
+            entry["version_langs"] = {str(k): sorted(set(v)) for k, v in version_langs.items() if v}
+        if recognizers:
+            entry["recognizers"] = {str(k): str(v) for k, v in sorted(recognizers.items()) if k and v}
         payload[engine] = entry
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
@@ -830,21 +1218,26 @@ class NeuralOCRConfig:
             from screen_translate.core.ocr.model_catalog import easyocr_model_languages
 
             return easyocr_model_languages(self.variant)
-        languages = language_codes(self.engine)
+        languages = profile_language_codes(self.engine, self.variant)
         if self.engine == "PaddleOCR":
             try:
                 spec = paddle_model_spec(self.variant)
             except ValueError:
                 return []
+            custom_keys = set(custom_profile_language_map("PaddleOCR", spec.id))
             return [
                 language for language, recognizer in paddle_recognition_models(languages, spec).items()
-                if self.allow_other_recognizers or is_native_paddle_model(recognizer, spec)
+                if self.allow_other_recognizers
+                or language in custom_keys
+                or is_native_paddle_model(recognizer, spec)
             ]
         return languages
 
     def other_paddle_recognizer(self, language: str) -> str | None:
         """Return the recognizer from another profile family, if required for this language."""
-        if self.engine != "PaddleOCR" or language not in language_codes(self.engine):
+        if self.engine != "PaddleOCR" or language not in profile_language_codes(self.engine, self.variant):
+            return None
+        if language in custom_profile_language_map("PaddleOCR", self.variant):
             return None
         try:
             spec = paddle_model_spec(self.variant)
@@ -857,13 +1250,16 @@ class NeuralOCRConfig:
         if self.engine == "EasyOCR":
             from screen_translate.core.ocr.model_catalog import easyocr_model_languages, easyocr_standard_recognizers
 
-            if language in language_codes(self.engine) and language not in easyocr_model_languages(self.variant):
+            if (
+                language in profile_language_codes(self.engine, self.variant)
+                and language not in easyocr_model_languages(self.variant)
+            ):
                 return easyocr_standard_recognizers().get(language)
             return None
         return self.other_paddle_recognizer(language)
 
     def model_id(self, language: str) -> str:
-        if language not in language_codes(self.engine):
+        if language not in profile_language_codes(self.engine, self.variant):
             raise ValueError(f"Unsupported {self.engine} language: {language}")
         if self.engine == "PaddleOCR":
             suffix = f"-{self.variant}-{'rotated' if self.orientation else 'plain'}"

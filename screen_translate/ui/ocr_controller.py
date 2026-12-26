@@ -45,6 +45,7 @@ from screen_translate.core.ocr.catalog import (
     paddle_recognition_models,
     parse_ocr_model_entry,
     parse_ocr_model_selection,
+    profile_language_codes,
     read_cached_languages,
     read_cached_paddle_models,
     read_cached_versions,
@@ -301,7 +302,7 @@ class OCRController(QObject):
 
         return self._start("uv", "uninstall_uv", remove)
 
-    def config(self, engine: str) -> NeuralOCRConfig:
+    def config(self, engine: str, *, profile: str | None = None) -> NeuralOCRConfig:
         base, model_part, dev_bucket = parse_ocr_model_selection(engine)
         key = engine_key(base)
         variant = (
@@ -313,7 +314,9 @@ class OCRController(QObject):
                 else "mobile"
             )
         )
-        if model_part:
+        if profile and str(profile).strip():
+            variant = resolve_ocr_variant_id(base, str(profile).strip())
+        elif model_part:
             variant = resolve_ocr_variant_id(base, model_part)
         other_recognizers = self.settings.get(f"{key}_allow_other_recognizers", {})
         device = str(self.settings.get(f"{key}_device", "cpu"))
@@ -534,10 +537,10 @@ class OCRController(QObject):
             return asdict(self.unlimited_ocr_config(engine))
         return asdict(self.config(engine)) if base in NEURAL_ENGINES else self._tesseract_options()
 
-    def languages(self, engine: str) -> list[str]:
+    def languages(self, engine: str, *, profile: str | None = None) -> list[str]:
         base, _ = parse_ocr_model_entry(engine)
         if base in NEURAL_ENGINES:
-            return self.config(engine).supported_languages()
+            return self.config(engine, profile=profile).supported_languages()
         return list(self.status.get(base, {}).get("languages", []))
 
     def readiness_reason(self, engine: str, language: str | None = None) -> str:
@@ -1702,7 +1705,7 @@ class OCRController(QObject):
         if engine not in NEURAL_ENGINES:
             raise ValueError(f"Per-language deletion is not supported for {engine}.")
         config = self.config(engine)
-        if language not in language_codes(engine):
+        if language not in profile_language_codes(engine, config.variant):
             raise ValueError(f"Unsupported {engine} language: {language}")
         return self._start(
             engine,

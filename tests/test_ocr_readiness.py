@@ -329,3 +329,79 @@ def test_settings_setup_tabs_do_not_activate_unready_engines(controller, app, mo
         app.processEvents()
         page.deleteLater()
         app.processEvents()
+
+
+def test_per_profile_ocr_overrides_isolation_legacy_fallback_and_ui(controller, app, monkeypatch, tmp_path):
+    from PyQt6.QtCore import QThreadPool
+
+    from screen_translate.core.ocr import catalog
+    from screen_translate.ui.pages.settings.ocr_overrides import (
+        select_override_engine,
+        select_override_profile,
+    )
+    from screen_translate.ui.pages.settings_page import SettingsPage
+
+    monkeypatch.setattr(catalog, "default_ocr_directory", lambda: tmp_path)
+    catalog.write_cached_paddle_models(
+        catalog.parse_paddle_hf_models([
+            "PP-OCRv6_small_det", "PP-OCRv6_small_rec", "PP-OCRv5_mobile_det", "PP-OCRv5_mobile_rec",
+        ])
+    )
+    catalog.upsert_custom_profile_language(
+        "PaddleOCR",
+        "ppocrv6_small",
+        catalog.CustomProfileLanguage(key="zh_hk", name="Cantonese"),
+    )
+
+    # Legacy engine-level override is inherited until a profile writes its own override
+    controller.settings.set("ocr_language_overrides_by_engine", {"PaddleOCR": {"Google": {"zh": "chinese_cht"}}})
+    assert controller.backend_ocr_overrides("Google", "PaddleOCR", profile="mobile") == {"zh": "chinese_cht"}
+    assert controller.backend_ocr_overrides("Google", "PaddleOCR", profile="ppocrv6_small") == {"zh": "chinese_cht"}
+
+    # Setting an override on ppocrv6_small (including a manual key) stays isolated from mobile
+    controller.set_backend_ocr_override("Google", "zh", "zh_hk", ocr_engine="PaddleOCR", profile="ppocrv6_small")
+    assert controller.backend_ocr_overrides("Google", "PaddleOCR", profile="ppocrv6_small") == {"zh": "zh_hk"}
+    assert controller.backend_ocr_overrides("Google", "PaddleOCR", profile="mobile") == {"zh": "chinese_cht"}
+
+    # Clearing on ppocrv6_small does not resurrect the legacy engine override
+    controller.set_backend_ocr_override("Google", "zh", "", ocr_engine="PaddleOCR", profile="ppocrv6_small")
+    assert controller.backend_ocr_overrides("Google", "PaddleOCR", profile="ppocrv6_small") == {}
+    assert controller.backend_ocr_overrides("Google", "PaddleOCR", profile="mobile") == {"zh": "chinese_cht"}
+
+    # Formatted model entry resolves exact profile override including manual key
+    controller.set_backend_ocr_override("Google", "zh-HK", "zh_hk", ocr_engine="[PaddleOCR · GPU] PP-OCRv6 Small")
+    assert (
+        controller.resolve_ocr_language_for_backend("Google", "zh-HK", "[PaddleOCR · GPU] PP-OCRv6 Small")
+        == "zh_hk"
+    )
+    assert (
+        controller.resolve_ocr_language_for_backend("Google", "zh-HK", "[PaddleOCR · CPU] PP-OCRv5 Mobile")
+        != "zh_hk"
+    )
+
+    # UI profile selector is visible for PaddleOCR/EasyOCR, hidden for Tesseract, and updates table scope
+    monkeypatch.setattr(controller.ocr, "refresh", lambda engine: None)
+    page = SettingsPage(controller)
+    try:
+        select_override_engine(page, "Tesseract")
+        assert page._cb_override_profile.isHidden()
+
+        select_override_engine(page, "[PaddleOCR · GPU] PP-OCRv6 Small")
+        assert not page._cb_override_profile.isHidden()
+        assert page._override_ocr_profile == "ppocrv6_small"
+        assert "PP-OCRv6 Small" in page._tbl_ocr_overrides.horizontalHeaderItem(3).text()
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        assert "zh_hk" in page._override_delegate.codes
+
+        select_override_profile(page, "mobile")
+        assert page._override_ocr_profile == "mobile"
+        assert "PP-OCRv5 Mobile" in page._tbl_ocr_overrides.horizontalHeaderItem(3).text()
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        assert "zh_hk" not in page._override_delegate.codes
+    finally:
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        page.deleteLater()
+        app.processEvents()

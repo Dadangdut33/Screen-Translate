@@ -388,6 +388,7 @@ DEFAULTS: dict[str, Any] = {
     "ocr_backend": "Tesseract",
     "ocr_language_overrides": {},
     "ocr_language_overrides_by_engine": {},
+    "ocr_language_overrides_by_profile": {},
     "ocr_preprocessing_by_engine": {},
     "ocr_timeout": 120,
     "vision_base_url": "http://127.0.0.1:1234/v1",

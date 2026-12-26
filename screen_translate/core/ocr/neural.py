@@ -27,6 +27,7 @@ from .base import OCRBackend, OCRError, OCRTextBlock
 from .catalog import (
     DEFAULT_PADDLE_OCR_MODELS,
     EASYOCR_CONFIG_RAW_URL,
+    EASYOCR_READER_RAW_URL,
     PADDLE_HF_API_URL,
     PADDLE_LANGS_RAW_URL,
     PADDLE_OCR_PIPELINE_RAW_URL,
@@ -42,8 +43,11 @@ from .catalog import (
     paddle_model_spec,
     paddle_recognition_models,
     parse_easyocr_language_groups,
+    parse_easyocr_standard_recognizers,
     parse_paddle_hf_models,
-    parse_paddle_upstream_languages,
+    parse_paddle_upstream_catalog,
+    profile_language_codes,
+    read_all_custom_profile_languages,
     write_cached_languages,
     write_cached_paddle_models,
     write_cached_versions,
@@ -340,8 +344,21 @@ def fetch_available_neural_languages(engine: str, cancel: threading.Event | None
         langs = sorted({code for codes in groups.values() for code in codes})
         if not langs:
             raise OCRError("No languages parsed from upstream EasyOCR config.")
-        write_cached_languages("EasyOCR", langs, groups=groups)
-        logger.debug("Fetched %d EasyOCR languages from upstream config", len(langs))
+        recognizers: dict[str, str] = {}
+        try:
+            reader_resp = requests.get(EASYOCR_READER_RAW_URL, timeout=10, headers=headers)
+            if reader_resp.ok:
+                recognizers = parse_easyocr_standard_recognizers(reader_resp.text, groups)
+        except (requests.RequestException, SyntaxError):
+            recognizers = {}
+        if cancel is not None and cancel.is_set():
+            raise OCRError("OCR operation cancelled.")
+        write_cached_languages("EasyOCR", langs, groups=groups, recognizers=recognizers or None)
+        logger.debug(
+            "Fetched %d EasyOCR languages (%d recognizer mappings) from upstream",
+            len(langs),
+            len(recognizers),
+        )
         return langs
 
     if engine == "PaddleOCR":
@@ -362,11 +379,16 @@ def fetch_available_neural_languages(engine: str, cancel: threading.Event | None
             ocr_source = ""
         if cancel is not None and cancel.is_set():
             raise OCRError("OCR operation cancelled.")
-        langs, groups = parse_paddle_upstream_languages(langs_source, ocr_source)
+        langs, groups, version_langs = parse_paddle_upstream_catalog(langs_source, ocr_source)
         if not langs:
             raise OCRError("No languages parsed from upstream PaddleOCR catalog.")
-        write_cached_languages("PaddleOCR", langs, groups=groups)
-        logger.debug("Fetched %d PaddleOCR languages (%d groups) from upstream", len(langs), len(groups))
+        write_cached_languages("PaddleOCR", langs, groups=groups, version_langs=version_langs or None)
+        logger.debug(
+            "Fetched %d PaddleOCR languages (%d groups, %d version maps) from upstream",
+            len(langs),
+            len(groups),
+            len(version_langs),
+        )
         return langs
 
     raise OCRError(f"Unsupported neural OCR engine: {engine}")
@@ -695,7 +717,9 @@ def _matching_paddle_markers(config: NeuralOCRConfig, language: str) -> list[Pat
     device_tok = config.device.replace(":", "_")
     ori_tok = "rotated" if config.orientation else "plain"
     suffix = f"-{config.variant}-{ori_tok}-{device_tok}"
-    recognizers = paddle_recognition_models(language_codes("PaddleOCR"), paddle_model_spec(config.variant))
+    recognizers = paddle_recognition_models(
+        profile_language_codes("PaddleOCR", config.variant), paddle_model_spec(config.variant)
+    )
     target_model = recognizers.get(language)
     if target_model is None:
         return []
@@ -722,7 +746,7 @@ def _matching_easyocr_markers(config: NeuralOCRConfig, language: str) -> list[Pa
         if uses_bare_markers and config.variant
         else (f"-{device_tok}",) if uses_bare_markers else (f"-{config.variant}-{device_tok}",)
     )
-    recognizers = easyocr_recognition_models(language_codes("EasyOCR"), config.variant)
+    recognizers = easyocr_recognition_models(profile_language_codes("EasyOCR", config.variant), config.variant)
     target_model = recognizers.get(language)
     if target_model is None:
         return []
@@ -785,8 +809,12 @@ def installed_neural_variants(config: NeuralOCRConfig) -> dict[str, list[str]]:
                 candidates.append(default_id)
 
     langs = language_codes(config.engine)
-    langs_set = set(langs)
-    langs_by_len = sorted(langs, key=len, reverse=True)
+    custom_by_variant = read_all_custom_profile_languages(config.engine)
+    all_known_langs = set(langs)
+    for entries in custom_by_variant.values():
+        all_known_langs.update(entry.key for entry in entries)
+    langs_set = all_known_langs
+    langs_by_len = sorted(all_known_langs, key=len, reverse=True)
     device_tok = config.device.replace(":", "_")
     if device_tok not in {"cpu", "cuda", "mps", "gpu_0"}:
         return {}
@@ -829,19 +857,20 @@ def installed_neural_variants(config: NeuralOCRConfig) -> dict[str, list[str]]:
         if not matched_langs:
             continue
         variant_suffix = marker_suffix if uses_bare_markers else f"-{variant}{marker_suffix}"
+        variant_langs = profile_language_codes(config.engine, variant)
         if config.engine == "PaddleOCR":
             try:
                 spec = paddle_model_spec(variant)
             except ValueError:
                 continue
-            recognizers = paddle_recognition_models(langs, spec)
+            recognizers = paddle_recognition_models(variant_langs, spec)
             ready_models = {
                 recognizers[lang] for lang in matched_langs
                 if lang in recognizers and marker_ready(ready_dir / f"{lang}{variant_suffix}.json", recognizers[lang])
             }
             ready_langs = [lang for lang, model in recognizers.items() if model in ready_models]
         else:
-            recognizers = easyocr_recognition_models(langs, variant)
+            recognizers = easyocr_recognition_models(variant_langs, variant)
             ready_models = set()
             for lang in matched_langs:
                 if lang not in recognizers:
@@ -853,7 +882,7 @@ def installed_neural_variants(config: NeuralOCRConfig) -> dict[str, list[str]]:
                 )
                 if any(marker_ready(candidate) for candidate in marker_candidates):
                     ready_models.add(recognizers[lang])
-            ready_langs = [lang for lang in langs if recognizers.get(lang) in ready_models]
+            ready_langs = [lang for lang in variant_langs if recognizers.get(lang) in ready_models]
         if ready_langs:
             installed[variant] = ready_langs
     return installed
@@ -1097,7 +1126,7 @@ class NeuralOCRBackend(OCRBackend):
 
     def delete_language(self, language: str) -> None:
         """Delete one validated language model and its files from the managed cache."""
-        if language not in language_codes(self.name):
+        if language not in profile_language_codes(self.name, self.config.variant):
             raise OCRError(f"Unsupported {self.name} language: {language}")
         with self._lock:
             self.close()

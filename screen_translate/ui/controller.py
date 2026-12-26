@@ -43,7 +43,9 @@ from screen_translate.core.ocr.catalog import (
     UNLIMITED_OCR_ENGINE,
     VISION_ENGINE,
     parse_ocr_model_entry,
+    parse_ocr_model_selection,
     resolve_neural_language,
+    resolve_ocr_variant_id,
 )
 from screen_translate.core.ocr.language_compat import (
     resolve_tesseract_language_code,
@@ -1211,9 +1213,14 @@ class AppController(QObject):
         if hasattr(self.ocr, "warmup_active_engine"):
             self.ocr.warmup_active_engine()
 
-    def installed_ocr_languages(self, ocr_engine: str | None = None) -> list[str]:
+    def installed_ocr_languages(
+        self,
+        ocr_engine: str | None = None,
+        *,
+        profile: str | None = None,
+    ) -> list[str]:
         """Cached Tesseract languages or supported neural model keys; never probes on the GUI thread."""
-        return self.ocr.languages(ocr_engine or self.active_ocr_backend_name())
+        return self.ocr.languages(ocr_engine or self.active_ocr_backend_name(), profile=profile)
 
     @pyqtSlot(bool)
     def _on_ocr_busy_changed(self, busy: bool) -> None:
@@ -1259,15 +1266,26 @@ class AppController(QObject):
         )
         return self.ocr.recognizer_notice(self.ocr.config(engine), language) if language else ""
 
-    def ocr_language_overrides(self, ocr_engine: str | None = None) -> dict[str, dict[str, str]]:
-        """Return the configured per-backend OCR language overrides."""
-        raw_engine = ocr_engine or self.active_ocr_backend_name()
-        engine, _ = parse_ocr_model_entry(raw_engine)
-        if engine == "Tesseract":
-            raw = self.settings.get("ocr_language_overrides", {})
+    def _resolve_ocr_override_scope(
+        self,
+        ocr_engine: str | None = None,
+        profile: str | None = None,
+    ) -> tuple[str, str]:
+        """Resolve *(ocr_engine, profile)* into ``(base_engine, canonical_profile_id)``."""
+        raw_engine = str(ocr_engine or self.active_ocr_backend_name()).strip()
+        base, model_part, _bucket = parse_ocr_model_selection(raw_engine)
+        if base not in NEURAL_ENGINES:
+            return base, ""
+        if profile and str(profile).strip():
+            variant = resolve_ocr_variant_id(base, str(profile).strip())
+        elif model_part:
+            variant = resolve_ocr_variant_id(base, model_part)
         else:
-            all_engines = self.settings.get("ocr_language_overrides_by_engine", {})
-            raw = all_engines.get(engine, {}) if isinstance(all_engines, dict) else {}
+            variant = self.ocr.config(base).variant
+        return base, variant
+
+    @staticmethod
+    def _normalize_override_mapping(raw: object) -> dict[str, dict[str, str]]:
         if not isinstance(raw, dict):
             return {}
         normalized: dict[str, dict[str, str]] = {}
@@ -1279,12 +1297,39 @@ class AppController(QObject):
                 for lang_code, ocr_code in mapping.items()
                 if str(lang_code).strip() and str(ocr_code).strip()
             }
-            normalized[backend_name] = cleaned
+            if cleaned:
+                normalized[backend_name] = cleaned
         return normalized
 
-    def backend_ocr_overrides(self, backend_name: str, ocr_engine: str | None = None) -> dict[str, str]:
-        """Return OCR language overrides for a specific translation backend."""
-        return dict(self.ocr_language_overrides(ocr_engine).get(backend_name, {}))
+    def ocr_language_overrides(
+        self,
+        ocr_engine: str | None = None,
+        *,
+        profile: str | None = None,
+    ) -> dict[str, dict[str, str]]:
+        """Return configured per-backend OCR language overrides scoped by engine and model profile."""
+        engine, variant = self._resolve_ocr_override_scope(ocr_engine, profile)
+        if engine == "Tesseract":
+            return self._normalize_override_mapping(self.settings.get("ocr_language_overrides", {}))
+        if engine in NEURAL_ENGINES and variant:
+            all_profiles = self.settings.get("ocr_language_overrides_by_profile", {})
+            if isinstance(all_profiles, dict):
+                eng_profiles = all_profiles.get(engine)
+                if isinstance(eng_profiles, dict) and variant in eng_profiles:
+                    return self._normalize_override_mapping(eng_profiles.get(variant))
+        all_engines = self.settings.get("ocr_language_overrides_by_engine", {})
+        raw = all_engines.get(engine, {}) if isinstance(all_engines, dict) else {}
+        return self._normalize_override_mapping(raw)
+
+    def backend_ocr_overrides(
+        self,
+        backend_name: str,
+        ocr_engine: str | None = None,
+        *,
+        profile: str | None = None,
+    ) -> dict[str, str]:
+        """Return OCR language overrides for a specific translation backend and OCR profile."""
+        return dict(self.ocr_language_overrides(ocr_engine, profile=profile).get(backend_name, {}))
 
     def normalize_backend_language_code(
         self,
@@ -1309,10 +1354,12 @@ class AppController(QObject):
         language_code: str,
         tesseract_code: str,
         ocr_engine: str | None = None,
+        *,
+        profile: str | None = None,
     ) -> None:
-        """Persist an override scoped to both OCR and translation engines."""
-        engine = ocr_engine or self.active_ocr_backend_name()
-        overrides = self.ocr_language_overrides(engine)
+        """Persist an override scoped to OCR engine, model profile, and translation provider."""
+        engine, variant = self._resolve_ocr_override_scope(ocr_engine, profile)
+        overrides = self.ocr_language_overrides(engine, profile=variant or None)
         backend_overrides = dict(overrides.get(backend_name, {}))
         normalized_lang = language_code.strip()
         normalized_tesseract = tesseract_code.strip()
@@ -1327,6 +1374,24 @@ class AppController(QObject):
             overrides.pop(backend_name, None)
         if engine == "Tesseract":
             self.settings.set("ocr_language_overrides", overrides)
+        elif engine in NEURAL_ENGINES and variant:
+            existing_profiles = self.settings.get("ocr_language_overrides_by_profile", {})
+            by_profile = dict(existing_profiles) if isinstance(existing_profiles, dict) else {}
+            eng_map_raw = by_profile.get(engine)
+            eng_map = dict(eng_map_raw) if isinstance(eng_map_raw, dict) else {}
+            # Keep an explicit empty dict when legacy engine-level overrides exist so
+            # clearing a profile override does not resurrect legacy engine defaults.
+            legacy_engines = self.settings.get("ocr_language_overrides_by_engine", {})
+            has_legacy = isinstance(legacy_engines, dict) and bool(legacy_engines.get(engine))
+            if overrides or has_legacy:
+                eng_map[variant] = overrides
+            else:
+                eng_map.pop(variant, None)
+            if eng_map:
+                by_profile[engine] = eng_map
+            else:
+                by_profile.pop(engine, None)
+            self.settings.set("ocr_language_overrides_by_profile", by_profile)
         else:
             existing = self.settings.get("ocr_language_overrides_by_engine", {})
             by_engine = dict(existing) if isinstance(existing, dict) else {}
@@ -1347,7 +1412,7 @@ class AppController(QObject):
         if self.is_vision_ocr_engine(raw_engine) or engine == UNLIMITED_OCR_ENGINE:
             return selected  # Vision and Unlimited OCR are multilingual and need no OCR pack keys.
         normalized = self.normalize_backend_language_code(backend_name, selected)
-        overrides = self.backend_ocr_overrides(backend_name, engine)
+        overrides = self.backend_ocr_overrides(backend_name, raw_engine)
         if selected in overrides:
             overrides[normalized] = overrides[selected]
         if engine in NEURAL_ENGINES:

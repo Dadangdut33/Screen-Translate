@@ -97,7 +97,7 @@ def on_ocr_backend_changed(dialog: Any, name: str) -> None:
     if hasattr(dialog, "_override_ocr_sections") and base_name in OCR_ENGINES:
         from .ocr_overrides import select_override_engine
 
-        select_override_engine(dialog, base_name)
+        select_override_engine(dialog, name)
     if dialog.controller.main_window:
         dialog.controller.main_window.refresh_ocr_compatibility_state()
     if hasattr(dialog, "_cb_override_backend"):

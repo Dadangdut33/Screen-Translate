@@ -24,9 +24,12 @@ from screen_translate.core.ocr.catalog import (
     PADDLE_V6_DOCS_URL,
     UNLIMITED_OCR_ENGINE,
     PaddleModelSpec,
+    custom_profile_language_map,
     default_ocr_directory,
     get_paddle_ocr_models,
     language_codes,
+    profile_language_codes,
+    read_cached_language_mappings,
     read_cached_languages,
 )
 from screen_translate.core.ocr.catalog_cache import read_catalog
@@ -444,30 +447,40 @@ def easyocr_model_names(variant: str = "craft_standard") -> dict[str, str]:
 
 
 def easyocr_model_languages(variant: str) -> list[str]:
-    """Return language keys supported by the selected EasyOCR recognizer."""
+    """Return language keys supported natively by the selected EasyOCR recognizer."""
     network = easyocr_model_names(variant)["recog_network"]
-    supported = language_codes("EasyOCR")
+    supported = profile_language_codes("EasyOCR", variant)
+    custom_keys = set(custom_profile_language_map("EasyOCR", variant))
     script, separator, generation = network.rpartition("_")
     if not separator or generation not in {"g1", "g2"}:
         return supported
+    standard = easyocr_standard_recognizers()
+    matched_by_rec = {code for code, rec in standard.items() if rec == network}
     aliases = {
         "english": "en", "zh_sim": "ch_sim", "zh_tra": "ch_tra", "japanese": "ja",
         "korean": "ko", "thai": "th", "tamil": "ta", "telugu": "te", "kannada": "kn",
     }
-    if script in aliases:
-        codes = {aliases[script], "en"}
+    if matched_by_rec:
+        codes = {*matched_by_rec, "en", *custom_keys}
+    elif script in aliases:
+        codes = {aliases[script], "en", *custom_keys}
     elif script in EASYOCR_LANGUAGE_GROUPS:
         _, groups, _ = read_cached_languages("EasyOCR", max_age_seconds=None)
-        codes = {*groups.get(script, EASYOCR_LANGUAGE_GROUPS[script]), "en"}
+        codes = {*groups.get(script, EASYOCR_LANGUAGE_GROUPS[script]), "en", *custom_keys}
     else:
         return supported
     return [code for code in supported if code in codes]
 
 
 def easyocr_standard_recognizers() -> dict[str, str]:
-    """Map language keys to the recognizer EasyOCR 1.7.2 selects in Standard mode."""
+    """Map language keys to the recognizer EasyOCR selects in Standard mode (dynamic cache + fallback)."""
     _, groups, _ = read_cached_languages("EasyOCR", max_age_seconds=None)
-    models = dict.fromkeys(language_codes("EasyOCR"), "latin_g2")
+    _ver_langs, cached_recs, _fresh = read_cached_language_mappings("EasyOCR", max_age_seconds=None)
+    all_langs = language_codes("EasyOCR")
+    if cached_recs:
+        models = {code: cached_recs.get(code, "latin_g2") for code in all_langs}
+        return models
+    models = dict.fromkeys(all_langs, "latin_g2")
     for script, network in (
         ("cyrillic", "cyrillic_g2"), ("devanagari", "devanagari_g1"),
         ("arabic", "arabic_g1"), ("bengali", "bengali_g1"),
@@ -485,11 +498,15 @@ def easyocr_recognition_models(languages: Iterable[str], variant: str = "craft_s
     network = easyocr_model_names(variant)["recog_network"]
     native = set(easyocr_model_languages(variant))
     standard = easyocr_standard_recognizers()
-    return {
-        code: network if network != "standard" and code in native else standard[code]
-        for code in languages
-        if code in standard
-    }
+    custom_map = custom_profile_language_map("EasyOCR", variant)
+    default_custom_rec = network if network != "standard" else "latin_g2"
+    result: dict[str, str] = {}
+    for code in languages:
+        if custom_entry := custom_map.get(code):
+            result[code] = custom_entry.recognizer or default_custom_rec
+        elif code in standard:
+            result[code] = network if network != "standard" and code in native else standard[code]
+    return result
 
 
 def unlimited_model_specs_from_ids(
