@@ -13,12 +13,14 @@ from PyQt6.QtCore import Qt, QTimer, QUrl
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QDialog,
     QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -37,9 +39,13 @@ from qfluentwidgets import (
     LineEdit,
     MessageBox,
     PushButton,
+    SearchLineEdit,
     SegmentedWidget,
     SpinBox,
+    SubtitleLabel,
+    TableWidget,
     ToolButton,
+    TransparentPushButton,
 )
 
 from screen_translate.config.settings import DEFAULTS
@@ -179,6 +185,105 @@ def _format_pack_languages_tooltip(model: str, codes: tuple[str, ...]) -> str:
         f"{model} is downloaded as one model pack covering all {len(codes)} languages:\n"
         f"{all_names}"
     )
+
+
+class PackLanguagesDialog(QDialog):
+    """Searchable modal listing every language bundled in a recognition model pack."""
+
+    def __init__(
+        self,
+        engine: str,
+        model_name: str,
+        codes: tuple[str, ...],
+        *,
+        initial_query: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.engine = engine
+        self.model_name = model_name
+        self._entries: list[tuple[str, str]] = sorted(
+            ((ocr_language_label(code), code) for code in codes),
+            key=lambda item: (item[0].casefold(), item[1].casefold()),
+        )
+
+        self.setWindowTitle(f"{model_name} — Included Languages")
+        self.resize(520, 480)
+        self.setMinimumSize(380, 320)
+
+        from screen_translate.ui.theme.style_sheet import StyleSheet
+
+        StyleSheet.AUXILIARY_WINDOW.apply(self)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        layout.addWidget(SubtitleLabel(model_name, self))
+        subtitle = CaptionLabel(
+            f"{len(self._entries)} languages are bundled in this {engine} recognition model pack "
+            "(downloaded together as one model).",
+            self,
+        )
+        subtitle.setWordWrap(True)
+        layout.addWidget(subtitle)
+
+        self.search_edit = SearchLineEdit(self)
+        self.search_edit.setObjectName("pack_languages_search")
+        self.search_edit.setPlaceholderText("Search languages by name or code…")
+        self.search_edit.textChanged.connect(self._apply_filter)
+        layout.addWidget(self.search_edit)
+
+        self.count_label = CaptionLabel("", self)
+        self.count_label.setObjectName("pack_languages_count")
+        layout.addWidget(self.count_label)
+
+        self.table = TableWidget(self)
+        self.table.setObjectName("pack_languages_table")
+        self.table.setColumnCount(2)
+        self.table.setHorizontalHeaderLabels(["Language", "Code"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.table.setBorderVisible(True)
+        self.table.setBorderRadius(6)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(1, 130)
+        attach_wheel_scroller(self.table)
+        layout.addWidget(self.table, 1)
+
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        self.close_button = PushButton("Close", self)
+        self.close_button.clicked.connect(self.accept)
+        footer.addWidget(self.close_button)
+        layout.addLayout(footer)
+
+        if initial_query.strip():
+            self.search_edit.setText(initial_query.strip())
+        else:
+            self._apply_filter("")
+
+    def _apply_filter(self, raw_query: str) -> None:
+        query = raw_query.strip().casefold()
+        filtered = [
+            (label, code)
+            for label, code in self._entries
+            if not query or query in label.casefold() or query in code.casefold()
+        ]
+        self.table.setRowCount(len(filtered))
+        for row, (label, code) in enumerate(filtered):
+            self.table.setItem(row, 0, QTableWidgetItem(label))
+            self.table.setItem(row, 1, QTableWidgetItem(code))
+        total = len(self._entries)
+        shown = len(filtered)
+        if query:
+            self.count_label.setText(f"Showing {shown} of {total} languages matching “{raw_query.strip()}”")
+        else:
+            self.count_label.setText(f"Showing all {total} languages")
 
 
 class NeuralOCRSettings(QWidget):
@@ -454,6 +559,7 @@ class NeuralOCRSettings(QWidget):
         self.language_table.setMinimumHeight(90)
         self.language_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.language_table.itemChanged.connect(self._on_language_item_changed)
+        self.language_table.cellClicked.connect(self._on_language_cell_clicked)
         attach_wheel_scroller(self.language_table, enable_horizontal=True)
         form.addRow(self.language_table)
 
@@ -1062,6 +1168,7 @@ class NeuralOCRSettings(QWidget):
             )
 
         delete_icon = load_qta_icon("mdi6.delete-outline") if downloaded_models else None
+        list_icon = load_qta_icon("mdi6.format-list-bulleted")
         should_suspend_updates = self.language_table.updatesEnabled()
         if should_suspend_updates:
             self.language_table.setUpdatesEnabled(False)
@@ -1105,9 +1212,11 @@ class NeuralOCRSettings(QWidget):
                 else:
                     model_item.setToolTip(_format_pack_languages_tooltip(pack.model, pack.codes))
 
-                langs_item = QTableWidgetItem(_format_pack_languages_summary(pack.codes, query))
+                summary_text = _format_pack_languages_summary(pack.codes, query)
+                tooltip_text = _format_pack_languages_tooltip(pack.model, pack.codes)
+                langs_item = QTableWidgetItem("" if len(pack.codes) > 1 else summary_text)
                 langs_item.setData(_ROLE_PACK_CODES, pack.codes)
-                langs_item.setToolTip(_format_pack_languages_tooltip(pack.model, pack.codes))
+                langs_item.setToolTip(tooltip_text)
                 langs_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
 
                 status = (
@@ -1122,6 +1231,39 @@ class NeuralOCRSettings(QWidget):
                 self.language_table.setItem(row, 1, model_item)
                 self.language_table.setItem(row, 2, langs_item)
                 self.language_table.setItem(row, 3, status_item)
+
+                if len(pack.codes) > 1:
+                    cell_host = QWidget(self.language_table)
+                    cell_host.setObjectName("PackLanguagesCell")
+                    cell_host.setStyleSheet("QWidget#PackLanguagesCell { background: transparent; }")
+                    cell_host.setToolTip(tooltip_text)
+                    cell_layout = QHBoxLayout(cell_host)
+                    cell_layout.setContentsMargins(6, 2, 4, 2)
+                    cell_layout.setSpacing(6)
+
+                    summary_label = QLabel(summary_text, cell_host)
+                    summary_label.setObjectName("PackLanguagesSummary")
+                    summary_label.setStyleSheet("QLabel#PackLanguagesSummary { background: transparent; }")
+                    summary_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+                    summary_label.setToolTip(tooltip_text)
+                    cell_layout.addWidget(summary_label, 1)
+
+                    view_button = TransparentPushButton(f"View ({len(pack.codes)})", cell_host)
+                    view_button.setObjectName("PackLanguagesViewButton")
+                    view_button.setIcon(list_icon)
+                    view_button.setCursor(Qt.CursorShape.PointingHandCursor)
+                    view_button.setToolTip(f"Open searchable list of all {len(pack.codes)} languages in {pack.model}")
+                    view_button.setFixedHeight(26)
+                    view_button.clicked.connect(
+                        lambda _checked=False, p=pack: self._open_pack_languages_dialog(p)
+                    )
+                    cell_layout.addWidget(view_button, 0)
+                    self.language_table.setCellWidget(row, 2, cell_host)
+                    self.language_table.setRowHeight(row, 38)
+                else:
+                    self.language_table.removeCellWidget(row, 2)
+                    self.language_table.setRowHeight(row, 34)
+
                 if is_downloaded and not unavailable:
                     delete_button = ToolButton(delete_icon, self.language_table)
                     delete_button.setFixedSize(28, 28)
@@ -1142,6 +1284,36 @@ class NeuralOCRSettings(QWidget):
         self.language_table.viewport().update()
         self.language_table.setEnabled(not self.service.busy and bool(visible_packs))
         self._update_download_button_label()
+
+    def _on_language_cell_clicked(self, row: int, column: int) -> None:
+        if column != 2:
+            return
+        model_item = self.language_table.item(row, 1)
+        if model_item is None:
+            return
+        codes = tuple(model_item.data(_ROLE_PACK_CODES) or ())
+        if len(codes) <= 1:
+            return
+        model_name = str(model_item.data(_ROLE_PACK_MODEL) or model_item.text())
+        self._open_pack_languages_dialog(
+            _RecognitionPack(
+                model=model_name,
+                codes=codes,
+                native=True,
+                representative=str(model_item.data(_ROLE_PACK_REP) or codes[0]),
+            )
+        )
+
+    def _open_pack_languages_dialog(self, pack: _RecognitionPack) -> None:
+        parent = self.window() if self.isVisible() else self
+        dlg = PackLanguagesDialog(
+            self.engine,
+            pack.model,
+            pack.codes,
+            initial_query=self.language_search.text().strip(),
+            parent=parent,
+        )
+        dlg.exec()
 
     def _delete_model_pack(self, pack: _RecognitionPack) -> None:
         if len(pack.codes) == 1:

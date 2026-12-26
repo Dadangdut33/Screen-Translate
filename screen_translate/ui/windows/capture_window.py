@@ -29,6 +29,7 @@ from PyQt6.QtGui import (
     QContextMenuEvent,
     QCursor,
     QFont,
+    QFontMetricsF,
     QGuiApplication,
     QHideEvent,
     QKeyEvent,
@@ -266,6 +267,16 @@ class CaptureWindow(QWidget):
         self._excluded_from_capture: bool = False
         self._live_timer = QTimer(self)
         self._live_timer.timeout.connect(self._on_live_tick)
+        self._live_activity_text: str = ""
+        self._live_activity_kind: str = "info"
+        self._live_activity_active: bool = False
+        self._live_activity_opacity: float = 0.0
+        self._live_activity_hold_timer = QTimer(self)
+        self._live_activity_hold_timer.setSingleShot(True)
+        self._live_activity_hold_timer.timeout.connect(self._start_live_activity_fade)
+        self._live_activity_fade_timer = QTimer(self)
+        self._live_activity_fade_timer.setInterval(33)
+        self._live_activity_fade_timer.timeout.connect(self._on_live_activity_fade_tick)
         self._hover_leave_timer = QTimer(self)
         self._hover_leave_timer.setSingleShot(True)
         self._hover_leave_timer.setInterval(240)
@@ -320,6 +331,20 @@ class CaptureWindow(QWidget):
             self.controller.status_busy.connect(self._on_live_pipeline_busy)
         if hasattr(self.controller, "status_idle"):
             self.controller.status_idle.connect(self._on_live_pipeline_idle)
+        if hasattr(self.controller, "ocr_started"):
+            self.controller.ocr_started.connect(self._on_live_ocr_started)
+        if hasattr(self.controller, "ocr_completed"):
+            self.controller.ocr_completed.connect(self._on_live_ocr_completed)
+        if hasattr(self.controller, "ocr_failed"):
+            self.controller.ocr_failed.connect(self._on_live_ocr_failed)
+        if hasattr(self.controller, "translation_started"):
+            self.controller.translation_started.connect(self._on_live_translation_started)
+        if hasattr(self.controller, "translation_completed"):
+            self.controller.translation_completed.connect(self._on_live_translation_completed)
+        if hasattr(self.controller, "translation_failed"):
+            self.controller.translation_failed.connect(self._on_live_translation_failed)
+        if hasattr(self.controller, "lens_completed"):
+            self.controller.lens_completed.connect(self._on_live_lens_completed)
         if hasattr(self.controller, "capture_toolbar_changed"):
             self.controller.capture_toolbar_changed.connect(self.reload_toolbar_layout)
         gui_app = QGuiApplication.instance()
@@ -2449,6 +2474,7 @@ class CaptureWindow(QWidget):
         if hasattr(self, "_live_timer"):
             self._live_timer.stop()
             self._live_monitoring = False
+        self._clear_live_activity()
         if hasattr(self, "_controls_bar"):
             self._controls_bar.hide()
             self._controls_bar.close()
@@ -3387,6 +3413,10 @@ class CaptureWindow(QWidget):
                 ind_act.setCheckable(True)
                 ind_act.setChecked(self.show_live_indicator())
                 ind_act.triggered.connect(self.set_show_live_indicator)
+            if (act_proc := live_menu.addAction("Show Live Activity Process")) is not None:
+                act_proc.setCheckable(True)
+                act_proc.setChecked(self.show_live_activity())
+                act_proc.triggered.connect(self.set_show_live_activity)
             if sys.platform == "win32":
                 if (
                     excl_act := live_menu.addAction(
@@ -3751,30 +3781,88 @@ class CaptureWindow(QWidget):
                 QPoint(round(right), round(bottom - corner_len)),
             )
 
-        if self._live_monitoring and self.show_live_indicator():
-            if self.width() < 56 or self.height() < 28:
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(18, 22, 26, 120))
-                painter.drawEllipse(QRectF(4.0, 4.0, 10.0, 10.0))
-                painter.setBrush(QColor(34, 197, 94, 210))
-                painter.drawEllipse(QRectF(6.0, 6.0, 6.0, 6.0))
-            else:
-                pill_rect = QRectF(7.0, 7.0, 42.0, 14.0)
-                painter.setBrush(QColor(18, 22, 26, 72))
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.drawRoundedRect(pill_rect, 7.0, 7.0)
-                painter.setBrush(QColor(34, 197, 94, 48))
-                painter.drawEllipse(QRectF(10.5, 10.5, 7.0, 7.0))
-                painter.setBrush(QColor(34, 197, 94, 175))
-                painter.drawEllipse(QRectF(11.5, 11.5, 5.0, 5.0))
-                painter.setPen(QColor(245, 245, 248, 155))
-                font = QFont(self.font())
-                font.setPointSize(7)
-                font.setWeight(QFont.Weight.DemiBold)
-                painter.setFont(font)
-                painter.drawText(
-                    QRectF(19.0, 7.0, 27.0, 14.0), Qt.AlignmentFlag.AlignCenter, "LIVE"
-                )
+        if self._live_monitoring:
+            show_live_badge = self.show_live_indicator()
+            compact_badges = self.width() < 56 or self.height() < 28
+            next_x = 7.0
+            if show_live_badge:
+                if compact_badges:
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QColor(18, 22, 26, 120))
+                    painter.drawEllipse(QRectF(4.0, 4.0, 10.0, 10.0))
+                    painter.setBrush(QColor(34, 197, 94, 210))
+                    painter.drawEllipse(QRectF(6.0, 6.0, 6.0, 6.0))
+                    next_x = 18.0
+                else:
+                    pill_rect = QRectF(7.0, 7.0, 42.0, 14.0)
+                    painter.setBrush(QColor(18, 22, 26, 72))
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.drawRoundedRect(pill_rect, 7.0, 7.0)
+                    painter.setBrush(QColor(34, 197, 94, 48))
+                    painter.drawEllipse(QRectF(10.5, 10.5, 7.0, 7.0))
+                    painter.setBrush(QColor(34, 197, 94, 175))
+                    painter.drawEllipse(QRectF(11.5, 11.5, 5.0, 5.0))
+                    painter.setPen(QColor(245, 245, 248, 155))
+                    font = QFont(self.font())
+                    font.setPointSize(7)
+                    font.setWeight(QFont.Weight.DemiBold)
+                    painter.setFont(font)
+                    painter.drawText(
+                        QRectF(19.0, 7.0, 27.0, 14.0), Qt.AlignmentFlag.AlignCenter, "LIVE"
+                    )
+                    next_x = 54.0
+
+            if (
+                self.show_live_activity()
+                and self._live_activity_text
+                and self._live_activity_opacity > 0.01
+                and self.height() >= 24
+            ):
+                alpha = max(0.0, min(1.0, self._live_activity_opacity))
+                max_avail_w = float(self.width()) - next_x - 7.0
+                if max_avail_w >= 34.0:
+                    dot_rgb = {
+                        "working": (56, 189, 248),
+                        "info": (245, 158, 11),
+                        "success": (34, 197, 94),
+                        "error": (239, 68, 68),
+                        "muted": (161, 161, 170),
+                    }.get(self._live_activity_kind, (56, 189, 248))
+                    act_font = QFont(self.font())
+                    act_font.setPointSize(7)
+                    act_font.setWeight(QFont.Weight.DemiBold)
+                    painter.setFont(act_font)
+                    fm = QFontMetricsF(act_font)
+                    text_pad_left = 15.0
+                    text_pad_right = 7.0
+                    max_text_w = max(12.0, max_avail_w - text_pad_left - text_pad_right)
+                    elided = fm.elidedText(
+                        self._live_activity_text,
+                        Qt.TextElideMode.ElideRight,
+                        max_text_w,
+                    )
+                    text_w = fm.horizontalAdvance(elided)
+                    act_w = min(max_avail_w, text_pad_left + text_w + text_pad_right)
+                    act_rect = QRectF(next_x, 7.0, act_w, 14.0)
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QColor(18, 22, 26, round(96 * alpha)))
+                    painter.drawRoundedRect(act_rect, 7.0, 7.0)
+                    r, g, b = dot_rgb
+                    painter.setBrush(QColor(r, g, b, round(60 * alpha)))
+                    painter.drawEllipse(QRectF(next_x + 3.5, 10.5, 7.0, 7.0))
+                    painter.setBrush(QColor(r, g, b, round(215 * alpha)))
+                    painter.drawEllipse(QRectF(next_x + 4.5, 11.5, 5.0, 5.0))
+                    painter.setPen(QColor(245, 245, 248, round(195 * alpha)))
+                    painter.drawText(
+                        QRectF(
+                            next_x + text_pad_left,
+                            7.0,
+                            max(1.0, act_w - text_pad_left - text_pad_right + 2.0),
+                            14.0,
+                        ),
+                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                        elided,
+                    )
 
     def _drag_press(self, event: QMouseEvent) -> None:
         if self.is_locked():
@@ -3829,6 +3917,73 @@ class CaptureWindow(QWidget):
             "capture_window_live_show_indicator", bool(enabled)
         )
         self.update()
+
+    def show_live_activity(self) -> bool:
+        """Return whether the auto-fading Live activity process pill is enabled."""
+        return bool(
+            self.controller.settings.get("capture_window_live_show_activity", True)
+        )
+
+    def set_show_live_activity(self, enabled: bool) -> None:
+        """Persist and apply whether the auto-fading Live activity process pill is shown."""
+        flag = bool(enabled)
+        self.controller.settings.set("capture_window_live_show_activity", flag)
+        if not flag:
+            self._clear_live_activity()
+        else:
+            self.update(QRect(0, 0, self.width(), 30))
+
+    def _set_live_activity(
+        self,
+        text: str,
+        *,
+        kind: str = "info",
+        active: bool = False,
+        hold_ms: int = 2400,
+    ) -> None:
+        """Show a transient or active live-monitoring status pill that auto-fades when idle."""
+        if not self._live_monitoring:
+            self._clear_live_activity()
+            return
+        self._live_activity_hold_timer.stop()
+        self._live_activity_fade_timer.stop()
+        self._live_activity_text = str(text or "").strip()
+        self._live_activity_kind = kind
+        self._live_activity_active = bool(active)
+        self._live_activity_opacity = 1.0 if self._live_activity_text else 0.0
+        if self._live_activity_text and not self._live_activity_active:
+            self._live_activity_hold_timer.start(max(200, int(hold_ms)))
+        if self.show_live_activity():
+            self.update(QRect(0, 0, self.width(), 30))
+
+    def _clear_live_activity(self) -> None:
+        """Stop live-activity timers and hide the status pill immediately."""
+        if hasattr(self, "_live_activity_hold_timer"):
+            self._live_activity_hold_timer.stop()
+        if hasattr(self, "_live_activity_fade_timer"):
+            self._live_activity_fade_timer.stop()
+        had_visible = bool(getattr(self, "_live_activity_opacity", 0.0) > 0.0)
+        self._live_activity_text = ""
+        self._live_activity_active = False
+        self._live_activity_opacity = 0.0
+        if had_visible:
+            self.update(QRect(0, 0, self.width(), 30))
+
+    def _start_live_activity_fade(self) -> None:
+        if not self._live_monitoring or self._live_activity_active or self._live_activity_opacity <= 0.0:
+            return
+        self._live_activity_fade_timer.start()
+
+    def _on_live_activity_fade_tick(self) -> None:
+        if not self._live_monitoring or self._live_activity_active:
+            self._live_activity_fade_timer.stop()
+            return
+        self._live_activity_opacity = max(0.0, self._live_activity_opacity - 0.065)
+        if self._live_activity_opacity <= 0.0:
+            self._live_activity_text = ""
+            self._live_activity_fade_timer.stop()
+        if self.show_live_activity():
+            self.update(QRect(0, 0, self.width(), 30))
 
     def is_locked(self) -> bool:
         """Return whether moving and resizing the capture frame is locked."""
@@ -4126,6 +4281,7 @@ class CaptureWindow(QWidget):
             self.set_live_monitoring(True)
             self._live_job_in_flight = True
             self._live_job_started_at = time.monotonic()
+            self._set_live_activity("Capturing…", kind="working", active=True)
             self.trigger_capture(task_context=tctx)
         else:
             self.trigger_capture(task_context=tctx)
@@ -4176,6 +4332,7 @@ class CaptureWindow(QWidget):
             if hasattr(self.controller, "_last_live_ocr_text"):
                 self.controller._last_live_ocr_text = ""
             self._sync_live_buttons()
+            self._set_live_activity("Monitoring", kind="success", active=False, hold_ms=2200)
             interval_ms = self.live_interval_ms()
             logger.info(
                 "Live monitoring started: mode=%s interval=%dms threshold=%.1f%% pixel_delta=%d",
@@ -4195,6 +4352,7 @@ class CaptureWindow(QWidget):
             self._live_needs_probe_baseline = False
             self._live_force_capture = False
             self._live_cooldown_until = 0.0
+            self._clear_live_activity()
             if hasattr(self.controller, "_last_live_ocr_text"):
                 self.controller._last_live_ocr_text = ""
             self._sync_live_buttons()
@@ -4211,6 +4369,55 @@ class CaptureWindow(QWidget):
         self._live_controller_busy = False
         QTimer.singleShot(0, self._finalize_live_cycle)
 
+    @pyqtSlot()
+    def _on_live_ocr_started(self) -> None:
+        if not self._live_monitoring:
+            return
+        eff_ocr = (
+            self.controller.active_ocr_backend_name()
+            if hasattr(self.controller, "active_ocr_backend_name")
+            else str(self.controller.settings.get("ocr_backend", "Tesseract"))
+        )
+        is_vision_fn = getattr(self.controller, "is_vision_ocr_engine", None)
+        is_vision = bool(is_vision_fn(eff_ocr)) if callable(is_vision_fn) else False
+        self._set_live_activity(
+            "Translating…" if is_vision else "Reading text…",
+            kind="working",
+            active=True,
+        )
+
+    @pyqtSlot(str)
+    def _on_live_ocr_completed(self, _text: str) -> None:
+        if not self._live_monitoring:
+            return
+        if not getattr(self.controller, "_last_ocr_will_translate", False):
+            self._set_live_activity("Updated", kind="success", active=False, hold_ms=2400)
+
+    @pyqtSlot(str)
+    def _on_live_ocr_failed(self, _error: str) -> None:
+        if self._live_monitoring:
+            self._set_live_activity("OCR failed", kind="error", active=False, hold_ms=3200)
+
+    @pyqtSlot()
+    def _on_live_translation_started(self) -> None:
+        if self._live_monitoring:
+            self._set_live_activity("Translating…", kind="working", active=True)
+
+    @pyqtSlot(str)
+    def _on_live_translation_completed(self, _text: str) -> None:
+        if self._live_monitoring:
+            self._set_live_activity("Updated", kind="success", active=False, hold_ms=2400)
+
+    @pyqtSlot(str)
+    def _on_live_translation_failed(self, _error: str) -> None:
+        if self._live_monitoring:
+            self._set_live_activity("Translation failed", kind="error", active=False, hold_ms=3200)
+
+    @pyqtSlot(str, str)
+    def _on_live_lens_completed(self, _orig: str, _trans: str) -> None:
+        if self._live_monitoring:
+            self._set_live_activity("Updated", kind="success", active=False, hold_ms=2400)
+
     def _finalize_live_cycle(self) -> None:
         if self._live_controller_busy or getattr(
             getattr(self.controller, "ocr", None), "busy", False
@@ -4221,6 +4428,8 @@ class CaptureWindow(QWidget):
             self._live_pending_sig = None
             if self._live_last_probe_sig is None:
                 self._live_needs_probe_baseline = True
+            if self._live_activity_active:
+                self._set_live_activity("No text change", kind="muted", active=False, hold_ms=1800)
             if QGuiApplication.platformName() not in {"offscreen", "minimal"}:
                 self._live_cooldown_until = time.monotonic() + 0.35
 
@@ -4251,6 +4460,7 @@ class CaptureWindow(QWidget):
         mode = self.live_output_mode()
         self._live_job_in_flight = True
         self._live_job_started_at = time.monotonic()
+        self._set_live_activity("Capturing…", kind="working", active=True)
         self.trigger_capture(
             lens=(mode == "lens"),
             after_action=mode,
@@ -4350,9 +4560,12 @@ class CaptureWindow(QWidget):
             return
         sig = compute_frame_signature(probe_img)
         if not frame_has_content(probe_img):
+            was_pending = self._live_pending_sig is not None
             self._live_last_probe_sig = sig
             self._live_pending_sig = None
             self._live_needs_probe_baseline = False
+            if was_pending and self._live_activity_active:
+                self._set_live_activity("Cleared", kind="muted", active=False, hold_ms=1400)
             if self.has_lens_result():
                 self.clear_lens_result()
             if hasattr(self.controller, "_last_live_ocr_text"):
@@ -4372,6 +4585,9 @@ class CaptureWindow(QWidget):
             pixel_delta=pixel_delta,
         )
         if diff_pct < threshold:
+            if self._live_pending_sig is not None and self._live_activity_active:
+                self._live_activity_active = False
+                self._live_activity_hold_timer.start(600)
             self._live_pending_sig = None
             return
 
@@ -4386,6 +4602,7 @@ class CaptureWindow(QWidget):
         # Require 2 consecutive changed ticks to settle before triggering OCR
         if self._live_pending_sig is None:
             self._live_pending_sig = sig
+            self._set_live_activity("Change detected", kind="info", active=True)
             return
 
         pending_diff = frame_changed_percent(
@@ -4395,6 +4612,7 @@ class CaptureWindow(QWidget):
         )
         if pending_diff >= threshold:
             self._live_pending_sig = sig
+            self._set_live_activity("Change detected", kind="info", active=True)
             return
 
         self._live_last_probe_sig = sig
@@ -4522,6 +4740,7 @@ class CaptureWindow(QWidget):
                     self._seed_live_baseline_from_capture(pil_img, capture_mode=capture_mode)
                 if live and not frame_has_content(pil_img):
                     self._live_job_in_flight = False
+                    self._set_live_activity("No text", kind="muted", active=False, hold_ms=1600)
                     if self.has_lens_result():
                         self.clear_lens_result()
                     if hasattr(self.controller, "_last_live_ocr_text"):
@@ -4603,6 +4822,9 @@ class CaptureWindow(QWidget):
                         and not getattr(getattr(self.controller, "ocr", None), "busy", False)
                     ):
                         self._live_job_in_flight = False
+                        if self._live_monitoring and self._live_activity_active:
+                            self._live_activity_active = False
+                            self._live_activity_hold_timer.start(800)
             else:
                 if live or self._live_job_in_flight:
                     self._live_job_in_flight = False

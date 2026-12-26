@@ -470,6 +470,7 @@ DEFAULTS: dict[str, Any] = {
     "capture_window_live_pixel_delta": 18,
     "capture_window_live_output_mode": "translate",
     "capture_window_live_show_indicator": True,
+    "capture_window_live_show_activity": True,
     "capture_window_exclude_from_capture": True,
     "capture_window_click_through": False,
     "show_capture_loading_indicator": True,

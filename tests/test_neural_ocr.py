@@ -1568,17 +1568,47 @@ def test_paddle_language_table_updates_dynamically_with_model_selection(app, mon
         def row_codes(model_name: str) -> tuple[str, ...]:
             return tuple(table.item(rows()[model_name], 1).data(Qt.ItemDataRole.UserRole + 2) or ())
 
+        def row_lang_text(row_idx: int) -> str:
+            from PyQt6.QtWidgets import QLabel
+
+            cell = table.cellWidget(row_idx, 2)
+            if cell is not None:
+                lbl = cell.findChild(QLabel, "PackLanguagesSummary")
+                if lbl is not None:
+                    return lbl.text()
+            return table.item(row_idx, 2).text()
+
         # Unified PP-OCRv6 Medium shows a single recognition model pack covering all native languages.
         assert list(rows()) == ["PP-OCRv6_medium_rec"]
         assert "en" in row_codes("PP-OCRv6_medium_rec")
         assert "japan" in row_codes("PP-OCRv6_medium_rec")
         assert "ru" not in row_codes("PP-OCRv6_medium_rec")
-        assert "50 languages" in table.item(rows()["PP-OCRv6_medium_rec"], 2).text()
+        v6_row = rows()["PP-OCRv6_medium_rec"]
+        assert "50 languages" in row_lang_text(v6_row)
+        view_btn = table.cellWidget(v6_row, 2).findChild(settings_page.TransparentPushButton, "PackLanguagesViewButton")
+        assert view_btn is not None and "50" in view_btn.text()
+
+        # Clicking the searchable languages modal shows and filters all 50 included languages.
+        modal = settings_page.PackLanguagesDialog(
+            "PaddleOCR", "PP-OCRv6_medium_rec", row_codes("PP-OCRv6_medium_rec")
+        )
+        try:
+            assert modal.table.rowCount() == 50
+            modal.search_edit.setText("japan")
+            assert modal.table.rowCount() == 1
+            assert modal.table.item(0, 1).text() == "japan"
+            modal.search_edit.setText("Indonesian")
+            assert modal.table.rowCount() == 1
+            assert modal.table.item(0, 1).text() == "id"
+        finally:
+            modal.close()
+            modal.deleteLater()
+
         assert "ru" not in ctrl.languages("PaddleOCR")
         page.language_search.setText("Russian")
         page._refresh_language_table()
         russian_row = rows()["eslav_PP-OCRv5_mobile_rec"]
-        assert "Russian (ru)" in table.item(russian_row, 2).text()
+        assert "Russian (ru)" in row_lang_text(russian_row)
         assert table.item(russian_row, 3).text() == "Requires another model"
         assert not table.item(russian_row, 0).flags() & Qt.ItemFlag.ItemIsUserCheckable
         assert not page.download.isEnabled()
@@ -1681,7 +1711,10 @@ def test_easyocr_language_table_and_resolution_follow_recognizer(app, monkeypatc
         assert visible_models() == ["cyrillic_g2"]
         assert "ru" in visible_codes()
         assert page.language_table.item(0, 1).text() == "cyrillic_g2"
-        assert "Russian (ru)" in page.language_table.item(0, 2).text()
+        from PyQt6.QtWidgets import QLabel
+
+        summary_lbl = page.language_table.cellWidget(0, 2).findChild(QLabel, "PackLanguagesSummary")
+        assert summary_lbl is not None and "Russian (ru)" in summary_lbl.text()
         assert page.language_table.item(0, 3).text() == "Requires another model"
         page.allow_other_recognizers.setChecked(True)
         assert "ru" in ctrl.languages("EasyOCR")

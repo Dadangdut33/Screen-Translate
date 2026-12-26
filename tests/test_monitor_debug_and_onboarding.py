@@ -1529,6 +1529,49 @@ def test_live_mode_detects_realistic_text_change_and_unblocks_hover_and_click_th
         assert win._live_job_in_flight is False
         assert win._live_needs_probe_baseline is False
         assert win._live_last_probe_sig == sig_1
+
+        # 6. Live activity process pill setting, stages, solo positioning when LIVE badge is off, and fade-out
+        assert win.show_live_activity() is True
+        menu = win._build_context_menu()
+        live_opts = next(act.menu() for act in menu.actions() if act.text() == "Live Monitoring Options")
+        assert any(act.text() == "Show Live Activity Process" for act in live_opts.actions())
+        menu.deleteLater()
+
+        win._on_live_ocr_started()
+        assert win._live_activity_text in {"Reading text…", "Translating…"}
+        assert win._live_activity_active is True
+        assert win._live_activity_opacity == pytest.approx(1.0)
+        assert not win._live_activity_hold_timer.isActive()
+
+        win._on_live_translation_started()
+        assert win._live_activity_text == "Translating…"
+        assert win._live_activity_active is True
+
+        # Renders cleanly both beside LIVE indicator and alone when LIVE indicator is off
+        win.set_show_live_indicator(True)
+        assert not win.grab().isNull()
+        win.set_show_live_indicator(False)
+        assert not win.grab().isNull()
+        win.set_show_live_indicator(True)
+
+        # Completion starts auto-fade hold timer; fading brings opacity down to 0 and clears text
+        win._on_live_translation_completed("Translated text")
+        assert win._live_activity_text == "Updated"
+        assert win._live_activity_active is False
+        assert win._live_activity_hold_timer.isActive()
+        win._start_live_activity_fade()
+        assert win._live_activity_fade_timer.isActive()
+        for _ in range(25):
+            win._on_live_activity_fade_tick()
+        assert win._live_activity_opacity == pytest.approx(0.0)
+        assert win._live_activity_text == ""
+        assert not win._live_activity_fade_timer.isActive()
+
+        # Toggling setting off hides activity immediately and persists
+        win._set_live_activity("Change detected", kind="info", active=True)
+        win.set_show_live_activity(False)
+        assert controller.settings.get("capture_window_live_show_activity") is False
+        assert win._live_activity_opacity == pytest.approx(0.0)
     finally:
         win.set_live_monitoring(False)
         win._live_timer.stop()

@@ -844,6 +844,18 @@ def build_capture_page(dialog: Any) -> QWidget:
     live_pixel_delta_spin.valueChanged.connect(_on_live_pixel_delta_changed)
     live_pixel_delta_spin.editingFinished.connect(_live_delta_debouncer.flush)
 
+    live_activity_card = make_switch_setting_card(
+        icon=load_qta_icon("mdi6.pulse"),
+        title="Show live activity process",
+        content="Display a status pill beside the live indicator showing when changes are detected, captured, or translated. Automatically fades out when idle.",
+        checked=bool(dialog.s.get("capture_window_live_show_activity", True)),
+        on_changed=lambda value: _set_capture_bool(
+            dialog, "capture_window_live_show_activity", value
+        ),
+        parent=grp_live,
+    )
+    live_activity_card.setObjectName("capture_window_live_show_activity")
+
     live_cards: list[QWidget] = [
         make_switch_setting_card(
             icon=load_qta_icon("mdi6.circle-slice-8"),
@@ -855,6 +867,7 @@ def build_capture_page(dialog: Any) -> QWidget:
             ),
             parent=grp_live,
         ),
+        live_activity_card,
         WidgetSettingCard(
             load_qta_icon("mdi6.radar"),
             "Live output action",
