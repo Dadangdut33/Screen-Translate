@@ -1,5 +1,12 @@
 # Changelog
-Latest V3.8.2
+Latest V3.8.3
+
+[V3.8.3 OCR Model Packs, Profile Languages, & Live Mode improvements]
+- Grouped PaddleOCR and EasyOCR downloads by shared recognition model pack with a searchable list of included languages
+- Added a per-profile language list for PaddleOCR and EasyOCR with cached upstream refresh and manual language entries
+- Scoped OCR language key overrides per model profile instead of only per OCR engine
+- Fixed Live Monitoring missing text changes or staying paused in click-through and hover states
+- Added an optional auto-fading Live Monitoring activity indicator showing capture, OCR, and translation progress
 
 [V3.8.2 Smoother Scrolling & OCR Performance]
 - Improved scrolling in sidebars and tables, especially on high-refresh-rate displays
